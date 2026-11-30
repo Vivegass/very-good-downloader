@@ -20,7 +20,15 @@ const CLIENT_SECRET: &str = "53bc75238f0c4d08a118e51fe9203300";
 // Подпись get-file-info: ключ и заголовок десктопного приложения для Windows.
 const SIGN_KEY: &str = "kzqU4XhfCaY6B6JTHODeq5";
 const DESKTOP_CLIENT: &str = "YandexMusicDesktopAppWindows/5.95.0";
-const CODECS: [&str; 7] = ["flac", "flac-mp4", "aac-mp4", "he-aac-mp4", "aac", "he-aac", "mp3"];
+const CODECS: [&str; 7] = [
+    "flac",
+    "flac-mp4",
+    "aac-mp4",
+    "he-aac-mp4",
+    "aac",
+    "he-aac",
+    "mp3",
+];
 
 fn token_file() -> PathBuf {
     data_dir().join("yandex_token.json")
@@ -28,7 +36,10 @@ fn token_file() -> PathBuf {
 
 pub fn token() -> Option<String> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(token_file()).ok()?).ok()?;
-    v["access_token"].as_str().filter(|t| !t.is_empty()).map(String::from)
+    v["access_token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(String::from)
 }
 
 pub fn logged_in() -> bool {
@@ -55,7 +66,10 @@ pub struct DeviceCode {
 }
 
 pub fn device_start() -> Result<DeviceCode, String> {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let device_id = format!("{:032x}", t ^ ((std::process::id() as u128) << 64));
     let v = send(crate::http::post(&format!("{OAUTH}/device/code")).form(&[
         ("client_id", CLIENT_ID),
@@ -63,9 +77,20 @@ pub fn device_start() -> Result<DeviceCode, String> {
         ("device_name", "Very Good Downloader"),
     ]))?;
     Ok(DeviceCode {
-        device_code: v["device_code"].as_str().ok_or_else(|| format!("Яндекс: {}", v["error_description"].as_str().unwrap_or("не дал код")))?.to_string(),
+        device_code: v["device_code"]
+            .as_str()
+            .ok_or_else(|| {
+                format!(
+                    "Яндекс: {}",
+                    v["error_description"].as_str().unwrap_or("не дал код")
+                )
+            })?
+            .to_string(),
         user_code: v["user_code"].as_str().unwrap_or("").to_string(),
-        url: v["verification_url"].as_str().unwrap_or("https://ya.ru/device").to_string(),
+        url: v["verification_url"]
+            .as_str()
+            .unwrap_or("https://ya.ru/device")
+            .to_string(),
         interval: v["interval"].as_u64().unwrap_or(5).max(2),
         expires_in: v["expires_in"].as_u64().unwrap_or(300),
     })
@@ -86,7 +111,10 @@ pub fn device_poll(device_code: &str) -> Result<bool, String> {
     }
     match v["error"].as_str() {
         Some("authorization_pending") | Some("slow_down") => Ok(false),
-        Some(_) => Err(v["error_description"].as_str().unwrap_or("вход не удался").to_string()),
+        Some(_) => Err(v["error_description"]
+            .as_str()
+            .unwrap_or("вход не удался")
+            .to_string()),
         None => Ok(false),
     }
 }
@@ -114,8 +142,14 @@ fn auth_get(url: &str, extra: &[&str]) -> Result<Value, String> {
     }
     let v = send(r)?;
     if v["error"].is_object() || v["error"].is_string() {
-        let msg = v["error"]["message"].as_str().or(v["error"].as_str()).unwrap_or("ошибка");
-        if msg.contains("session-expired") || msg.contains("Unauthorized") || msg.contains("not-allowed") {
+        let msg = v["error"]["message"]
+            .as_str()
+            .or(v["error"].as_str())
+            .unwrap_or("ошибка");
+        if msg.contains("session-expired")
+            || msg.contains("Unauthorized")
+            || msg.contains("not-allowed")
+        {
             return Err(format!("Яндекс: вход устарел — войдите снова ({msg})"));
         }
         return Err(format!("Яндекс: {msg}"));
@@ -126,7 +160,8 @@ fn auth_get(url: &str, extra: &[&str]) -> Result<Value, String> {
 /// Подпись get-file-info: HMAC-SHA256(ts + id + quality + codecs + transport), base64 без последнего символа.
 fn file_info_sign(ts: u64, track_id: &str, quality: &str, transport: &str) -> String {
     let msg = format!("{ts}{track_id}{quality}{}{transport}", CODECS.concat());
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(SIGN_KEY.as_bytes()).expect("ключ любой длины");
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(SIGN_KEY.as_bytes()).expect("ключ любой длины");
     mac.update(msg.as_bytes());
     let mut s = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
     s.pop();
@@ -135,7 +170,10 @@ fn file_info_sign(ts: u64, track_id: &str, quality: &str, transport: &str) -> St
 
 /// Прямая ссылка на файл трека: (ссылка, кодек). `lossless` — flac, если есть; иначе лучший из остальных.
 pub fn file_url(track_id: &str, lossless: bool) -> Result<(String, String), String> {
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let quality = if lossless { "lossless" } else { "hq" };
     let sign = file_info_sign(ts, track_id, quality, "raw");
     let url = format!(
@@ -146,19 +184,35 @@ pub fn file_url(track_id: &str, lossless: bool) -> Result<(String, String), Stri
     let client = format!("X-Yandex-Music-Client: {DESKTOP_CLIENT}");
     let v = auth_get(&url, &[&client])?;
     let info = &v["result"]["downloadInfo"];
-    let link = info["url"].as_str().or_else(|| info["urls"].as_array().and_then(|a| a.first()).and_then(Value::as_str));
-    if info["transport"].as_str().is_some_and(|t| t != "raw") || info["key"].as_str().is_some_and(|k| !k.is_empty()) {
+    let link = info["url"].as_str().or_else(|| {
+        info["urls"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+    });
+    if info["transport"].as_str().is_some_and(|t| t != "raw")
+        || info["key"].as_str().is_some_and(|k| !k.is_empty())
+    {
         return Err("Яндекс отдал только зашифрованный файл — такой не скачиваем".into());
     }
     match link {
-        Some(u) => Ok((u.to_string(), info["codec"].as_str().unwrap_or("").to_string())),
+        Some(u) => Ok((
+            u.to_string(),
+            info["codec"].as_str().unwrap_or("").to_string(),
+        )),
         None => Err("Яндекс не дал ссылку на файл (нет подписки Плюс или трек недоступен)".into()),
     }
 }
 
 /// Поиск треков: (id, название, исполнитель, длительность в секундах).
 pub fn search(q: &str) -> Result<Vec<(String, String, String, Option<f64>)>, String> {
-    let v = auth_get(&format!("{API}/search?text={}&type=track&page=0&nocorrect=false", enc(q)), &[])?;
+    let v = auth_get(
+        &format!(
+            "{API}/search?text={}&type=track&page=0&nocorrect=false",
+            enc(q)
+        ),
+        &[],
+    )?;
     Ok(v["result"]["tracks"]["results"]
         .as_array()
         .into_iter()
@@ -166,13 +220,27 @@ pub fn search(q: &str) -> Result<Vec<(String, String, String, Option<f64>)>, Str
         .take(6)
         .filter(|t| t["available"].as_bool() != Some(false))
         .filter_map(|t| {
-            let id = t["id"].as_str().map(String::from).or_else(|| t["id"].as_i64().map(|i| i.to_string()))?;
+            let id = t["id"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| t["id"].as_i64().map(|i| i.to_string()))?;
             let mut title = t["title"].as_str().unwrap_or("").to_string();
             if let Some(ver) = t["version"].as_str().filter(|x| !x.is_empty()) {
                 title = format!("{title} ({ver})");
             }
-            let artist = t["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(", ");
-            Some((id, title, artist, t["durationMs"].as_f64().map(|ms| ms / 1000.0)))
+            let artist = t["artists"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["name"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some((
+                id,
+                title,
+                artist,
+                t["durationMs"].as_f64().map(|ms| ms / 1000.0),
+            ))
         })
         .collect())
 }
@@ -181,7 +249,9 @@ fn enc(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }

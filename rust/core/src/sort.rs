@@ -18,34 +18,162 @@ pub type Topics = Vec<(String, Vec<String>)>;
 /// Порядок важен: при равном счёте побеждает тема выше.
 pub fn default_topics() -> Topics {
     let t: &[(&str, &[&str])] = &[
-        ("Эдиты", &["edit", "edits", "эдит", "эдиты", "amv", "mmv", "montage", "монтаж", "velocity", "twixtor",
-                   "quickedit", "flow edit", "trickshot", "trickshotting", "clips in desc", "edit contest"]),
-        ("Туториалы", &["tutorial", "туториал", "урок", "how to", "как сделать", "guide", "гайд", "курс",
-                       "breakdown", "разбор"]),
-        ("Моушн и VFX", &["motion design", "моушн", "vfx", "cgi", "after effects", "blender", "houdini",
-                         "cinema 4d", "c4d", "3d animation", "render", "embergen"]),
-        ("Игры", &["gameplay", "геймплей", "прохождение", "let's play", "speedrun", "beamng", "cs2",
-                  "counter-strike", "minecraft", "gta", "valorant", "fortnite", "assetto corsa", "iracing",
-                  "dota", "rust"]),
-        ("Музыка", &["official music video", "music video", "official audio", "клип", "remix", "lyrics",
-                    "phonk", "album", "альбом", "концерт", "live performance"]),
-        ("Кино", &["trailer", "трейлер", "movie", "фильм", "film", "scene", "сцена", "сериал"]),
+        (
+            "Эдиты",
+            &[
+                "edit",
+                "edits",
+                "эдит",
+                "эдиты",
+                "amv",
+                "mmv",
+                "montage",
+                "монтаж",
+                "velocity",
+                "twixtor",
+                "quickedit",
+                "flow edit",
+                "trickshot",
+                "trickshotting",
+                "clips in desc",
+                "edit contest",
+            ],
+        ),
+        (
+            "Туториалы",
+            &[
+                "tutorial",
+                "туториал",
+                "урок",
+                "how to",
+                "как сделать",
+                "guide",
+                "гайд",
+                "курс",
+                "breakdown",
+                "разбор",
+            ],
+        ),
+        (
+            "Моушн и VFX",
+            &[
+                "motion design",
+                "моушн",
+                "vfx",
+                "cgi",
+                "after effects",
+                "blender",
+                "houdini",
+                "cinema 4d",
+                "c4d",
+                "3d animation",
+                "render",
+                "embergen",
+            ],
+        ),
+        (
+            "Игры",
+            &[
+                "gameplay",
+                "геймплей",
+                "прохождение",
+                "let's play",
+                "speedrun",
+                "beamng",
+                "cs2",
+                "counter-strike",
+                "minecraft",
+                "gta",
+                "valorant",
+                "fortnite",
+                "assetto corsa",
+                "iracing",
+                "dota",
+                "rust",
+            ],
+        ),
+        (
+            "Музыка",
+            &[
+                "official music video",
+                "music video",
+                "official audio",
+                "клип",
+                "remix",
+                "lyrics",
+                "phonk",
+                "album",
+                "альбом",
+                "концерт",
+                "live performance",
+            ],
+        ),
+        (
+            "Кино",
+            &[
+                "trailer",
+                "трейлер",
+                "movie",
+                "фильм",
+                "film",
+                "scene",
+                "сцена",
+                "сериал",
+            ],
+        ),
     ];
-    t.iter().map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect())).collect()
+    t.iter()
+        .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+        .collect()
 }
 
 const CATEGORY_TOPICS: &[(&str, &str)] = &[
-    ("Gaming", "Игры"), ("Music", "Музыка"), ("Film & Animation", "Кино"), ("Education", "Туториалы"),
-    ("Howto & Style", "Туториалы"), ("Science & Technology", "Технологии"), ("Autos & Vehicles", "Авто"),
-    ("Sports", "Спорт"), ("Comedy", "Юмор"), ("Entertainment", "Развлечения"), ("People & Blogs", "Блоги"),
-    ("News & Politics", "Новости"), ("Travel & Events", "Путешествия"), ("Pets & Animals", "Животные"),
+    ("Gaming", "Игры"),
+    ("Music", "Музыка"),
+    ("Film & Animation", "Кино"),
+    ("Education", "Туториалы"),
+    ("Howto & Style", "Туториалы"),
+    ("Science & Technology", "Технологии"),
+    ("Autos & Vehicles", "Авто"),
+    ("Sports", "Спорт"),
+    ("Comedy", "Юмор"),
+    ("Entertainment", "Развлечения"),
+    ("People & Blogs", "Блоги"),
+    ("News & Politics", "Новости"),
+    ("Travel & Events", "Путешествия"),
+    ("Pets & Animals", "Животные"),
 ];
 
 /// Слова, которые не отличают один канал от другого: «X Edits» = «X» = «X Official».
 const NICK_NOISE: &[&str] = &[
-    "official", "officiel", "channel", "tv", "yt", "youtube", "edit", "edits", "clips", "clip", "shorts",
-    "music", "gaming", "games", "hd", "4k", "studio", "studios", "archive", "backup", "vevo", "topic",
-    "канал", "официальный", "эдиты", "эдит", "клипы", "the",
+    "official",
+    "officiel",
+    "channel",
+    "tv",
+    "yt",
+    "youtube",
+    "edit",
+    "edits",
+    "clips",
+    "clip",
+    "shorts",
+    "music",
+    "gaming",
+    "games",
+    "hd",
+    "4k",
+    "studio",
+    "studios",
+    "archive",
+    "backup",
+    "vevo",
+    "topic",
+    "канал",
+    "официальный",
+    "эдиты",
+    "эдит",
+    "клипы",
+    "the",
 ];
 
 pub fn topics_file() -> PathBuf {
@@ -66,7 +194,8 @@ pub fn save_topics(t: &Topics) -> Result<(), String> {
     if let Some(p) = f.parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    std::fs::write(&f, topics_to_json(t)).map_err(|e| format!("не удалось сохранить категории: {e}"))
+    std::fs::write(&f, topics_to_json(t))
+        .map_err(|e| format!("не удалось сохранить категории: {e}"))
 }
 
 pub fn ensure_topics_file() -> PathBuf {
@@ -84,13 +213,20 @@ pub fn load_topics() -> Topics {
     let f = topics_file();
     match std::fs::read_to_string(&f) {
         Ok(text) => {
-            if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+            if let Ok(Value::Object(m)) =
+                serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+            {
                 let t: Topics = m
                     .into_iter()
                     .map(|(k, v)| {
                         let words = v
                             .as_array()
-                            .map(|a| a.iter().filter_map(|w| w.as_str()).map(|w| w.to_lowercase()).collect())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|w| w.as_str())
+                                    .map(|w| w.to_lowercase())
+                                    .collect()
+                            })
                             .unwrap_or_default();
                         (k, words)
                     })
@@ -135,11 +271,17 @@ fn count_word(text: &str, kw: &str) -> usize {
 }
 
 fn s(info: &Value, key: &str) -> String {
-    info.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+    info.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
 }
 
 fn first_str(info: &Value, keys: &[&str]) -> String {
-    keys.iter().map(|k| s(info, k)).find(|v| !v.is_empty()).unwrap_or_default()
+    keys.iter()
+        .map(|k| s(info, k))
+        .find(|v| !v.is_empty())
+        .unwrap_or_default()
 }
 
 pub fn detect_topic(info: &Value, topics: &Topics) -> String {
@@ -147,7 +289,12 @@ pub fn detect_topic(info: &Value, topics: &Topics) -> String {
     let tags = info
         .get("tags")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" | "))
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
         .unwrap_or_default()
         .to_lowercase();
     let chan = first_str(info, &["channel", "uploader"]).to_lowercase();
@@ -159,7 +306,9 @@ pub fn detect_topic(info: &Value, topics: &Topics) -> String {
         let score: usize = words
             .iter()
             .map(|w| {
-                count_word(&title, w) * 3 + count_word(&tags, w).min(3) + count_word(&chan, w) * 2
+                count_word(&title, w) * 3
+                    + count_word(&tags, w).min(3)
+                    + count_word(&chan, w) * 2
                     + count_word(&pl, w) * 4
             })
             .sum();
@@ -185,15 +334,33 @@ pub fn detect_topic(info: &Value, topics: &Topics) -> String {
 /// «Pinterest», «TikTok», «VK»… для видео не с YouTube.
 pub fn site_name(info: &Value) -> Option<String> {
     let ex = s(info, "extractor_key");
-    if ex.is_empty() || ex.starts_with("Youtube") || ex == "Generic" && s(info, "webpage_url_domain").is_empty() {
+    if ex.is_empty()
+        || ex.starts_with("Youtube")
+        || ex == "Generic" && s(info, "webpage_url_domain").is_empty()
+    {
         return None;
     }
     const KNOWN: &[(&str, &str)] = &[
-        ("pinterest", "Pinterest"), ("tiktok", "TikTok"), ("instagram", "Instagram"), ("vk.com", "VK"),
-        ("vkvideo", "VK"), ("twitter", "X (Twitter)"), ("x.com", "X (Twitter)"), ("reddit", "Reddit"),
-        ("vimeo", "Vimeo"), ("rutube", "Rutube"), ("twitch", "Twitch"), ("dailymotion", "Dailymotion"),
-        ("facebook", "Facebook"), ("ok.ru", "Одноклассники"), ("bilibili", "Bilibili"), ("soundcloud", "SoundCloud"),
-        ("coub", "Coub"), ("dzen", "Дзен"), ("streamable", "Streamable"), ("kick", "Kick"),
+        ("pinterest", "Pinterest"),
+        ("tiktok", "TikTok"),
+        ("instagram", "Instagram"),
+        ("vk.com", "VK"),
+        ("vkvideo", "VK"),
+        ("twitter", "X (Twitter)"),
+        ("x.com", "X (Twitter)"),
+        ("reddit", "Reddit"),
+        ("vimeo", "Vimeo"),
+        ("rutube", "Rutube"),
+        ("twitch", "Twitch"),
+        ("dailymotion", "Dailymotion"),
+        ("facebook", "Facebook"),
+        ("ok.ru", "Одноклассники"),
+        ("bilibili", "Bilibili"),
+        ("soundcloud", "SoundCloud"),
+        ("coub", "Coub"),
+        ("dzen", "Дзен"),
+        ("streamable", "Streamable"),
+        ("kick", "Kick"),
     ];
     let domain = s(info, "webpage_url_domain").to_lowercase();
     let key = ex.to_lowercase();
@@ -213,8 +380,16 @@ pub fn site_name(info: &Value) -> Option<String> {
 
 /// Имя папки без запрещённых в Windows символов.
 pub fn safe_name(name: &str, limit: usize) -> String {
-    let cleaned: String =
-        name.chars().map(|c| if "<>:\"/\\|?*".contains(c) || (c as u32) < 0x20 { '_' } else { c }).collect();
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if "<>:\"/\\|?*".contains(c) || (c as u32) < 0x20 {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
     let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
     let cut: String = trimmed.chars().take(limit).collect();
     let cut = cut.trim_end_matches(['.', ' ']).to_string();
@@ -227,9 +402,16 @@ pub fn safe_name(name: &str, limit: usize) -> String {
 
 fn nick_tokens(name: &str) -> Vec<String> {
     let lower = name.to_lowercase().replace('ё', "е");
-    let tokens: Vec<String> =
-        lower.split(|c: char| !is_word(c)).filter(|t| !t.is_empty()).map(str::to_string).collect();
-    let core: Vec<String> = tokens.iter().filter(|t| !NICK_NOISE.contains(&t.as_str())).cloned().collect();
+    let tokens: Vec<String> = lower
+        .split(|c: char| !is_word(c))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let core: Vec<String> = tokens
+        .iter()
+        .filter(|t| !NICK_NOISE.contains(&t.as_str()))
+        .cloned()
+        .collect();
     if core.is_empty() {
         tokens
     } else {
@@ -282,8 +464,15 @@ pub fn similar_nicks(a: &str, b: &str) -> bool {
         return true;
     }
     // «troubled duck» и «troubled duck and plugdi»: короткий ник — начало длинного целыми словами.
-    let (short, long) = if ta.len() <= tb.len() { (&ta, &tb) } else { (&tb, &ta) };
-    if short.concat().chars().count() >= 4 && long.len() >= short.len() && long[..short.len()] == short[..] {
+    let (short, long) = if ta.len() <= tb.len() {
+        (&ta, &tb)
+    } else {
+        (&tb, &ta)
+    };
+    if short.concat().chars().count() >= 4
+        && long.len() >= short.len()
+        && long[..short.len()] == short[..]
+    {
         return true;
     }
     // Опечатки и вариации написания длинных ников.
@@ -308,7 +497,11 @@ impl Sorter {
         if !index.get("channels").is_some_and(Value::is_object) {
             index.insert("channels".into(), Value::Object(Map::new()));
         }
-        Self { root, index, topics: load_topics() }
+        Self {
+            root,
+            index,
+            topics: load_topics(),
+        }
     }
 
     fn save(&self) {
@@ -319,7 +512,10 @@ impl Sorter {
     }
 
     fn channels(&mut self) -> &mut Map<String, Value> {
-        self.index.get_mut("channels").and_then(Value::as_object_mut).expect("channels")
+        self.index
+            .get_mut("channels")
+            .and_then(Value::as_object_mut)
+            .expect("channels")
     }
 
     pub fn channel_folder(&mut self, info: &Value) -> String {
@@ -362,7 +558,9 @@ impl Sorter {
 
 fn existing_channel_dirs(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(topics) = std::fs::read_dir(root) else { return out };
+    let Ok(topics) = std::fs::read_dir(root) else {
+        return out;
+    };
     for t in topics.flatten().filter(|e| e.path().is_dir()) {
         if let Ok(chans) = std::fs::read_dir(t.path()) {
             for c in chans.flatten().filter(|e| e.path().is_dir()) {
@@ -385,7 +583,10 @@ pub fn video_id_in_name(name: &str) -> Option<String> {
         let end = start + 11;
         if bytes.get(end) == Some(&b']') {
             if let Some(id) = name.get(start..end) {
-                if id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+                if id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+                {
                     return Some(id.to_string());
                 }
             }
@@ -397,14 +598,18 @@ pub fn video_id_in_name(name: &str) -> Option<String> {
 
 /// Видео или звук — файл, в теге которого может быть id.
 pub fn is_media(name: &str) -> bool {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default();
     ["mkv", "mp4", "mov", "webm", "m4a", "opus", "mp3", "flac"].contains(&ext.as_str())
 }
 
 /// Файл относится к видео с таким именем (без расширения): само видео, обложка, субтитры, копия для монтажа.
 pub fn same_stem(name: &str, stem: &str) -> bool {
     let (name, stem) = (name.to_lowercase(), stem.to_lowercase());
-    name.strip_prefix(&stem).is_some_and(|rest| rest.starts_with('.') || rest.starts_with("_edit."))
+    name.strip_prefix(&stem)
+        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with("_edit."))
 }
 
 /// Скачанные видео в корне папки, сгруппированные по id (в порядке появления): id берётся из имени
@@ -427,7 +632,11 @@ pub fn group_root_files(root: &Path) -> Vec<(String, Vec<PathBuf>)> {
             }
         }
         // Без [id] в имени: id — в теге видео; обложка, субтитры и копия для монтажа идут за ним по имени.
-        let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name_of = |p: &Path| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
         let mut used = vec![false; plain.len()];
         for i in 0..plain.len() {
             let name = name_of(&plain[i]);
@@ -435,8 +644,16 @@ pub fn group_root_files(root: &Path) -> Vec<(String, Vec<PathBuf>)> {
                 continue;
             }
             // «Разложить» спрашивает сведения у YouTube — берём только его id (11 знаков).
-            let Some(id) = crate::media::probe(&plain[i]).video_id.filter(|id| video_id_in_name(&format!("[{id}]")).is_some()) else { continue };
-            let stem = plain[i].file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(id) = crate::media::probe(&plain[i])
+                .video_id
+                .filter(|id| video_id_in_name(&format!("[{id}]")).is_some())
+            else {
+                continue;
+            };
+            let stem = plain[i]
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
             for k in 0..plain.len() {
                 if !used[k] && same_stem(&name_of(&plain[k]), &stem) {
                     used[k] = true;
@@ -448,10 +665,13 @@ pub fn group_root_files(root: &Path) -> Vec<(String, Vec<PathBuf>)> {
             }
         }
     }
-    order.into_iter().map(|id| {
-        let files = groups.remove(&id).unwrap_or_default();
-        (id, files)
-    }).collect()
+    order
+        .into_iter()
+        .map(|id| {
+            let files = groups.remove(&id).unwrap_or_default();
+            (id, files)
+        })
+        .collect()
 }
 
 /// Переместить файлы по плану. Возвращает число перемещённых.
@@ -523,11 +743,24 @@ mod tests {
 
     #[test]
     fn ids() {
-        assert_eq!(video_id_in_name("ALKAREN [vnFS2RaAeGc].mkv").as_deref(), Some("vnFS2RaAeGc"));
-        assert_eq!(video_id_in_name("[x] a [jNQXAC9IVRw]_edit.mp4").as_deref(), Some("jNQXAC9IVRw"));
+        assert_eq!(
+            video_id_in_name("ALKAREN [vnFS2RaAeGc].mkv").as_deref(),
+            Some("vnFS2RaAeGc")
+        );
+        assert_eq!(
+            video_id_in_name("[x] a [jNQXAC9IVRw]_edit.mp4").as_deref(),
+            Some("jNQXAC9IVRw")
+        );
         assert_eq!(video_id_in_name("no id.mkv"), None);
-        assert!(same_stem("Blue Lies.mkv", "Blue Lies") && same_stem("blue lies.ru.srt", "Blue Lies") && same_stem("Blue Lies_edit.mp4", "Blue Lies"));
-        assert!(!same_stem("Blue Lies (2).mkv", "Blue Lies") && !same_stem("Blue Lies 2.mkv", "Blue Lies"));
+        assert!(
+            same_stem("Blue Lies.mkv", "Blue Lies")
+                && same_stem("blue lies.ru.srt", "Blue Lies")
+                && same_stem("Blue Lies_edit.mp4", "Blue Lies")
+        );
+        assert!(
+            !same_stem("Blue Lies (2).mkv", "Blue Lies")
+                && !same_stem("Blue Lies 2.mkv", "Blue Lies")
+        );
         assert!(is_media("a.MKV") && !is_media("a.jpg"));
     }
 }

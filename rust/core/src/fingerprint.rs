@@ -22,13 +22,29 @@ pub fn decode(src: &Path, max_secs: u32) -> Option<Vec<f32>> {
     let out = command(tool("ffmpeg"))
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(src)
-        .args(["-t", &max_secs.to_string(), "-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
+        .args([
+            "-t",
+            &max_secs.to_string(),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            &RATE.to_string(),
+            "-f",
+            "s16le",
+            "-",
+        ])
         .output()
         .ok()?;
     if !out.status.success() || out.stdout.len() < FRAME * 4 {
         return None;
     }
-    Some(out.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect())
+    Some(
+        out.stdout
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+            .collect(),
+    )
 }
 
 /// Комплексное БПФ на месте (длина — степень двойки).
@@ -82,8 +98,9 @@ pub fn fingerprint(samples: &[f32]) -> Vec<[f32; BANDS]> {
             ((f / RATE as f32 * FRAME as f32).round() as usize).min(FRAME / 2)
         })
         .collect();
-    let window: Vec<f32> =
-        (0..FRAME).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (FRAME - 1) as f32).cos()).collect();
+    let window: Vec<f32> = (0..FRAME)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (FRAME - 1) as f32).cos())
+        .collect();
     let (mut re, mut im) = (vec![0f32; FRAME], vec![0f32; FRAME]);
     let mut out = Vec::with_capacity(samples.len() / HOP);
     let mut pos = 0;
@@ -95,7 +112,9 @@ pub fn fingerprint(samples: &[f32]) -> Vec<[f32; BANDS]> {
         fft(&mut re, &mut im);
         let mut e = [0f32; BANDS];
         for b in 0..BANDS {
-            let s: f32 = (edges[b]..edges[b + 1].max(edges[b] + 1)).map(|k| re[k] * re[k] + im[k] * im[k]).sum();
+            let s: f32 = (edges[b]..edges[b + 1].max(edges[b] + 1))
+                .map(|k| re[k] * re[k] + im[k] * im[k])
+                .sum();
             e[b] = (s + 1e-6).ln();
         }
         out.push(e);
@@ -118,7 +137,12 @@ pub fn best_match(short: &[[f32; BANDS]], long: &[[f32; BANDS]]) -> Option<f32> 
         let m = a.iter().map(|f| f[b]).sum::<f32>() / n as f32;
         a.iter_mut().for_each(|f| f[b] -= m);
     }
-    let na = a.iter().flat_map(|f| f.iter()).map(|x| x * x).sum::<f32>().sqrt();
+    let na = a
+        .iter()
+        .flat_map(|f| f.iter())
+        .map(|x| x * x)
+        .sum::<f32>()
+        .sqrt();
     if na <= 1e-6 {
         return None;
     }
@@ -185,7 +209,8 @@ mod tests {
             .map(|i| {
                 let t = i as f32 / RATE as f32 * speed;
                 let f = notes[(t / 0.25) as usize % notes.len()];
-                (2.0 * std::f32::consts::PI * f * t).sin() * 0.3 + (2.0 * std::f32::consts::PI * f * 1.5 * t).sin() * 0.15
+                (2.0 * std::f32::consts::PI * f * t).sin() * 0.3
+                    + (2.0 * std::f32::consts::PI * f * 1.5 * t).sin() * 0.15
             })
             .collect()
     }

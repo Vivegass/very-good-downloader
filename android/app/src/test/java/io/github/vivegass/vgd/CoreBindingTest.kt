@@ -43,6 +43,9 @@ class CoreBindingTest {
         init(paths())
         // ссылка из текста «Поделиться»
         assertEquals("https://youtu.be/abc", extractUrl("Смотри https://youtu.be/abc"))
+        val magnet = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&dn=Album"
+        assertEquals(magnet, extractUrl("Раздача: <$magnet>"))
+        assertEquals(magnet, extractUrl(magnet.replace("magnet:", "MagNet:")))
         // первый запуск: настройки телефона, папка по умолчанию — из init
         val s = JSONObject(settingsJson())
         assertEquals("none", s.getString("cookies"))

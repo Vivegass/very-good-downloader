@@ -13,13 +13,15 @@
   // настройках Spicetify два раза) — тогда кнопок и пунктов меню было бы по две.
   if (window.__vgdLoaded) return;
   window.__vgdLoaded = true;
-  while (!window.Spicetify?.showNotification || !Spicetify.Platform || !Spicetify.ContextMenu || !Spicetify.URI) {
+  while (!window.Spicetify?.showNotification || !Spicetify.Platform || !Spicetify.URI) {
     await new Promise((r) => setTimeout(r, 300));
   }
   const S = Spicetify;
   const APP = "http://127.0.0.1:38517";
+  const DOWNLOAD_URL = "https://github.com/Vivegass/very-good-downloader/releases/latest";
   const NAME = "Скачать в Very Good Downloader";
   const PAGE = 50;
+  const ROW_SELECTOR = '[data-testid="tracklist-row"], [role="row"][aria-rowindex], .main-trackList-trackListRow';
   const ARROW =
     '<svg role="img" height="16" width="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" ' +
     'stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5v10m0 0-4-4m4 4 4-4M5.5 19h13"/></svg>';
@@ -46,9 +48,29 @@
   const bestImage = (src) =>
     Array.isArray(src) && src.length ? [...src].sort((a, b) => (b?.width || b?.maxWidth || 0) - (a?.width || a?.maxWidth || 0))[0]?.url : undefined;
 
+  // spotify:local:artist:album:title:seconds — метаданные могут быть только в самом URI.
+  const localMetadata = (uri) => {
+    if (!/^spotify:local:/i.test(uri || "")) return {};
+    const parts = uri.split(":").slice(2);
+    const decode = (value) => {
+      try {
+        return decodeURIComponent(value || "");
+      } catch {
+        return value || "";
+      }
+    };
+    const seconds = num(parts[3]);
+    return {
+      artist: decode(parts[0]),
+      album: decode(parts[1]),
+      title: decode(parts[2]),
+      ms: seconds === undefined ? undefined : seconds * 1000,
+    };
+  };
+
   /** Трек в формате списка программы (как у расширения браузера). */
   const track = (uri, title, artist, album, ms, cover, idx) =>
-    title ? { id: idOf(uri), title, artist: artist || "", album: album || "", duration: ms ? Math.round(ms / 1000) : undefined, cover, idx } : null;
+    title ? { id: /^spotify:track:/i.test(uri || "") ? idOf(uri) : "", title, artist: artist || "", album: album || "", duration: ms ? Math.round(ms / 1000) : undefined, cover, idx } : null;
 
   // ---------- связь с программой ----------
 
@@ -133,10 +155,32 @@
     }
   }
 
+  function openDownloadPage() {
+    say("Very Good Downloader не установлен или не запустился — открываю страницу установки", true);
+    let opened = false;
+    try {
+      const w = window.open(DOWNLOAD_URL, "_blank", "noopener,noreferrer");
+      if (w) {
+        w.opener = null;
+        opened = true;
+      }
+    } catch {}
+    // В некоторых версиях CEF window.open заблокирован: обычная внешняя ссылка всё ещё сработает.
+    if (opened) return;
+    const a = document.createElement("a");
+    a.href = DOWNLOAD_URL;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => a.remove(), 1000);
+  }
+
   async function send(body, what) {
     try {
       if (!(await alive()) && !(await launch())) {
-        say("Very Good Downloader не запустился — откройте программу и нажмите ещё раз", true);
+        openDownloadPage();
         return;
       }
       const r = await post(body);
@@ -207,14 +251,18 @@
         if (r?.errors) throw new Error("GraphQL");
         const c = r?.data?.playlistV2?.content;
         const items = c?.items || [];
-        total = c?.totalCount ?? offset + items.length;
-        for (const it of items) {
+        // Общий размер читаем из сырого ответа до отбрасывания элементов без названия.
+        total = c?.unfilteredTotalLength ?? c?.totalLength ?? c?.totalCount ?? (offset + items.length);
+        for (const [itemIndex, it] of items.entries()) {
           const d = it?.itemV2?.data || it?.itemV3?.data;
-          if (!d?.uri || !isTrack(d.uri)) continue;
-          tracks.push(track(d.uri, first(d.name, d.identityTrait?.name),
-            artistNames(d.artists?.items || d.identityTrait?.contributors?.items).join(", "),
-            first(d.albumOfTrack?.name, d.identityTrait?.contentHierarchyParent?.identityTrait?.name),
-            d.trackDuration?.totalMilliseconds, bestImage(d.albumOfTrack?.coverArt?.sources), tracks.length + 1));
+          const local = localMetadata(d?.uri);
+          const title = first(d?.name, d?.identityTrait?.name, local.title);
+          const item = track(d?.uri, title,
+            first(artistNames(d?.artists?.items || d?.identityTrait?.contributors?.items).join(", "), local.artist),
+            first(d?.albumOfTrack?.name, d?.identityTrait?.contentHierarchyParent?.identityTrait?.name, local.album),
+            d?.trackDuration?.totalMilliseconds ?? d?.duration?.totalMilliseconds ?? local.ms,
+            bestImage(d?.albumOfTrack?.coverArt?.sources), offset + itemIndex + 1);
+          if (item) tracks.push(item);
         }
         if (!items.length) break;
         offset += items.length;
@@ -223,31 +271,45 @@
       try {
         name = (await gql("fetchPlaylistMetadata", { uri }))?.data?.playlistV2?.name || "";
       } catch {}
-      return { name: name || (await playlistName(uri)), tracks };
+      return { name: name || (await playlistName(uri)), tracks, total: total ?? tracks.length };
     } catch {}
     const api = S.Platform.PlaylistAPI;
     if (api?.getContents) {
       try {
         const meta = api.getMetadata ? await api.getMetadata(uri).catch(() => null) : null;
         const c = await api.getContents(uri, { limit: 100000, offset: 0 });
+        const total = c?.unfilteredTotalLength ?? c?.totalLength ?? c?.totalCount ?? c?.total ?? (c?.items || []).length;
         const tracks = (c?.items || [])
-          .filter((i) => isTrack(i.uri))
-          .map((i, k) => track(i.uri, i.name, artistNames(i.artists).join(", "), i.album?.name, i.duration?.milliseconds, bestImage(i.album?.images), k + 1));
-        if (tracks.length) return { name: meta?.name || (await playlistName(uri)), tracks };
+          .map((i, k) => {
+            const local = localMetadata(i?.uri);
+            return track(i?.uri, first(i?.name, local.title),
+              first(artistNames(i?.artists).join(", "), local.artist), first(i?.album?.name, local.album),
+              i?.duration?.milliseconds ?? i?.duration_ms ?? local.ms, bestImage(i?.album?.images), k + 1);
+          })
+          .filter(Boolean);
+        if (tracks.length) return { name: meta?.name || (await playlistName(uri)), tracks, total };
       } catch {}
     }
     // Последний вариант — Web API от имени клиента (по 100, сколько угодно страниц).
     const tracks = [];
     let url = `https://api.spotify.com/v1/playlists/${idOf(uri)}/tracks?limit=100`;
+    let offset = 0, total = 0;
     while (url) {
       const r = await S.CosmosAsync.get(url);
-      for (const it of r?.items || []) {
+      const items = r?.items || [];
+      total = r?.total ?? total;
+      for (const [itemIndex, it] of items.entries()) {
         const t = it?.track;
-        if (t?.uri && isTrack(t.uri)) tracks.push(track(t.uri, t.name, artistNames(t.artists).join(", "), t.album?.name, t.duration_ms, bestImage(t.album?.images), tracks.length + 1));
+        const local = localMetadata(t?.uri);
+        const item = track(t?.uri, first(t?.name, local.title),
+          first(artistNames(t?.artists).join(", "), local.artist), first(t?.album?.name, local.album),
+          t?.duration_ms ?? local.ms, bestImage(t?.album?.images), offset + itemIndex + 1);
+        if (item) tracks.push(item);
       }
+      offset += items.length;
       url = r?.next;
     }
-    return { name: await playlistName(uri), tracks };
+    return { name: await playlistName(uri), tracks, total: total || tracks.length };
   }
 
   async function playlistName(uri) {
@@ -285,10 +347,62 @@
     return tracks;
   }
 
-  /** Альбом: Web API клиента (с обложкой и всеми страницами). */
+  /** Альбом: GraphQL → Platform AlbumAPI → Web API клиента (все страницы). */
   async function album(uri) {
+    const result = (a, items) => {
+      const name = a?.name || "Альбом";
+      const cover = bestImage(a?.coverArt?.sources || a?.images);
+      const albumArtists = artistNames(a?.artists?.items || a?.artists).join(", ");
+      return {
+        name,
+        total: a?.tracksV2?.unfilteredTotalLength ?? a?.tracksV2?.totalLength ?? a?.tracksV2?.totalCount ??
+          a?.tracks?.unfilteredTotalLength ?? a?.tracks?.totalLength ?? a?.tracks?.totalCount ?? a?.tracks?.total ?? items.length,
+        tracks: items.map((it, k) => {
+          const t = it?.track || it?.itemV2?.data || it?.itemV3?.data || it;
+          const local = localMetadata(t?.uri);
+          const artists = first(artistNames(t?.artists?.items || t?.artists || t?.identityTrait?.contributors?.items).join(", "), local.artist, albumArtists);
+          return track(t?.uri, first(t?.name, local.title), artists, name,
+            t?.duration?.totalMilliseconds ?? t?.trackDuration?.totalMilliseconds ?? t?.duration_ms ?? local.ms, cover, k + 1);
+        }).filter(Boolean),
+      };
+    };
+
+    try {
+      const items = [];
+      let a, offset = 0, total;
+      while (total === undefined || offset < total) {
+        const r = await gql("getAlbum", { uri, offset, limit: PAGE });
+        if (r?.errors) throw new Error("GraphQL");
+        a = r?.data?.albumUnion || r?.data?.albumV2 || r?.data?.album;
+        const c = a?.tracksV2 || a?.tracks;
+        const part = c?.items || [];
+        if (!a || !part.length) break;
+        items.push(...part);
+        total = c?.unfilteredTotalLength ?? c?.totalLength ?? c?.totalCount ?? (offset + part.length);
+        offset += part.length;
+      }
+      if (items.length) return result(a, items);
+    } catch {}
+
+    try {
+      const api = S.Platform.AlbumAPI;
+      const a = api?.getAlbum ? await api.getAlbum(uri) : null;
+      if (a) {
+        const items = [...(a.tracks?.items || (Array.isArray(a.tracks) ? a.tracks : []) || [])];
+        let offset = items.length;
+        const total = a.tracks?.unfilteredTotalLength ?? a.tracks?.totalLength ?? a.tracks?.totalCount ?? a.tracks?.total ?? offset;
+        while (api?.getTracks && offset < total) {
+          const r = await api.getTracks(uri, { offset, limit: PAGE });
+          const part = r?.items || [];
+          if (!part.length) break;
+          items.push(...part);
+          offset += part.length;
+        }
+        if (items.length) return result(a, items);
+      }
+    } catch {}
+
     const a = await S.CosmosAsync.get("https://api.spotify.com/v1/albums/" + idOf(uri));
-    const cover = bestImage(a?.images);
     const items = [...(a?.tracks?.items || [])];
     let url = a?.tracks?.next;
     while (url) {
@@ -296,7 +410,7 @@
       items.push(...(r?.items || []));
       url = r?.next;
     }
-    return { name: a?.name || "Альбом", tracks: items.map((t, k) => track(t.uri, t.name, artistNames(t.artists).join(", "), a?.name, t.duration_ms, cover, k + 1)) };
+    return result(a, items);
   }
 
   // ---------- действия ----------
@@ -316,16 +430,18 @@
       }
       if (isPlaylist(u)) {
         say("Собираю плейлист…");
-        const p = await playlist(u);
-        return sendList(p.name, p.tracks, `«${p.name}»`);
+        const p = await playlist(u).catch(() => ({ name: document.querySelector("h1")?.textContent.trim() || "Плейлист", tracks: [] }));
+        return sendList(p.name, await completeList(p.tracks, p.total), `«${p.name}»`);
       }
       if (isAlbum(u)) {
         say("Собираю альбом…");
         try {
           const a = await album(u);
-          return sendList(a.name, a.tracks, `«${a.name}»`);
+          return sendList(a.name, await completeList(a.tracks, a.total), `«${a.name}»`);
         } catch {
-          return send({ url: "https://open.spotify.com/album/" + idOf(u) }, "Альбом");
+          const name = document.querySelector("h1")?.textContent.trim() || "Альбом";
+          const tracks = await collectDomTracks();
+          return tracks.length ? sendList(name, tracks, `«${name}»`) : send({ url: "https://open.spotify.com/album/" + idOf(u) }, "Альбом");
         }
       }
       if (isArtist(u)) {
@@ -347,16 +463,24 @@
     const u = uris?.[0] || ctx;
     return !!u && (isTrack(u) || isPlaylist(u) || isAlbum(u) || isArtist(u) || isLiked(u));
   };
-  new S.ContextMenu.Item(NAME, (uris, _uids, ctx) => download(uris, ctx), can, "download").register();
+  try {
+    if (S.ContextMenu?.Item) new S.ContextMenu.Item(NAME, (uris, _uids, ctx) => download(uris, ctx), can, "download").register();
+  } catch (e) {
+    console.error("VGD: ContextMenu", e);
+  }
 
-  // Кнопка в плеере — текущий трек.
-  if (S.Playbar?.Button) {
-    // Родной значок Spotify «download» — как у соседних кнопок; свой рисунок — только если его нет.
-    const icon = S.SVGIcons?.download ? "download" : ARROW;
-    new S.Playbar.Button(NAME, icon, () => {
-      const uri = S.Player?.data?.item?.uri;
-      uri ? download([uri]) : say("Сейчас ничего не играет", true);
-    }, false, false);
+  // Кнопка в плеере — текущий трек. Ошибка Playbar не должна мешать кнопкам на странице.
+  try {
+    if (S.Playbar?.Button) {
+      // Родной значок Spotify «download» — как у соседних кнопок; свой рисунок — только если его нет.
+      const icon = S.SVGIcons?.download ? "download" : ARROW;
+      new S.Playbar.Button(NAME, icon, () => {
+        const uri = S.Player?.data?.item?.uri;
+        uri ? download([uri]) : say("Сейчас ничего не играет", true);
+      }, false, false);
+    }
+  } catch (e) {
+    console.error("VGD: Playbar", e);
   }
 
   // Кнопка в шапке плейлиста / альбома / «Любимых треков» / исполнителя — рядом с большой Play.
@@ -371,8 +495,184 @@
   style.textContent =
     ".vgd-head{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;margin:0 4px;" +
     "border:0;border-radius:50%;background:transparent;color:var(--text-subdued,#b3b3b3);cursor:pointer}" +
-    ".vgd-head:hover{color:var(--text-base,#fff);transform:scale(1.06)}.vgd-head svg{width:24px;height:24px}";
+    ".vgd-head:hover{color:var(--text-base,#fff);transform:scale(1.06)}.vgd-head svg{width:24px;height:24px}" +
+    ".vgd-track{display:inline-flex;align-items:center;justify-content:center;flex:none;width:24px;height:24px;margin-right:4px;" +
+    "padding:0;border:0;border-radius:50%;background:transparent;color:var(--text-subdued,#b3b3b3);cursor:pointer;" +
+    "opacity:0;pointer-events:auto!important}.vgd-track:hover{color:var(--text-base,#fff)}" +
+    '[data-testid="tracklist-row"]:hover .vgd-track,.vgd-track-row:hover .vgd-track,.vgd-track:focus-visible{opacity:1}';
   document.head.appendChild(style);
+
+  function domTrack(r) {
+    const link = r.querySelector('a[href*="/track/"]');
+    const href = link?.getAttribute("href") || "";
+    const id = href.includes("/track/") ? href.split("/track/")[1].split(/[?#]/)[0] : "";
+    const cells = [...r.querySelectorAll('[role="gridcell"]')];
+    const titleCell = link?.closest('[role="gridcell"]') || cells.find((c) => c.querySelector('a[href*="/artist/"]')) || cells[1] || cells[0];
+    const texts = titleCell ? [...new Set([...titleCell.querySelectorAll("div, span")]
+      .filter((e) => !e.children.length)
+      .map((e) => e.textContent.trim())
+      .filter(Boolean))] : [];
+    const title = link?.textContent.trim() || texts.find((x) => !/^\d{1,2}:\d{2}(:\d{2})?$/.test(x) && !/^\d+$/.test(x));
+    if (!title) return null;
+    const linkedArtists = [...new Set([...r.querySelectorAll('a[href*="/artist/"]')].map((a) => a.textContent.trim()))];
+    const textArtists = texts.filter((x) => x !== title && !/^(E|EXPLICIT)$/i.test(x)).join(" ").replace(/\s+•\s+/g, ", ").trim();
+    const albumLink = r.querySelector('a[href*="/album/"]');
+    const current = pageUri() || "";
+    const headerArtist = document.querySelector('[data-testid="creator-link"]')?.textContent.trim() || "";
+    const albumName = albumLink?.textContent.trim() || (cells.length >= 4 ? cells[2]?.textContent.trim() : "") ||
+      (isAlbum(current) ? document.querySelector("h1")?.textContent.trim() || "" : "");
+    const duration = [...r.querySelectorAll("div, span")].map((e) => e.textContent.trim()).find((x) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(x));
+    if (!duration) return null;
+    const parts = duration.split(":").map(Number);
+    const seconds = parts.length === 2 ? parts[0] * 60 + parts[1] : parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : undefined;
+    return track(id ? `spotify:track:${id}` : "", title, linkedArtists.join(", ") || textArtists || (isAlbum(current) ? headerArtist : ""),
+      albumName, seconds ? seconds * 1000 : undefined, undefined, +(r.getAttribute("aria-rowindex") || 0));
+  }
+
+  function addTrackButtons() {
+    document.querySelectorAll(ROW_SELECTOR).forEach((r) => {
+      if (r.querySelector('[data-vgd-btn="1"]')) return;
+      const cell = [...r.querySelectorAll('[role="gridcell"]')].at(-1);
+      const duration = cell && [...cell.querySelectorAll("div, span")].find((e) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(e.textContent.trim()));
+      if (!duration || !domTrack(r)) return;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "vgd-track";
+      b.dataset.vgdBtn = "1";
+      b.title = b.ariaLabel = NAME;
+      b.innerHTML = ARROW;
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const t = domTrack(r);
+        if (t) sendList(t.title, [t], `${t.artist} — ${t.title}`);
+        else say("Не удалось прочитать название трека", true);
+      }, true);
+      r.classList.add("vgd-track-row");
+      duration.insertAdjacentElement("beforebegin", b);
+    });
+  }
+
+  // У настоящих позиций плейлиста/альбома первая ячейка содержит номер, даже если он скрыт стилями.
+  const listPosition = (row) => {
+    const value = row.querySelector('[aria-colindex="1"]')?.textContent?.replace(/\s/g, "") || "";
+    return /^\d+$/.test(value) ? +value : 0;
+  };
+
+  function recommendationMarkers(main) {
+    const markers = [...main.querySelectorAll('[data-testid="recommended-track"], [data-testid="playlist-recommendations"]')];
+    for (const heading of main.querySelectorAll("h2")) {
+      if (/^\s*(рекомендации|recommended)/i.test(heading.textContent)) markers.push(heading);
+    }
+    return markers;
+  }
+
+  const isRecommendation = (row, markers) => markers.some((marker) =>
+    marker.contains(row) || !!(marker.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING)
+  );
+
+  /** DOM-проход по виртуальному списку: забирает и серые строки, которые API мог вернуть как null. */
+  async function collectDomTracks(total) {
+    // Spotify может оставлять предыдущие страницы в DOM: работаем только с видимой раскладкой основного окна.
+    const visible = (e) => e.getClientRects().length > 0;
+    const main = document.querySelector("main") || document.querySelector(".Root__main-view");
+    if (!main) return [];
+    const markers = recommendationMarkers(main);
+    const inMainList = (row) => listPosition(row) > 0 && !isRecommendation(row, markers);
+    // Медиатека и очередь находятся вне main и сюда никогда не попадают.
+    const grids = [...main.querySelectorAll('[role="grid"]')].filter((g) =>
+      visible(g) && [...g.querySelectorAll(ROW_SELECTOR)].some((r) => visible(r) && inMainList(r) && domTrack(r))
+    );
+    let root = grids[0];
+    // Без role=grid ограничиваемся контейнером первой настоящей позиции внутри main.
+    if (!root) {
+      const firstRow = [...main.querySelectorAll(ROW_SELECTOR)].find((r) => visible(r) && inMainList(r) && domTrack(r));
+      root = firstRow?.closest('[data-testid="tracklist"], .main-trackList-trackList') || firstRow?.parentElement;
+    }
+    if (!root) return [];
+    const allRows = () => [...root.querySelectorAll(ROW_SELECTOR)].filter((r) => visible(r) && inMainList(r));
+    const firstTrack = allRows().map((r) => domTrack(r)).find(Boolean);
+    console.info("VGD: выбрана таблица", {
+      ariaRowCount: root.getAttribute?.("aria-rowcount") || null,
+      первыйТрек: firstTrack?.title || null,
+    });
+    let sc = allRows()[0] || root;
+    while (sc && sc !== document.body) {
+      const css = getComputedStyle(sc);
+      if (css.overflowY !== "visible" && sc.scrollHeight > sc.clientHeight + 20) break;
+      sc = sc.parentElement;
+    }
+    if (!sc || sc === document.body) sc = document.scrollingElement;
+    const start = sc.scrollTop;
+    const seen = new Map();
+    const limit = num(total);
+    let last = -1, stable = 0;
+    try {
+      // Полный список всегда начинаем сверху, даже если кнопку нажали после прокрутки страницы.
+      sc.scrollTop = 0;
+      await new Promise((r) => setTimeout(r, 350));
+      for (let i = 0; i < 1500 && stable < 8; i++) {
+        const rows = allRows();
+        for (const r of rows) {
+          const position = listPosition(r);
+          if (limit && position > limit) continue;
+          const t = domTrack(r);
+          if (!t) continue;
+          t.idx = position;
+          const key = `row:${position}`;
+          if (!seen.has(key)) seen.set(key, t);
+        }
+        if (limit && seen.size >= limit) break;
+        const before = sc.scrollTop;
+        const max = Math.max(0, sc.scrollHeight - sc.clientHeight);
+        sc.scrollTop = Math.min(max, before + Math.max(sc.clientHeight * 0.8, 400));
+        await new Promise((r) => setTimeout(r, 400));
+        // Если прямой scrollTop не сработал, даём запасной вариант через последнюю видимую строку.
+        if (sc.scrollTop === before && before < max && rows.length) {
+          rows.at(-1).scrollIntoView({ block: "start" });
+          await new Promise((r) => setTimeout(r, 400));
+        }
+        // Останавливаемся только внизу: неизменное число строк на работающей прокрутке ещё не конец списка.
+        stable = seen.size === last && sc.scrollTop === before ? stable + 1 : 0;
+        last = seen.size;
+      }
+    } finally {
+      sc.scrollTop = start;
+    }
+    return [...seen.values()].filter((t) => !limit || t.idx <= limit);
+  }
+
+  function mergeTracks(apiTracks, domTracks) {
+    const byPosition = new Map();
+    apiTracks.filter(Boolean).forEach((t, i) => byPosition.set(t.idx || i + 1, t));
+    domTracks.filter(Boolean).forEach((t, i) => {
+      const position = t.idx || i + 1;
+      const base = byPosition.get(position);
+      if (!base) {
+        byPosition.set(position, t);
+        return;
+      }
+      const merged = { ...t };
+      for (const [key, value] of Object.entries(base)) {
+        if (value !== undefined && value !== "") merged[key] = value;
+      }
+      merged.idx = position;
+      byPosition.set(position, merged);
+    });
+    return [...byPosition.entries()].sort((a, b) => a[0] - b[0]).map(([, t]) => t);
+  }
+
+  async function completeList(tracks, total) {
+    say("Проверяю недоступные треки в списке…");
+    const limit = num(total);
+    const domTracks = await collectDomTracks(limit);
+    const merged = mergeTracks(tracks, domTracks).filter((t) => !limit || (t.idx >= 1 && t.idx <= limit));
+    // unfilteredTotalLength / totalLength — точный размер исходного списка, включая локальные и клипы.
+    console.info("VGD: собран список", { api: tracks.length, total: limit || tracks.length, dom: domTracks.length, итого: merged.length });
+    return merged;
+  }
+
   function addHeaderButton() {
     const uri = pageUri();
     if (!uri) return;
@@ -387,10 +687,22 @@
       const now = pageUri();
       if (now) download([now]);
     });
+    const add = bar.querySelector('[data-testid="add-button"]') || [...bar.querySelectorAll("button")].find((el) =>
+      /медиатек|library|сохранить|save/i.test(el.getAttribute("aria-label") || "")
+    );
+    if (add) {
+      add.after(b);
+      return;
+    }
     const play = bar.querySelector('[data-testid="play-button"], .main-playButton-PlayButton');
     const slot = play && [...bar.children].find((c) => c.contains(play));
     slot ? slot.after(b) : bar.prepend(b);
   }
-  new MutationObserver(addHeaderButton).observe(document.body, { childList: true, subtree: true });
+  const observer = new MutationObserver(() => {
+    addHeaderButton();
+    addTrackButtons();
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
   addHeaderButton();
+  addTrackButtons();
 })();

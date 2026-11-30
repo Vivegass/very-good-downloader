@@ -49,7 +49,11 @@ fn paths() -> Option<&'static Paths> {
 }
 
 fn configured_tool(name: &str) -> Option<&'static Tool> {
-    paths()?.tools.iter().find(|(n, _)| n == name).map(|(_, t)| t)
+    paths()?
+        .tools
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, t)| t)
 }
 
 /// Инструмент задан в `init` (Android), а не найден рядом с программой.
@@ -73,7 +77,9 @@ pub fn data_dir() -> PathBuf {
     if let Some(d) = paths().and_then(|p| p.data_dir.clone()) {
         return d;
     }
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(app_dir);
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(app_dir);
     base.join("VeryGoodDownloader")
 }
 
@@ -103,7 +109,9 @@ fn find_in(dirs: &[PathBuf], exe: &str) -> Option<PathBuf> {
 
 fn which(exe: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())
+    std::env::split_paths(&path)
+        .map(|d| d.join(exe))
+        .find(|p| p.is_file())
 }
 
 /// Имя исполняемого файла: `yt-dlp.exe` на Windows, `yt-dlp` на Linux/Android.
@@ -123,7 +131,9 @@ pub fn tool(name: &str) -> PathBuf {
     static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     let exe = exe_name(name);
     let dirs = DIRS.get_or_init(tool_dirs);
-    find_in(dirs, &exe).or_else(|| which(&exe)).unwrap_or_else(|| PathBuf::from(exe))
+    find_in(dirs, &exe)
+        .or_else(|| which(&exe))
+        .unwrap_or_else(|| PathBuf::from(exe))
 }
 
 /// PATH для дочерних процессов: yt-dlp ищет там ffmpeg и deno.
@@ -143,12 +153,19 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 fn command_with(paths: Option<&Paths>, program: &std::ffi::OsStr) -> Command {
-    let tool = paths.and_then(|p| p.tools.iter().map(|(_, t)| t).find(|t| t.program.as_os_str() == program));
+    let tool = paths.and_then(|p| {
+        p.tools
+            .iter()
+            .map(|(_, t)| t)
+            .find(|t| t.program.as_os_str() == program)
+    });
     let mut c = Command::new(program);
     if let Some(t) = tool {
         c.args(&t.prefix);
     }
-    c.env("PATH", child_path()).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
+    c.env("PATH", child_path())
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1");
     if let Some(p) = paths {
         for (k, v) in &p.env {
             c.env(k, v);
@@ -185,7 +202,11 @@ pub fn hide(path: &Path) {
             fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
         }
         const HIDDEN: u32 = 0x2;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe {
             let a = GetFileAttributesW(wide.as_ptr());
             if a != u32::MAX && a & HIDDEN == 0 {
@@ -200,7 +221,11 @@ pub fn hide(path: &Path) {
 /// Дописать строку в служебный файл (и скрыть его).
 pub fn append_hidden(path: &Path, line: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(f, "{line}");
     }
     hide(path);
@@ -210,7 +235,11 @@ pub fn append_hidden(path: &Path, line: &str) {
 /// поэтому открываем существующий и обрезаем.
 pub fn write_hidden(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
     f.set_len(0)?;
     f.write_all(data)?;
     drop(f);
@@ -233,16 +262,36 @@ mod tests {
         let p = Paths {
             tools: vec![(
                 "yt-dlp".into(),
-                Tool { program: PathBuf::from("/app/lib/libpython.so"), prefix: vec!["/files/yt-dlp".into(), "--ffmpeg-location".into(), "/app/lib/libffmpeg.so".into()] },
+                Tool {
+                    program: PathBuf::from("/app/lib/libpython.so"),
+                    prefix: vec![
+                        "/files/yt-dlp".into(),
+                        "--ffmpeg-location".into(),
+                        "/app/lib/libffmpeg.so".into(),
+                    ],
+                },
             )],
             env: vec![("PYTHONHOME".into(), "/files/python/usr".into())],
             ..Default::default()
         };
         let mut c = command_with(Some(&p), std::ffi::OsStr::new("/app/lib/libpython.so"));
         c.arg("--version");
-        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args, ["/files/yt-dlp", "--ffmpeg-location", "/app/lib/libffmpeg.so", "--version"]);
-        assert!(c.get_envs().any(|(k, v)| k == "PYTHONHOME" && v == Some(std::ffi::OsStr::new("/files/python/usr"))));
+        let args: Vec<String> = c
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "/files/yt-dlp",
+                "--ffmpeg-location",
+                "/app/lib/libffmpeg.so",
+                "--version"
+            ]
+        );
+        assert!(c.get_envs().any(
+            |(k, v)| k == "PYTHONHOME" && v == Some(std::ffi::OsStr::new("/files/python/usr"))
+        ));
         // другой инструмент — без приставки
         let c = command_with(Some(&p), std::ffi::OsStr::new("ffmpeg"));
         assert_eq!(c.get_args().count(), 0);

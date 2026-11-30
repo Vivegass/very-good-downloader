@@ -11,8 +11,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import com.github.takahirom.roborazzi.captureRoboImage
 import io.github.vivegass.vgd.core.JobInfo
 import io.github.vivegass.vgd.core.JobState
@@ -28,6 +35,7 @@ import io.github.vivegass.vgd.ui.Style
 import io.github.vivegass.vgd.ui.ThumbLoader
 import io.github.vivegass.vgd.ui.VgdTheme
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -142,5 +150,37 @@ class ScreensTest(private val style: String, private val dark: Boolean) {
             style, Palette.AUTO, {}, {},
             nav = { MainNav(3, 0) {} },
         )
+    }
+
+    @Test
+    // Robolectric #8460: диалог с текстовыми полями зацикливает measure при ширине от 340 dp.
+    @Config(qualifiers = "w320dp-h915dp-xxhdpi")
+    fun soulseekDialogSavesCredentials() {
+        org.junit.Assume.assumeTrue("Диалог проверяется в одном стиле", style == Style.ALL.first() && !dark)
+        rule.setContent {
+            VgdTheme(style, Palette.AUTO, dark = dark) {
+                SettingsContent(
+                    settings,
+                    SettingsEnv(),
+                    object : SettingsHandler {},
+                    style, Palette.AUTO, {}, {},
+                    nav = { MainNav(3, 0) {} },
+                )
+            }
+        }
+        val rowText = "P2P: отдельные FLAC-треки; magnet работает и без входа"
+        rule.onNode(hasScrollAction()).performScrollToNode(hasText(rowText))
+        rule.onNodeWithText(rowText).performClick()
+        rule.onNodeWithText("Логин").performTextInput("tester")
+        rule.onNodeWithText("Пароль").performTextInput("secret")
+        rule.onNodeWithText("0", substring = false).performTextReplacement("2234")
+        rule.mainClock.autoAdvance = false
+        rule.mainClock.advanceTimeByFrame()
+        rule.onRoot().captureRoboImage(File(out, "$name-soulseek.png").absolutePath)
+        rule.mainClock.autoAdvance = true
+        rule.onNodeWithText("Сохранить").performClick()
+        assertEquals("tester", settings.getString("slsk_username"))
+        assertEquals("secret", settings.getString("slsk_password"))
+        assertEquals(2234, settings.getInt("slsk_listen_port"))
     }
 }

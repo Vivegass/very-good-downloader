@@ -7,6 +7,7 @@
   const isList = () => /^\/(intl-[a-z-]+\/)?(playlist|album)\//.test(location.pathname);
   const isTrack = () => /^\/(intl-[a-z-]+\/)?track\//.test(location.pathname);
   const isArtist = () => /^\/(intl-[a-z-]+\/)?artist\//.test(location.pathname);
+  const ROW_SELECTOR = '[data-testid="tracklist-row"], [role="row"][aria-rowindex], .main-trackList-trackListRow';
 
   /** Сколько треков по заголовку («201 трек», «45 songs»). Без \b: он не работает с кириллицей. */
   function totalFromHeader() {
@@ -18,26 +19,72 @@
     return 0;
   }
 
+  function albumArtist() {
+    if (!isAlbum()) return "";
+    const creator = document.querySelector('[data-testid="creator-link"]');
+    if (creator) return creator.textContent.trim();
+    const title = document.querySelector('[data-testid="entityTitle"], main h1');
+    const header = title?.closest("section") || title?.parentElement?.parentElement;
+    return header?.querySelector('a[href*="/artist/"]')?.textContent.trim() || "";
+  }
+
+  function rowCells(r) {
+    return [...r.querySelectorAll('[role="gridcell"]')];
+  }
+
+  function rowDuration(r) {
+    const cell = rowCells(r).at(-1);
+    return cell && [...cell.querySelectorAll("div, span")].find((e) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(e.textContent.trim()));
+  }
+
   function rowTrack(r) {
     const t = r.querySelector('a[href*="/track/"]');
-    if (!t) return null;
-    const id = t.getAttribute("href").split("/track/")[1].split(/[?#]/)[0];
+    const href = t?.getAttribute("href") || "";
+    const id = href.includes("/track/") ? href.split("/track/")[1].split(/[?#]/)[0] : "";
     const row = r.closest("[aria-rowindex]");
-    const artists = [...new Set([...r.querySelectorAll('a[href*="/artist/"]')].map((a) => a.textContent.trim()))];
+    const cells = rowCells(r);
+    const titleCell = t?.closest('[role="gridcell"]') || cells.find((c) => c.querySelector('a[href*="/artist/"]')) || cells[1] || cells[0];
+    const texts = titleCell ? [...new Set([...titleCell.querySelectorAll("div, span")]
+      .filter((e) => !e.children.length)
+      .map((e) => e.textContent.trim())
+      .filter(Boolean))] : [];
+    const title = t?.textContent.trim() || texts.find((x) => !/^\d{1,2}:\d{2}(:\d{2})?$/.test(x) && !/^\d+$/.test(x));
+    if (!title) return null;
+    const linkedArtists = [...new Set([...r.querySelectorAll('a[href*="/artist/"]')].map((a) => a.textContent.trim()))];
+    const textArtists = texts.filter((x) => x !== title && !/^(E|EXPLICIT)$/i.test(x)).join(" ").replace(/\s+•\s+/g, ", ").trim();
     const album = r.querySelector('a[href*="/album/"]');
-    const dur = [...r.querySelectorAll("div, span")].map((e) => e.textContent.trim()).find((x) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(x));
+    const albumText = album?.textContent.trim() || (cells.length >= 4 ? cells[2]?.textContent.trim() : "") || (isAlbum() ? listName() : "");
     return {
       idx: row ? +row.getAttribute("aria-rowindex") : 0,
       id,
-      title: t.textContent.trim(),
-      artist: artists.join(", "),
-      album: album ? album.textContent.trim() : "",
-      duration: VGD.toSeconds(dur),
+      title,
+      artist: linkedArtists.join(", ") || textArtists || albumArtist(),
+      album: albumText,
+      duration: VGD.toSeconds(rowDuration(r)?.textContent),
     };
   }
 
-  function scroller() {
-    let el = document.querySelector('[data-testid="tracklist-row"]');
+  function listPosition(row) {
+    const value = row.querySelector('[aria-colindex="1"]')?.textContent?.replace(/\s/g, "") || "";
+    return /^\d+$/.test(value) ? +value : 0;
+  }
+
+  function recommendationMarkers(main) {
+    const markers = [...main.querySelectorAll('[data-testid="recommended-track"], [data-testid="playlist-recommendations"]')];
+    for (const heading of main.querySelectorAll("h2")) {
+      if (/^\s*(рекомендации|recommended)/i.test(heading.textContent)) markers.push(heading);
+    }
+    return markers;
+  }
+
+  function isRecommendation(row, markers) {
+    return markers.some((marker) =>
+      marker.contains(row) || !!(marker.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING)
+    );
+  }
+
+  function scroller(root) {
+    let el = root.querySelector(ROW_SELECTOR) || root;
     while (el && el !== document.body) {
       const s = getComputedStyle(el);
       if ((s.overflowY === "auto" || s.overflowY === "scroll") && el.scrollHeight > el.clientHeight + 20) return el;
@@ -50,12 +97,27 @@
   async function collectAll() {
     const seen = new Map();
     const total = totalFromHeader();
-    const sc = scroller();
+    const main = document.querySelector("main") || document.querySelector(".Root__main-view");
+    if (!main) return { tracks: [], total };
+    const markers = recommendationMarkers(main);
+    const inMainList = (row) => listPosition(row) > 0 && !isRecommendation(row, markers);
+    // Только основное содержимое: боковая медиатека и очередь не участвуют в выборке.
+    const grids = [...main.querySelectorAll('[role="grid"]')].filter((g) =>
+      [...g.querySelectorAll(ROW_SELECTOR)].some((r) => inMainList(r) && rowTrack(r))
+    );
+    const root = grids[0] || main;
+    const allRows = () => [...root.querySelectorAll(ROW_SELECTOR)].filter(inMainList);
+    const sc = scroller(root);
     const start = sc.scrollTop;
     const grab = () =>
-      document.querySelectorAll('[data-testid="tracklist-row"]').forEach((r) => {
+      allRows().forEach((r) => {
+        const position = listPosition(r);
+        if (total && position > total) return;
         const t = rowTrack(r);
-        if (t && !seen.has(t.id)) seen.set(t.id, t);
+        if (!t) return;
+        t.idx = position;
+        const key = `row:${position}`;
+        if (!seen.has(key)) seen.set(key, t);
       });
     let last = -1;
     let stable = 0;
@@ -63,7 +125,7 @@
       grab();
       VGD.toast(total ? `собираю треки: ${seen.size} из ${total}…` : `собираю треки: ${seen.size}…`, "wait");
       if (total && seen.size >= total) break;
-      const rows = document.querySelectorAll('[data-testid="tracklist-row"]');
+      const rows = allRows();
       if (rows.length) rows[rows.length - 1].scrollIntoView({ block: "start" });
       else sc.scrollTop += sc.clientHeight * 0.8;
       await new Promise((r) => setTimeout(r, 350));
@@ -72,7 +134,10 @@
     }
     grab();
     sc.scrollTop = start;
-    return { tracks: [...seen.values()].sort((a, b) => a.idx - b.idx), total };
+    return {
+      tracks: [...seen.values()].filter((t) => !total || t.idx <= total).sort((a, b) => a.idx - b.idx),
+      total,
+    };
   }
 
   function listName() {
@@ -110,6 +175,19 @@
     return true;
   }
 
+  function findAddButton(root) {
+    return root.querySelector('[data-testid="add-button"]') || [...root.querySelectorAll("button")].find((b) =>
+      /медиатек|library|сохранить|save/i.test(b.getAttribute("aria-label") || "")
+    );
+  }
+
+  function putAfterAdd(root, b, fallback) {
+    const add = findAddButton(root);
+    if (add) add.insertAdjacentElement("afterend", b);
+    else if (fallback) fallback.insertAdjacentElement("beforebegin", b);
+    else root.appendChild(b);
+  }
+
   /** Кнопка ↓ в плеере внизу: скачать то, что играет сейчас. */
   function placePlayer() {
     const w = document.querySelector('[data-testid="now-playing-widget"]');
@@ -122,9 +200,7 @@
       if (!title) return VGD.toast("не понял, какой трек играет", "err");
       VGD.sendTracks(title, "Spotify", [{ id, title, artist }], btn);
     });
-    const add = w.querySelector('[data-testid="add-button"], button[aria-label*="медиатек"], button[aria-label*="Library"]');
-    if (add) add.insertAdjacentElement("afterend", b);
-    else w.appendChild(b);
+    putAfterAdd(w, b);
   }
 
   function place() {
@@ -136,33 +212,32 @@
       const b = VGD.button("vgd-sp-bar", "Скачать всю дискографию в Very Good Downloader", (btn) =>
         VGD.sendUrl(location.href.split("?")[0], btn, "дискография")
       );
-      const after = bar.querySelector('[data-testid="add-button"], button:not([data-testid="play-button"])');
-      if (after) after.insertAdjacentElement("afterend", b);
-      else bar.appendChild(b);
+      putAfterAdd(bar, b, bar.querySelector("button:not([data-testid='play-button'])"));
     }
     if (bar && (isList() || isTrack())) {
-      if (isList() && hookNative(bar)) {
-        bar.querySelector(".vgd-sp-bar")?.remove();
-      } else if (!bar.querySelector(".vgd-sp-bar")) {
+      // Нативный Download продолжает работать через VGD, а отдельная кнопка остаётся рядом с плюсиком.
+      if (isList()) hookNative(bar);
+      if (!bar.querySelector(".vgd-sp-bar")) {
         const b = VGD.button("vgd-sp-bar", isTrack() ? "Скачать трек в Very Good Downloader" : "Скачать в Very Good Downloader", (btn) => {
           if (isTrack()) VGD.sendUrl(location.href.split("?")[0], btn, "трек");
           else downloadList(btn);
         });
-        const after = bar.querySelector('[data-testid="add-button"]') || bar.querySelector("button:not([data-testid='play-button'])");
-        if (after && after.parentElement) after.insertAdjacentElement("afterend", b);
-        else bar.appendChild(b);
+        putAfterAdd(bar, b, bar.querySelector("button:not([data-testid='play-button'])"));
       }
     }
-    // Кнопка у каждого трека (видна при наведении на строку).
-    document.querySelectorAll('[data-testid="tracklist-row"]').forEach((r) => {
-      if (r.querySelector(".vgd-sp-row")) return;
-      const more = r.querySelector('[data-testid="more-button"]');
-      if (!more) return;
+    // Кнопка слева от длительности в каждой строке, включая недоступные треки без ссылки.
+    document.querySelectorAll(ROW_SELECTOR).forEach((r) => {
+      if (r.querySelector('[data-vgd-btn="1"]')) return;
+      const duration = rowDuration(r);
+      if (!duration || !rowTrack(r)) return;
       const b = VGD.button("vgd-sp-row", "Скачать трек в Very Good Downloader", (btn) => {
         const t = rowTrack(r);
         if (t) VGD.sendTracks(t.title, "Spotify", [t], btn);
       });
-      more.insertAdjacentElement("beforebegin", b);
+      b.dataset.vgdBtn = "1";
+      b.style.pointerEvents = "auto";
+      r.classList.add("vgd-track-row");
+      duration.insertAdjacentElement("beforebegin", b);
     });
   }
 

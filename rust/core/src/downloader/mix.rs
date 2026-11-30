@@ -26,7 +26,11 @@ fn chapters_of(info: &Value) -> Vec<Mark> {
 /// «1:02:03» / «07:28» / «0:00» → секунды.
 fn parse_time(t: &str) -> Option<f64> {
     let parts: Vec<&str> = t.split(':').collect();
-    if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty() || p.len() > 2 || !p.chars().all(|c| c.is_ascii_digit())) {
+    if !(2..=3).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 2 || !p.chars().all(|c| c.is_ascii_digit()))
+    {
         return None;
     }
     // Минуты и секунды после первого поля — ровно две цифры («7:28», «1:07:28»).
@@ -67,9 +71,20 @@ pub fn parse_timestamps(text: &str) -> Vec<Mark> {
         if out.last().is_some_and(|(prev, _)| t <= *prev) {
             continue;
         }
-        out.push((t, if title.is_empty() { format!("Трек {}", out.len() + 1) } else { title }));
+        out.push((
+            t,
+            if title.is_empty() {
+                format!("Трек {}", out.len() + 1)
+            } else {
+                title
+            },
+        ));
     }
-    if out.len() >= 3 { out } else { Vec::new() }
+    if out.len() >= 3 {
+        out
+    } else {
+        Vec::new()
+    }
 }
 
 /// «01. Название» / «1) Название» → «Название».
@@ -77,7 +92,11 @@ fn strip_number(s: &str) -> String {
     let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
     if digits > 0 && digits <= 3 {
         let rest = &s[digits..];
-        if let Some(r) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")).or_else(|| rest.strip_prefix(" - ")) {
+        if let Some(r) = rest
+            .strip_prefix(". ")
+            .or_else(|| rest.strip_prefix(") "))
+            .or_else(|| rest.strip_prefix(" - "))
+        {
             return r.trim().to_string();
         }
     }
@@ -96,14 +115,57 @@ fn split_artist(name: &str, default: &str) -> (String, String) {
     (default.to_string(), name.to_string())
 }
 
+/// Контейнер и параметры дорожки для нарезки. FLAC создаётся только из настоящего lossless;
+/// lossy копируется без перекодирования в подходящий родной контейнер.
+fn split_encoding(
+    requested: &str,
+    src_ext: &str,
+    src_codec: &str,
+) -> (&'static str, Vec<&'static str>) {
+    match requested {
+        "mp3" => ("mp3", vec!["-c:a", "libmp3lame", "-b:a", "320k"]),
+        "m4a" => ("m4a", vec!["-c:a", "aac", "-b:a", "256k"]),
+        "flac"
+            if crate::media::is_lossless_codec(src_codec)
+                || (src_codec.is_empty() && crate::media::is_lossless_extension(src_ext)) =>
+        {
+            if src_codec == "flac" || (src_codec.is_empty() && src_ext == "flac") {
+                ("flac", vec!["-c:a", "copy"])
+            } else {
+                ("flac", vec!["-c:a", "flac"])
+            }
+        }
+        _ => match src_codec {
+            "opus" => ("opus", vec!["-c:a", "copy"]),
+            "aac" => ("m4a", vec!["-c:a", "copy"]),
+            "mp3" => ("mp3", vec!["-c:a", "copy"]),
+            "vorbis" => ("ogg", vec!["-c:a", "copy"]),
+            "flac" => ("flac", vec!["-c:a", "copy"]),
+            "alac" => ("m4a", vec!["-c:a", "copy"]),
+            _ => match src_ext {
+                "webm" | "opus" => ("opus", vec!["-c:a", "copy"]),
+                "m4a" | "mp4" => ("m4a", vec!["-c:a", "copy"]),
+                "ogg" => ("ogg", vec!["-c:a", "copy"]),
+                "mp3" => ("mp3", vec!["-c:a", "copy"]),
+                "flac" => ("flac", vec!["-c:a", "copy"]),
+                _ => ("mp3", vec!["-c:a", "libmp3lame", "-b:a", "320k"]),
+            },
+        },
+    }
+}
+
 impl Downloader {
     /// Таймкоды из комментариев: закреплённый — первым, иначе тот, где их больше всего.
     fn marks_from_comments(&mut self, url: &str) -> R<Vec<Mark>> {
         self.p.message = "Ищу таймкоды в комментариях…".into();
         self.emit();
         let args: Vec<String> = vec![
-            "-j".into(), "--no-playlist".into(), "--skip-download".into(), "--write-comments".into(),
-            "--extractor-args".into(), "youtube:max_comments=40,all,0,0;comment_sort=top".into(),
+            "-j".into(),
+            "--no-playlist".into(),
+            "--skip-download".into(),
+            "--write-comments".into(),
+            "--extractor-args".into(),
+            "youtube:max_comments=40,all,0,0;comment_sort=top".into(),
         ];
         let info = match self.json_with_login_retry(&args, url) {
             Ok(v) => v,
@@ -111,7 +173,12 @@ impl Downloader {
             Err(DlError::Failed(_)) => return Ok(Vec::new()),
         };
         let mut best: Vec<Mark> = Vec::new();
-        for c in info.get("comments").and_then(Value::as_array).into_iter().flatten() {
+        for c in info
+            .get("comments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let marks = parse_timestamps(&str_of(c, &["text"]));
             if c.get("is_pinned").and_then(Value::as_bool) == Some(true) && !marks.is_empty() {
                 return Ok(marks);
@@ -129,7 +196,10 @@ impl Downloader {
         let page = str_of(info, &["webpage_url", "original_url"]).if_empty_str(&e.url);
         let (mut marks, mut origin) = (chapters_of(info), "главы YouTube");
         if marks.len() < 2 {
-            (marks, origin) = (parse_timestamps(&str_of(info, &["description"])), "таймкоды в описании");
+            (marks, origin) = (
+                parse_timestamps(&str_of(info, &["description"])),
+                "таймкоды в описании",
+            );
         }
         if marks.len() < 2 {
             (marks, origin) = (self.marks_from_comments(&page)?, "таймкоды в комментарии");
@@ -144,7 +214,8 @@ impl Downloader {
         let root = music_root(&self.s);
         let dir = root.join(safe_name(&title, 80));
         let parts = root.join(".parts");
-        std::fs::create_dir_all(&dir).map_err(|err| DlError::Failed(format!("Не удалось создать папку: {err}")))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| DlError::Failed(format!("Не удалось создать папку: {err}")))?;
         crate::appinfo::hidden_dir(&parts);
         let tag = format!("mix-{}", rand_u64());
         let json_path = parts.join(format!("{tag}.json"));
@@ -185,7 +256,14 @@ impl Downloader {
         let r = r?;
         let audio = match audio {
             Some(a) if r.ok && Path::new(&a).exists() => PathBuf::from(a),
-            _ => return fail(r.errors.last().cloned().unwrap_or_else(|| "звук не скачался".into())),
+            _ => {
+                return fail(
+                    r.errors
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "звук не скачался".into()),
+                )
+            }
         };
         let thumb = audio.with_extension("jpg");
         let cover = dir.join("cover.jpg");
@@ -194,20 +272,23 @@ impl Downloader {
         }
 
         // 2. Формат треков: как в настройках музыки; «как есть» — без перекодирования.
-        let src_ext = audio.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let (ext, codec): (&str, Vec<&str>) = match self.s.music_format.as_str() {
-            "mp3" => ("mp3", vec!["-c:a", "libmp3lame", "-b:a", "320k"]),
-            "m4a" => ("m4a", vec!["-c:a", "aac", "-b:a", "256k"]),
-            "flac" => ("flac", vec!["-c:a", "flac"]),
-            _ => match src_ext.as_str() {
-                "webm" | "opus" | "ogg" => ("opus", vec!["-c:a", "copy"]),
-                "m4a" | "mp4" => ("m4a", vec!["-c:a", "copy"]),
-                _ => ("mp3", vec!["-c:a", "libmp3lame", "-b:a", "320k"]),
-            },
-        };
+        // Расширение webm/m4a само по себе не говорит о кодеке, поэтому читаем дорожку через ffmpeg.
+        let src_ext = audio
+            .extension()
+            .map(|x| x.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let src_codec = crate::media::probe(&audio).audio_codec;
+        let (ext, codec) = split_encoding(&self.s.music_format, &src_ext, &src_codec);
+        if self.s.music_format == "flac" && ext != "flac" {
+            self.log(format!(
+                "«{title}»: исходная дорожка lossy ({src_codec}) — нарезаю без апконверта в FLAC."
+            ));
+        }
         // В .opus ffmpeg обложку не вшивает — она лежит рядом (cover.jpg).
         let embed_cover = cover.exists() && ext != "opus";
-        let uploader = str_of(info, &["artist", "uploader", "channel"]).trim_end_matches(" - Topic").to_string();
+        let uploader = str_of(info, &["artist", "uploader", "channel"])
+            .trim_end_matches(" - Topic")
+            .to_string();
         let width = n.to_string().len().max(2);
         let mut m3u = Vec::new();
         let mut done = 0;
@@ -215,11 +296,25 @@ impl Downloader {
         // 3. Режем.
         for (k, (start, name)) in marks.iter().enumerate() {
             self.check_cancel()?;
-            let end = marks.get(k + 1).map(|m| m.0).or((duration > 0.0).then_some(duration));
+            let end = marks
+                .get(k + 1)
+                .map(|m| m.0)
+                .or((duration > 0.0).then_some(duration));
             let (artist, track) = split_artist(name, &uploader);
-            let base = if artist.is_empty() { track.clone() } else { format!("{artist} - {track}") };
-            let fname = if self.s.music_numbers { format!("{:0width$} - {base}", k + 1) } else { base };
-            let out = dir.join(format!("{}.{ext}", safe_name(&fname.replace(['/', '\\'], "_"), 150)));
+            let base = if artist.is_empty() {
+                track.clone()
+            } else {
+                format!("{artist} - {track}")
+            };
+            let fname = if self.s.music_numbers {
+                format!("{:0width$} - {base}", k + 1)
+            } else {
+                base
+            };
+            let out = dir.join(format!(
+                "{}.{ext}",
+                safe_name(&fname.replace(['/', '\\'], "_"), 150)
+            ));
             self.p.stage = "edit".into();
             self.p.item = format!("{}/{n}", k + 1);
             self.p.percent = (k as f32 / n as f32 * 100.0).min(100.0);
@@ -227,7 +322,13 @@ impl Downloader {
             self.p.eta.clear();
             self.p.message = format!("Режу на треки: {track}");
             self.emit();
-            let mut a: Vec<String> = vec!["-hide_banner".into(), "-nostdin".into(), "-y".into(), "-ss".into(), format!("{start:.3}")];
+            let mut a: Vec<String> = vec![
+                "-hide_banner".into(),
+                "-nostdin".into(),
+                "-y".into(),
+                "-ss".into(),
+                format!("{start:.3}"),
+            ];
             if let Some(end) = end {
                 a.extend(["-to".into(), format!("{end:.3}")]);
             }
@@ -237,7 +338,17 @@ impl Downloader {
             }
             a.extend(["-map".into(), "0:a:0".into()]);
             if embed_cover {
-                a.extend(["-map", "1:v:0", "-c:v", "copy", "-disposition:v", "attached_pic"].map(String::from));
+                a.extend(
+                    [
+                        "-map",
+                        "1:v:0",
+                        "-c:v",
+                        "copy",
+                        "-disposition:v",
+                        "attached_pic",
+                    ]
+                    .map(String::from),
+                );
             }
             a.extend(codec.iter().map(|s| s.to_string()));
             for (key, val) in [
@@ -263,13 +374,20 @@ impl Downloader {
             })?;
             if !ok || !out.exists() {
                 self.errors += 1;
-                self.log(format!("Ошибка: трек «{track}» не вырезался: {}", first_line(&tail.join(" "))));
+                self.log(format!(
+                    "Ошибка: трек «{track}» не вырезался: {}",
+                    first_line(&tail.join(" "))
+                ));
                 continue;
             }
             done += 1;
             self.log(format!("Трек: {}", out.display()));
             if self.s.source_log {
-                let at = if page.contains('?') { format!("{page}&t={}s", *start as u64) } else { format!("{page}?t={}s", *start as u64) };
+                let at = if page.contains('?') {
+                    format!("{page}&t={}s", *start as u64)
+                } else {
+                    format!("{page}?t={}s", *start as u64)
+                };
                 note_source(&out, &format!("YouTube ({origin})"), &at, &self.asked);
             }
             if let Some(f) = out.file_name() {
@@ -280,14 +398,19 @@ impl Downloader {
         let _ = std::fs::remove_file(&audio);
         let _ = std::fs::remove_file(&thumb);
         if !m3u.is_empty() {
-            if let Ok(mut f) = std::fs::File::create(dir.join(format!("{}.m3u8", safe_name(&title, 80)))) {
+            if let Ok(mut f) =
+                std::fs::File::create(dir.join(format!("{}.m3u8", safe_name(&title, 80))))
+            {
                 let _ = write!(f, "#EXTM3U\n{}\n", m3u.join("\n"));
             }
         }
         if done == 0 {
             return fail("ни один трек не вырезался (подробности в журнале)");
         }
-        self.log(format!("Готово: {done} из {n} трек(ов) в {}", dir.display()));
+        self.log(format!(
+            "Готово: {done} из {n} трек(ов) в {}",
+            dir.display()
+        ));
         Ok(())
     }
 }
@@ -298,7 +421,11 @@ trait IfEmptyStr {
 
 impl IfEmptyStr for String {
     fn if_empty_str(self, o: &str) -> String {
-        if self.is_empty() { o.to_string() } else { self }
+        if self.is_empty() {
+            o.to_string()
+        } else {
+            self
+        }
     }
 }
 
@@ -319,7 +446,44 @@ mod tests {
         assert_eq!(m[1].1, "Artist - Song");
         assert_eq!(m[2], (340.0, "Outro".to_string()));
         assert!(parse_timestamps("00:00 a\n01:00 b").is_empty());
-        assert_eq!(split_artist("Artist - Song", "Ch"), ("Artist".into(), "Song".into()));
-        assert_eq!(split_artist("#3", "Aphex Twin"), ("Aphex Twin".into(), "#3".into()));
+        assert_eq!(
+            split_artist("Artist - Song", "Ch"),
+            ("Artist".into(), "Song".into())
+        );
+        assert_eq!(
+            split_artist("#3", "Aphex Twin"),
+            ("Aphex Twin".into(), "#3".into())
+        );
+    }
+
+    #[test]
+    fn flac_split_never_upconverts_lossy_audio() {
+        for (ext, codec, expected) in [
+            ("webm", "opus", "opus"),
+            ("m4a", "aac", "m4a"),
+            ("mp3", "mp3", "mp3"),
+            ("ogg", "vorbis", "ogg"),
+        ] {
+            let (actual_ext, args) = split_encoding("flac", ext, codec);
+            assert_eq!(actual_ext, expected);
+            assert_eq!(args, ["-c:a", "copy"]);
+        }
+    }
+
+    #[test]
+    fn flac_split_accepts_only_real_lossless_and_copies_flac() {
+        assert_eq!(
+            split_encoding("flac", "flac", "flac"),
+            ("flac", vec!["-c:a", "copy"])
+        );
+        assert_eq!(
+            split_encoding("flac", "m4a", "alac"),
+            ("flac", vec!["-c:a", "flac"])
+        );
+        assert_eq!(
+            split_encoding("flac", "wav", "pcm_s16le"),
+            ("flac", vec!["-c:a", "flac"])
+        );
+        assert_eq!(split_encoding("flac", "webm", "").0, "opus");
     }
 }

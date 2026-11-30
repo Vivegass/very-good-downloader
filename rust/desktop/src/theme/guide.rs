@@ -18,7 +18,11 @@ include!("guide_files.rs");
 /// Положить инструкцию в папку тем, если её нет или она старее. true — файлы записаны.
 pub fn ensure(dir: &Path) -> std::io::Result<bool> {
     let marker = dir.join(DIR).join(MARKER);
-    if std::fs::read_to_string(&marker).map(|v| v.trim() == VERSION).unwrap_or(false) && dir.join(HTML).is_file() {
+    if std::fs::read_to_string(&marker)
+        .map(|v| v.trim() == VERSION)
+        .unwrap_or(false)
+        && dir.join(HTML).is_file()
+    {
         return Ok(false);
     }
     for (rel, bytes) in FILES {
@@ -55,10 +59,17 @@ mod tests {
 
     #[test]
     fn html_links_only_existing_images() {
-        let html = FILES.iter().find(|(r, _)| *r == HTML).map(|(_, b)| String::from_utf8_lossy(b).into_owned()).expect("html");
+        let html = FILES
+            .iter()
+            .find(|(r, _)| *r == HTML)
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .expect("html");
         for part in html.split("src=\"").skip(1) {
             let src = &part[..part.find('"').unwrap()];
-            assert!(FILES.iter().any(|(r, _)| r.replace('\\', "/") == src), "нет картинки {src}");
+            assert!(
+                FILES.iter().any(|(r, _)| r.replace('\\', "/") == src),
+                "нет картинки {src}"
+            );
         }
     }
 }

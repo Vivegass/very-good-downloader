@@ -3,12 +3,15 @@
 //! Синхронная очередь приложения пользуется [`engine`], не создавая Tokio runtime
 //! на каждый трек. Плеер получает локальные HTTP Range URL из [`AudioStream::url`].
 
+mod cache;
 mod soulseek;
 mod stream;
 mod torrent;
 mod trackers;
 
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "android")]
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -74,7 +77,7 @@ impl std::fmt::Display for ProviderKind {
 }
 
 /// Данные, необходимые для адресации файла без зависимости от протокола.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "protocol", rename_all = "snake_case")]
 pub enum SourceLocator {
     Soulseek {
@@ -99,7 +102,9 @@ pub struct SearchQuery {
 
 impl SearchQuery {
     pub fn text(&self) -> String {
-        format!("{} {}", self.artist.trim(), self.title.trim()).trim().to_string()
+        format!("{} {}", self.artist.trim(), self.title.trim())
+            .trim()
+            .to_string()
     }
 }
 
@@ -143,6 +148,8 @@ pub struct DownloadedAudio {
     pub path: PathBuf,
     pub provider: ProviderKind,
     pub source_description: String,
+    /// Selected source, also used to remove its temporary cache after success.
+    pub locator: SourceLocator,
 }
 
 #[derive(Clone)]
@@ -168,13 +175,25 @@ impl AudioStream {
 pub trait AudioSourceProvider: Send + Sync {
     fn kind(&self) -> ProviderKind;
 
-    async fn search(&self, query: &SearchQuery, cancel: CancellationToken) -> Result<Vec<AudioCandidate>, P2pError>;
+    async fn search(
+        &self,
+        query: &SearchQuery,
+        cancel: CancellationToken,
+    ) -> Result<Vec<AudioCandidate>, P2pError>;
 
-    async fn resolve(&self, locator: &SourceLocator, cancel: CancellationToken) -> Result<AudioCandidate, P2pError>;
+    async fn resolve(
+        &self,
+        locator: &SourceLocator,
+        cancel: CancellationToken,
+    ) -> Result<AudioCandidate, P2pError>;
 
     async fn download(&self, request: DownloadRequest) -> Result<DownloadedAudio, P2pError>;
 
-    async fn stream(&self, locator: &SourceLocator, cancel: CancellationToken) -> Result<AudioStream, P2pError>;
+    async fn stream(
+        &self,
+        locator: &SourceLocator,
+        cancel: CancellationToken,
+    ) -> Result<AudioStream, P2pError>;
 
     async fn shutdown(&self) -> Result<(), P2pError>;
 }
@@ -205,7 +224,9 @@ impl HybridEngine {
     }
 
     pub fn soulseek(&self) -> Option<Arc<dyn AudioSourceProvider>> {
-        self.soulseek.clone().map(|p| p as Arc<dyn AudioSourceProvider>)
+        self.soulseek
+            .clone()
+            .map(|p| p as Arc<dyn AudioSourceProvider>)
     }
 
     pub fn torrent(&self) -> Arc<dyn AudioSourceProvider> {
@@ -214,37 +235,67 @@ impl HybridEngine {
 
     fn provider(&self, kind: &ProviderKind) -> Result<Arc<dyn AudioSourceProvider>, P2pError> {
         match kind {
-            ProviderKind::Soulseek => self.soulseek.clone().map(|p| p as Arc<dyn AudioSourceProvider>).ok_or_else(|| {
-                P2pError::Configuration("Soulseek не настроен: укажите логин и пароль в настройках музыки".into())
-            }),
+            ProviderKind::Soulseek => self
+                .soulseek
+                .clone()
+                .map(|p| p as Arc<dyn AudioSourceProvider>)
+                .ok_or_else(|| {
+                    P2pError::Configuration(
+                        "Soulseek не настроен: укажите логин и пароль в настройках музыки".into(),
+                    )
+                }),
             ProviderKind::BitTorrent => Ok(self.torrent.clone() as Arc<dyn AudioSourceProvider>),
         }
     }
 
     /// Magnet/файл из раздачи выбирается напрямую; текстовый поиск идёт в Soulseek.
-    pub async fn resolve(&self, locator: &SourceLocator, cancel: CancellationToken) -> Result<AudioCandidate, P2pError> {
-        self.provider(&provider_of(locator))?.resolve(locator, cancel).await
+    pub async fn resolve(
+        &self,
+        locator: &SourceLocator,
+        cancel: CancellationToken,
+    ) -> Result<AudioCandidate, P2pError> {
+        self.provider(&provider_of(locator))?
+            .resolve(locator, cancel)
+            .await
     }
 
     /// BitTorrent не имеет поиска по названию: это осознанное ограничение,
     /// а не скрытый вызов внешнего torrent-index.
-    pub async fn search(&self, query: &SearchQuery, cancel: CancellationToken) -> Result<Vec<AudioCandidate>, P2pError> {
+    pub async fn search(
+        &self,
+        query: &SearchQuery,
+        cancel: CancellationToken,
+    ) -> Result<Vec<AudioCandidate>, P2pError> {
         match &self.soulseek {
             Some(soulseek) => soulseek.search(query, cancel).await,
-            None => Err(P2pError::Configuration("Soulseek не настроен: текстовый поиск FLAC недоступен".into())),
+            None => Err(P2pError::Configuration(
+                "Soulseek не настроен: текстовый поиск FLAC недоступен".into(),
+            )),
         }
     }
 
     pub async fn download(&self, request: DownloadRequest) -> Result<DownloadedAudio, P2pError> {
-        self.provider(&provider_of(&request.locator))?.download(request).await
+        self.provider(&provider_of(&request.locator))?
+            .download(request)
+            .await
     }
 
-    pub async fn stream(&self, locator: &SourceLocator, cancel: CancellationToken) -> Result<AudioStream, P2pError> {
-        self.provider(&provider_of(locator))?.stream(locator, cancel).await
+    pub async fn stream(
+        &self,
+        locator: &SourceLocator,
+        cancel: CancellationToken,
+    ) -> Result<AudioStream, P2pError> {
+        self.provider(&provider_of(locator))?
+            .stream(locator, cancel)
+            .await
     }
 
     /// Все FLAC-файлы magnet-раздачи (для музыкального загрузчика).
-    pub async fn torrent_files(&self, magnet: &str, cancel: CancellationToken) -> Result<Vec<TorrentFile>, P2pError> {
+    pub async fn torrent_files(
+        &self,
+        magnet: &str,
+        cancel: CancellationToken,
+    ) -> Result<Vec<TorrentFile>, P2pError> {
         self.torrent.flac_list(magnet, &cancel).await
     }
 
@@ -268,7 +319,10 @@ pub fn provider_of(locator: &SourceLocator) -> ProviderKind {
 }
 
 pub fn is_magnet(value: &str) -> bool {
-    value.trim_start().get(..7).is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
+    value
+        .trim_start()
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
 }
 
 /// Ссылка выбранного файла раздачи: `magnet:…#file=<нулевой индекс>` либо
@@ -276,9 +330,13 @@ pub fn is_magnet(value: &str) -> bool {
 /// метаданных librqbit, не номер трека альбома.
 pub fn torrent_locator(input: &str) -> Result<SourceLocator, P2pError> {
     let input = input.trim();
-    let (base, file) = input.split_once("#file=").map_or((input, None), |(a, b)| (a, Some(b)));
+    let (base, file) = input
+        .split_once("#file=")
+        .map_or((input, None), |(a, b)| (a, Some(b)));
     let index = match file {
-        Some(v) => Some(v.parse::<usize>().map_err(|_| P2pError::InvalidInput("индекс файла раздачи должен быть числом".into()))?),
+        Some(v) => Some(v.parse::<usize>().map_err(|_| {
+            P2pError::InvalidInput("индекс файла раздачи должен быть числом".into())
+        })?),
         None => None,
     };
     let magnet = if let Some(encoded) = base.strip_prefix("torrent:") {
@@ -289,16 +347,29 @@ pub fn torrent_locator(input: &str) -> Result<SourceLocator, P2pError> {
     if !is_magnet(&magnet) {
         return Err(P2pError::InvalidInput("ожидалась magnet-ссылка".into()));
     }
-    let file_index = index.or_else(|| magnet_param(&magnet, "so").and_then(|v| v.parse().ok())).unwrap_or(0);
+    let file_index = index
+        .or_else(|| magnet_param(&magnet, "so").and_then(|v| v.parse().ok()))
+        .unwrap_or(0);
     Ok(SourceLocator::Torrent { magnet, file_index })
 }
 
 pub fn locator_url(locator: &SourceLocator) -> String {
     match locator {
-        SourceLocator::Soulseek { username, remote_filename, size } => {
-            format!("slsk:{}#{}#{}", percent_encode(username), percent_encode(remote_filename), size)
+        SourceLocator::Soulseek {
+            username,
+            remote_filename,
+            size,
+        } => {
+            format!(
+                "slsk:{}#{}#{}",
+                percent_encode(username),
+                percent_encode(remote_filename),
+                size
+            )
         }
-        SourceLocator::Torrent { magnet, file_index } => format!("torrent:{}#file={file_index}", percent_encode(magnet)),
+        SourceLocator::Torrent { magnet, file_index } => {
+            format!("torrent:{}#file={file_index}", percent_encode(magnet))
+        }
     }
 }
 
@@ -306,25 +377,47 @@ pub fn locator_url(locator: &SourceLocator) -> String {
 /// мёртвый торрент не должен стопорить очередь загрузки.
 const TRACKER_META_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// FLAC, открытый для сохранения через локальный HTTP Range и FFmpeg.
+#[derive(Clone)]
+pub struct StreamedAudio {
+    pub stream: AudioStream,
+    pub source_description: String,
+    pub locator: SourceLocator,
+}
+
+impl StreamedAudio {
+    fn new(stream: AudioStream, locator: SourceLocator) -> Self {
+        let source_description = format!("{} / {}", stream.provider, stream.title);
+        Self {
+            stream,
+            source_description,
+            locator,
+        }
+    }
+}
+
 /// Для музыкального загрузчика: Soulseek — точное совпадение трека.
-pub async fn fetch_soulseek(query: &SearchQuery, destination: &Path, progress: Option<ProgressCallback>, cancel: CancellationToken) -> Result<DownloadedAudio, P2pError> {
+/// `owner` — URL карточки очереди, которой принадлежит возобновляемый кэш.
+pub async fn stream_soulseek(
+    query: &SearchQuery,
+    cancel: CancellationToken,
+    owner: &str,
+) -> Result<StreamedAudio, P2pError> {
     let engine = engine().await?;
     let mut last_error = P2pError::NotFound(format!("FLAC «{}» не найден", query.text()));
     if let Some(soulseek) = engine.soulseek() {
         match soulseek.search(query, cancel.clone()).await {
             Ok(candidates) => {
                 for candidate in candidates {
-                    let request = DownloadRequest {
-                        locator: candidate.locator.clone(),
-                        destination: destination.to_path_buf(),
-                        progress: progress.clone(),
-                        cancel: cancel.clone(),
-                    };
-                    match engine.download(request).await {
-                        Ok(done) => return Ok(done),
+                    cache::register(owner, &candidate.locator);
+                    match engine.stream(&candidate.locator, cancel.clone()).await {
+                        Ok(stream) => {
+                            return Ok(StreamedAudio::new(stream, candidate.locator));
+                        }
                         Err(P2pError::Cancelled) => return Err(P2pError::Cancelled),
                         Err(e) => {
                             warn!(candidate = %candidate.remote_path, error = %e, "Soulseek candidate failed");
+                            cleanup_locator(&candidate.locator).await;
                             last_error = e;
                         }
                     }
@@ -340,19 +433,41 @@ pub async fn fetch_soulseek(query: &SearchQuery, destination: &Path, progress: O
 /// «Artist - Album», файл трека выбирается по названию. Метаданные каждой
 /// раздачи — с жёстким таймаутом [`TRACKER_META_TIMEOUT`], чтобы мёртвый
 /// торрент не стопорил очередь.
-pub async fn fetch_tracker_track(query: &SearchQuery, destination: &Path, progress: Option<ProgressCallback>, cancel: CancellationToken) -> Result<DownloadedAudio, P2pError> {
+pub async fn stream_tracker_track(
+    query: &SearchQuery,
+    cancel: CancellationToken,
+    owner: &str,
+) -> Result<StreamedAudio, P2pError> {
     let engine = engine().await?;
     let text = query.text();
     if text.is_empty() {
         return Err(P2pError::NotFound("пустой запрос".into()));
     }
-    let hits = trackers::search_trackers(&text, TRACKER_META_TIMEOUT)?;
+    let album_text = query
+        .album
+        .as_deref()
+        .map(str::trim)
+        .filter(|album| !album.is_empty())
+        .map(|album| format!("{} {album}", query.artist.trim()));
+    let mut hits = if let Some(album) = album_text.as_deref() {
+        trackers::search_trackers(album, TRACKER_META_TIMEOUT)?
+    } else {
+        Vec::new()
+    };
+    if hits.is_empty() && album_text.as_deref() != Some(text.as_str()) {
+        hits = trackers::search_trackers(&text, TRACKER_META_TIMEOUT)?;
+    }
     let mut last_error = P2pError::NotFound(format!("FLAC «{text}» на трекерах не найден"));
     for hit in hits.iter().take(3) {
         if cancel.is_cancelled() {
             return Err(P2pError::Cancelled);
         }
         tracing::debug!(torrent = %hit.name, seeders = hit.seeders, "tracker candidate");
+        let candidate_locator = SourceLocator::Torrent {
+            magnet: hit.magnet.clone(),
+            file_index: 0,
+        };
+        cache::register(owner, &candidate_locator);
         // Метаданные с таймаутом: мёртвая раздача пропускается, очередь не ждёт.
         let meta = tokio::time::timeout(
             TRACKER_META_TIMEOUT,
@@ -363,28 +478,30 @@ pub async fn fetch_tracker_track(query: &SearchQuery, destination: &Path, progre
             Ok(Err(P2pError::Cancelled)) => return Err(P2pError::Cancelled),
             Ok(Err(e)) => {
                 warn!(torrent = %hit.name, error = %e, "tracker metadata failed");
+                cleanup_locator(&candidate_locator).await;
                 continue;
             }
             Err(_) => {
                 warn!(torrent = %hit.name, timeout = ?TRACKER_META_TIMEOUT, "tracker metadata timed out");
+                cleanup_locator(&candidate_locator).await;
                 continue;
             }
         };
         let Some(index) = pick_track_file(query, &files) else {
+            cleanup_locator(&candidate_locator).await;
             continue;
         };
-        let locator = SourceLocator::Torrent { magnet: hit.magnet.clone(), file_index: index };
-        let request = DownloadRequest {
-            locator,
-            destination: destination.to_path_buf(),
-            progress: progress.clone(),
-            cancel: cancel.clone(),
+        let locator = SourceLocator::Torrent {
+            magnet: hit.magnet.clone(),
+            file_index: index,
         };
-        match engine.download(request).await {
-            Ok(done) => return Ok(done),
+        cache::register(owner, &locator);
+        match engine.stream(&locator, cancel.clone()).await {
+            Ok(stream) => return Ok(StreamedAudio::new(stream, locator)),
             Err(P2pError::Cancelled) => return Err(P2pError::Cancelled),
             Err(e) => {
                 warn!(torrent = %hit.name, error = %e, "tracker candidate failed");
+                cleanup_locator(&locator).await;
                 last_error = e;
             }
         }
@@ -415,9 +532,17 @@ pub fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
 
 fn init_logging() {
     LOGGER.get_or_init(|| {
-        let filter = tracing_subscriber::EnvFilter::try_from_env("VGD_P2P_LOG")
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("vgd_core::p2p=info,soulseek_client=warn,librqbit=warn"));
-        if let Err(e) = tracing_subscriber::fmt().with_env_filter(filter).with_target(false).try_init() {
+        let filter =
+            tracing_subscriber::EnvFilter::try_from_env("VGD_P2P_LOG").unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(
+                    "vgd_core::p2p=info,soulseek_client=warn,librqbit=warn",
+                )
+            });
+        if let Err(e) = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .try_init()
+        {
             eprintln!("P2P logger: {e}");
         }
     });
@@ -437,7 +562,117 @@ pub async fn engine() -> Result<Arc<HybridEngine>, P2pError> {
     let created = Arc::new(created);
     *slot = Some(created.clone());
     info!("hybrid P2P engine initialized");
+    #[cfg(target_os = "android")]
+    {
+        let active = android_queue_urls();
+        let engine = created.clone();
+        tokio::spawn(async move { cleanup_orphans(engine, active).await });
+    }
     Ok(created)
+}
+
+async fn current_engine() -> Option<Arc<HybridEngine>> {
+    ENGINE.get()?.lock().await.clone()
+}
+
+/// Remove temporary data after a completed track or magnet task.
+pub async fn cleanup_locator(locator: &SourceLocator) {
+    let engine = current_engine().await;
+    remove_physical(locator, engine).await;
+    cache::remove(locator);
+}
+
+async fn remove_physical(locator: &SourceLocator, engine: Option<Arc<HybridEngine>>) {
+    let path = cache::cache_path(&crate::appinfo::data_dir().join("p2p"), locator);
+    match locator {
+        SourceLocator::Soulseek { .. } => {
+            if let Err(e) = tokio::fs::remove_file(&path).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!(path = %path.display(), error = %e, "Soulseek cache cleanup failed");
+                }
+            }
+        }
+        SourceLocator::Torrent { magnet, .. } => {
+            if let Some(engine) = engine {
+                engine.torrent.cleanup(magnet).await;
+            } else if let Err(e) = tokio::fs::remove_dir_all(&path).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!(path = %path.display(), error = %e, "offline torrent cache cleanup failed");
+                }
+            }
+        }
+    }
+}
+
+/// Final cancellation/removal of a queue card. Pause deliberately never calls this.
+pub fn cleanup_owner_async(owner: String) {
+    if owner.is_empty() {
+        return;
+    }
+    runtime().spawn(async move {
+        let released = cache::release(&owner);
+        for locator in released {
+            cleanup_locator(&locator).await;
+        }
+    });
+}
+
+#[cfg(target_os = "android")]
+fn android_queue_urls() -> HashSet<String> {
+    std::fs::read(crate::appinfo::data_dir().join("android_queue.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|job| job.get("url")?.as_str().map(str::to_string))
+        .collect()
+}
+
+#[cfg(target_os = "android")]
+async fn cleanup_orphans(engine: Arc<HybridEngine>, active: HashSet<String>) {
+    for locator in cache::release_orphans(&active) {
+        remove_physical(&locator, Some(engine.clone())).await;
+        cache::remove(&locator);
+    }
+    prune_unknown_cache(cache::retained_paths()).await;
+}
+
+#[cfg(target_os = "android")]
+async fn prune_unknown_cache(retained: HashSet<PathBuf>) {
+    let root = crate::appinfo::data_dir().join("p2p");
+    for (dir, is_dir) in [
+        (root.join("soulseek").join("stream-cache"), false),
+        (root.join("torrent"), true),
+    ] {
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!(path = %dir.display(), error = %e, "P2P orphan scan failed");
+                    break;
+                }
+            };
+            let path = entry.path();
+            if retained.contains(&path) {
+                continue;
+            }
+            let result = if is_dir {
+                tokio::fs::remove_dir_all(&path).await
+            } else {
+                tokio::fs::remove_file(&path).await
+            };
+            if let Err(e) = result {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!(path = %path.display(), error = %e, "P2P orphan cleanup failed");
+                }
+            }
+        }
+    }
 }
 
 /// Вызов приложения при изменении настроек/выходе. Сам runtime остаётся общим.
@@ -450,7 +685,10 @@ pub async fn shutdown_engine() {
     }
 }
 
-pub(crate) async fn cancellable<T>(future: impl std::future::Future<Output = T>, cancel: &CancellationToken) -> Result<T, P2pError> {
+pub(crate) async fn cancellable<T>(
+    future: impl std::future::Future<Output = T>,
+    cancel: &CancellationToken,
+) -> Result<T, P2pError> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(P2pError::Cancelled),
@@ -462,6 +700,26 @@ pub(crate) fn magnet_param(magnet: &str, key: &str) -> Option<String> {
     let query = magnet.split_once('?')?.1;
     url::form_urlencoded::parse(query.split('#').next().unwrap_or("").as_bytes())
         .find_map(|(k, v)| (k == key).then_some(v.into_owned()))
+}
+
+/// Stable, filesystem-safe identity shared by all file locators of one torrent.
+pub(crate) fn torrent_cache_key(magnet: &str) -> String {
+    let info_hash = magnet_param(magnet, "xt")
+        .and_then(|value| value.rsplit(':').next().map(str::to_string))
+        .filter(|value| {
+            matches!(value.len(), 32 | 40) && value.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    if let Some(info_hash) = info_hash {
+        return info_hash.to_ascii_lowercase();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(magnet.as_bytes());
+    digest[..20].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Associate resumable data with a persistent queue URL before transfer starts.
+pub fn register_cache(owner: &str, locator: &SourceLocator) {
+    cache::register(owner, locator);
 }
 
 fn percent_encode(value: &str) -> String {
@@ -483,9 +741,13 @@ mod tests {
 
     #[test]
     fn parses_torrent_file_urls() {
-        let l = torrent_locator("magnet:?xt=urn:btih:0123456789012345678901234567890123456789&so=3").unwrap();
+        let l =
+            torrent_locator("magnet:?xt=urn:btih:0123456789012345678901234567890123456789&so=3")
+                .unwrap();
         assert!(matches!(l, SourceLocator::Torrent { file_index: 3, .. }));
-        let l = torrent_locator("torrent:magnet%3A%3Fxt%3Durn%253Abtih%253Aabc%26dn%3DALBUM#file=2").unwrap();
+        let l =
+            torrent_locator("torrent:magnet%3A%3Fxt%3Durn%253Abtih%253Aabc%26dn%3DALBUM#file=2")
+                .unwrap();
         assert!(matches!(l, SourceLocator::Torrent { file_index: 2, .. }));
         assert!(matches!(provider_of(&l), ProviderKind::BitTorrent));
         assert!(torrent_locator("https://example.com/a").is_err());
@@ -499,6 +761,9 @@ mod tests {
         let url = url::Url::parse(&url).unwrap();
         assert_eq!(url.path(), "user%20name");
         assert_eq!(percent_decode(url.path()).unwrap(), user);
-        assert_eq!(percent_decode(url.fragment().unwrap().split('#').next().unwrap()).unwrap(), file);
+        assert_eq!(
+            percent_decode(url.fragment().unwrap().split('#').next().unwrap()).unwrap(),
+            file
+        );
     }
 }

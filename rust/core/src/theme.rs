@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 use crate::appinfo::data_dir;
 
-
 pub mod m3;
 use m3::M3;
 
@@ -49,12 +48,17 @@ impl Serialize for Rgb {
 impl<'de> Deserialize<'de> for Rgb {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        Rgb::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("цвет «{s}» — нужно #rrggbb")))
+        Rgb::parse(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("цвет «{s}» — нужно #rrggbb")))
     }
 }
 
 /// Шрифт интерфейса.
-pub const FONTS: &[(&str, &str)] = &[("mono", "моноширинный"), ("sans", "segoe ui"), ("roboto", "roboto")];
+pub const FONTS: &[(&str, &str)] = &[
+    ("mono", "моноширинный"),
+    ("sans", "segoe ui"),
+    ("roboto", "roboto"),
+];
 /// Набор значков.
 pub const ICON_SETS: &[(&str, &str)] = &[("line", "тонкие"), ("symbols", "символы")];
 
@@ -148,7 +152,10 @@ impl Layout {
         one_of(&mut self.header, &["logo", "name", "none"]);
         one_of(&mut self.cards, &["fill", "outline", "none"]);
         one_of(&mut self.shadow, &["none", "shadow", "glow"]);
-        one_of(&mut self.buttons, &["pill", "rect", "outline", "flat", "tonal"]);
+        one_of(
+            &mut self.buttons,
+            &["pill", "rect", "outline", "flat", "tonal"],
+        );
         one_of(&mut self.nav_indicator, &["block", "pill"]);
         one_of(&mut self.switch, &["classic", "m3"]);
         clamp(&mut self.button_radius, -1.0, 100.0, -1.0);
@@ -162,7 +169,9 @@ impl Layout {
         clamp(&mut self.font_scale, 0.8, 1.4, 1.0);
         self.background.truncate(3);
         // картинка — только имя файла в папке тем
-        if self.background_image.contains(['/', '\\', ':']) || self.background_image.starts_with('.') {
+        if self.background_image.contains(['/', '\\', ':'])
+            || self.background_image.starts_with('.')
+        {
             self.background_image.clear();
         }
     }
@@ -643,14 +652,29 @@ pub fn from_m3(name: &str, m: &M3) -> Theme {
             bold_headings: true,
             ..Layout::default()
         },
-        m3: Some(M3 { seed: m.seed, dark, scheme: Some(s) }),
+        m3: Some(M3 {
+            seed: m.seed,
+            dark,
+            scheme: Some(s),
+        }),
     }
 }
 
 /// Material 3 из базового seed (#6750a4), тёмная и светлая.
 pub fn material(dark: bool) -> Theme {
-    let m = M3 { seed: m3::BASELINE_SEED, dark, scheme: None };
-    from_m3(if dark { "material 3" } else { "material 3 светлая" }, &m)
+    let m = M3 {
+        seed: m3::BASELINE_SEED,
+        dark,
+        scheme: None,
+    };
+    from_m3(
+        if dark {
+            "material 3"
+        } else {
+            "material 3 светлая"
+        },
+        &m,
+    )
 }
 
 /// Встроенные темы: ключ в настройках ("" — тёмная) и сама тема.
@@ -736,15 +760,26 @@ pub fn dir() -> PathBuf {
 
 /// Прочитать тему из файла.
 pub fn read_from(path: &Path) -> Result<Theme, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("не прочитать {}: {e}", path.display()))?;
-    let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("не прочитать {}: {e}", path.display()))?;
+    let file = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let bad = |e: serde_json::Error| {
         // «expected `,` at line 5 column 3» → понятнее по-русски
-        let m = e.to_string().replace(" at line ", " — строка ").replace(" column ", ", столбец ");
+        let m = e
+            .to_string()
+            .replace(" at line ", " — строка ")
+            .replace(" column ", ", столбец ");
         format!("«{file}» не прочитан: {m}")
     };
-    let v: serde_json::Value = serde_json::from_str(&strip_comments(text.trim_start_matches('\u{feff}'))).map_err(bad)?;
-    let named = v.get("name").and_then(|n| n.as_str()).is_some_and(|s| !s.trim().is_empty());
+    let v: serde_json::Value =
+        serde_json::from_str(&strip_comments(text.trim_start_matches('\u{feff}'))).map_err(bad)?;
+    let named = v
+        .get("name")
+        .and_then(|n| n.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
     // Тема на Material 3: всё, что не задано в файле, — из ролей схемы (seed → роли → цвета окна).
     let v = match v.get("m3") {
         Some(m) if v.is_object() => {
@@ -757,7 +792,10 @@ pub fn read_from(path: &Path) -> Result<Theme, String> {
     };
     let mut t: Theme = serde_json::from_value(v).map_err(bad)?;
     if !named {
-        t.name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        t.name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
     }
     t.sanitize();
     Ok(t)
@@ -801,10 +839,17 @@ pub fn list_custom_report(dir: &Path) -> (Vec<(String, Theme)>, Vec<String>) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("json")) != Some(true) {
+            if p.extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("json"))
+                != Some(true)
+            {
                 continue;
             }
-            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let stem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
             match read_from(&p) {
                 Ok(t) => out.push((stem, t)),
                 Err(e) => errors.push(e),
@@ -824,12 +869,22 @@ pub fn list_custom() -> (Vec<(String, Theme)>, Vec<String>) {
 pub fn slug(name: &str) -> String {
     let s: String = name
         .chars()
-        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let s = s.trim_matches('.').trim().to_string();
     let s: String = s.chars().take(60).collect();
-    if s.is_empty() { "тема".into() } else { s }
+    if s.is_empty() {
+        "тема".into()
+    } else {
+        s
+    }
 }
 
 /// Свободное имя файла для темы в папке: «моя тема», «моя тема 2»…
@@ -849,7 +904,11 @@ pub fn load(key: &str) -> Theme {
     if let Some(stem) = key.strip_prefix(FILE_PREFIX) {
         return read_from(&dir().join(format!("{stem}.json"))).unwrap_or_else(|_| dark());
     }
-    builtins().into_iter().find(|(k, _)| *k == key).map(|(_, t)| t).unwrap_or_else(dark)
+    builtins()
+        .into_iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, t)| t)
+        .unwrap_or_else(dark)
 }
 
 #[cfg(test)]
@@ -888,7 +947,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vgd-theme-part-{}", std::process::id()));
         let path = dir.join("x.json");
         let _ = std::fs::create_dir_all(&dir);
-        std::fs::write(&path, r##"{"accent": "#ff0000", "radius": 99, "icons": "что-то"}"##).unwrap();
+        std::fs::write(
+            &path,
+            r##"{"accent": "#ff0000", "radius": 99, "icons": "что-то"}"##,
+        )
+        .unwrap();
         let t = read_from(&path).unwrap();
         assert_eq!(t.accent, Rgb::hex(0xff0000));
         assert_eq!(t.bg, dark().bg);
@@ -905,9 +968,14 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&strip_comments(EXAMPLE)).unwrap();
         let t: Theme = serde_json::from_value(v.clone()).unwrap();
         let full = serde_json::to_value(dark()).unwrap();
-        let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let keys =
+            |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         assert_eq!(keys(&v), keys(&full), "в примере должны быть все поля темы");
-        assert_eq!(keys(&v["layout"]), keys(&full["layout"]), "и все поля layout");
+        assert_eq!(
+            keys(&v["layout"]),
+            keys(&full["layout"]),
+            "и все поля layout"
+        );
         let mut s = t.clone();
         s.sanitize();
         assert_eq!(s, t, "значения примера — допустимые");
@@ -927,9 +995,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vgd-theme-m3-{}", std::process::id()));
         let path = dir.join("m.json");
         let _ = std::fs::create_dir_all(&dir);
-        std::fs::write(&path, r##"{"name": "синяя", "m3": {"seed": "#00639b", "dark": false}, "text": "#101010"}"##).unwrap();
+        std::fs::write(
+            &path,
+            r##"{"name": "синяя", "m3": {"seed": "#00639b", "dark": false}, "text": "#101010"}"##,
+        )
+        .unwrap();
         let t = read_from(&path).unwrap();
-        let roles = t.m3.as_ref().and_then(|m| m.scheme.clone()).expect("роли выведены");
+        let roles =
+            t.m3.as_ref()
+                .and_then(|m| m.scheme.clone())
+                .expect("роли выведены");
         assert_eq!(t.bg, roles.surface);
         assert_eq!(t.accent, roles.primary);
         assert_eq!(t.text, Rgb::hex(0x101010));
@@ -946,7 +1021,10 @@ mod tests {
         // Базовая схема M3 (Material Theme Builder, seed #6750a4): primary тёмной — #d0bcff, светлой — #6750a4.
         let near = |a: Rgb, b: u32| {
             let b = Rgb::hex(b);
-            let d = (0..3).map(|i| (a.0[i] as i32 - b.0[i] as i32).abs()).max().unwrap();
+            let d = (0..3)
+                .map(|i| (a.0[i] as i32 - b.0[i] as i32).abs())
+                .max()
+                .unwrap();
             assert!(d <= 28, "{} vs {}", a.to_hex(), b.to_hex());
         };
         let d = m3::Scheme::from_seed(m3::BASELINE_SEED, true);

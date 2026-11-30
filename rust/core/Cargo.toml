@@ -9,7 +9,7 @@ name = "vgd_core"
 path = "src/lib.rs"
 
 [features]
-# Тяжёлые P2P-клиенты нужны только desktop-сборке; Android остаётся без них.
+# P2P-клиенты подключают desktop и Android; минимальная сборка ядра остаётся без них.
 p2p = [
     "dep:async-trait", "dep:futures", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
     "dep:librqbit", "dep:librqbit-upnp", "dep:soulseek-client", "dep:thiserror", "dep:tokio", "dep:tokio-util",

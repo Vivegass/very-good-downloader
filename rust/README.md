@@ -200,7 +200,7 @@ Inno Setup 6, делает `release\VeryGoodDownloader-Setup-<версия>.exe`
 - Музыка: архив скачанного — свой у каждой папки; трек, уже лежащий в другой папке «Музыка», копируется, а не качается.
 - Окно: крестик при включённом трее прячет программу к часам; «свернуть» — как обычно.
 
-## Яндекс Музыка от аккаунта и song.link (1.11)
+## Яндекс Музыка от аккаунта (1.11)
 
 - `yandex_acc.rs` (по образцу MarshalX/yandex-music-api): вход OAuth Device Flow (`oauth.yandex.ru/device/code` →
   пользователь вводит код на ya.ru/device → `/token`), токен в `%APPDATA%\VeryGoodDownloader\yandex_token.json`.
@@ -210,16 +210,13 @@ Inno Setup 6, делает `release\VeryGoodDownloader-Setup-<версия>.exe`
 - Трек Яндекса — сначала прямо с Яндекса; для Spotify/Apple/… Яндекс ищется после VK (`/search?type=track`).
   Списки Яндекса тоже читаются с токеном: без него API отвечает «Unavailable For Legal Reasons» (VPN/страна).
 - Проверено: Daft Punk — Harder, Better, Faster, Stronger с Яндекса, aac-mp4, полный трек 3:46.
-- song.link (Odesli): `music::odesli` — точные ссылки на тот же трек (YouTube Music → SoundCloud → YouTube) перед поиском.
-  С осени 2026 открытый API отвечает `PUBLIC_API_ACCESS_DEPRECATED` — работает только с ключом (`odesli_key`);
-  без ключа или после отказа не вызывается.
-- P2P (`p2p`, только desktop): `core/src/p2p/` — гибридный движок из Soulseek (`soulseek-client 0.3`, отдельные
-  FLAC-треки как последний источник замены в `music_track`) и BitTorrent (`librqbit 9.1`, magnet-ссылки целиком
+- P2P (`p2p`, ПК и Android): `core/src/p2p/` — гибридный движок из Soulseek (`soulseek-client 0.3`, отдельные
+  FLAC-треки в порядке источников `music_track`) и BitTorrent (`librqbit 9.1`, magnet-ссылки целиком
   с выбором FLAC-файлов). Общий Tokio-runtime процесса (`p2p::block_on`) — синхронная очередь на `std::thread`
   вызывает async-API без своего runtime. Отмена: `CancelHandle` задания → `CancellationToken` (поток-watcher).
   Magnet можно давать ссылкой в очередь: `magnet:…&so=N` (выбор файла), `torrent:<encoded-magnet>#file=N`.
   Soulseek требует аккаунт (настройки `slsk_username`/`slsk_password`); без него движок работает только с magnet.
-  Включение — настройка `p2p_enabled`; поиск треков — только для формата «как есть»/flac. Поток — HTTP Range
+  P2P включено всегда; поиск треков — только для формата «как есть»/flac. Поток — HTTP Range
   на loopback (hyper), Soulseek качается с докачкой (кеш-префикс + фоновая запись).
 - Не делаем: расшифровку `encraw`, раздачу чужой музыки от себя (upload в librqbit отключён).
 

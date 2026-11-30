@@ -72,11 +72,14 @@ impl WatchState {
                 *self.last_growth.lock().unwrap() = Some(now);
             }
         }
-        let prev = self.bytes.swap(t.bytes_transferred, AtomicOrdering::Relaxed);
+        let prev = self
+            .bytes
+            .swap(t.bytes_transferred, AtomicOrdering::Relaxed);
         if t.bytes_transferred > prev {
             *self.last_growth.lock().unwrap() = Some(now);
         }
-        self.speed.store(t.current_speed.max(0.0) as u64, AtomicOrdering::Relaxed);
+        self.speed
+            .store(t.current_speed.max(0.0) as u64, AtomicOrdering::Relaxed);
     }
 }
 
@@ -85,7 +88,9 @@ impl SoulseekProvider {
         let username = settings.slsk_username.trim().to_string();
         let password = settings.slsk_password.clone();
         if username.is_empty() || password.is_empty() {
-            return Err(P2pError::Configuration("укажите логин и пароль Soulseek в настройках музыки".into()));
+            return Err(P2pError::Configuration(
+                "укажите логин и пароль Soulseek в настройках музыки".into(),
+            ));
         }
         let config = Config::builder()
             .listen_port(settings.slsk_listen_port)
@@ -97,7 +102,13 @@ impl SoulseekProvider {
         // Проброс порта на роутере: без него NAT ломает «прямые» передачи, и часть
         // пиров не может отдать файл. Тихий фоллбэк — работаем как раньше.
         forward_port_upnp(settings.slsk_listen_port);
-        Ok(Self { client, username, password, connect_lock: AsyncMutex::new(()), cache_dir })
+        Ok(Self {
+            client,
+            username,
+            password,
+            connect_lock: AsyncMutex::new(()),
+            cache_dir,
+        })
     }
 
     async fn ensure_connected(&self, cancel: &CancellationToken) -> Result<(), P2pError> {
@@ -125,7 +136,11 @@ impl SoulseekProvider {
         Some(AudioCandidate {
             id,
             provider: ProviderKind::Soulseek,
-            title: remote_path.rsplit(['\\', '/']).next().unwrap_or(&remote_path).to_string(),
+            title: remote_path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&remote_path)
+                .to_string(),
             remote_path: remote_path.clone(),
             size: file.size,
             duration: file.length().map(|v| Duration::from_secs(v.into())),
@@ -144,22 +159,31 @@ impl SoulseekProvider {
     }
 
     fn cache_path(&self, username: &str, filename: &str, size: u64) -> PathBuf {
-        use sha2::{Digest, Sha256};
-        let hash = Sha256::digest(format!("{username}\0{filename}\0{size}").as_bytes());
-        self.cache_dir.join(STREAM_CACHE).join(format!("{}.flac.part", hex(&hash[..16])))
+        super::cache::soulseek_path(&self.cache_dir, username, filename, size)
     }
 
     /// Скачивание одного файла с watchdog'ом скорости. `resume` — дописывать
     /// существующий частичный файл; безопасно только для пути, уникального
     /// для этого кандидата (username+filename+size, как `cache_path`).
-    async fn download_file(&self, username: &str, filename: &str, size: u64, request: &DownloadRequest, resume: bool) -> Result<(), P2pError> {
+    async fn download_file(
+        &self,
+        username: &str,
+        filename: &str,
+        size: u64,
+        request: &DownloadRequest,
+        resume: bool,
+    ) -> Result<(), P2pError> {
         self.ensure_connected(&request.cancel).await?;
         let destination = &request.destination;
         if let Some(parent) = destination.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         let offset = if resume {
-            tokio::fs::metadata(destination).await.map(|m| m.len()).unwrap_or(0).min(size)
+            tokio::fs::metadata(destination)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0)
+                .min(size)
         } else {
             0
         };
@@ -180,7 +204,8 @@ impl SoulseekProvider {
                 });
             }
         };
-        let download = self.client
+        let download = self
+            .client
             .download(username.to_string(), filename.to_string())
             .size(size)
             .start_offset(offset)
@@ -211,18 +236,33 @@ impl SoulseekProvider {
         watchdog.abort();
         match result {
             Ok(t) if t.state.succeeded() => Ok(()),
-            Ok(t) => Err(P2pError::Unavailable(format!("Soulseek: передача завершилась: {}", t.state))),
+            Ok(t) => Err(P2pError::Unavailable(format!(
+                "Soulseek: передача завершилась: {}",
+                t.state
+            ))),
             Err(e) => Err(e),
         }
     }
 
-    async fn open_cached_stream(&self, locator: &SourceLocator, cancel: CancellationToken) -> Result<AudioStream, P2pError> {
-        let SourceLocator::Soulseek { username, remote_filename, size } = locator.clone() else {
+    async fn open_cached_stream(
+        &self,
+        locator: &SourceLocator,
+        cancel: CancellationToken,
+    ) -> Result<AudioStream, P2pError> {
+        let SourceLocator::Soulseek {
+            username,
+            remote_filename,
+            size,
+        } = locator.clone()
+        else {
             return Err(P2pError::InvalidInput("не Soulseek-источник".into()));
         };
         self.ensure_connected(&cancel).await?;
         let path = self.cache_path(&username, &remote_filename, size);
-        let actual = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+        let actual = tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
         if actual > size {
             tokio::fs::remove_file(&path).await?;
         }
@@ -233,13 +273,23 @@ impl SoulseekProvider {
             remote_filename.clone(),
             ProviderKind::Soulseek,
             cancel.clone(),
-        ).await?;
+        )
+        .await?;
         let url = server.url();
-        let title = remote_filename.rsplit(['\\', '/']).next().unwrap_or(&remote_filename).to_string();
+        let title = remote_filename
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&remote_filename)
+            .to_string();
         // Один writer на файл; второй stream того же файла ждёт первого на download mutex.
         let download_lock = stream_download_lock(path.clone()).await;
         let guard = download_lock.lock_owned().await;
-        if tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0) < size {
+        if tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0)
+            < size
+        {
             let request = DownloadRequest {
                 locator: locator.clone(),
                 destination: path,
@@ -251,14 +301,24 @@ impl SoulseekProvider {
             let this = self.clone_arc();
             tokio::spawn(async move {
                 let _guard = guard;
-                if let Err(e) = this.download_file(&username, &remote_filename, size, &request, true).await {
+                if let Err(e) = this
+                    .download_file(&username, &remote_filename, size, &request, true)
+                    .await
+                {
                     if !e.is_cancelled() {
                         warn!(error = %e, "Soulseek stream download stopped");
                     }
                 }
             });
         }
-        Ok(AudioStream { url, size, mime: "audio/flac", provider: ProviderKind::Soulseek, title, server })
+        Ok(AudioStream {
+            url,
+            size,
+            mime: "audio/flac",
+            provider: ProviderKind::Soulseek,
+            title,
+            server,
+        })
     }
 
     fn clone_arc(&self) -> Arc<Self> {
@@ -286,7 +346,12 @@ async fn watchdog_task(watch: Arc<WatchState>, stall: tokio::sync::oneshot::Send
         }
         let speed = watch.speed.load(AtomicOrdering::Relaxed) as f64;
         let stalled = speed < STALLED_SPEED;
-        let frozen = watch.last_growth.lock().unwrap().map(|t| t.elapsed() >= WATCHDOG_GRACE).unwrap_or(true);
+        let frozen = watch
+            .last_growth
+            .lock()
+            .unwrap()
+            .map(|t| t.elapsed() >= WATCHDOG_GRACE)
+            .unwrap_or(true);
         if stalled || frozen {
             debug!(speed, "Soulseek transfer too slow, switching peer");
             let _ = stall.send(());
@@ -298,7 +363,11 @@ async fn watchdog_task(watch: Arc<WatchState>, stall: tokio::sync::oneshot::Send
 async fn stream_download_lock(path: PathBuf) -> Arc<AsyncMutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    map.lock().unwrap().entry(path).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+    map.lock()
+        .unwrap()
+        .entry(path)
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone()
 }
 
 /// Проброс TCP-порта Soulseek на роутере по UPnP (в soulseek-client его нет).
@@ -315,7 +384,10 @@ fn forward_port_upnp(port: u16) {
             crate::p2p::block_on(async {
                 match librqbit_upnp::UpnpPortForwarder::new(vec![port], None, None) {
                     Ok(forwarder) => forwarder.run_forever().await,
-                    Err(e) => debug!(error = format!("{e:#}"), "Soulseek UPnP port forward unavailable"),
+                    Err(e) => debug!(
+                        error = format!("{e:#}"),
+                        "Soulseek UPnP port forward unavailable"
+                    ),
                 }
             });
         })
@@ -329,11 +401,16 @@ impl AudioSourceProvider for SoulseekProvider {
         ProviderKind::Soulseek
     }
 
-    async fn search(&self, query: &SearchQuery, cancel: CancellationToken) -> Result<Vec<AudioCandidate>, P2pError> {
+    async fn search(
+        &self,
+        query: &SearchQuery,
+        cancel: CancellationToken,
+    ) -> Result<Vec<AudioCandidate>, P2pError> {
         self.ensure_connected(&cancel).await?;
         let text = format!("{} flac", query.text());
         debug!(query = %text, "Soulseek search");
-        let responses = self.client
+        let responses = self
+            .client
             .search(text)
             .idle_timeout(SEARCH_IDLE)
             .maximum_duration(SEARCH_MAX)
@@ -383,7 +460,8 @@ impl AudioSourceProvider for SoulseekProvider {
             if response.has_free_upload_slot && response.upload_speed > GOOD_SPEED && matched > 0 {
                 good_peers.insert(response.username.clone());
                 if good_peers.len() >= limit {
-                    grace_deadline.get_or_insert_with(|| tokio::time::Instant::now() + SEARCH_GRACE);
+                    grace_deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + SEARCH_GRACE);
                 }
             }
         }
@@ -393,15 +471,28 @@ impl AudioSourceProvider for SoulseekProvider {
         Ok(candidates)
     }
 
-    async fn resolve(&self, locator: &SourceLocator, cancel: CancellationToken) -> Result<AudioCandidate, P2pError> {
-        let SourceLocator::Soulseek { username, remote_filename, size } = locator else {
+    async fn resolve(
+        &self,
+        locator: &SourceLocator,
+        cancel: CancellationToken,
+    ) -> Result<AudioCandidate, P2pError> {
+        let SourceLocator::Soulseek {
+            username,
+            remote_filename,
+            size,
+        } = locator
+        else {
             return Err(P2pError::InvalidInput("не Soulseek-источник".into()));
         };
         self.ensure_connected(&cancel).await?;
         Ok(AudioCandidate {
             id: format!("slsk:{username}:{remote_filename}:{size}"),
             provider: ProviderKind::Soulseek,
-            title: remote_filename.rsplit(['\\', '/']).next().unwrap_or(remote_filename).to_string(),
+            title: remote_filename
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(remote_filename)
+                .to_string(),
             remote_path: remote_filename.clone(),
             size: *size,
             duration: None,
@@ -416,7 +507,12 @@ impl AudioSourceProvider for SoulseekProvider {
     }
 
     async fn download(&self, request: DownloadRequest) -> Result<DownloadedAudio, P2pError> {
-        let SourceLocator::Soulseek { username, remote_filename, size } = &request.locator else {
+        let SourceLocator::Soulseek {
+            username,
+            remote_filename,
+            size,
+        } = &request.locator
+        else {
             return Err(P2pError::InvalidInput("не Soulseek-источник".into()));
         };
         // Скачиваем в кэш-файл этого кандидата (username+filename+size), а не прямо
@@ -424,12 +520,18 @@ impl AudioSourceProvider for SoulseekProvider {
         // resume ломал FLAC, когда второй кандидат писал поверх недокачанного первого.
         // Атомарно переносим только проверенный по размеру и сигнатуре файл.
         let cache = self.cache_path(username, remote_filename, *size);
-        let staged = DownloadRequest { destination: cache.clone(), ..request.clone() };
-        self.download_file(username, remote_filename, *size, &staged, true).await?;
+        let staged = DownloadRequest {
+            destination: cache.clone(),
+            ..request.clone()
+        };
+        self.download_file(username, remote_filename, *size, &staged, true)
+            .await?;
         let actual = tokio::fs::metadata(&cache).await?.len();
         if actual != *size {
             let _ = tokio::fs::remove_file(&cache).await;
-            return Err(P2pError::Unavailable(format!("Soulseek: получено {actual} из {size} байт")));
+            return Err(P2pError::Unavailable(format!(
+                "Soulseek: получено {actual} из {size} байт"
+            )));
         }
         // Не просто расширение: FLAC должен начинаться с сигнатуры fLaC.
         let mut file = tokio::fs::File::open(&cache).await?;
@@ -437,7 +539,9 @@ impl AudioSourceProvider for SoulseekProvider {
         tokio::io::AsyncReadExt::read_exact(&mut file, &mut signature).await?;
         if &signature != b"fLaC" {
             let _ = tokio::fs::remove_file(&cache).await;
-            return Err(P2pError::Unavailable("Soulseek: файл имеет расширение .flac, но не FLAC-сигнатуру".into()));
+            return Err(P2pError::Unavailable(
+                "Soulseek: файл имеет расширение .flac, но не FLAC-сигнатуру".into(),
+            ));
         }
         // Проверено: переносим на место (rename, при неудаче — копирование).
         let destination = &request.destination;
@@ -452,10 +556,15 @@ impl AudioSourceProvider for SoulseekProvider {
             path: destination.clone(),
             provider: ProviderKind::Soulseek,
             source_description: format!("Soulseek / {username} / {remote_filename}"),
+            locator: request.locator.clone(),
         })
     }
 
-    async fn stream(&self, locator: &SourceLocator, cancel: CancellationToken) -> Result<AudioStream, P2pError> {
+    async fn stream(
+        &self,
+        locator: &SourceLocator,
+        cancel: CancellationToken,
+    ) -> Result<AudioStream, P2pError> {
         self.open_cached_stream(locator, cancel).await
     }
 
@@ -469,9 +578,18 @@ fn matches_query(candidate: &AudioCandidate, query: &SearchQuery) -> bool {
     let path = candidate.remote_path.to_lowercase();
     // Слова запроса без скобок и пунктуации: «Inference (I)» → «inference», «I»,
     // чтобы трек находился и у пира без скобок в названии.
-    let clean = |word: &str| word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-    let required = query.artist.split_whitespace().chain(query.title.split_whitespace());
-    if !required.filter(|w| w.chars().count() > 1).all(|word| path.contains(&clean(word))) {
+    let clean = |word: &str| {
+        word.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    };
+    let required = query
+        .artist
+        .split_whitespace()
+        .chain(query.title.split_whitespace());
+    if !required
+        .filter(|w| w.chars().count() > 1)
+        .all(|word| path.contains(&clean(word)))
+    {
         return false;
     }
     match (query.duration, candidate.duration) {
@@ -486,23 +604,31 @@ fn matches_query(candidate: &AudioCandidate, query: &SearchQuery) -> bool {
 fn compare_candidates(a: &AudioCandidate, b: &AudioCandidate, query: &SearchQuery) -> Ordering {
     let score = |c: &AudioCandidate| {
         let mut score = 0i64;
-        if c.free_slot { score += 100_000_000; }
+        if c.free_slot {
+            score += 100_000_000;
+        }
         // Скорость — главный фактор после free_slot: медленный пир тянет очередь.
         // ×500: пир на 5 МБ/с обходит пира на 500 КБ/с даже с 24-bit файлом.
         score += i64::from(c.upload_speed.unwrap_or(0).min(50_000_000) / 1024) * 500;
-        if c.bit_depth == Some(24) { score += 50_000; }
+        if c.bit_depth == Some(24) {
+            score += 50_000;
+        }
         score += i64::from(c.sample_rate.unwrap_or(0).min(192_000));
         // Занятая очередь и нулевая скорость — сильный штраф.
         if c.queue_length.unwrap_or(0) > 0 {
             score -= i64::from(c.queue_length.unwrap_or(0).min(100_000)) * 10_000;
         }
-        if c.upload_speed.unwrap_or(1) == 0 { score -= 50_000_000; }
+        if c.upload_speed.unwrap_or(1) == 0 {
+            score -= 50_000_000;
+        }
         if let (Some(want), Some(got)) = (query.duration, c.duration) {
             score -= (want.as_secs_f64() - got.as_secs_f64()).abs() as i64 * 1000;
         }
         score
     };
-    score(b).cmp(&score(a)).then_with(|| a.remote_path.cmp(&b.remote_path))
+    score(b)
+        .cmp(&score(a))
+        .then_with(|| a.remote_path.cmp(&b.remote_path))
 }
 
 fn map_client_error(context: &str, error: soulseek_client::Error) -> P2pError {
@@ -512,15 +638,14 @@ fn map_client_error(context: &str, error: soulseek_client::Error) -> P2pError {
         P2pError::Cancelled
     } else if error.is_timeout() {
         P2pError::Timeout(text)
-    } else if matches!(error.kind(), ErrorKind::Connection(_) | ErrorKind::Address | ErrorKind::Io) {
+    } else if matches!(
+        error.kind(),
+        ErrorKind::Connection(_) | ErrorKind::Address | ErrorKind::Io
+    ) {
         P2pError::Network(text)
     } else {
         P2pError::Unavailable(text)
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -530,13 +655,31 @@ mod tests {
     #[test]
     fn duration_filter_is_tolerant() {
         let c = AudioCandidate {
-            id: "x".into(), provider: ProviderKind::Soulseek, title: "Song.flac".into(),
-            remote_path: "Artist\\Album\\Song.flac".into(), size: 100,
-            duration: Some(Duration::from_secs(190)), bit_rate: None, sample_rate: None, bit_depth: None,
-            free_slot: true, queue_length: None, upload_speed: None,
-            locator: SourceLocator::Soulseek { username: "u".into(), remote_filename: "f".into(), size: 100 },
+            id: "x".into(),
+            provider: ProviderKind::Soulseek,
+            title: "Song.flac".into(),
+            remote_path: "Artist\\Album\\Song.flac".into(),
+            size: 100,
+            duration: Some(Duration::from_secs(190)),
+            bit_rate: None,
+            sample_rate: None,
+            bit_depth: None,
+            free_slot: true,
+            queue_length: None,
+            upload_speed: None,
+            locator: SourceLocator::Soulseek {
+                username: "u".into(),
+                remote_filename: "f".into(),
+                size: 100,
+            },
         };
-        let q = SearchQuery { artist: "Artist".into(), title: "Song".into(), album: None, duration: Some(Duration::from_secs(200)), limit: 4 };
+        let q = SearchQuery {
+            artist: "Artist".into(),
+            title: "Song".into(),
+            album: None,
+            duration: Some(Duration::from_secs(200)),
+            limit: 4,
+        };
         assert!(matches_query(&c, &q));
     }
 
@@ -544,26 +687,62 @@ mod tests {
     fn parens_and_punctuation_do_not_break_matching() {
         // Пир без скобок в названии: «Inference I» должен подходить под «Inference (I)».
         let c = AudioCandidate {
-            id: "x".into(), provider: ProviderKind::Soulseek, title: "Inference I".into(),
-            remote_path: "Pceengra\\2021\\07 Inference I.flac".into(), size: 100,
-            duration: None, bit_rate: None, sample_rate: None, bit_depth: None,
-            free_slot: true, queue_length: None, upload_speed: None,
-            locator: SourceLocator::Soulseek { username: "u".into(), remote_filename: "f".into(), size: 100 },
+            id: "x".into(),
+            provider: ProviderKind::Soulseek,
+            title: "Inference I".into(),
+            remote_path: "Pceengra\\2021\\07 Inference I.flac".into(),
+            size: 100,
+            duration: None,
+            bit_rate: None,
+            sample_rate: None,
+            bit_depth: None,
+            free_slot: true,
+            queue_length: None,
+            upload_speed: None,
+            locator: SourceLocator::Soulseek {
+                username: "u".into(),
+                remote_filename: "f".into(),
+                size: 100,
+            },
         };
-        let q = SearchQuery { artist: "Pceengra".into(), title: "Inference (I)".into(), album: None, duration: None, limit: 4 };
+        let q = SearchQuery {
+            artist: "Pceengra".into(),
+            title: "Inference (I)".into(),
+            album: None,
+            duration: None,
+            limit: 4,
+        };
         assert!(matches_query(&c, &q));
     }
 
     #[test]
     fn fast_peer_beats_slow_24bit_and_queue() {
         let base = |speed: u32, free: bool, queue: u32, depth: u32| AudioCandidate {
-            id: "x".into(), provider: ProviderKind::Soulseek, title: "t".into(),
-            remote_path: "a\\t.flac".into(), size: 100, duration: None,
-            bit_rate: None, sample_rate: Some(44_100), bit_depth: (depth != 0).then_some(depth),
-            free_slot: free, queue_length: Some(queue), upload_speed: Some(speed),
-            locator: SourceLocator::Soulseek { username: "u".into(), remote_filename: "t.flac".into(), size: 100 },
+            id: "x".into(),
+            provider: ProviderKind::Soulseek,
+            title: "t".into(),
+            remote_path: "a\\t.flac".into(),
+            size: 100,
+            duration: None,
+            bit_rate: None,
+            sample_rate: Some(44_100),
+            bit_depth: (depth != 0).then_some(depth),
+            free_slot: free,
+            queue_length: Some(queue),
+            upload_speed: Some(speed),
+            locator: SourceLocator::Soulseek {
+                username: "u".into(),
+                remote_filename: "t.flac".into(),
+                size: 100,
+            },
         };
-        let q = SearchQuery { artist: "a".into(), title: "t".into(), album: None, duration: None, limit: 4 };
+        let q = SearchQuery {
+            artist: "a".into(),
+            title: "t".into(),
+            album: None,
+            duration: None,
+            limit: 4,
+        };
         // Быстрый 16-bit пир обгоняет медленный 24-bit: скорость важнее битности.
         let fast = base(5_000_000, true, 0, 16);
         let slow24 = base(200_000, true, 0, 24);

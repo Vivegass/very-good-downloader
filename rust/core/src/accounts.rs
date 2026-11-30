@@ -31,7 +31,12 @@ pub const COOKIE_SERVICES: [CookieService; 2] = [
         domains: &["youtube.com"],
         auth: &["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"],
     },
-    CookieService { key: "soundcloud", name: "SoundCloud", domains: &["soundcloud.com"], auth: &["oauth_token"] },
+    CookieService {
+        key: "soundcloud",
+        name: "SoundCloud",
+        domains: &["soundcloud.com"],
+        auth: &["oauth_token"],
+    },
 ];
 
 fn service(key: &str) -> Option<&'static CookieService> {
@@ -45,8 +50,12 @@ pub fn file(key: &str) -> PathBuf {
 
 /// Вошёл ли пользователь: в файле есть кука входа.
 pub fn logged_in(key: &str) -> bool {
-    let Some(svc) = service(key) else { return false };
-    let Ok(text) = std::fs::read_to_string(file(key)) else { return false };
+    let Some(svc) = service(key) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(file(key)) else {
+        return false;
+    };
     text.lines().filter(|l| !l.starts_with("# ")).any(|l| {
         let f: Vec<&str> = l.split('\t').collect();
         f.len() >= 7 && svc.auth.contains(&f[5]) && !f[6].is_empty()
@@ -64,7 +73,9 @@ pub fn logout(key: &str) {
 
 fn domain_ok(svc: &CookieService, domain: &str) -> bool {
     let d = domain.trim_start_matches('.').to_ascii_lowercase();
-    svc.domains.iter().any(|s| d == *s || d.ends_with(&format!(".{s}")))
+    svc.domains
+        .iter()
+        .any(|s| d == *s || d.ends_with(&format!(".{s}")))
 }
 
 /// Куки от расширения (объекты `chrome.cookies`: domain, path, secure, expirationDate, name, value,
@@ -72,7 +83,10 @@ fn domain_ok(svc: &CookieService, domain: &str) -> bool {
 pub fn save_json(key: &str, cookies: &Value) -> Result<(usize, bool), String> {
     let svc = service(key).ok_or_else(|| format!("неизвестный сервис «{key}»"))?;
     let list = cookies.as_array().ok_or("нет кук")?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let mut lines = vec![
         "# Netscape HTTP Cookie File".to_string(),
         format!("# Very Good Downloader: вход в {} (из браузера)", svc.name),
@@ -80,18 +94,36 @@ pub fn save_json(key: &str, cookies: &Value) -> Result<(usize, bool), String> {
     for c in list {
         let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let (domain, name, value) = (s("domain"), s("name"), s("value"));
-        if name.is_empty() || !domain_ok(svc, &domain) || [&domain, &name, &value].iter().any(|v| v.contains(['\t', '\n', '\r'])) {
+        if name.is_empty()
+            || !domain_ok(svc, &domain)
+            || [&domain, &name, &value]
+                .iter()
+                .any(|v| v.contains(['\t', '\n', '\r']))
+        {
             continue;
         }
         let host_only = c.get("hostOnly").and_then(Value::as_bool).unwrap_or(false);
-        let domain = if host_only { domain.trim_start_matches('.').to_string() } else { format!(".{}", domain.trim_start_matches('.')) };
-        let path = Some(s("path")).filter(|p| p.starts_with('/')).unwrap_or_else(|| "/".into());
+        let domain = if host_only {
+            domain.trim_start_matches('.').to_string()
+        } else {
+            format!(".{}", domain.trim_start_matches('.'))
+        };
+        let path = Some(s("path"))
+            .filter(|p| p.starts_with('/'))
+            .unwrap_or_else(|| "/".into());
         let secure = c.get("secure").and_then(Value::as_bool).unwrap_or(true);
         // Куки сеанса (без срока) yt-dlp может отбросить — даём им месяц.
-        let exp = c.get("expirationDate").and_then(Value::as_f64).map(|e| e as u64).filter(|e| *e > 0).unwrap_or(now + 30 * 24 * 3600);
+        let exp = c
+            .get("expirationDate")
+            .and_then(Value::as_f64)
+            .map(|e| e as u64)
+            .filter(|e| *e > 0)
+            .unwrap_or(now + 30 * 24 * 3600);
         let sub = if host_only { "FALSE" } else { "TRUE" };
         let sec = if secure { "TRUE" } else { "FALSE" };
-        lines.push(format!("{domain}\t{sub}\t{path}\t{sec}\t{exp}\t{name}\t{value}"));
+        lines.push(format!(
+            "{domain}\t{sub}\t{path}\t{sec}\t{exp}\t{name}\t{value}"
+        ));
     }
     let n = lines.len() - 2;
     if n == 0 {
@@ -104,10 +136,16 @@ pub fn save_json(key: &str, cookies: &Value) -> Result<(usize, bool), String> {
 /// Готовый файл Netscape (окно входа на телефоне, cookies.txt) → файл сервиса (только его домены).
 pub fn save_netscape(key: &str, text: &str) -> Result<(usize, bool), String> {
     let svc = service(key).ok_or_else(|| format!("неизвестный сервис «{key}»"))?;
-    let mut lines = vec!["# Netscape HTTP Cookie File".to_string(), format!("# Very Good Downloader: вход в {}", svc.name)];
+    let mut lines = vec![
+        "# Netscape HTTP Cookie File".to_string(),
+        format!("# Very Good Downloader: вход в {}", svc.name),
+    ];
     for l in text.lines() {
         let f: Vec<&str> = l.split('\t').collect();
-        let domain = f.first().map(|d| d.trim_start_matches("#HttpOnly_")).unwrap_or("");
+        let domain = f
+            .first()
+            .map(|d| d.trim_start_matches("#HttpOnly_"))
+            .unwrap_or("");
         if f.len() >= 7 && !l.starts_with("# ") && domain_ok(svc, domain) {
             lines.push(l.trim_end_matches('\r').to_string());
         }
@@ -139,9 +177,53 @@ pub fn wanted(s: &Settings, key: &str) -> bool {
 
 // ---------- откуда брать звук ----------
 
+/// Типизированный ключ источника для строгого пользовательского порядка.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MusicSource {
+    Vk,
+    Yandex,
+    Ytmusic,
+    Soundcloud,
+    Audius,
+    Youtube,
+    Soulseek,
+    Trackers,
+}
+
+impl MusicSource {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Vk => "vk",
+            Self::Yandex => "yandex",
+            Self::Ytmusic => "ytmusic",
+            Self::Soundcloud => "soundcloud",
+            Self::Audius => "audius",
+            Self::Youtube => "youtube",
+            Self::Soulseek => "soulseek",
+            Self::Trackers => "trackers",
+        }
+    }
+
+    pub fn parse(key: &str) -> Option<Self> {
+        SOURCES
+            .iter()
+            .position(|(k, _)| *k == key)
+            .map(|i| match i {
+                0 => Self::Vk,
+                1 => Self::Yandex,
+                2 => Self::Ytmusic,
+                3 => Self::Soundcloud,
+                4 => Self::Audius,
+                5 => Self::Youtube,
+                6 => Self::Soulseek,
+                _ => Self::Trackers,
+            })
+    }
+}
+
 /// Источники звука для поиска замены: ключ и название (порядок по умолчанию).
-/// `soulseek` и `trackers` — P2P (desktop-сборка с фичей `p2p`): по умолчанию
-/// в конце, при lossless-формате поднимаются наверх (см. `source_order`).
+/// `soulseek` и `trackers` — P2P (сборки ПК и Android с фичей `p2p`): в обычном
+/// режиме при lossless-формате поднимаются наверх (см. `source_order`).
 pub const SOURCES: [(&str, &str); 8] = [
     ("vk", "VK"),
     ("yandex", "Яндекс Музыка"),
@@ -153,7 +235,7 @@ pub const SOURCES: [(&str, &str); 8] = [
     ("trackers", "Трекеры"),
 ];
 
-/// P2P-источники доступны только в desktop-сборке с фичей `p2p`.
+/// P2P-источники доступны в сборках ПК и Android с фичей `p2p`.
 pub fn p2p_available() -> bool {
     cfg!(feature = "p2p")
 }
@@ -164,24 +246,23 @@ pub fn active(s: &Settings, kind: &str) -> bool {
         "vk" => s.vk_search && crate::vk::logged_in(),
         "yandex" => s.yandex_acc && crate::yandex_acc::logged_in(),
         "ytmusic" => s.ytm_acc && logged_in("youtube"),
-        // P2P «активен», когда включён и настроен: такие источники идут первыми.
-        "soulseek" => cfg!(feature = "p2p") && s.p2p_enabled && !s.slsk_username.is_empty() && !s.slsk_password.is_empty(),
-        "trackers" => cfg!(feature = "p2p") && s.p2p_enabled,
+        "soulseek" => {
+            cfg!(feature = "p2p") && !s.slsk_username.is_empty() && !s.slsk_password.is_empty()
+        }
+        "trackers" => cfg!(feature = "p2p"),
         _ => false,
     }
 }
 
-/// Lossless-формат («как есть» / flac): P2P-источники автоматически поднимаются
-/// наверх очереди (soulseek → трекеры), чтобы сначала брался оригинальный FLAC.
+/// Lossless-формат («как есть» / flac): в обычном режиме P2P-источники автоматически
+/// поднимаются наверх очереди (soulseek → трекеры), чтобы сначала брался оригинальный FLAC.
 pub fn lossless(s: &Settings) -> bool {
     matches!(s.music_format.as_str(), "flac" | "best")
 }
 
-/// Порядок из настроек (неизвестное отброшено, недостающее — в конце, как по умолчанию).
+/// Порядок из настроек для обычного режима и редактора: недостающее — в конце.
 pub fn user_order(s: &Settings) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> =
-        s.music_order.iter().filter_map(|k| SOURCES.iter().find(|(x, _)| x == k).map(|(x, _)| *x)).collect();
-    out.dedup();
+    let mut out = custom_order(s);
     for (k, _) in SOURCES {
         if !out.contains(&k) {
             out.push(k);
@@ -190,15 +271,33 @@ pub fn user_order(s: &Settings) -> Vec<&'static str> {
     out
 }
 
-/// Где искать звук: сначала сервисы, куда пользователь вошёл (в его порядке), потом остальные.
-/// VK и Яндекс без входа пропускаются — там без аккаунта не ищется.
-/// При lossless-формате и включённом P2P: soulseek и трекеры поднимаются в самый
-/// верх (soulseek → трекеры) — сначала ищется оригинальный lossless-файл.
+/// Строгий пользовательский список: неизвестное и повторы отброшены, ничего не добавляется.
+pub fn custom_order(s: &Settings) -> Vec<&'static str> {
+    let mut seen = std::collections::HashSet::new();
+    s.music_order
+        .iter()
+        .filter_map(|k| MusicSource::parse(k).map(MusicSource::key))
+        .filter(|k| seen.insert(*k))
+        .collect()
+}
+
+/// Где искать звук. В строгом режиме список пользователя не переставляется и не дополняется.
+/// В обычном — сначала активные аккаунты; при lossless P2P поднимается в начало.
 pub fn source_order(s: &Settings) -> Vec<&'static str> {
+    if s.custom_source_priority {
+        return custom_order(s)
+            .into_iter()
+            .filter(|k| !matches!(*k, "vk" | "yandex") || active(s, k))
+            .collect();
+    }
     let mut order = order_with(&user_order(s), |k| active(s, k));
-    if lossless(s) && s.p2p_enabled {
+    if lossless(s) && cfg!(feature = "p2p") {
         // Вырезаем P2P-источники и ставим их в начало, в порядке soulseek → trackers.
-        let mut p2p: Vec<&'static str> = order.iter().copied().filter(|k| matches!(*k, "soulseek" | "trackers")).collect();
+        let mut p2p: Vec<&'static str> = order
+            .iter()
+            .copied()
+            .filter(|k| matches!(*k, "soulseek" | "trackers"))
+            .collect();
         p2p.sort_by_key(|k| if *k == "soulseek" { 0 } else { 1 });
         order.retain(|k| !matches!(*k, "soulseek" | "trackers"));
         let mut out = p2p;
@@ -216,7 +315,14 @@ fn order_with(order: &[&'static str], is_active: impl Fn(&str) -> bool) -> Vec<&
 
 /// Какой аккаунт с куками относится к ссылке (YouTube / YouTube Music, SoundCloud), если он включён и есть вход.
 pub fn for_url(s: &Settings, url: &str) -> Option<(&'static str, PathBuf)> {
-    let host = url.split("://").nth(1).unwrap_or(url).split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let key = if host == "youtu.be" || host.ends_with("youtube.com") {
         "youtube"
     } else if host.ends_with("soundcloud.com") || host.ends_with("sndcdn.com") {
@@ -260,25 +366,53 @@ mod tests {
     fn order_puts_accounts_first() {
         let order = ["vk", "yandex", "ytmusic", "soundcloud", "audius", "youtube"];
         // Никуда не вошли: VK и Яндекс пропускаются.
-        assert_eq!(order_with(&order, |_| false), vec!["ytmusic", "soundcloud", "audius", "youtube"]);
+        assert_eq!(
+            order_with(&order, |_| false),
+            vec!["ytmusic", "soundcloud", "audius", "youtube"]
+        );
         // Вошли в SoundCloud — он первый.
-        assert_eq!(order_with(&order, |k| k == "soundcloud"), vec!["soundcloud", "ytmusic", "audius", "youtube"]);
+        assert_eq!(
+            order_with(&order, |k| k == "soundcloud"),
+            vec!["soundcloud", "ytmusic", "audius", "youtube"]
+        );
         // VK и YouTube Music — в порядке пользователя.
-        assert_eq!(order_with(&order, |k| k == "vk" || k == "ytmusic"), vec!["vk", "ytmusic", "soundcloud", "audius", "youtube"]);
+        assert_eq!(
+            order_with(&order, |k| k == "vk" || k == "ytmusic"),
+            vec!["vk", "ytmusic", "soundcloud", "audius", "youtube"]
+        );
     }
 
     #[test]
     fn user_order_fills_missing() {
-        let s = Settings { music_order: vec!["youtube".into(), "bogus".into(), "soundcloud".into()], ..Settings::default() };
-        assert_eq!(user_order(&s), vec!["youtube", "soundcloud", "vk", "yandex", "ytmusic", "audius", "soulseek", "trackers"]);
+        let s = Settings {
+            music_order: vec!["youtube".into(), "bogus".into(), "soundcloud".into()],
+            ..Settings::default()
+        };
+        assert_eq!(
+            user_order(&s),
+            vec![
+                "youtube",
+                "soundcloud",
+                "vk",
+                "yandex",
+                "ytmusic",
+                "audius",
+                "soulseek",
+                "trackers"
+            ]
+        );
     }
 
+    #[cfg(feature = "p2p")]
     #[test]
     fn lossless_lifts_p2p_to_front() {
-        // FLAC + P2P включён: soulseek → трекеры → остальные (в порядке пользователя).
         let s = Settings {
-            music_order: vec!["ytmusic".into(), "soulseek".into(), "youtube".into(), "trackers".into()],
-            p2p_enabled: true,
+            music_order: vec![
+                "ytmusic".into(),
+                "soulseek".into(),
+                "youtube".into(),
+                "trackers".into(),
+            ],
             music_format: "flac".into(),
             ..Settings::default()
         };
@@ -286,13 +420,66 @@ mod tests {
         assert_eq!(source_order(&s)[1], "trackers");
         assert_eq!(source_order(&s)[2], "ytmusic");
 
-        // Сжатый формат — автоподъёма нет: soulseek остаётся на месте пользователя
-        // (второй), trackers идёт первым лишь потому, что активен без аккаунта —
-        // как и другие активные источники. В mp3-режиме P2P в поиске пропускается.
-        let s = Settings { music_order: vec!["ytmusic".into(), "soulseek".into(), "youtube".into()], p2p_enabled: true, music_format: "mp3".into(), ..Settings::default() };
+        // В сжатом формате автоподъёма нет; сам P2P-запрос пропускается загрузчиком.
+        let s = Settings {
+            music_order: vec!["ytmusic".into(), "soulseek".into(), "youtube".into()],
+            music_format: "mp3".into(),
+            ..Settings::default()
+        };
         let order = source_order(&s);
         assert_eq!(order.iter().position(|k| *k == "soulseek"), Some(2));
         assert_eq!(order[0], "trackers");
+    }
+
+    #[test]
+    fn custom_order_is_strict_and_deduplicated() {
+        let s = Settings {
+            custom_source_priority: true,
+            music_order: vec![
+                "youtube".into(),
+                "bogus".into(),
+                "soundcloud".into(),
+                "youtube".into(),
+                "ytmusic".into(),
+            ],
+            music_format: "flac".into(),
+            ..Settings::default()
+        };
+        assert_eq!(source_order(&s), vec!["youtube", "soundcloud", "ytmusic"]);
+    }
+
+    #[test]
+    fn custom_order_skips_unavailable_accounts_without_reordering() {
+        let s = Settings {
+            custom_source_priority: true,
+            music_order: vec![
+                "soundcloud".into(),
+                "vk".into(),
+                "yandex".into(),
+                "audius".into(),
+            ],
+            ..Settings::default()
+        };
+        assert_eq!(source_order(&s), vec!["soundcloud", "audius"]);
+    }
+
+    #[test]
+    fn custom_order_does_not_lift_p2p() {
+        let s = Settings {
+            custom_source_priority: true,
+            music_order: vec![
+                "ytmusic".into(),
+                "soulseek".into(),
+                "youtube".into(),
+                "trackers".into(),
+            ],
+            music_format: "flac".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            source_order(&s),
+            vec!["ytmusic", "soulseek", "youtube", "trackers"]
+        );
     }
 
     #[test]

@@ -8,7 +8,16 @@ $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
 if (-not (Test-Path $cargo)) { $cargo = 'cargo' }
 
 $version = (Select-String -Path (Join-Path $here 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-if (Get-Process -Name 'Very Good Downloader' -ErrorAction SilentlyContinue) { throw 'Закройте Very Good Downloader перед сборкой: открытый exe нельзя заменить' }
+# Установленная копия из Program Files может продолжать работать: сборка её не перезаписывает.
+# Блокировать нужно только exe, которые этот скрипт действительно заменяет.
+$lockedExe = @(
+    (Join-Path $here 'target\release\vgd-gui.exe'),
+    (Join-Path $here 'dist\VeryGoodDownloader\Very Good Downloader.exe')
+)
+$running = Get-Process -Name 'Very Good Downloader' -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and $lockedExe -contains $_.Path } catch { $false }
+}
+if ($running) { throw 'Закройте Very Good Downloader, запущенный из папки сборки: открытый exe нельзя заменить' }
 Push-Location $here
 try {
     & $cargo build --release

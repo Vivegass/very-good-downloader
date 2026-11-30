@@ -15,8 +15,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::appinfo::{command, data_dir};
-pub use vgd_core::vk::VkHit;
 use vgd_core::vk::VkBackend;
+pub use vgd_core::vk::VkHit;
 
 use vgd_core::vk::AGENT_JS;
 
@@ -45,13 +45,20 @@ fn gui_exe() -> Option<PathBuf> {
     if name.contains("vgd-gui") || name.contains("very good downloader") {
         return Some(me);
     }
-    ["Very Good Downloader.exe", "vgd-gui.exe"].iter().map(|n| me.with_file_name(n)).find(|p| p.exists())
+    ["Very Good Downloader.exe", "vgd-gui.exe"]
+        .iter()
+        .map(|n| me.with_file_name(n))
+        .find(|p| p.exists())
 }
 
 /// Открыть окно входа в VK (пользователь входит сам, на странице vk.com).
 pub fn open_login() -> Result<(), String> {
     let exe = gui_exe().ok_or("не найдено окно программы")?;
-    std::process::Command::new(exe).arg("--vk-login").spawn().map(|_| ()).map_err(|e| e.to_string())
+    std::process::Command::new(exe)
+        .arg("--vk-login")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 // ---------- клиент: процесс-агент и запросы к нему ----------
@@ -88,7 +95,12 @@ fn start_agent() -> Result<Agent, String> {
             }
         }
     });
-    let mut a = Agent { child, stdin, rx, next: 1 };
+    let mut a = Agent {
+        child,
+        stdin,
+        rx,
+        next: 1,
+    };
     // Ждём, пока страница VK загрузится и скажет, есть ли вход.
     let end = Instant::now() + Duration::from_secs(40);
     loop {
@@ -140,7 +152,10 @@ pub fn search(q: &str, count: u32) -> Result<Vec<VkHit>, String> {
 /// Запрос агенту: {q, count} — поиск, {ids} — треки по id.
 fn call(mut req: Value) -> Result<Vec<VkHit>, String> {
     let mut guard = AGENT.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_mut().is_some_and(|a| a.child.try_wait().ok().flatten().is_some()) {
+    if guard
+        .as_mut()
+        .is_some_and(|a| a.child.try_wait().ok().flatten().is_some())
+    {
         *guard = None; // процесс завершился — запустим заново
     }
     if guard.is_none() {
@@ -165,13 +180,19 @@ fn call(mut req: Value) -> Result<Vec<VkHit>, String> {
     let rid = a.next;
     a.next += 1;
     req["rid"] = json!(rid);
-    if writeln!(a.stdin, "{req}").and_then(|_| a.stdin.flush()).is_err() {
+    if writeln!(a.stdin, "{req}")
+        .and_then(|_| a.stdin.flush())
+        .is_err()
+    {
         *guard = None;
         return Err("поиск VK прервался".into());
     }
     let end = Instant::now() + Duration::from_secs(30);
     loop {
-        match a.rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        match a
+            .rx
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+        {
             Ok(v) if v["rid"].as_u64() == Some(rid) => {
                 if let Some(e) = v["error"].as_str() {
                     return Err(format!("VK: {e}"));
@@ -228,7 +249,10 @@ pub fn run_window(login: bool) -> Result<(), String> {
         let body = req.body();
         if let Ok(v) = serde_json::from_str::<Value>(body) {
             if v["type"] == "state" {
-                let _ = std::fs::write(state_file(), json!({ "logged": v["logged"], "checked": crate_time() }).to_string());
+                let _ = std::fs::write(
+                    state_file(),
+                    json!({ "logged": v["logged"], "checked": crate_time() }).to_string(),
+                );
             }
         }
         if !login {
@@ -237,7 +261,11 @@ pub fn run_window(login: bool) -> Result<(), String> {
             let _ = out.flush();
         }
     };
-    let url = if login { "https://vk.com/" } else { "https://vk.com/audio" };
+    let url = if login {
+        "https://vk.com/"
+    } else {
+        "https://vk.com/audio"
+    };
     let webview = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_url(url)
         .with_initialization_script(AGENT_JS)
@@ -250,15 +278,21 @@ pub fn run_window(login: bool) -> Result<(), String> {
         let proxy = proxy.clone();
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
                 let js = if let Some(ids) = v["ids"].as_str() {
-                    format!("window.__vgdById && window.__vgdById({}, {})", v["rid"], serde_json::to_string(ids).unwrap_or_default())
+                    format!(
+                        "window.__vgdById && window.__vgdById({}, {})",
+                        v["rid"],
+                        serde_json::to_string(ids).unwrap_or_default()
+                    )
                 } else {
                     format!(
-                    "window.__vgdSearch && window.__vgdSearch({}, {}, {})",
-                    v["rid"],
-                    serde_json::to_string(v["q"].as_str().unwrap_or("")).unwrap_or_default(),
-                    v["count"].as_u64().unwrap_or(10)
+                        "window.__vgdSearch && window.__vgdSearch({}, {}, {})",
+                        v["rid"],
+                        serde_json::to_string(v["q"].as_str().unwrap_or("")).unwrap_or_default(),
+                        v["count"].as_u64().unwrap_or(10)
                     )
                 };
                 if proxy.send_event(UserEvent::Eval(js)).is_err() {
@@ -275,7 +309,11 @@ pub fn run_window(login: bool) -> Result<(), String> {
             Event::UserEvent(UserEvent::Eval(js)) => {
                 let _ = webview.evaluate_script(&js);
             }
-            Event::UserEvent(UserEvent::Quit) | Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+            Event::UserEvent(UserEvent::Quit)
+            | Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
                 *flow = ControlFlow::Exit;
             }
             _ => {}
@@ -284,5 +322,8 @@ pub fn run_window(login: bool) -> Result<(), String> {
 }
 
 fn crate_time() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }

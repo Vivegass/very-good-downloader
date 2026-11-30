@@ -77,7 +77,8 @@ impl Platform {
         let starts_digit = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_digit());
         match self {
             Platform::Android => {
-                t.strip_prefix("android-").is_some_and(|r| starts_digit(r.strip_prefix('v').unwrap_or(r)))
+                t.strip_prefix("android-")
+                    .is_some_and(|r| starts_digit(r.strip_prefix('v').unwrap_or(r)))
                     || t.strip_prefix('v').is_some_and(starts_digit)
             }
             _ => t.strip_prefix('v').is_some_and(starts_digit),
@@ -97,9 +98,15 @@ impl Platform {
     fn asset_like(self, name: &str) -> bool {
         let n = name.to_ascii_lowercase();
         match self {
-            Platform::WindowsSetup => n.starts_with("verygooddownloader-setup-") && n.ends_with(".exe"),
-            Platform::WindowsPortable => n.starts_with("verygooddownloader-") && n.ends_with("-portable.zip"),
-            Platform::Android => n.starts_with("verygooddownloader-android-") && n.ends_with("arm64.apk"),
+            Platform::WindowsSetup => {
+                n.starts_with("verygooddownloader-setup-") && n.ends_with(".exe")
+            }
+            Platform::WindowsPortable => {
+                n.starts_with("verygooddownloader-") && n.ends_with("-portable.zip")
+            }
+            Platform::Android => {
+                n.starts_with("verygooddownloader-android-") && n.ends_with("arm64.apk")
+            }
         }
     }
 
@@ -138,14 +145,28 @@ impl Version {
             None => (t, ""),
         };
         let parts: Vec<&str> = nums.split('.').collect();
-        if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        if parts.is_empty()
+            || parts.len() > 3
+            || parts
+                .iter()
+                .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+        {
             return None;
         }
         let n = |i: usize| parts.get(i).map_or(Some(0), |p| p.parse::<u64>().ok());
-        if !pre.is_empty() && pre.split('.').any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+        if !pre.is_empty()
+            && pre.split('.').any(|id| {
+                id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
             return None;
         }
-        Some(Version { major: n(0)?, minor: n(1)?, patch: n(2)?, pre: pre.to_string() })
+        Some(Version {
+            major: n(0)?,
+            minor: n(1)?,
+            patch: n(2)?,
+            pre: pre.to_string(),
+        })
     }
 
     pub fn is_pre(&self) -> bool {
@@ -165,7 +186,9 @@ impl fmt::Display for Version {
 
 impl Ord for Version {
     fn cmp(&self, o: &Self) -> Ordering {
-        (self.major, self.minor, self.patch).cmp(&(o.major, o.minor, o.patch)).then_with(|| cmp_pre(&self.pre, &o.pre))
+        (self.major, self.minor, self.patch)
+            .cmp(&(o.major, o.minor, o.patch))
+            .then_with(|| cmp_pre(&self.pre, &o.pre))
     }
 }
 
@@ -258,19 +281,24 @@ fn from_digest(d: &str) -> Option<String> {
 /// Содержимое файла `.sha256`: `abc…  имя` (как у sha256sum / Get-FileHash) или просто хэш.
 pub fn parse_sha256_file(text: &str) -> Option<String> {
     let t = text.trim_start_matches('\u{feff}');
-    t.split_whitespace().find_map(|w| norm_hex(w.trim_start_matches('*')))
+    t.split_whitespace()
+        .find_map(|w| norm_hex(w.trim_start_matches('*')))
 }
 
 /// Все релизы платформы из ответа `GET /repos/…/releases` (черновики и релизы без ассета пропускаются).
 pub fn parse_releases(json: &Value, platform: Platform) -> Vec<Release> {
-    let Some(list) = json.as_array() else { return Vec::new() };
+    let Some(list) = json.as_array() else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for r in list {
         let tag = r["tag_name"].as_str().unwrap_or("");
         if r["draft"].as_bool().unwrap_or(false) || !platform.tag_matches(tag) {
             continue;
         }
-        let Some(ver) = Version::parse(tag) else { continue };
+        let Some(ver) = Version::parse(tag) else {
+            continue;
+        };
         let version = ver.to_string();
         let empty = Vec::new();
         let assets = r["assets"].as_array().unwrap_or(&empty);
@@ -299,7 +327,10 @@ pub fn parse_releases(json: &Value, platform: Platform) -> Vec<Release> {
             prerelease: r["prerelease"].as_bool().unwrap_or(false),
             asset_url: a["browser_download_url"].as_str().unwrap_or("").to_string(),
             size: a["size"].as_u64().unwrap_or(0),
-            sha256: a["digest"].as_str().and_then(from_digest).unwrap_or_default(),
+            sha256: a["digest"]
+                .as_str()
+                .and_then(from_digest)
+                .unwrap_or_default(),
             sha256_url,
             asset_name,
         });
@@ -331,7 +362,12 @@ pub fn check(current: &Version, platform: Platform, beta: bool) -> Result<Option
     check_at(&api_url(), current, platform, beta)
 }
 
-fn check_at(url: &str, current: &Version, platform: Platform, beta: bool) -> Result<Option<Release>, String> {
+fn check_at(
+    url: &str,
+    current: &Version,
+    platform: Platform,
+    beta: bool,
+) -> Result<Option<Release>, String> {
     let ua = user_agent(platform, current);
     let r = crate::http::get(url)
         .ua(&ua)
@@ -340,20 +376,35 @@ fn check_at(url: &str, current: &Version, platform: Platform, beta: bool) -> Res
         .timeout(25)
         .retries(2)
         .send()?;
-    let json: Value = serde_json::from_slice(&r.body).map_err(|_| format!("непонятный ответ от {} (код {})", crate::http::host(&r.url), r.status))?;
+    let json: Value = serde_json::from_slice(&r.body).map_err(|_| {
+        format!(
+            "непонятный ответ от {} (код {})",
+            crate::http::host(&r.url),
+            r.status
+        )
+    })?;
     if r.status != 200 || !json.is_array() {
         let msg = json["message"].as_str().unwrap_or("нет списка релизов");
         return Err(format!("github ответил {}: {msg}", r.status));
     }
-    let Some(mut rel) = pick(&parse_releases(&json, platform), current, beta) else { return Ok(None) };
+    let Some(mut rel) = pick(&parse_releases(&json, platform), current, beta) else {
+        return Ok(None);
+    };
     if rel.sha256.is_empty() && !rel.sha256_url.is_empty() {
-        let t = crate::http::get(&rel.sha256_url).ua(&ua).timeout(25).retries(2).send()?;
+        let t = crate::http::get(&rel.sha256_url)
+            .ua(&ua)
+            .timeout(25)
+            .retries(2)
+            .send()?;
         if t.status == 200 {
             rel.sha256 = parse_sha256_file(&t.text()).unwrap_or_default();
         }
     }
     if rel.sha256.is_empty() {
-        return Err(format!("у версии {} нет контрольной суммы SHA-256 — обновление не ставится", rel.version));
+        return Err(format!(
+            "у версии {} нет контрольной суммы SHA-256 — обновление не ставится",
+            rel.version
+        ));
     }
     Ok(Some(rel))
 }
@@ -435,17 +486,29 @@ fn agent(timeouts: bool) -> ureq::Agent {
 ///
 /// `on_progress(скачано, всего)` вызывается по ходу; вернула `false` — отмена (ошибка «отменено»,
 /// `.part` остаётся для докачки).
-pub fn download(rel: &Release, dir: &Path, on_progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<PathBuf, String> {
+pub fn download(
+    rel: &Release,
+    dir: &Path,
+    on_progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<PathBuf, String> {
     download_impl(rel, dir, debug_url(), on_progress)
 }
 
-fn download_impl(rel: &Release, dir: &Path, allow_http: bool, on_progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<PathBuf, String> {
-    let sha = norm_hex(&rel.sha256).ok_or("нет контрольной суммы SHA-256 — обновление не ставится")?;
+fn download_impl(
+    rel: &Release,
+    dir: &Path,
+    allow_http: bool,
+    on_progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<PathBuf, String> {
+    let sha =
+        norm_hex(&rel.sha256).ok_or("нет контрольной суммы SHA-256 — обновление не ставится")?;
     let name = rel.asset_name.trim();
     if name.is_empty() || name.contains(['/', '\\', ':']) || name.starts_with('.') {
         return Err(format!("странное имя файла обновления «{name}»"));
     }
-    if !(rel.asset_url.starts_with("https://") || (allow_http && rel.asset_url.starts_with("http://"))) {
+    if !(rel.asset_url.starts_with("https://")
+        || (allow_http && rel.asset_url.starts_with("http://")))
+    {
         return Err("ссылка на обновление не https".into());
     }
     fs::create_dir_all(dir).map_err(|e| format!("папка {}: {e}", dir.display()))?;
@@ -483,12 +546,19 @@ fn download_impl(rel: &Release, dir: &Path, allow_http: bool, on_progress: &mut 
         return Err(e);
     }
     let _ = fs::remove_file(&path);
-    fs::rename(&part, &path).map_err(|e| format!("не удалось сохранить {}: {e}", path.display()))?;
+    fs::rename(&part, &path)
+        .map_err(|e| format!("не удалось сохранить {}: {e}", path.display()))?;
     Ok(path)
 }
 
 /// Одна попытка: с места, где оборвалось (`Range`), до конца.
-fn fetch(agent: &ureq::Agent, ua: &str, rel: &Release, part: &Path, on_progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), Fail> {
+fn fetch(
+    agent: &ureq::Agent,
+    ua: &str,
+    rel: &Release,
+    part: &Path,
+    on_progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<(), Fail> {
     let mut have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     if rel.size > 0 && have > rel.size {
         let _ = fs::remove_file(part);
@@ -497,7 +567,10 @@ fn fetch(agent: &ureq::Agent, ua: &str, rel: &Release, part: &Path, on_progress:
     if rel.size > 0 && have == rel.size {
         return Ok(());
     }
-    let mut req = agent.get(&rel.asset_url).header("User-Agent", ua).header("Accept", "application/octet-stream");
+    let mut req = agent
+        .get(&rel.asset_url)
+        .header("User-Agent", ua)
+        .header("Accept", "application/octet-stream");
     if have > 0 {
         req = req.header("Range", &format!("bytes={have}-"));
     }
@@ -509,10 +582,17 @@ fn fetch(agent: &ureq::Agent, ua: &str, rel: &Release, part: &Path, on_progress:
         // «такого диапазона нет»: .part испорчен или уже полный — начать заново
         416 => {
             let _ = fs::remove_file(part);
-            return Err(Fail::Retry("сервер не принял докачку — начинаю заново".into()));
+            return Err(Fail::Retry(
+                "сервер не принял докачку — начинаю заново".into(),
+            ));
         }
         408 | 425 | 429 | 500..=599 => return Err(Fail::Retry(format!("сервер ответил {code}"))),
-        _ => return Err(Fail::Fatal(format!("сервер ответил {code} на {}", crate::http::host(&rel.asset_url)))),
+        _ => {
+            return Err(Fail::Fatal(format!(
+                "сервер ответил {code} на {}",
+                crate::http::host(&rel.asset_url)
+            )))
+        }
     };
     let mut f = if append {
         fs::OpenOptions::new().append(true).open(part)
@@ -521,7 +601,11 @@ fn fetch(agent: &ureq::Agent, ua: &str, rel: &Release, part: &Path, on_progress:
         fs::File::create(part)
     }
     .map_err(|e| Fail::Fatal(format!("{}: {e}", part.display())))?;
-    let total = if rel.size > 0 { rel.size } else { have + resp.body().content_length().unwrap_or(0) };
+    let total = if rel.size > 0 {
+        rel.size
+    } else {
+        have + resp.body().content_length().unwrap_or(0)
+    };
     if !on_progress(have, total) {
         return Err(Fail::Cancel);
     }
@@ -533,10 +617,15 @@ fn fetch(agent: &ureq::Agent, ua: &str, rel: &Release, part: &Path, on_progress:
             Ok(n) => n,
             Err(e) => {
                 let _ = f.flush();
-                return Err(Fail::Retry(format!("сеть: обрыв на {} из {} МБ ({e})", have >> 20, total >> 20)));
+                return Err(Fail::Retry(format!(
+                    "сеть: обрыв на {} из {} МБ ({e})",
+                    have >> 20,
+                    total >> 20
+                )));
             }
         };
-        f.write_all(&buf[..n]).map_err(|e| Fail::Fatal(format!("запись {}: {e}", part.display())))?;
+        f.write_all(&buf[..n])
+            .map_err(|e| Fail::Fatal(format!("запись {}: {e}", part.display())))?;
         have += n as u64;
         if !on_progress(have, total) {
             let _ = f.flush();
@@ -545,7 +634,11 @@ fn fetch(agent: &ureq::Agent, ua: &str, rel: &Release, part: &Path, on_progress:
     }
     f.flush().map_err(|e| Fail::Fatal(e.to_string()))?;
     if rel.size > 0 && have < rel.size {
-        return Err(Fail::Retry(format!("сеть: соединение закрылось на {} из {} МБ", have >> 20, rel.size >> 20)));
+        return Err(Fail::Retry(format!(
+            "сеть: соединение закрылось на {} из {} МБ",
+            have >> 20,
+            rel.size >> 20
+        )));
     }
     Ok(())
 }
@@ -571,7 +664,13 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { auto: true, beta: false, last_check: 0, skip: String::new(), known: None }
+        Prefs {
+            auto: true,
+            beta: false,
+            last_check: 0,
+            skip: String::new(),
+            known: None,
+        }
     }
 }
 
@@ -624,14 +723,20 @@ impl Prefs {
     /// не пропущено и подходит по «бета-версиям».
     pub fn pending(&self, current: &Version) -> Option<&Release> {
         self.known.as_ref().filter(|r| {
-            !self.skipped(r) && (self.beta || !r.prerelease) && r.version().is_some_and(|v| &v > current && (self.beta || !v.is_pre()))
+            !self.skipped(r)
+                && (self.beta || !r.prerelease)
+                && r.version()
+                    .is_some_and(|v| &v > current && (self.beta || !v.is_pre()))
         })
     }
 }
 
 /// Сейчас, unix-секунды.
 pub fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -664,7 +769,17 @@ mod tests {
         assert!(v("1.11.0") < v("1.12.0-beta.1"));
         assert_eq!(v("1.12.0-rc.1").to_string(), "1.12.0-rc.1");
         assert_eq!(v("v2").to_string(), "2.0.0");
-        for bad in ["", "v", "1..2", "1.2.3.4", "x1.2", "1.2.a", "1.2.3-", "1.2.3-a..b", "latest"] {
+        for bad in [
+            "",
+            "v",
+            "1..2",
+            "1.2.3.4",
+            "x1.2",
+            "1.2.a",
+            "1.2.3-",
+            "1.2.3-a..b",
+            "latest",
+        ] {
             assert!(Version::parse(bad).is_none(), "{bad}");
         }
     }
@@ -736,13 +851,19 @@ mod tests {
     fn pick_newest_respecting_beta() {
         let setup = parse_releases(&fixture(), Platform::WindowsSetup);
         assert_eq!(pick(&setup, &v("1.11.0"), false).unwrap().version, "1.11.1");
-        assert_eq!(pick(&setup, &v("1.11.0"), true).unwrap().version, "1.12.0-beta.1");
+        assert_eq!(
+            pick(&setup, &v("1.11.0"), true).unwrap().version,
+            "1.12.0-beta.1"
+        );
         assert!(pick(&setup, &v("1.11.1"), false).is_none());
         assert!(pick(&setup, &v("1.12.0"), true).is_none());
         // бета-тег без отметки prerelease на GitHub — всё равно только с «бета-версиями»
         let mut no_flag = setup.clone();
         no_flag[0].prerelease = false;
-        assert_eq!(pick(&no_flag, &v("1.11.0"), false).unwrap().version, "1.11.1");
+        assert_eq!(
+            pick(&no_flag, &v("1.11.0"), false).unwrap().version,
+            "1.11.1"
+        );
     }
 
     #[test]
@@ -751,27 +872,51 @@ mod tests {
         let r = pick(&portable, &v("1.11.0"), false).unwrap();
         assert_eq!(r.asset_name, "VeryGoodDownloader-1.11.1-portable.zip");
         assert_eq!(r.sha256, H2.to_ascii_lowercase());
-        assert_eq!(pick(&portable, &v("1.11.0"), true).unwrap().asset_name, "VeryGoodDownloader-1.12.0-beta.1-portable.zip");
+        assert_eq!(
+            pick(&portable, &v("1.11.0"), true).unwrap().asset_name,
+            "VeryGoodDownloader-1.12.0-beta.1-portable.zip"
+        );
 
         let android = parse_releases(&fixture(), Platform::Android);
         assert_eq!(android.len(), 2);
         let a = pick(&android, &v("0.3.0"), false).unwrap();
-        assert_eq!((a.version.as_str(), a.asset_name.as_str()), ("0.4.0", "VeryGoodDownloader-android-0.4.0-arm64.apk"));
+        assert_eq!(
+            (a.version.as_str(), a.asset_name.as_str()),
+            ("0.4.0", "VeryGoodDownloader-android-0.4.0-arm64.apk")
+        );
         // имя не точное (debug), но подходит по шаблону
-        assert_eq!(android[1].asset_name, "VeryGoodDownloader-android-0.3.0-debug-arm64.apk");
+        assert_eq!(
+            android[1].asset_name,
+            "VeryGoodDownloader-android-0.3.0-debug-arm64.apk"
+        );
         assert!(pick(&android, &v("0.4.0"), true).is_none());
 
-        assert_eq!(Platform::WindowsSetup.asset_name("1.11.0"), "VeryGoodDownloader-Setup-1.11.0.exe");
-        assert_eq!(Platform::WindowsPortable.asset_name("1.11.0"), "VeryGoodDownloader-1.11.0-portable.zip");
-        assert_eq!(Platform::Android.asset_name("0.3.0"), "VeryGoodDownloader-android-0.3.0-arm64.apk");
+        assert_eq!(
+            Platform::WindowsSetup.asset_name("1.11.0"),
+            "VeryGoodDownloader-Setup-1.11.0.exe"
+        );
+        assert_eq!(
+            Platform::WindowsPortable.asset_name("1.11.0"),
+            "VeryGoodDownloader-1.11.0-portable.zip"
+        );
+        assert_eq!(
+            Platform::Android.asset_name("0.3.0"),
+            "VeryGoodDownloader-android-0.3.0-arm64.apk"
+        );
     }
 
     #[test]
     fn sha256_sources() {
-        assert_eq!(from_digest(&format!("sha256:{H2}")).unwrap(), H2.to_ascii_lowercase());
+        assert_eq!(
+            from_digest(&format!("sha256:{H2}")).unwrap(),
+            H2.to_ascii_lowercase()
+        );
         assert!(from_digest("sha512:abc").is_none());
         assert!(from_digest("sha256:1234").is_none());
-        assert_eq!(parse_sha256_file(&format!("{H2}  VeryGoodDownloader-Setup-1.11.1.exe\n")).unwrap(), H2.to_ascii_lowercase());
+        assert_eq!(
+            parse_sha256_file(&format!("{H2}  VeryGoodDownloader-Setup-1.11.1.exe\n")).unwrap(),
+            H2.to_ascii_lowercase()
+        );
         assert_eq!(parse_sha256_file(&format!("\u{feff}{H1}")).unwrap(), H1);
         assert_eq!(parse_sha256_file(&format!("{H1} *file.exe")).unwrap(), H1);
         assert!(parse_sha256_file("нет хэша").is_none());
@@ -785,7 +930,10 @@ mod tests {
     }
 
     fn sha_of(data: &[u8]) -> String {
-        Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+        Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     #[test]
@@ -809,7 +957,10 @@ mod tests {
         let mut p = Prefs::default();
         assert!(p.auto && !p.beta);
         assert!(p.due(1_000_000));
-        let rel = Release { version: "1.11.1".into(), ..Default::default() };
+        let rel = Release {
+            version: "1.11.1".into(),
+            ..Default::default()
+        };
         p.record(1_000_000, Some(&rel));
         assert!(!p.due(1_000_000 + 3600));
         assert!(p.due(1_000_000 + CHECK_EVERY));
@@ -832,7 +983,11 @@ mod tests {
     }
 
     /// Сервер файла с поддержкой Range: первый ответ обрывается на половине, дальше — докачка.
-    fn serve_file(data: Vec<u8>, cut_first: bool, requests: usize) -> (String, Arc<Mutex<Vec<String>>>) {
+    fn serve_file(
+        data: Vec<u8>,
+        cut_first: bool,
+        requests: usize,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/f.exe", l.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -855,8 +1010,15 @@ mod tests {
                 }
                 seen2.lock().unwrap().push(head);
                 let body = &data[from..];
-                let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
-                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let status = if from > 0 {
+                    "206 Partial Content"
+                } else {
+                    "200 OK"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 let _ = s.write_all(resp.as_bytes());
                 if cut_first && i == 0 {
                     let _ = s.write_all(&body[..body.len() / 2]);
@@ -871,7 +1033,11 @@ mod tests {
     }
 
     /// http:// разрешён только в режиме отладки (VGD_UPDATE_URL) — в тестах включаем явно.
-    fn dl(rel: &Release, dir: &Path, f: &mut dyn FnMut(u64, u64) -> bool) -> Result<PathBuf, String> {
+    fn dl(
+        rel: &Release,
+        dir: &Path,
+        f: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<PathBuf, String> {
         download_impl(rel, dir, true, f)
     }
 
@@ -899,8 +1065,16 @@ mod tests {
         assert!(!d.join("VeryGoodDownloader-Setup-1.11.1.exe.part").exists());
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
-        assert!(seen[0].to_ascii_lowercase().contains("user-agent: verygooddownloader/"));
-        assert!(seen[1].to_ascii_lowercase().contains("range: bytes=150000-"), "{}", seen[1]);
+        assert!(seen[0]
+            .to_ascii_lowercase()
+            .contains("user-agent: verygooddownloader/"));
+        assert!(
+            seen[1]
+                .to_ascii_lowercase()
+                .contains("range: bytes=150000-"),
+            "{}",
+            seen[1]
+        );
         // второй раз — уже скачано и проверено, сеть не нужна
         let again = dl(&rel, &d, &mut |_, _| true).unwrap();
         assert_eq!(again, p);
@@ -924,7 +1098,9 @@ mod tests {
         assert!(e.contains("контрольная сумма"), "{e}");
         assert!(!d.join("x.exe").exists() && !d.join("x.exe.part").exists());
         rel.sha256.clear();
-        assert!(download(&rel, &d, &mut |_, _| true).unwrap_err().contains("SHA-256"));
+        assert!(download(&rel, &d, &mut |_, _| true)
+            .unwrap_err()
+            .contains("SHA-256"));
         rel.sha256 = H1.into();
         rel.asset_name = "..\\evil.exe".into();
         assert!(download(&rel, &d, &mut |_, _| true).is_err());
@@ -956,7 +1132,9 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         let sum = sha_of(b"x");
-        let json = fixture().to_string().replace("https://x/s1111.exe.sha256", &format!("{base}/sum"));
+        let json = fixture()
+            .to_string()
+            .replace("https://x/s1111.exe.sha256", &format!("{base}/sum"));
         std::thread::spawn(move || {
             for _ in 0..2 {
                 let Ok((mut s, _)) = l.accept() else { return };
@@ -969,11 +1147,26 @@ mod tests {
                         break;
                     }
                 }
-                let body = if first.contains("/sum") { format!("{sum}  VeryGoodDownloader-Setup-1.11.1.exe\n") } else { json.clone() };
-                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let body = if first.contains("/sum") {
+                    format!("{sum}  VeryGoodDownloader-Setup-1.11.1.exe\n")
+                } else {
+                    json.clone()
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
             }
         });
-        let r = check_at(&format!("{base}/releases"), &v("1.11.0"), Platform::WindowsSetup, false).unwrap().unwrap();
+        let r = check_at(
+            &format!("{base}/releases"),
+            &v("1.11.0"),
+            Platform::WindowsSetup,
+            false,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(r.version, "1.11.1");
         assert_eq!(r.sha256, sha_of(b"x"));
     }

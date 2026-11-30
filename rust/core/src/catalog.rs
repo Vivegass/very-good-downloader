@@ -92,7 +92,11 @@ pub fn search(q: &str) -> Result<Catalog, String> {
                     kind: "artist".into(),
                     id: a["id"].as_i64().unwrap_or(0),
                     title: s(a, "name"),
-                    sub: if n > 0 { format!("исполнитель · {}", plural(n, "релиз", "релиза", "релизов")) } else { "исполнитель".into() },
+                    sub: if n > 0 {
+                        format!("исполнитель · {}", plural(n, "релиз", "релиза", "релизов"))
+                    } else {
+                        "исполнитель".into()
+                    },
                     cover: s(a, "picture_medium"),
                     url: format!("https://www.deezer.com/artist/{}", a["id"]),
                 }
@@ -119,7 +123,11 @@ pub fn search(q: &str) -> Result<Catalog, String> {
                     kind: "album".into(),
                     id: a["id"].as_i64().unwrap_or(0),
                     title: s(a, "title"),
-                    sub: sub.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "),
+                    sub: sub
+                        .into_iter()
+                        .filter(|x| !x.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · "),
                     cover: s(a, "cover_medium"),
                     url: format!("https://www.deezer.com/album/{}", a["id"]),
                 }
@@ -139,7 +147,11 @@ pub fn search(q: &str) -> Result<Catalog, String> {
                     kind: "track".into(),
                     id: t["id"].as_i64().unwrap_or(0),
                     title: s(t, "title"),
-                    sub: sub.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "),
+                    sub: sub
+                        .into_iter()
+                        .filter(|x| !x.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · "),
                     cover: s(&t["album"], "cover_medium"),
                     url: format!("https://www.deezer.com/track/{}", t["id"]),
                 }
@@ -178,8 +190,20 @@ pub struct Artist {
 /// Название без пометок версии: «Homework (25th Anniversary Edition)» → «homework».
 fn base_title(t: &str) -> String {
     const MARKS: [&str; 14] = [
-        "edition", "deluxe", "remaster", "anniversary", "expanded", "clean", "explicit", "version", "drumless", "bonus",
-        "edit", "feat", "radio", "super",
+        "edition",
+        "deluxe",
+        "remaster",
+        "anniversary",
+        "expanded",
+        "clean",
+        "explicit",
+        "version",
+        "drumless",
+        "bonus",
+        "edit",
+        "feat",
+        "radio",
+        "super",
     ];
     let mut out = String::new();
     let mut rest = t;
@@ -187,7 +211,10 @@ fn base_title(t: &str) -> String {
     while let Some(i) = rest.find(['(', '[']) {
         out.push_str(&rest[..i]);
         let close = if rest[i..].starts_with('(') { ')' } else { ']' };
-        let end = rest[i..].find(close).map(|e| i + e + 1).unwrap_or(rest.len());
+        let end = rest[i..]
+            .find(close)
+            .map(|e| i + e + 1)
+            .unwrap_or(rest.len());
         let inner = rest[i..end].to_lowercase();
         if !MARKS.iter().any(|m| inner.contains(m)) {
             out.push_str(&rest[i..end]);
@@ -197,18 +224,27 @@ fn base_title(t: &str) -> String {
     out.push_str(rest);
     // «Album - Remastered 2011»
     let low = out.to_lowercase();
-    let cut = low.find(" - ").filter(|i| MARKS.iter().any(|m| low[*i..].contains(m))).unwrap_or(low.len());
+    let cut = low
+        .find(" - ")
+        .filter(|i| MARKS.iter().any(|m| low[*i..].contains(m)))
+        .unwrap_or(low.len());
     simple(&low[..cut])
 }
 
 /// Нижний регистр, без лишних пробелов и знаков по краям (скобки не трогаем — в отличие от music::normalize).
 fn simple(t: &str) -> String {
-    t.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(|c: char| !c.is_alphanumeric() && c != ')' && c != ']').to_string()
+    t.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != ')' && c != ']')
+        .to_string()
 }
 
 fn is_live(t: &str) -> bool {
     let low = t.to_lowercase();
-    low.split(|c: char| !c.is_alphanumeric()).any(|w| w == "live" || w == "unplugged")
+    low.split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == "live" || w == "unplugged")
         || low.starts_with("alive ")
         || low.contains("(live")
 }
@@ -246,13 +282,22 @@ pub fn artist(id: i64) -> Result<Artist, String> {
             let date = s(r, "release_date");
             Some((
                 date.clone(),
-                Release { id, live: is_live(&title), title, kind, year: date.chars().take(4).collect(), cover: s(r, "cover_medium"), dup: false },
+                Release {
+                    id,
+                    live: is_live(&title),
+                    title,
+                    kind,
+                    year: date.chars().take(4).collect(),
+                    cover: s(r, "cover_medium"),
+                    dup: false,
+                },
             ))
         })
         .collect();
     releases.sort_by(|(da, a), (db, b)| rank(&a.kind).cmp(&rank(&b.kind)).then(db.cmp(da)));
     // Повторы: одно и то же базовое название. Остаётся версия без пометок, иначе самая ранняя.
-    let mut groups: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    let mut groups: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
     for (i, (_, r)) in releases.iter().enumerate() {
         groups.entry(base_title(&r.title)).or_default().push(i);
     }
@@ -261,7 +306,11 @@ pub fn artist(id: i64) -> Result<Artist, String> {
             .iter()
             .copied()
             .find(|&i| simple(&releases[i].1.title) == base_title(&releases[i].1.title))
-            .or_else(|| idx.iter().copied().min_by(|&a, &b| releases[a].0.cmp(&releases[b].0)))
+            .or_else(|| {
+                idx.iter()
+                    .copied()
+                    .min_by(|&a, &b| releases[a].0.cmp(&releases[b].0))
+            })
             .unwrap_or(idx[0]);
         for &i in idx {
             if i != keep {
@@ -269,13 +318,21 @@ pub fn artist(id: i64) -> Result<Artist, String> {
             }
         }
     }
-    Ok(Artist { id, name: s(&a, "name"), picture: s(&a, "picture_medium"), releases: releases.into_iter().map(|(_, r)| r).collect() })
+    Ok(Artist {
+        id,
+        name: s(&a, "name"),
+        picture: s(&a, "picture_medium"),
+        releases: releases.into_iter().map(|(_, r)| r).collect(),
+    })
 }
 
 /// Ссылка «скачать выбранные релизы» (одна задача в очереди, папки «год - альбом»).
 pub fn pick_url(artist_id: i64, ids: &[i64]) -> String {
     let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
-    format!("https://www.deezer.com/artist/{artist_id}#vgd-pick={}", ids.join(","))
+    format!(
+        "https://www.deezer.com/artist/{artist_id}#vgd-pick={}",
+        ids.join(",")
+    )
 }
 
 /// Ссылка «популярные треки исполнителя».
@@ -294,10 +351,22 @@ mod tests {
 
     #[test]
     fn titles() {
-        assert_eq!(base_title("Homework (25th Anniversary Edition)"), base_title("Homework"));
-        assert_eq!(base_title("Random Access Memories (Drumless Edition)"), base_title("Random Access Memories"));
-        assert_eq!(base_title("Abbey Road - Remastered 2019"), base_title("Abbey Road"));
-        assert_ne!(base_title("Human After All (Remixes)"), base_title("Human After All"));
+        assert_eq!(
+            base_title("Homework (25th Anniversary Edition)"),
+            base_title("Homework")
+        );
+        assert_eq!(
+            base_title("Random Access Memories (Drumless Edition)"),
+            base_title("Random Access Memories")
+        );
+        assert_eq!(
+            base_title("Abbey Road - Remastered 2019"),
+            base_title("Abbey Road")
+        );
+        assert_ne!(
+            base_title("Human After All (Remixes)"),
+            base_title("Human After All")
+        );
         assert!(is_live("Alive 2007"));
         assert!(is_live("MTV Unplugged in New York"));
         assert!(is_live("Live at Wembley"));
@@ -311,29 +380,74 @@ mod tests {
         assert_eq!(plural(3, "трек", "трека", "треков"), "3 трека");
         assert_eq!(plural(11, "трек", "трека", "треков"), "11 треков");
         assert_eq!(plural(21, "трек", "трека", "треков"), "21 трек");
-        assert_eq!(pick_url(27, &[1, 2]), "https://www.deezer.com/artist/27#vgd-pick=1,2");
+        assert_eq!(
+            pick_url(27, &[1, 2]),
+            "https://www.deezer.com/artist/27#vgd-pick=1,2"
+        );
     }
 
     #[test]
     #[ignore] // сеть: cargo test -p vgd-core catalog -- --ignored --nocapture
     fn live() {
         let c = search("daft punk").unwrap();
-        println!("{:?}", c.artists.iter().map(|a| (&a.title, &a.sub)).collect::<Vec<_>>());
+        println!(
+            "{:?}",
+            c.artists
+                .iter()
+                .map(|a| (&a.title, &a.sub))
+                .collect::<Vec<_>>()
+        );
         assert!(c.artists.iter().any(|a| a.title == "Daft Punk"));
         let c = search("daft punk discovery").unwrap();
-        println!("{:?}", c.albums.iter().map(|a| (&a.title, &a.sub)).collect::<Vec<_>>());
-        println!("{:?}", c.tracks.iter().map(|a| (&a.title, &a.sub)).collect::<Vec<_>>());
+        println!(
+            "{:?}",
+            c.albums
+                .iter()
+                .map(|a| (&a.title, &a.sub))
+                .collect::<Vec<_>>()
+        );
+        println!(
+            "{:?}",
+            c.tracks
+                .iter()
+                .map(|a| (&a.title, &a.sub))
+                .collect::<Vec<_>>()
+        );
         assert!(c.albums.iter().any(|a| a.title.contains("Discovery")));
         let a = artist(27).unwrap();
         for r in &a.releases {
-            println!("{} {} {} live={} dup={} pick={}", r.kind, r.year, r.title, r.live, r.dup, default_pick(r));
+            println!(
+                "{} {} {} live={} dup={} pick={}",
+                r.kind,
+                r.year,
+                r.title,
+                r.live,
+                r.dup,
+                default_pick(r)
+            );
         }
-        assert!(a.releases.iter().any(|r| r.title == "Discovery" && default_pick(r)));
-        assert!(a.releases.iter().any(|r| r.title.starts_with("Homework (25th") && r.dup));
-        let l = crate::music::resolve(&pick_url(27, &[a.releases.iter().find(|r| r.title == "Discovery").unwrap().id]), &crate::settings::Settings::default(), &|m| println!("{m}"))
-            .unwrap()
-            .unwrap();
+        assert!(a
+            .releases
+            .iter()
+            .any(|r| r.title == "Discovery" && default_pick(r)));
+        assert!(a
+            .releases
+            .iter()
+            .any(|r| r.title.starts_with("Homework (25th") && r.dup));
+        let l = crate::music::resolve(
+            &pick_url(
+                27,
+                &[a.releases
+                    .iter()
+                    .find(|r| r.title == "Discovery")
+                    .unwrap()
+                    .id],
+            ),
+            &crate::settings::Settings::default(),
+            &|m| println!("{m}"),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(l.tracks.len(), 14);
     }
 }
-

@@ -166,15 +166,24 @@ private val HEIGHTS = listOf(0 to "Максимальное", 2160 to "2160p (4K
 private val MUSIC = listOf("best" to "Как есть", "mp3" to "MP3 320", "m4a" to "M4A", "flac" to "FLAC")
 
 /** Источники звука (как accounts::SOURCES в ядре): ключ и название. */
-private val SOURCES = listOf("vk" to "VK", "yandex" to "Яндекс Музыка", "ytmusic" to "YouTube Music", "soundcloud" to "SoundCloud", "audius" to "Audius", "youtube" to "YouTube")
+private val SOURCES = listOf(
+    "vk" to "VK",
+    "yandex" to "Яндекс Музыка",
+    "ytmusic" to "YouTube Music",
+    "soundcloud" to "SoundCloud",
+    "audius" to "Audius",
+    "youtube" to "YouTube",
+    "soulseek" to "Soulseek",
+    "trackers" to "Трекеры",
+)
 
 /** Сервисы, у которых программа берёт только список треков (звук защищён): название, что даёт, сайт. */
 private val LIST_ONLY = listOf(
     Triple("Spotify", "Плейлисты и «Любимые треки» — ссылкой «Поделиться»", "https://open.spotify.com/"),
     Triple("Deezer", "Плейлисты и альбомы — ссылкой «Поделиться»", "https://www.deezer.com/"),
     Triple("Tidal", "Треки и альбомы — ссылкой «Поделиться»", "https://tidal.com/"),
-    Triple("Qobuz", "Ссылкой (нужен ключ song.link) или «исполнитель — название»", "https://www.qobuz.com/"),
-    Triple("Звук", "Ссылкой (нужен ключ song.link) или «исполнитель — название»", "https://zvuk.com/"),
+    Triple("Qobuz", "Введите «исполнитель — название» или передайте список расширением", "https://www.qobuz.com/"),
+    Triple("Звук", "Введите «исполнитель — название» или передайте список расширением", "https://zvuk.com/"),
     Triple("Splice", "Название, BPM и тональность сэмпла; сами сэмплы — только в приложении Splice", "https://splice.com/sounds"),
 )
 
@@ -298,6 +307,13 @@ fun SettingsContent(
                 val replace = !o.optBoolean("music_no_replace")
                 Group("Музыка") {
                     nav("Формат", value = MUSIC.firstOrNull { it.first == o.optString("music_format", "best") }?.second ?: "Как есть", icon = Icons.Rounded.MusicNote, tint = Tint.PINK) { sheet = "music" }
+                    nav(
+                        "Soulseek",
+                        value = if (o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()) "Настроен" else "Нужен вход",
+                        subtitle = "P2P: отдельные FLAC-треки; magnet работает и без входа",
+                        icon = Icons.Rounded.People,
+                        tint = Tint.GRAY,
+                    ) { sheet = "soulseek" }
                     toggle("Номер трека в имени файла", o.optBoolean("music_numbers", true), icon = Icons.Rounded.FormatListNumbered, tint = Tint.BLUE) { v -> save { it.put("music_numbers", v) } }
                     toggle("Искать замену недоступным", replace, "На YouTube Music, SoundCloud и других", Icons.Rounded.FindReplace, Tint.ORANGE) { v -> save { it.put("music_no_replace", !v) } }
                     toggle("Замены — в отдельную папку", o.optBoolean("music_replace_dir"), "«_из других мест»", Icons.Rounded.DriveFileMove, Tint.GRAY, enabled = replace) { v -> save { it.put("music_replace_dir", v) } }
@@ -362,30 +378,89 @@ fun SettingsContent(
             }
             item(key = "acc-order") {
                 val order = sourceOrder(o)
+                val custom = o.optBoolean("custom_source_priority")
+                val included = mutableListOf<String>()
+                val savedOrder = o.optJSONArray("music_order")
+                for (i in 0 until (savedOrder?.length() ?: 0)) {
+                    val k = savedOrder!!.optString(i)
+                    if (SOURCES.any { it.first == k } && k !in included) included += k
+                }
+                val lossless = o.optString("music_format", "best") in listOf("best", "flac")
+                val soulseek = o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()
                 val active = mapOf(
                     "vk" to (o.optBoolean("vk_search") && env.vkLogged),
                     "yandex" to (o.optBoolean("yandex_acc") && env.yaLogged),
                     "ytmusic" to (o.optBoolean("ytm_acc") && env.ytLogged),
                     "soundcloud" to (o.optBoolean("sc_acc") && env.scLogged),
+                    "soulseek" to soulseek,
+                    "trackers" to true,
                 )
                 fun move(i: Int, j: Int) {
-                    val m = order.toMutableList()
-                    java.util.Collections.swap(m, i, j)
+                    val m = if (custom) included.toMutableList() else order.toMutableList()
+                    if (custom) {
+                        val from = m.indexOf(order[i])
+                        val to = m.indexOf(order[j])
+                        if (from < 0 || to < 0) return
+                        java.util.Collections.swap(m, from, to)
+                    } else {
+                        java.util.Collections.swap(m, i, j)
+                    }
                     save { it.put("music_order", org.json.JSONArray(m)) }
                 }
-                Group("Откуда брать звук", footer = "Когда трека нет на самом сервисе или его звук защищён. Сервисы, куда вы вошли, — всегда первыми; VK и Яндекс без входа пропускаются.") {
+                val footer = if (custom) {
+                    "Строго сверху вниз, включая замену по прямой ссылке. Выключенные источники пропускаются; аккаунты и P2P не поднимаются автоматически."
+                } else {
+                    "Сервисы с входом идут первыми. При формате «Как есть» или FLAC Soulseek и трекеры автоматически поднимаются в начало; для точного порядка включите свой."
+                }
+                Group("Откуда брать звук", footer = footer) {
+                    toggle("Свой порядок источников", custom, "Строго следовать списку сверху вниз", Icons.Rounded.FormatListNumbered, Tint.PURPLE) { enabled ->
+                        save {
+                            it.put("custom_source_priority", enabled)
+                            if (enabled) it.put("music_order", org.json.JSONArray(order))
+                        }
+                    }
                     order.forEachIndexed { i, k ->
                         val name = SOURCES.first { it.first == k }.second
+                        val p2p = k == "soulseek" || k == "trackers"
                         val status = when {
+                            custom && k !in included -> "Отключён"
+                            k == "soulseek" && !soulseek -> "Без логина пропускается"
+                            p2p && !lossless -> "Только «Как есть» и FLAC"
+                            active[k] == true && custom -> "Доступен"
+                            active[k] == true && p2p -> "FLAC: всегда первым"
                             active[k] == true -> "Ваш аккаунт — первым"
                             k == "vk" || k == "yandex" -> "Без входа пропускается"
                             else -> null
                         }
                         item(listOfNotNull(name, status, "порядок источник").joinToString(" ")) { d ->
                             KitRow(name, status, null, Tint.GRAY, null, d) {
-                                Row {
-                                    IconButton(onClick = { move(i, i - 1) }, enabled = i > 0) { Icon(Icons.Rounded.KeyboardArrowUp, "Выше") }
-                                    IconButton(onClick = { move(i, i + 1) }, enabled = i < order.lastIndex) { Icon(Icons.Rounded.KeyboardArrowDown, "Ниже") }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (custom) {
+                                        androidx.compose.material3.Switch(
+                                            checked = k in included,
+                                            onCheckedChange = { enabled ->
+                                                save {
+                                                    val current = mutableListOf<String>()
+                                                    val saved = it.optJSONArray("music_order")
+                                                    for (n in 0 until (saved?.length() ?: 0)) {
+                                                        val key = saved!!.optString(n)
+                                                        if (SOURCES.any { source -> source.first == key } && key !in current) current += key
+                                                    }
+                                                    if (enabled && k !in current) current += k
+                                                    if (!enabled) current.remove(k)
+                                                    it.put("music_order", org.json.JSONArray(current))
+                                                }
+                                            },
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { move(i, i - 1) },
+                                        enabled = i > 0 && (!custom || (k in included && order[i - 1] in included)),
+                                    ) { Icon(Icons.Rounded.KeyboardArrowUp, "Выше") }
+                                    IconButton(
+                                        onClick = { move(i, i + 1) },
+                                        enabled = i < order.lastIndex && (!custom || (k in included && order[i + 1] in included)),
+                                    ) { Icon(Icons.Rounded.KeyboardArrowDown, "Ниже") }
                                 }
                             }
                         }
@@ -478,9 +553,29 @@ fun SettingsContent(
         )
         "music" -> ChoiceSheet(
             "Формат музыки",
-            MUSIC.map { Choice(it.first, it.second, if (it.first == "best") "Без перекодирования (обычно Opus или M4A)" else null) },
+            MUSIC.map {
+                Choice(it.first, it.second, when (it.first) {
+                    "best" -> "Без перекодирования (обычно Opus или M4A)"
+                    "flac" -> "Только из lossless-источников; lossy остаётся в исходном формате без пережатия"
+                    else -> null
+                })
+            },
             obj.optString("music_format", "best"),
             onSelect = { k -> save { it.put("music_format", k) }; sheet = null },
+            onDismiss = { sheet = null },
+        )
+        "soulseek" -> SoulseekDialog(
+            initialUsername = obj.optString("slsk_username"),
+            initialPassword = obj.optString("slsk_password"),
+            initialPort = obj.optInt("slsk_listen_port", 0),
+            onSave = { username, password, port ->
+                save {
+                    it.put("slsk_username", username)
+                    it.put("slsk_password", password)
+                    it.put("slsk_listen_port", port)
+                }
+                sheet = null
+            },
             onDismiss = { sheet = null },
         )
         "style" -> ChoiceSheet(
@@ -521,6 +616,60 @@ fun SettingsContent(
             onDismiss = { sheet = null },
         )
     }
+}
+
+@Composable
+private fun SoulseekDialog(
+    initialUsername: String,
+    initialPassword: String,
+    initialPort: Int,
+    onSave: (String, String, Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var username by remember(initialUsername) { mutableStateOf(initialUsername) }
+    var password by remember(initialPassword) { mutableStateOf(initialPassword) }
+    var portText by remember(initialPort) { mutableStateOf(initialPort.toString()) }
+    val port = portText.ifBlank { "0" }.toIntOrNull()
+    val validPort = port != null && port in 0..65535
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Soulseek") },
+        text = {
+            Column(
+                Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "Логин и пароль нужны для поиска отдельных FLAC-треков. Без них продолжают работать трекеры и magnet-ссылки. После смены учётных данных перезапустите приложение.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                KitTextField(username, { username = it }, "Логин", singleLine = true)
+                androidx.compose.material3.OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Пароль") },
+                    singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                )
+                KitTextField(portText, { portText = it.filter(Char::isDigit).take(5) }, "Входящий порт", singleLine = true)
+                Text(
+                    if (validPort) "0 — выбрать свободный порт автоматически" else "Порт должен быть от 0 до 65535",
+                    color = if (validPort) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = {
+            KitButton(
+                "Сохранить",
+                { onSave(username.trim(), password, port ?: 0) },
+                kind = Btn.TEXT,
+                enabled = validPort,
+            )
+        },
+        dismissButton = { KitButton("Отмена", onDismiss, kind = Btn.TEXT) },
+    )
 }
 
 // ---------- на телефоне: данные и системные окна ----------

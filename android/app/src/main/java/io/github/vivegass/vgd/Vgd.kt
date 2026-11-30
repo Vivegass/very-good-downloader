@@ -11,6 +11,7 @@ import io.github.vivegass.vgd.core.JobInfo
 import io.github.vivegass.vgd.core.JobState
 import io.github.vivegass.vgd.core.QueueListener
 import io.github.vivegass.vgd.core.ToolPaths
+import io.github.vivegass.vgd.ui.Files
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -174,7 +175,10 @@ object Vgd {
 
         override fun onFinished(job: JobInfo) {
             if (job.state == JobState.DONE && job.files.isNotEmpty()) {
-                MediaScannerConnection.scanFile(app, job.files.toTypedArray(), null, null)
+                // Ядро возвращает фактические пути: при настройке FLAC это могут быть .opus/.m4a/.mp3.
+                // Передаём MIME явно, чтобы MediaScanner не полагался на системное распознавание .opus.
+                val mimeTypes = job.files.map { Files.mime(File(it)) }.toTypedArray()
+                MediaScannerConnection.scanFile(app, job.files.toTypedArray(), mimeTypes, null)
             }
             Notifications.finished(app, job)
         }
