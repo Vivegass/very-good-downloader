@@ -76,6 +76,7 @@
   opacity: 0;
 }
 [data-testid="tracklist-row"]:hover .vgd-sp-row,
+.vgd-track-row:hover .vgd-sp-row,
 .vgd-sp-row:focus-visible {
   opacity: 1;
 }

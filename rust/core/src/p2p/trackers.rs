@@ -43,7 +43,10 @@ impl TrackerHit {
     /// Кандидат для докачки: magnet + нулевой файл. Реальный выбор файла
     /// происходит после получения метаданных — по [`pick_track_file`].
     pub fn to_locator(&self) -> SourceLocator {
-        SourceLocator::Torrent { magnet: self.magnet.clone(), file_index: 0 }
+        SourceLocator::Torrent {
+            magnet: self.magnet.clone(),
+            file_index: 0,
+        }
     }
 }
 
@@ -99,7 +102,9 @@ pub(crate) fn encode_query_component(value: &str) -> String {
     let mut out = String::new();
     for byte in value.as_bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
             other => out.push_str(&format!("%{other:02X}")),
         }
     }
@@ -109,14 +114,27 @@ pub(crate) fn encode_query_component(value: &str) -> String {
 /// Выбрать файл трека из списка файлов раздачи по названию запроса.
 /// FLAC только: без потерь P2P не имеет смысла, сервисы дают сжатое сами.
 pub fn pick_track_file(query: &SearchQuery, files: &[super::TorrentFile]) -> Option<usize> {
-    let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect::<String>();
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == ' ')
+            .collect::<String>()
+    };
     let artist = norm(&query.artist);
     let title = norm(&query.title);
     let mut best: Option<(usize, usize, u64)> = None; // (индекс, score, размер)
     for f in files {
-        let name = f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = f
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let name = norm(&name);
-        let is_flac = f.path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("flac"));
+        let is_flac = f
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("flac"));
         if !is_flac || f.size == 0 {
             continue;
         }
@@ -158,13 +176,22 @@ mod tests {
 
     #[test]
     fn encodes_query_component() {
-        assert_eq!(encode_query_component("daft punk one more time"), "daft%20punk%20one%20more%20time");
+        assert_eq!(
+            encode_query_component("daft punk one more time"),
+            "daft%20punk%20one%20more%20time"
+        );
         assert_eq!(encode_query_component("ä ö"), "%C3%A4%20%C3%B6");
     }
 
     #[test]
     fn picks_flac_matching_title() {
-        let q = SearchQuery { artist: "Daft Punk".into(), title: "One More Time".into(), album: None, duration: None, limit: 4 };
+        let q = SearchQuery {
+            artist: "Daft Punk".into(),
+            title: "One More Time".into(),
+            album: None,
+            duration: None,
+            limit: 4,
+        };
         let files = vec![
             file(0, "cover.jpg", 100),
             file(1, "01 - One More Time.flac", 40_000_000),
@@ -175,7 +202,13 @@ mod tests {
 
     #[test]
     fn prefers_title_plus_artist_over_title_only() {
-        let q = SearchQuery { artist: "Daft Punk".into(), title: "Face To Face".into(), album: None, duration: None, limit: 4 };
+        let q = SearchQuery {
+            artist: "Daft Punk".into(),
+            title: "Face To Face".into(),
+            album: None,
+            duration: None,
+            limit: 4,
+        };
         let files = vec![
             file(0, "Face To Face.flac", 40_000_000),
             file(1, "Daft Punk - Face To Face.flac", 41_000_000),
@@ -185,7 +218,13 @@ mod tests {
 
     #[test]
     fn skips_covers_and_cues() {
-        let q = SearchQuery { artist: "X".into(), title: "X".into(), album: None, duration: None, limit: 4 };
+        let q = SearchQuery {
+            artist: "X".into(),
+            title: "X".into(),
+            album: None,
+            duration: None,
+            limit: 4,
+        };
         let files = vec![
             file(0, "cover X.flac", 100),
             file(1, "cue X.flac", 100),
@@ -203,13 +242,17 @@ mod tests {
             size: 300_000_000,
         };
         assert!(hit.magnet.starts_with("magnet:?xt=urn:btih:"));
-        assert!(matches!(hit.to_locator(), super::super::SourceLocator::Torrent { .. }));
+        assert!(matches!(
+            hit.to_locator(),
+            super::super::SourceLocator::Torrent { .. }
+        ));
     }
 
     #[tokio::test]
     #[ignore = "живой запрос к apibay"]
     async fn live_apibay_daft_punk() {
-        let hits = search_trackers("daft punk one more time", Duration::from_secs(20)).expect("apibay доступен");
+        let hits = search_trackers("daft punk one more time", Duration::from_secs(20))
+            .expect("apibay доступен");
         assert!(!hits.is_empty(), "apibay должен найти хотя бы одну раздачу");
         assert!(hits[0].seeders > 0);
         assert!(hits[0].magnet.starts_with("magnet:?xt=urn:btih:"));

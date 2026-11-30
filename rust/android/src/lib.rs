@@ -37,7 +37,9 @@ impl std::fmt::Display for VgdError {
 impl std::error::Error for VgdError {}
 
 fn fail(reason: impl Into<String>) -> VgdError {
-    VgdError::Failed { reason: reason.into() }
+    VgdError::Failed {
+        reason: reason.into(),
+    }
 }
 
 // ---------- запуск ----------
@@ -65,18 +67,35 @@ pub struct ToolPaths {
 
 /// Собрать `Paths` ядра. yt-dlp = `python yt-dlp --ffmpeg-location … --js-runtimes quickjs:…`.
 fn to_paths(p: &ToolPaths) -> Paths {
-    let mut prefix = vec![p.ytdlp.clone(), "--ffmpeg-location".into(), p.ffmpeg.clone()];
+    let mut prefix = vec![
+        p.ytdlp.clone(),
+        "--ffmpeg-location".into(),
+        p.ffmpeg.clone(),
+    ];
     if !p.quickjs.is_empty() {
         prefix.push("--js-runtimes".into());
         prefix.push(format!("quickjs:{}", p.quickjs));
     }
-    let mut env: Vec<(String, String)> = p.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut env: Vec<(String, String)> =
+        p.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     env.sort();
     Paths {
         data_dir: Some(PathBuf::from(&p.data_dir)),
         tools: vec![
-            ("yt-dlp".into(), Tool { program: PathBuf::from(&p.python), prefix }),
-            ("ffmpeg".into(), Tool { program: PathBuf::from(&p.ffmpeg), prefix: Vec::new() }),
+            (
+                "yt-dlp".into(),
+                Tool {
+                    program: PathBuf::from(&p.python),
+                    prefix,
+                },
+            ),
+            (
+                "ffmpeg".into(),
+                Tool {
+                    program: PathBuf::from(&p.ffmpeg),
+                    prefix: Vec::new(),
+                },
+            ),
         ],
         env,
         min_free_gb: Some(p.min_free_gb),
@@ -91,7 +110,11 @@ pub fn init(paths: ToolPaths) -> bool {
     let first = appinfo::init(to_paths(&paths));
     let _ = std::fs::create_dir_all(&paths.data_dir);
     if !Settings::file().exists() {
-        let s = Settings { cookies: "none".into(), sort: true, ..Settings::default() };
+        let s = Settings {
+            cookies: "none".into(),
+            sort: true,
+            ..Settings::default()
+        };
         s.save();
     }
     first
@@ -252,7 +275,12 @@ impl Core {
         let restored = runner.with(|q| {
             let saved = load_queue();
             for s in &saved {
-                let id = q.add(s.url.clone(), s.opts.clone(), s.sub_url.clone(), Some(s.title.clone()).filter(|t| !t.is_empty()));
+                let id = q.add(
+                    s.url.clone(),
+                    s.opts.clone(),
+                    s.sub_url.clone(),
+                    Some(s.title.clone()).filter(|t| !t.is_empty()),
+                );
                 if let Some(j) = q.jobs.iter_mut().find(|j| j.id == id) {
                     j.thumb = s.thumb.clone();
                 }
@@ -261,12 +289,20 @@ impl Core {
             saved.len()
         });
         if restored > 0 {
-            listener.on_log(format!("Очередь прошлого запуска: {restored} — на паузе, «продолжить всё» докачает."));
+            listener.on_log(format!(
+                "Очередь прошлого запуска: {restored} — на паузе, «продолжить всё» докачает."
+            ));
         }
         let core = Arc::new(Core { runner, listener });
         core.notify();
         // у восстановленных карточек без названия — название и превью сразу
-        let bare: Vec<u64> = core.runner.with(|q| q.jobs.iter().filter(|j| j.title.starts_with("http")).map(|j| j.id).collect());
+        let bare: Vec<u64> = core.runner.with(|q| {
+            q.jobs
+                .iter()
+                .filter(|j| j.title.starts_with("http"))
+                .map(|j| j.id)
+                .collect()
+        });
         if !bare.is_empty() {
             core.clone().quick_info(bare);
         }
@@ -275,9 +311,12 @@ impl Core {
 
     /// Поставить ссылку с параметрами (JSON `JobOpts`: from, to, audio_only, split_tracks, preset, over) и запустить.
     pub fn add_with(self: Arc<Self>, url: String, opts_json: String) -> Result<u64, VgdError> {
-        let opts: JobOpts = serde_json::from_str(&opts_json).map_err(|e| fail(format!("параметры: {e}")))?;
+        let opts: JobOpts =
+            serde_json::from_str(&opts_json).map_err(|e| fail(format!("параметры: {e}")))?;
         let id = self.runner.with(|q| {
             let id = q.add(url.trim().to_string(), opts, None, None);
+            // Сначала сохранить активный URL: фоновая orphan-очистка движка читает этот файл.
+            save_queue(q);
             q.start();
             id
         });
@@ -297,15 +336,25 @@ impl Core {
                     continue;
                 }
                 // уже в очереди — не дублируем
-                if q.jobs.iter().any(|j| j.sub_url.as_deref() == Some(&sub.url) && j.state.is_active()) {
+                if q.jobs
+                    .iter()
+                    .any(|j| j.sub_url.as_deref() == Some(&sub.url) && j.state.is_active())
+                {
                     continue;
                 }
-                let opts = JobOpts { audio_only: sub.audio_only, max_age_days: sub.max_age_days, seed_only: !sub.seeded, ..Default::default() };
+                let opts = JobOpts {
+                    audio_only: sub.audio_only,
+                    max_age_days: sub.max_age_days,
+                    seed_only: !sub.seeded,
+                    ..Default::default()
+                };
                 let title = Some(sub.name.clone()).filter(|n| !n.is_empty());
                 q.add(sub.url.clone(), opts, Some(sub.url.clone()), title);
                 n += 1;
             }
             if n > 0 {
+                // Сначала сохранить активный URL: фоновая orphan-очистка движка читает этот файл.
+                save_queue(q);
                 q.start();
             }
             n
@@ -317,8 +366,13 @@ impl Core {
     /// Поставить ссылку в очередь и запустить. `audio_only` — только звук.
     pub fn add(self: Arc<Self>, url: String, audio_only: bool) -> u64 {
         let id = self.runner.with(|q| {
-            let opts = JobOpts { audio_only, ..Default::default() };
+            let opts = JobOpts {
+                audio_only,
+                ..Default::default()
+            };
             let id = q.add(url.trim().to_string(), opts, None, None);
+            // Сначала сохранить активный URL: фоновая orphan-очистка движка читает этот файл.
+            save_queue(q);
             q.start();
             id
         });
@@ -346,7 +400,12 @@ impl Core {
     /// Продолжить всё, что на паузе.
     pub fn resume_all(&self) {
         self.runner.with(|q| {
-            let ids: Vec<u64> = q.jobs.iter().filter(|j| j.state == State::Paused).map(|j| j.id).collect();
+            let ids: Vec<u64> = q
+                .jobs
+                .iter()
+                .filter(|j| j.state == State::Paused)
+                .map(|j| j.id)
+                .collect();
             for id in ids {
                 q.resume(id);
             }
@@ -414,10 +473,20 @@ impl Core {
     fn quick_info(self: Arc<Self>, ids: Vec<u64>) {
         std::thread::spawn(move || {
             for id in ids {
-                let Some(url) = self.runner.with(|q| q.job(id).filter(|j| j.title.starts_with("http")).map(|j| j.url.clone())) else { continue };
-                let Some((title, thumb)) = oembed(&url) else { continue };
+                let Some(url) = self.runner.with(|q| {
+                    q.job(id)
+                        .filter(|j| j.title.starts_with("http"))
+                        .map(|j| j.url.clone())
+                }) else {
+                    continue;
+                };
+                let Some((title, thumb)) = oembed(&url) else {
+                    continue;
+                };
                 let changed = self.runner.with(|q| {
-                    let Some(j) = q.jobs.iter_mut().find(|j| j.id == id) else { return false };
+                    let Some(j) = q.jobs.iter_mut().find(|j| j.id == id) else {
+                        return false;
+                    };
                     let mut c = false;
                     if j.title.starts_with("http") && !title.is_empty() {
                         j.title = title.clone();
@@ -449,7 +518,16 @@ impl Core {
 /// (название, превью) по oEmbed сайта — без yt-dlp, одним коротким запросом.
 fn oembed(url: &str) -> Option<(String, String)> {
     let u = url.to_ascii_lowercase();
-    let enc: String = url.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let enc: String = url
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
     let api = if u.contains("youtube.com/") || u.contains("youtu.be/") {
         format!("https://www.youtube.com/oembed?format=json&url={enc}")
     } else if u.contains("soundcloud.com/") {
@@ -461,7 +539,11 @@ fn oembed(url: &str) -> Option<(String, String)> {
     } else {
         return None;
     };
-    let v = vgd_core::http::get(&api).timeout(12).retries(1).json().ok()?;
+    let v = vgd_core::http::get(&api)
+        .timeout(12)
+        .retries(1)
+        .json()
+        .ok()?;
     let title = v["title"].as_str().unwrap_or("").trim().to_string();
     let thumb = v["thumbnail_url"].as_str().unwrap_or("").to_string();
     (!title.is_empty() || !thumb.is_empty()).then_some((title, thumb))
@@ -492,8 +574,17 @@ pub struct UpdateInfo {
 impl From<Release> for UpdateInfo {
     fn from(r: Release) -> Self {
         UpdateInfo {
-            version: r.version, tag: r.tag, title: r.title, notes: r.notes, page_url: r.page_url, published: r.published,
-            prerelease: r.prerelease, asset_name: r.asset_name, asset_url: r.asset_url, size: r.size, sha256: r.sha256,
+            version: r.version,
+            tag: r.tag,
+            title: r.title,
+            notes: r.notes,
+            page_url: r.page_url,
+            published: r.published,
+            prerelease: r.prerelease,
+            asset_name: r.asset_name,
+            asset_url: r.asset_url,
+            size: r.size,
+            sha256: r.sha256,
             sha256_url: r.sha256_url,
         }
     }
@@ -502,8 +593,17 @@ impl From<Release> for UpdateInfo {
 impl From<UpdateInfo> for Release {
     fn from(r: UpdateInfo) -> Self {
         Release {
-            version: r.version, tag: r.tag, title: r.title, notes: r.notes, page_url: r.page_url, published: r.published,
-            prerelease: r.prerelease, asset_name: r.asset_name, asset_url: r.asset_url, size: r.size, sha256: r.sha256,
+            version: r.version,
+            tag: r.tag,
+            title: r.title,
+            notes: r.notes,
+            page_url: r.page_url,
+            published: r.published,
+            prerelease: r.prerelease,
+            asset_name: r.asset_name,
+            asset_url: r.asset_url,
+            size: r.size,
+            sha256: r.sha256,
             sha256_url: r.sha256_url,
         }
     }
@@ -521,7 +621,12 @@ pub struct UpdatePrefs {
 #[uniffi::export]
 pub fn update_prefs() -> UpdatePrefs {
     let p = Prefs::load();
-    UpdatePrefs { auto: p.auto, beta: p.beta, skip: p.skip, last_check: p.last_check }
+    UpdatePrefs {
+        auto: p.auto,
+        beta: p.beta,
+        skip: p.skip,
+        last_check: p.last_check,
+    }
 }
 
 #[uniffi::export]
@@ -571,9 +676,16 @@ pub trait UpdateProgress: Send + Sync {
 
 /// Скачать APK в `dir` с докачкой и проверкой размера и SHA-256. Возвращает путь к файлу.
 #[uniffi::export]
-pub fn update_download(info: UpdateInfo, dir: String, progress: Arc<dyn UpdateProgress>) -> Result<String, VgdError> {
+pub fn update_download(
+    info: UpdateInfo,
+    dir: String,
+    progress: Arc<dyn UpdateProgress>,
+) -> Result<String, VgdError> {
     let rel: Release = info.into();
-    let p = update::download(&rel, std::path::Path::new(&dir), &mut |d, t| progress.on_progress(d, t)).map_err(fail)?;
+    let p = update::download(&rel, std::path::Path::new(&dir), &mut |d, t| {
+        progress.on_progress(d, t)
+    })
+    .map_err(fail)?;
     Ok(p.to_string_lossy().into_owned())
 }
 
@@ -606,7 +718,13 @@ fn save_queue(q: &vgd_core::queue::Queue) {
         .jobs
         .iter()
         .filter(|j| j.state.is_active())
-        .map(|j| SavedJob { url: j.url.clone(), title: j.title.clone(), opts: j.opts.clone(), sub_url: j.sub_url.clone(), thumb: j.thumb.clone() })
+        .map(|j| SavedJob {
+            url: j.url.clone(),
+            title: j.title.clone(),
+            opts: j.opts.clone(),
+            sub_url: j.sub_url.clone(),
+            thumb: j.thumb.clone(),
+        })
         .collect();
     if let Ok(t) = serde_json::to_string(&v) {
         let _ = std::fs::write(queue_file(), t);
@@ -614,15 +732,23 @@ fn save_queue(q: &vgd_core::queue::Queue) {
 }
 
 fn load_queue() -> Vec<SavedJob> {
-    std::fs::read_to_string(queue_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    std::fs::read_to_string(queue_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
 }
 
 /// Подписка проверена: запомнить, что «старое» учтено, время проверки, название. true — настройки изменились.
 fn subscription_checked(url: &str, title: &str) -> bool {
     let mut s = Settings::load();
-    let Some(sub) = s.subscriptions.iter_mut().find(|x| x.url == url) else { return false };
+    let Some(sub) = s.subscriptions.iter_mut().find(|x| x.url == url) else {
+        return false;
+    };
     sub.seeded = true;
-    sub.last_check = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    sub.last_check = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     if sub.name.is_empty() && !title.starts_with("http") {
         sub.name = title.to_string();
     }
@@ -642,17 +768,24 @@ pub struct MovePlan {
 /// План раскладки уже скачанных файлов в `root` по «Тема/Канал» (ничего не двигает). Долго — не из главной нити.
 #[uniffi::export]
 pub fn sort_plan(root: String) -> Result<Vec<MovePlan>, VgdError> {
-    let plan = vgd_core::downloader::plan_existing(std::path::Path::new(&root), &|_| {}, None).map_err(fail)?;
+    let plan = vgd_core::downloader::plan_existing(std::path::Path::new(&root), &|_| {}, None)
+        .map_err(fail)?;
     Ok(plan
         .into_iter()
-        .map(|(a, b)| MovePlan { from: a.to_string_lossy().into_owned(), to: b.to_string_lossy().into_owned() })
+        .map(|(a, b)| MovePlan {
+            from: a.to_string_lossy().into_owned(),
+            to: b.to_string_lossy().into_owned(),
+        })
         .collect())
 }
 
 /// Разложить по плану. Возвращает, сколько файлов перенесено.
 #[uniffi::export]
 pub fn sort_apply(plan: Vec<MovePlan>) -> u32 {
-    let p: Vec<(PathBuf, PathBuf)> = plan.into_iter().map(|m| (PathBuf::from(m.from), PathBuf::from(m.to))).collect();
+    let p: Vec<(PathBuf, PathBuf)> = plan
+        .into_iter()
+        .map(|m| (PathBuf::from(m.from), PathBuf::from(m.to)))
+        .collect();
     vgd_core::sort::apply_plan(&p, &|_| {}) as u32
 }
 
@@ -665,7 +798,10 @@ pub struct Topic {
 
 #[uniffi::export]
 pub fn topics() -> Vec<Topic> {
-    vgd_core::sort::load_topics().into_iter().map(|(name, keywords)| Topic { name, keywords }).collect()
+    vgd_core::sort::load_topics()
+        .into_iter()
+        .map(|(name, keywords)| Topic { name, keywords })
+        .collect()
 }
 
 #[uniffi::export]
@@ -673,14 +809,26 @@ pub fn save_topics(topics: Vec<Topic>) -> Result<(), VgdError> {
     let t: vgd_core::sort::Topics = topics
         .into_iter()
         .filter(|t| !t.name.trim().is_empty())
-        .map(|t| (t.name.trim().to_string(), t.keywords.into_iter().map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty()).collect()))
+        .map(|t| {
+            (
+                t.name.trim().to_string(),
+                t.keywords
+                    .into_iter()
+                    .map(|k| k.trim().to_lowercase())
+                    .filter(|k| !k.is_empty())
+                    .collect(),
+            )
+        })
         .collect();
     vgd_core::sort::save_topics(&t).map_err(fail)
 }
 
 #[uniffi::export]
 pub fn default_topics() -> Vec<Topic> {
-    vgd_core::sort::default_topics().into_iter().map(|(name, keywords)| Topic { name, keywords }).collect()
+    vgd_core::sort::default_topics()
+        .into_iter()
+        .map(|(name, keywords)| Topic { name, keywords })
+        .collect()
 }
 
 // ---------- Яндекс Музыка: вход кодом ----------
@@ -698,7 +846,13 @@ pub struct YandexCode {
 #[uniffi::export]
 pub fn yandex_start() -> Result<YandexCode, VgdError> {
     let d = vgd_core::yandex_acc::device_start().map_err(fail)?;
-    Ok(YandexCode { device_code: d.device_code, user_code: d.user_code, url: d.url, interval: d.interval, expires_in: d.expires_in })
+    Ok(YandexCode {
+        device_code: d.device_code,
+        user_code: d.user_code,
+        url: d.url,
+        interval: d.interval,
+        expires_in: d.expires_in,
+    })
 }
 
 /// true — вошли (токен сохранён), false — пользователь ещё не подтвердил.
@@ -740,14 +894,27 @@ pub struct CatalogResult {
 }
 
 fn catalog_hits(v: Vec<vgd_core::catalog::Hit>) -> Vec<CatalogHit> {
-    v.into_iter().map(|h| CatalogHit { kind: h.kind, id: h.id, title: h.title, sub: h.sub, cover: h.cover, url: h.url }).collect()
+    v.into_iter()
+        .map(|h| CatalogHit {
+            kind: h.kind,
+            id: h.id,
+            title: h.title,
+            sub: h.sub,
+            cover: h.cover,
+            url: h.url,
+        })
+        .collect()
 }
 
 /// Поиск по названию: исполнители, альбомы, треки.
 #[uniffi::export]
 pub fn catalog_search(query: String) -> Result<CatalogResult, VgdError> {
     let c = vgd_core::catalog::search(&query).map_err(fail)?;
-    Ok(CatalogResult { artists: catalog_hits(c.artists), albums: catalog_hits(c.albums), tracks: catalog_hits(c.tracks) })
+    Ok(CatalogResult {
+        artists: catalog_hits(c.artists),
+        albums: catalog_hits(c.albums),
+        tracks: catalog_hits(c.tracks),
+    })
 }
 
 #[derive(uniffi::Record)]
@@ -790,7 +957,12 @@ pub fn artist_info(id: i64) -> Result<ArtistInfo, VgdError> {
             pick: vgd_core::catalog::default_pick(r),
         })
         .collect();
-    Ok(ArtistInfo { id: a.id, name: a.name, picture: a.picture, releases })
+    Ok(ArtistInfo {
+        id: a.id,
+        name: a.name,
+        picture: a.picture,
+        releases,
+    })
 }
 
 /// Ссылка на исполнителя (Deezer, Spotify, Apple Music) → id в каталоге Deezer; None — не ссылка на исполнителя.
@@ -830,7 +1002,9 @@ pub fn account_logout(key: String) {
 /// Куки из окна входа (формат Netscape) → файл сервиса. true — вход есть.
 #[uniffi::export]
 pub fn account_save_netscape(key: String, text: String) -> Result<bool, VgdError> {
-    vgd_core::accounts::save_netscape(&key, &text).map(|(_, logged)| logged).map_err(fail)
+    vgd_core::accounts::save_netscape(&key, &text)
+        .map(|(_, logged)| logged)
+        .map_err(fail)
 }
 
 // ---------- yt-dlp ----------
@@ -853,7 +1027,11 @@ fn run(args: &[&str], tool_name: &str) -> (bool, String) {
     match command(tool(tool_name)).args(args).output() {
         Ok(o) => (
             o.status.success(),
-            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
         ),
         Err(e) => (false, format!("не запустился {tool_name}: {e}")),
     }
@@ -868,21 +1046,34 @@ fn formats(url: &str, js: bool) -> Result<(usize, u64, bool), String> {
     args.push(url);
     let (ok, out) = run(&args, "yt-dlp");
     let start = out.find('{').ok_or_else(|| last_line(&out))?;
-    let v: serde_json::Value = serde_json::from_str(out[start..].lines().next().unwrap_or("")).map_err(|_| last_line(&out))?;
+    let v: serde_json::Value = serde_json::from_str(out[start..].lines().next().unwrap_or(""))
+        .map_err(|_| last_line(&out))?;
     if !ok && v.is_null() {
         return Err(last_line(&out));
     }
     let f = v["formats"].as_array().cloned().unwrap_or_default();
-    let best = f.iter().filter_map(|x| x["height"].as_u64()).max().unwrap_or(0);
+    let best = f
+        .iter()
+        .filter_map(|x| x["height"].as_u64())
+        .max()
+        .unwrap_or(0);
     let hd_vp9 = f.iter().any(|x| {
         x["height"].as_u64().unwrap_or(0) >= 1080
-            && x["vcodec"].as_str().is_some_and(|c| c.starts_with("vp9") || c.starts_with("vp09") || c.starts_with("av01"))
+            && x["vcodec"].as_str().is_some_and(|c| {
+                c.starts_with("vp9") || c.starts_with("vp09") || c.starts_with("av01")
+            })
     });
     Ok((f.len(), best, hd_vp9))
 }
 
 fn last_line(s: &str) -> String {
-    s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("нет ответа").chars().take(300).collect()
+    s.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("нет ответа")
+        .chars()
+        .take(300)
+        .collect()
 }
 
 /// Проверка этапа 0 на телефоне: yt-dlp, кодеки и фильтры ffmpeg, форматы YouTube с QuickJS и без.
@@ -895,14 +1086,39 @@ pub fn diagnose(url: String) -> Vec<String> {
     let (_, enc) = run(&["-hide_banner", "-encoders"], "ffmpeg");
     let (_, flt) = run(&["-hide_banner", "-filters"], "ffmpeg");
     let has = |text: &str, name: &str| text.split_whitespace().any(|w| w == name);
-    for name in ["libx264", "h264_mediacodec", "aac", "libmp3lame", "libopus", "prores_ks"] {
-        out.push(format!("ffmpeg кодек {name}: {}", if has(&enc, name) { "есть" } else { "НЕТ" }));
+    for name in [
+        "libx264",
+        "h264_mediacodec",
+        "aac",
+        "libmp3lame",
+        "libopus",
+        "prores_ks",
+    ] {
+        out.push(format!(
+            "ffmpeg кодек {name}: {}",
+            if has(&enc, name) {
+                "есть"
+            } else {
+                "НЕТ"
+            }
+        ));
     }
     for name in ["zscale", "tonemap", "scale", "fps"] {
-        out.push(format!("ffmpeg фильтр {name}: {}", if has(&flt, name) { "есть" } else { "НЕТ" }));
+        out.push(format!(
+            "ffmpeg фильтр {name}: {}",
+            if has(&flt, name) {
+                "есть"
+            } else {
+                "НЕТ"
+            }
+        ));
     }
     for js in [true, false] {
-        let label = if js { "с QuickJS" } else { "без JS-движка" };
+        let label = if js {
+            "с QuickJS"
+        } else {
+            "без JS-движка"
+        };
         match formats(&url, js) {
             Ok((n, h, hd)) => out.push(format!(
                 "форматы YouTube {label}: {n}, лучшая высота {h}p, VP9/AV1 1080p+: {}",
@@ -911,7 +1127,10 @@ pub fn diagnose(url: String) -> Vec<String> {
             Err(e) => out.push(format!("форматы YouTube {label}: ошибка — {e}")),
         }
     }
-    out.push(format!("свободно в папке загрузок: {:.1} ГБ", vgd_core::downloader::free_gb(&Settings::load().out_dir).unwrap_or(-1.0)));
+    out.push(format!(
+        "свободно в папке загрузок: {:.1} ГБ",
+        vgd_core::downloader::free_gb(&Settings::load().out_dir).unwrap_or(-1.0)
+    ));
     out
 }
 
@@ -938,7 +1157,13 @@ pub trait VkSearcher: Send + Sync {
 
 fn hits(v: Vec<VkTrack>) -> Vec<vgd_core::vk::VkHit> {
     v.into_iter()
-        .map(|t| vgd_core::vk::VkHit { url: t.url, title: t.title, artist: t.artist, duration: t.duration, cover: t.cover })
+        .map(|t| vgd_core::vk::VkHit {
+            url: t.url,
+            title: t.title,
+            artist: t.artist,
+            duration: t.duration,
+            cover: t.cover,
+        })
         .collect()
 }
 
@@ -946,10 +1171,16 @@ struct VkBridge(Arc<dyn VkSearcher>);
 
 impl vgd_core::vk::VkBackend for VkBridge {
     fn search(&self, q: &str, count: u32) -> Result<Vec<vgd_core::vk::VkHit>, String> {
-        self.0.search(q.to_string(), count).map(hits).map_err(|e| e.to_string())
+        self.0
+            .search(q.to_string(), count)
+            .map(hits)
+            .map_err(|e| e.to_string())
     }
     fn by_id(&self, ids: &str) -> Result<Vec<vgd_core::vk::VkHit>, String> {
-        self.0.by_id(ids.to_string()).map(hits).map_err(|e| e.to_string())
+        self.0
+            .by_id(ids.to_string())
+            .map(hits)
+            .map_err(|e| e.to_string())
     }
     fn logged_in(&self) -> bool {
         self.0.logged_in()
@@ -1011,10 +1242,18 @@ pub fn theme_list() -> Vec<ThemeChoice> {
     use vgd_core::theme;
     let mut v: Vec<ThemeChoice> = theme::builtins()
         .into_iter()
-        .map(|(k, t)| ThemeChoice { key: k.to_string(), name: t.name.clone(), dark: !t.is_light() })
+        .map(|(k, t)| ThemeChoice {
+            key: k.to_string(),
+            name: t.name.clone(),
+            dark: !t.is_light(),
+        })
         .collect();
     for (stem, t) in theme::list_custom().0 {
-        v.push(ThemeChoice { key: format!("{}{stem}", theme::FILE_PREFIX), name: t.name.clone(), dark: !t.is_light() });
+        v.push(ThemeChoice {
+            key: format!("{}{stem}", theme::FILE_PREFIX),
+            name: t.name.clone(),
+            dark: !t.is_light(),
+        });
     }
     v
 }
@@ -1025,7 +1264,11 @@ pub fn theme_list() -> Vec<ThemeChoice> {
 #[uniffi::export]
 pub fn theme_scheme_json(key: String, system_dark: bool) -> String {
     use vgd_core::theme::{self, m3::Scheme};
-    let t = if key == "material" || key == "material-light" { theme::material(system_dark) } else { theme::load(&key) };
+    let t = if key == "material" || key == "material-light" {
+        theme::material(system_dark)
+    } else {
+        theme::load(&key)
+    };
     let s: Scheme = match &t.m3 {
         Some(m) => m.roles(),
         None => Scheme {
@@ -1073,12 +1316,31 @@ pub fn theme_scheme_json(key: String, system_dark: bool) -> String {
 // ---------- ссылки ----------
 
 /// Найти ссылку в тексте «Поделиться» («Смотри: https://youtu.be/… — классно»).
+/// Magnet принимается без учёта регистра схемы, в том числе из `ACTION_VIEW` и буфера.
 #[uniffi::export]
 pub fn extract_url(text: String) -> Option<String> {
     text.split_whitespace()
-        .map(|w| w.trim_matches(|c: char| matches!(c, '"' | '\'' | '«' | '»' | '(' | ')' | '<' | '>' | ',' | ';')))
-        .find(|w| w.starts_with("https://") || w.starts_with("http://"))
-        .map(String::from)
+        .map(|w| {
+            w.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\'' | '«' | '»' | '(' | ')' | '<' | '>' | ',' | ';'
+                )
+            })
+        })
+        .find_map(|w| {
+            if w.starts_with("https://") || w.starts_with("http://") {
+                Some(w.to_string())
+            } else if w
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
+            {
+                // librqbit получает каноническую схему независимо от регистра во входном Intent.
+                Some(format!("magnet:{}", &w[7..]))
+            } else {
+                None
+            }
+        })
 }
 
 /// Строка из поля «Скачать»: ссылка из неё, а если ссылки нет — сама строка как поиск трека по названию.
@@ -1107,32 +1369,62 @@ mod tests {
         for l in &lines {
             println!("{l}");
         }
-        assert!(lines.iter().any(|l| l.starts_with("форматы YouTube с QuickJS")));
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("форматы YouTube с QuickJS")));
     }
 
     #[test]
     fn share_text_to_url() {
-        assert_eq!(extract_url("Смотри: https://youtu.be/abc?si=1 — классно".into()).as_deref(), Some("https://youtu.be/abc?si=1"));
-        assert_eq!(extract_url("«https://music.yandex.ru/album/1»".into()).as_deref(), Some("https://music.yandex.ru/album/1"));
+        assert_eq!(
+            extract_url("Смотри: https://youtu.be/abc?si=1 — классно".into()).as_deref(),
+            Some("https://youtu.be/abc?si=1")
+        );
+        assert_eq!(
+            extract_url("«https://music.yandex.ru/album/1»".into()).as_deref(),
+            Some("https://music.yandex.ru/album/1")
+        );
+        let magnet = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&dn=Album";
+        assert_eq!(
+            extract_url(format!("Раздача: <{magnet}>")),
+            Some(magnet.to_string())
+        );
+        assert_eq!(
+            extract_url(magnet.replace("magnet:", "MagNet:")),
+            Some(magnet.to_string())
+        );
         assert_eq!(extract_url("нет ссылки".into()), None);
     }
 
     #[test]
     fn material_scheme_follows_system() {
-        let dark: serde_json::Value = serde_json::from_str(&theme_scheme_json("material".into(), true)).unwrap();
-        let light: serde_json::Value = serde_json::from_str(&theme_scheme_json("material".into(), false)).unwrap();
+        let dark: serde_json::Value =
+            serde_json::from_str(&theme_scheme_json("material".into(), true)).unwrap();
+        let light: serde_json::Value =
+            serde_json::from_str(&theme_scheme_json("material".into(), false)).unwrap();
         assert!(dark["primary"].as_str().unwrap().starts_with('#'));
         assert_ne!(dark["surface"], light["surface"]);
         // тема не на M3 — роли из её цветов
-        let sunset: serde_json::Value = serde_json::from_str(&theme_scheme_json("sunset".into(), true)).unwrap();
+        let sunset: serde_json::Value =
+            serde_json::from_str(&theme_scheme_json("sunset".into(), true)).unwrap();
         assert!(sunset["onSurfaceVariant"].is_string());
     }
 
     #[test]
     fn saved_job_roundtrip() {
-        let j = SavedJob { url: "https://a".into(), title: "А".into(), opts: JobOpts { audio_only: true, ..Default::default() }, sub_url: None, thumb: String::new() };
+        let j = SavedJob {
+            url: "https://a".into(),
+            title: "А".into(),
+            opts: JobOpts {
+                audio_only: true,
+                ..Default::default()
+            },
+            sub_url: None,
+            thumb: String::new(),
+        };
         // файл прошлой версии (без thumb) читается
-        let old: Vec<SavedJob> = serde_json::from_str(r#"[{"url":"u","title":"t","opts":{},"sub_url":null}]"#).unwrap();
+        let old: Vec<SavedJob> =
+            serde_json::from_str(r#"[{"url":"u","title":"t","opts":{},"sub_url":null}]"#).unwrap();
         assert_eq!(old[0].thumb, "");
         let t = serde_json::to_string(&vec![j.clone()]).unwrap();
         let back: Vec<SavedJob> = serde_json::from_str(&t).unwrap();
@@ -1153,7 +1445,16 @@ mod tests {
         });
         let yt = &p.tools[0].1;
         assert_eq!(yt.program, PathBuf::from("/lib/libpython.so"));
-        assert_eq!(yt.prefix, ["/nb/yt-dlp", "--ffmpeg-location", "/lib/libffmpeg.so", "--js-runtimes", "quickjs:/lib/libqjs.so"]);
+        assert_eq!(
+            yt.prefix,
+            [
+                "/nb/yt-dlp",
+                "--ffmpeg-location",
+                "/lib/libffmpeg.so",
+                "--js-runtimes",
+                "quickjs:/lib/libqjs.so"
+            ]
+        );
         assert_eq!(p.env, [("PYTHONHOME".to_string(), "/py/usr".to_string())]);
     }
 }
@@ -1164,7 +1465,9 @@ mod live_update {
     #[test]
     #[ignore]
     fn mock_download() {
-        let found = super::update_check("0.5.0".into()).unwrap().expect("нет обновления");
+        let found = super::update_check("0.5.0".into())
+            .unwrap()
+            .expect("нет обновления");
         println!("{} {} {}", found.version, found.size, found.sha256);
         struct P;
         impl super::UpdateProgress for P {
@@ -1176,7 +1479,11 @@ mod live_update {
             }
         }
         let dir = std::env::temp_dir().join("vgd-upd-test");
-        let r = super::update_download(found, dir.to_string_lossy().into_owned(), std::sync::Arc::new(P));
+        let r = super::update_download(
+            found,
+            dir.to_string_lossy().into_owned(),
+            std::sync::Arc::new(P),
+        );
         println!("{r:?}");
         assert!(r.is_ok());
     }

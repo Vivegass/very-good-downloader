@@ -12,7 +12,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Frame;
-use hyper::header::{HeaderValue, ACCEPT_RANGES, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use hyper::header::{
+    HeaderValue, ACCEPT_RANGES, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -26,7 +28,8 @@ use super::{P2pError, ProviderKind};
 
 const CHUNK: usize = 128 * 1024;
 type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
-type BoxStream = Pin<Box<dyn tokio_stream::Stream<Item = Result<Frame<Bytes>, std::io::Error>> + Send>>;
+type BoxStream =
+    Pin<Box<dyn tokio_stream::Stream<Item = Result<Frame<Bytes>, std::io::Error>> + Send>>;
 
 pub struct StreamServer {
     addr: std::net::SocketAddr,
@@ -87,7 +90,11 @@ pub async fn serve_stream(
 ) -> Result<Arc<StreamServer>, P2pError> {
     let failed = Arc::new(AtomicBool::new(false));
     let state = AppState {
-        backend: Backend::Prefix(PrefixState { path, failed, notify: Arc::new(Notify::new()) }),
+        backend: Backend::Prefix(PrefixState {
+            path,
+            failed,
+            notify: Arc::new(Notify::new()),
+        }),
         len,
         cancel: cancel.child_token(),
     };
@@ -143,7 +150,8 @@ async fn bind(state: AppState) -> Result<Arc<StreamServer>, P2pError> {
                     async move { Ok::<_, Infallible>(handle(request, state).await) }
                 });
                 let io = TokioIo::new(socket);
-                let connection = hyper::server::conn::http1::Builder::new().serve_connection(io, service);
+                let connection =
+                    hyper::server::conn::http1::Builder::new().serve_connection(io, service);
                 tokio::select! {
                     _ = cancel.cancelled() => {}
                     result = connection => {
@@ -155,7 +163,11 @@ async fn bind(state: AppState) -> Result<Arc<StreamServer>, P2pError> {
             });
         }
     });
-    Ok(Arc::new(StreamServer { addr, token, task: Mutex::new(Some(task)) }))
+    Ok(Arc::new(StreamServer {
+        addr,
+        token,
+        task: Mutex::new(Some(task)),
+    }))
 }
 
 async fn handle(request: Request<hyper::body::Incoming>, state: AppState) -> Response<BoxBody> {
@@ -172,10 +184,19 @@ async fn handle(request: Request<hyper::body::Incoming>, state: AppState) -> Res
             Some(RangeParse::Unsatisfiable) => return range_error(state.len),
             None => return simple(StatusCode::BAD_REQUEST, "invalid Range"),
         },
-        None => ByteRange { start: 0, end: state.len.saturating_sub(1), len: state.len, partial: false },
+        None => ByteRange {
+            start: 0,
+            end: state.len.saturating_sub(1),
+            len: state.len,
+            partial: false,
+        },
     };
     let head = method == hyper::Method::HEAD;
-    let status = if range.partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    let status = if range.partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
     let content_range = format!("bytes {}-{}/{}", range.start, range.end, state.len);
     let stream = body_stream(state, range.clone(), head);
     let body = BodyExt::boxed_unsync(StreamBody::new(stream));
@@ -187,7 +208,10 @@ async fn handle(request: Request<hyper::body::Incoming>, state: AppState) -> Res
     headers.insert(CONNECTION, HeaderValue::from_static("close"));
     headers.insert(CONTENT_LENGTH, HeaderValue::from(range.len));
     if range.partial {
-        headers.insert(CONTENT_RANGE, HeaderValue::from_str(&content_range).unwrap_or(HeaderValue::from_static("bytes */0")));
+        headers.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_str(&content_range).unwrap_or(HeaderValue::from_static("bytes */0")),
+        );
     }
     response
 }
@@ -200,10 +224,14 @@ fn body_stream(state: AppState, range: ByteRange, head: bool) -> BoxStream {
         }
         let result = match state.backend {
             Backend::Prefix(prefix) => send_prefix(prefix, range, tx.clone(), state.cancel).await,
-            Backend::Seekable(reader) => send_seekable(reader, range, tx.clone(), state.cancel).await,
+            Backend::Seekable(reader) => {
+                send_seekable(reader, range, tx.clone(), state.cancel).await
+            }
         };
         if let Err(e) = result {
-            if e.kind() != std::io::ErrorKind::BrokenPipe && e.kind() != std::io::ErrorKind::ConnectionReset {
+            if e.kind() != std::io::ErrorKind::BrokenPipe
+                && e.kind() != std::io::ErrorKind::ConnectionReset
+            {
                 debug!(error = %e, "P2P HTTP stream read failed");
                 let _ = tx.send(Err(e)).await;
             }
@@ -235,7 +263,10 @@ async fn send_prefix(
             return Ok(());
         }
         if state.failed.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Soulseek download failed"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Soulseek download failed",
+            ));
         }
         let available = file.metadata().await?.len();
         if position >= available {
@@ -246,13 +277,19 @@ async fn send_prefix(
             }
             continue;
         }
-        let wanted = ((end - position + 1) as usize).min(CHUNK).min((available - position) as usize);
+        let wanted = ((end - position + 1) as usize)
+            .min(CHUNK)
+            .min((available - position) as usize);
         let read = file.read(&mut buffer[..wanted]).await?;
         if read == 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         }
-        if tx.send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read])))).await.is_err() {
+        if tx
+            .send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read]))))
+            .await
+            .is_err()
+        {
             return Ok(());
         }
         position += read as u64;
@@ -276,9 +313,14 @@ async fn send_seekable(
                 Err(_) => Err(std::io::Error::other("torrent stream lock poisoned")),
             }
         }
-    }).await.map_err(|e| std::io::Error::other(e.to_string()))??;
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))??;
     let Some(mut reader) = reader else {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "torrent stream is unavailable"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "torrent stream is unavailable",
+        ));
     };
     let result = async {
         reader.seek(std::io::SeekFrom::Start(range.start)).await?;
@@ -294,15 +336,23 @@ async fn send_seekable(
                 result = reader.read(&mut buffer[..wanted]) => result?,
             };
             if read == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "torrent stream ended early"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "torrent stream ended early",
+                ));
             }
-            if tx.send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read])))).await.is_err() {
+            if tx
+                .send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read]))))
+                .await
+                .is_err()
+            {
                 return Ok(());
             }
             left -= read as u64;
         }
         Ok(())
-    }.await;
+    }
+    .await;
     tokio::task::spawn_blocking({
         let shared = shared.clone();
         move || {
@@ -310,7 +360,9 @@ async fn send_seekable(
                 *guard = Some(reader);
             }
         }
-    }).await.map_err(|e| std::io::Error::other(e.to_string()))?;
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
     result
 }
 
@@ -343,25 +395,45 @@ fn parse_range(value: &str, total: u64) -> Option<RangeParse> {
             return Some(RangeParse::Unsatisfiable);
         }
         let len = suffix.min(total);
-        return Some(RangeParse::Valid(ByteRange { start: total - len, end: total - 1, len, partial: true }));
+        return Some(RangeParse::Valid(ByteRange {
+            start: total - len,
+            end: total - 1,
+            len,
+            partial: true,
+        }));
     }
     let start = first.trim().parse::<u64>().ok()?;
     if start >= total {
         return Some(RangeParse::Unsatisfiable);
     }
-    let end = if last.trim().is_empty() { total - 1 } else { last.trim().parse::<u64>().ok()?.min(total - 1) };
+    let end = if last.trim().is_empty() {
+        total - 1
+    } else {
+        last.trim().parse::<u64>().ok()?.min(total - 1)
+    };
     if end < start {
         return None;
     }
-    Some(RangeParse::Valid(ByteRange { start, end, len: end - start + 1, partial: true }))
+    Some(RangeParse::Valid(ByteRange {
+        start,
+        end,
+        len: end - start + 1,
+        partial: true,
+    }))
 }
 
 fn simple(status: StatusCode, text: &'static str) -> Response<BoxBody> {
-    let body = Full::new(Bytes::from_static(text.as_bytes())).map_err(|e| match e {}).boxed_unsync();
+    let body = Full::new(Bytes::from_static(text.as_bytes()))
+        .map_err(|e| match e {})
+        .boxed_unsync();
     let mut response = Response::new(body);
     *response.status_mut() = status;
-    response.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(text.len()));
-    response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(text.len()));
+    response
+        .headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
     response
 }
 
@@ -386,12 +458,42 @@ mod tests {
 
     #[test]
     fn parses_http_ranges() {
-        assert_eq!(valid("bytes=2-4", 10), ByteRange { start: 2, end: 4, len: 3, partial: true });
-        assert_eq!(valid("bytes=8-", 10), ByteRange { start: 8, end: 9, len: 2, partial: true });
-        assert_eq!(valid("bytes=-3", 10), ByteRange { start: 7, end: 9, len: 3, partial: true });
+        assert_eq!(
+            valid("bytes=2-4", 10),
+            ByteRange {
+                start: 2,
+                end: 4,
+                len: 3,
+                partial: true
+            }
+        );
+        assert_eq!(
+            valid("bytes=8-", 10),
+            ByteRange {
+                start: 8,
+                end: 9,
+                len: 2,
+                partial: true
+            }
+        );
+        assert_eq!(
+            valid("bytes=-3", 10),
+            ByteRange {
+                start: 7,
+                end: 9,
+                len: 3,
+                partial: true
+            }
+        );
         assert_eq!(valid("bytes=-99", 10).start, 0);
-        assert!(matches!(parse_range("bytes=10-", 10), Some(RangeParse::Unsatisfiable)));
-        assert!(matches!(parse_range("bytes=-0", 10), Some(RangeParse::Unsatisfiable)));
+        assert!(matches!(
+            parse_range("bytes=10-", 10),
+            Some(RangeParse::Unsatisfiable)
+        ));
+        assert!(matches!(
+            parse_range("bytes=-0", 10),
+            Some(RangeParse::Unsatisfiable)
+        ));
         assert!(parse_range("bytes=4-2", 10).is_none());
         assert!(parse_range("bytes=0-1,4-5", 10).is_none());
         assert!(parse_range("items=0-1", 10).is_none());

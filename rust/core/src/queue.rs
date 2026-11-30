@@ -14,7 +14,7 @@
 //! Фоновый режим ПК (`--background`, ссылки из браузера без окна): заявки `POST /add` смотрят на
 //! состояние своих карточек через `ticket_state`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -127,6 +127,8 @@ pub struct Queue {
     side_worker: Option<JoinHandle<()>>,
     /// загрузки, которые останавливаем ради паузы (а не отмены)
     pausing: HashSet<u64>,
+    /// URL удалённых Running-карточек: кэш очищается только после Finish рабочей нити.
+    cleanup_pending: HashMap<u64, String>,
     sink: Sink,
 }
 
@@ -135,16 +137,39 @@ impl Queue {
         Queue {
             jobs: Vec::new(),
             next_id: 1,
-            shared: Arc::new(Mutex::new(Shared { settings, ..Default::default() })),
+            shared: Arc::new(Mutex::new(Shared {
+                settings,
+                ..Default::default()
+            })),
             worker: None,
             side_worker: None,
             pausing: HashSet::new(),
+            cleanup_pending: HashMap::new(),
             sink,
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Общий кэш повторяющихся карточек живёт, пока хотя бы одна из них активна.
+    fn cache_to_cleanup(&self, id: u64, url: &str) -> Option<String> {
+        (!self
+            .jobs
+            .iter()
+            .any(|j| j.id != id && j.url == url && j.state.is_active()))
+        .then(|| url.to_string())
+    }
+
+    fn cleanup_owner(&self, id: u64, url: String) {
+        let Some(owner) = self.cache_to_cleanup(id, &url) else {
+            return;
+        };
+        #[cfg(all(feature = "p2p", not(test)))]
+        crate::p2p::cleanup_owner_async(owner);
+        #[cfg(any(not(feature = "p2p"), test))]
+        let _ = owner;
     }
 
     /// Настройки для следующих загрузок (текущая докачается со старыми).
@@ -158,13 +183,21 @@ impl Queue {
 
     /// Поставить ссылку в очередь (не запускает — см. `start`). `title` — своё название карточки
     /// (подписка); иначе название списка треков из браузера или сама ссылка.
-    pub fn add(&mut self, url: String, opts: JobOpts, sub_url: Option<String>, title: Option<String>) -> u64 {
+    pub fn add(
+        &mut self,
+        url: String,
+        opts: JobOpts,
+        sub_url: Option<String>,
+        title: Option<String>,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.jobs.push(Job {
             id,
             // Список треков из браузера: вместо «vgdlist:C:\…» — название плейлиста.
-            title: title.or_else(|| crate::music::list_title(&url)).unwrap_or_else(|| url.clone()),
+            title: title
+                .or_else(|| crate::music::list_title(&url))
+                .unwrap_or_else(|| url.clone()),
             url,
             stage: "queued".into(),
             item: String::new(),
@@ -198,12 +231,15 @@ impl Queue {
 
     /// Идёт загрузка (в любой из двух нитей).
     pub fn busy(&self) -> bool {
-        self.worker.as_ref().is_some_and(|w| !w.is_finished()) || self.side_worker.as_ref().is_some_and(|w| !w.is_finished())
+        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+            || self.side_worker.as_ref().is_some_and(|w| !w.is_finished())
     }
 
     /// Есть ли что-то в очереди или в работе.
     pub fn active(&self) -> bool {
-        self.jobs.iter().any(|j| matches!(j.state, State::Queued | State::Running))
+        self.jobs
+            .iter()
+            .any(|j| matches!(j.state, State::Queued | State::Running))
     }
 
     /// Запустить нити, если есть что качать.
@@ -215,7 +251,11 @@ impl Queue {
         }
         // Небольшую музыку качаем рядом с основной нитью, не дожидаясь очереди.
         let side_busy = self.side_worker.as_ref().is_some_and(|w| !w.is_finished());
-        let small = self.lock().queue.iter().any(|(_, u, _)| crate::music::is_small_music(u));
+        let small = self
+            .lock()
+            .queue
+            .iter()
+            .any(|(_, u, _)| crate::music::is_small_music(u));
         if !side_busy && small {
             let (shared, sink) = (self.shared.clone(), self.sink.clone());
             self.side_worker = Some(std::thread::spawn(move || work(shared, sink, true)));
@@ -223,7 +263,12 @@ impl Queue {
     }
 
     fn cancel_running(&self, id: u64) -> bool {
-        let c = self.lock().current.iter().find(|(cid, _)| *cid == id).map(|(_, c)| c.clone());
+        let c = self
+            .lock()
+            .current
+            .iter()
+            .find(|(cid, _)| *cid == id)
+            .map(|(_, c)| c.clone());
         match c {
             Some(c) => {
                 std::thread::spawn(move || c.cancel());
@@ -235,16 +280,21 @@ impl Queue {
 
     /// Отменить. true — отменяется идущая загрузка (закончится событием `Finish`).
     pub fn cancel(&mut self, id: u64) -> bool {
-        let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else { return false };
+        let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return false;
+        };
+        let url = j.url.clone();
         match j.state {
             State::Queued | State::Paused => {
                 j.state = State::Cancelled;
                 j.stage = "cancel".into();
                 j.message.clear();
                 self.sync();
+                self.cleanup_owner(id, url);
                 false
             }
             State::Running => {
+                // Физическое удаление только после Finish: рабочая нить ещё пишет в кэш.
                 self.pausing.remove(&id);
                 self.cancel_running(id)
             }
@@ -255,7 +305,9 @@ impl Queue {
     /// Пауза: ссылка остаётся на своём месте, «продолжить» докачает с того же места
     /// (скачанное пропустится по архиву, недокачанный файл yt-dlp продолжит).
     pub fn pause(&mut self, id: u64) {
-        let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else { return };
+        let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
         match j.state {
             State::Queued => {
                 j.state = State::Paused;
@@ -273,14 +325,23 @@ impl Queue {
 
     /// Поставить на паузу всё (на Android — по `onTimeout` службы): ждущие и идущие.
     pub fn pause_all(&mut self) {
-        let ids: Vec<u64> = self.jobs.iter().filter(|j| matches!(j.state, State::Queued | State::Running)).map(|j| j.id).collect();
+        let ids: Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|j| matches!(j.state, State::Queued | State::Running))
+            .map(|j| j.id)
+            .collect();
         for id in ids {
             self.pause(id);
         }
     }
 
     pub fn resume(&mut self, id: u64) {
-        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id && j.state == State::Paused) {
+        if let Some(j) = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id && j.state == State::Paused)
+        {
             j.state = State::Queued;
             j.stage = "queued".into();
             j.message.clear();
@@ -294,14 +355,19 @@ impl Queue {
     /// в порядке загрузки.
     pub fn move_job(&mut self, id: u64, dir: i32) {
         let waiting = |j: &Job| matches!(j.state, State::Queued | State::Paused);
-        let Some(i) = self.jobs.iter().position(|j| j.id == id) else { return };
+        let Some(i) = self.jobs.iter().position(|j| j.id == id) else {
+            return;
+        };
         if !waiting(&self.jobs[i]) {
             return;
         }
         let k = if dir < 0 {
             self.jobs[..i].iter().rposition(waiting)
         } else {
-            self.jobs[i + 1..].iter().position(waiting).map(|k| k + i + 1)
+            self.jobs[i + 1..]
+                .iter()
+                .position(waiting)
+                .map(|k| k + i + 1)
         };
         if let Some(k) = k {
             self.jobs.swap(i, k);
@@ -325,7 +391,19 @@ impl Queue {
     }
 
     pub fn remove(&mut self, id: u64) {
+        let Some(job) = self.jobs.iter().find(|j| j.id == id) else {
+            return;
+        };
+        let (state, url) = (job.state, job.url.clone());
+        if state == State::Running {
+            self.pausing.remove(&id);
+            self.cancel_running(id);
+            self.cleanup_pending.insert(id, url);
+        } else {
+            self.cleanup_owner(id, url);
+        }
         self.jobs.retain(|j| j.id != id);
+        self.sync();
     }
 
     /// Повторить отменённую или упавшую загрузку: скачанное раньше пропустится по архиву.
@@ -343,9 +421,18 @@ impl Queue {
         self.start();
     }
 
-    /// Убрать законченные карточки.
+    /// Убрать законченные карточки и их P2P-кэш, если его не использует активная копия URL.
     pub fn clear_done(&mut self) {
+        let removed: Vec<(u64, String)> = self
+            .jobs
+            .iter()
+            .filter(|j| !j.state.is_active())
+            .map(|j| (j.id, j.url.clone()))
+            .collect();
         self.jobs.retain(|j| j.state.is_active());
+        for (id, url) in removed {
+            self.cleanup_owner(id, url);
+        }
     }
 
     /// Остановить всё (выход из программы): очередь пустеет, идущие загрузки отменяются.
@@ -365,7 +452,9 @@ impl Queue {
                 if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
                     j.state = State::Running;
                     // ссылка вместо названия (видео уже скачано раньше) не затирает настоящее название
-                    if !p.title.is_empty() && !(p.title.starts_with("http") && !j.title.starts_with("http")) {
+                    if !p.title.is_empty()
+                        && !(p.title.starts_with("http") && !j.title.starts_with("http"))
+                    {
                         j.title = p.title.clone();
                     }
                     j.stage = p.stage.clone();
@@ -386,7 +475,12 @@ impl Queue {
             Event::Log(m) => Outcome::Log(m),
             Event::Finish(id, state, files, err) => {
                 // Остановили ради паузы — карточка «на паузе», а не «отменено».
-                let state = if self.pausing.remove(&id) && state == State::Cancelled { State::Paused } else { state };
+                let state = if self.pausing.remove(&id) && state == State::Cancelled {
+                    State::Paused
+                } else {
+                    state
+                };
+                let removed_url = self.cleanup_pending.remove(&id);
                 if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
                     j.state = state;
                     j.stage = match state {
@@ -410,7 +504,18 @@ impl Queue {
                         String::new()
                     };
                     j.files = files;
-                    j.error = err.map(|e| e.lines().next().unwrap_or("").chars().take(200).collect()).unwrap_or_default();
+                    j.error = err
+                        .map(|e| e.lines().next().unwrap_or("").chars().take(200).collect())
+                        .unwrap_or_default();
+                }
+                let removed = removed_url.is_some();
+                let url = removed_url.or_else(|| self.job(id).map(|j| j.url.clone()));
+                if state != State::Paused
+                    && (removed || matches!(state, State::Done | State::Cancelled))
+                {
+                    if let Some(url) = url {
+                        self.cleanup_owner(id, url);
+                    }
                 }
                 Outcome::Finished(id)
             }
@@ -430,13 +535,18 @@ impl Queue {
         if let Some(j) = mine.iter().find(|j| j.state == State::Running) {
             return TicketState::Running(j.percent);
         }
-        if mine.iter().any(|j| matches!(j.state, State::Queued | State::Paused)) {
+        if mine
+            .iter()
+            .any(|j| matches!(j.state, State::Queued | State::Paused))
+        {
             return TicketState::Queued;
         }
         let files: usize = mine.iter().map(|j| j.files.len()).sum();
         match mine.iter().find(|j| j.state == State::Error) {
             Some(j) if files == 0 => TicketState::Error(j.error.clone()),
-            _ if mine.iter().all(|j| j.state == State::Cancelled) => TicketState::Error("отменено".into()),
+            _ if mine.iter().all(|j| j.state == State::Cancelled) => {
+                TicketState::Error("отменено".into())
+            }
             _ if files == 0 => TicketState::Done("уже было скачано раньше".into()),
             _ => TicketState::Done(format!("файлов: {files}")),
         }
@@ -453,7 +563,9 @@ fn work(shared: Arc<Mutex<Shared>>, sink: Sink, side: bool) {
                 break;
             }
             let pos = if side {
-                sh.queue.iter().position(|(_, u, _)| crate::music::is_small_music(u))
+                sh.queue
+                    .iter()
+                    .position(|(_, u, _)| crate::music::is_small_music(u))
             } else if sh.queue.is_empty() {
                 None
             } else {
@@ -482,7 +594,12 @@ fn work(shared: Arc<Mutex<Shared>>, sink: Sink, side: bool) {
                 if !m.is_empty() {
                     sink(Event::Log(m.clone()));
                 }
-                Event::Finish(id, State::Cancelled, Vec::new(), if m.is_empty() { None } else { Some(m) })
+                Event::Finish(
+                    id,
+                    State::Cancelled,
+                    Vec::new(),
+                    if m.is_empty() { None } else { Some(m) },
+                )
             }
             Err(DlError::Failed(m)) => {
                 sink(Event::Log(format!("Ошибка ({url}): {m}")));
@@ -548,14 +665,25 @@ mod tests {
     }
 
     fn queued_urls(q: &Queue) -> Vec<String> {
-        q.shared.lock().unwrap().queue.iter().map(|(_, u, _)| u.clone()).collect()
+        q.shared
+            .lock()
+            .unwrap()
+            .queue
+            .iter()
+            .map(|(_, u, _)| u.clone())
+            .collect()
     }
 
     #[test]
     fn order_pause_resume_move() {
         let mut q = quiet();
         let a = q.add("https://a".into(), JobOpts::default(), None, None);
-        let b = q.add("https://b".into(), JobOpts::default(), None, Some("Бэ".into()));
+        let b = q.add(
+            "https://b".into(),
+            JobOpts::default(),
+            None,
+            Some("Бэ".into()),
+        );
         let c = q.add("https://c".into(), JobOpts::default(), None, None);
         assert_eq!(q.job(b).unwrap().title, "Бэ");
         assert_eq!(q.job(a).unwrap().title, "https://a");
@@ -578,13 +706,34 @@ mod tests {
     fn finish_after_pause_is_paused_not_cancelled() {
         let mut q = quiet();
         let a = q.add("https://a".into(), JobOpts::default(), None, None);
-        q.handle(Event::Progress(a, Progress { stage: "video".into(), percent: 40.0, title: "Видео".into(), ..Default::default() }));
+        q.handle(Event::Progress(
+            a,
+            Progress {
+                stage: "video".into(),
+                percent: 40.0,
+                title: "Видео".into(),
+                ..Default::default()
+            },
+        ));
         assert_eq!(q.job(a).unwrap().state, State::Running);
         assert_eq!(q.job(a).unwrap().title, "Видео");
-        q.handle(Event::Progress(a, Progress { title: "https://youtu.be/x".into(), ..Default::default() }));
-        assert_eq!(q.job(a).unwrap().title, "Видео", "ссылка не затирает название");
+        q.handle(Event::Progress(
+            a,
+            Progress {
+                title: "https://youtu.be/x".into(),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(
+            q.job(a).unwrap().title,
+            "Видео",
+            "ссылка не затирает название"
+        );
         q.pause(a);
-        assert_eq!(q.handle(Event::Finish(a, State::Cancelled, vec![], None)), Outcome::Finished(a));
+        assert_eq!(
+            q.handle(Event::Finish(a, State::Cancelled, vec![], None)),
+            Outcome::Finished(a)
+        );
         assert_eq!(q.job(a).unwrap().state, State::Paused);
         assert_eq!(q.job(a).unwrap().stage, "paused");
         // а обычная отмена — «отменено»
@@ -600,14 +749,28 @@ mod tests {
         let a = q.add("https://a".into(), JobOpts::default(), None, None);
         let b = q.add("https://b".into(), JobOpts::default(), None, None);
         assert_eq!(q.ticket_state(&[a, b]), TicketState::Queued);
-        q.handle(Event::Progress(a, Progress { percent: 55.0, ..Default::default() }));
+        q.handle(Event::Progress(
+            a,
+            Progress {
+                percent: 55.0,
+                ..Default::default()
+            },
+        ));
         assert_eq!(q.ticket_state(&[a, b]), TicketState::Running(55.0));
         q.handle(Event::Finish(a, State::Done, vec!["x.mkv".into()], None));
         assert_eq!(q.job(a).unwrap().message, "файлов: 1");
         assert_eq!(q.job(a).unwrap().percent, 100.0);
-        q.handle(Event::Finish(b, State::Error, vec![], Some("HTTP 403\nподробности".into())));
+        q.handle(Event::Finish(
+            b,
+            State::Error,
+            vec![],
+            Some("HTTP 403\nподробности".into()),
+        ));
         assert_eq!(q.job(b).unwrap().error, "HTTP 403");
-        assert_eq!(q.ticket_state(&[a, b]), TicketState::Done("файлов: 1".into()));
+        assert_eq!(
+            q.ticket_state(&[a, b]),
+            TicketState::Done("файлов: 1".into())
+        );
         assert_eq!(q.ticket_state(&[b]), TicketState::Error("HTTP 403".into()));
         q.retry(b);
         q.stop_all();
@@ -652,7 +815,10 @@ mod tests {
         assert_eq!(q.jobs[0].id, a);
         // перетаскивание
         q.reorder(&[c, a, d, 999]);
-        assert_eq!(q.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), [c, a, d, b]);
+        assert_eq!(
+            q.jobs.iter().map(|j| j.id).collect::<Vec<_>>(),
+            [c, a, d, b]
+        );
         assert_eq!(queued_urls(&q), ["https://c", "https://d"]);
     }
 
@@ -662,7 +828,48 @@ mod tests {
         let a = q.add("https://a".into(), JobOpts::default(), None, None);
         let b = q.add("https://b".into(), JobOpts::default(), None, None);
         q.pause_all();
-        assert!([a, b].iter().all(|id| q.job(*id).unwrap().state == State::Paused));
+        assert!([a, b]
+            .iter()
+            .all(|id| q.job(*id).unwrap().state == State::Paused));
         assert!(queued_urls(&q).is_empty());
+    }
+
+    #[test]
+    fn pause_keeps_cache_owner() {
+        let mut q = quiet();
+        let url = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+        let a = q.add(url.into(), JobOpts::default(), None, None);
+        q.handle(Event::Progress(a, Progress::default()));
+        q.pause(a);
+        q.handle(Event::Finish(a, State::Cancelled, vec![], None));
+        assert_eq!(q.job(a).unwrap().state, State::Paused);
+        assert!(q.cleanup_pending.is_empty());
+        assert_eq!(q.cache_to_cleanup(a + 1, url), None);
+    }
+
+    #[test]
+    fn remove_running_defers_cleanup_until_finish() {
+        let mut q = quiet();
+        let url = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+        let a = q.add(url.into(), JobOpts::default(), None, None);
+        q.handle(Event::Progress(a, Progress::default()));
+        q.remove(a);
+        assert!(q.job(a).is_none());
+        assert_eq!(q.cleanup_pending.get(&a).map(String::as_str), Some(url));
+        q.handle(Event::Finish(a, State::Cancelled, vec![], None));
+        assert!(!q.cleanup_pending.contains_key(&a));
+    }
+
+    #[test]
+    fn duplicate_active_url_retains_shared_cache() {
+        let mut q = quiet();
+        let url = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+        let a = q.add(url.into(), JobOpts::default(), None, None);
+        let b = q.add(url.into(), JobOpts::default(), None, None);
+        q.handle(Event::Progress(a, Progress::default()));
+        q.handle(Event::Finish(a, State::Done, vec![], None));
+        assert_eq!(q.cache_to_cleanup(a, url), None);
+        q.handle(Event::Finish(b, State::Done, vec![], None));
+        assert_eq!(q.cache_to_cleanup(b, url), Some(url.to_string()));
     }
 }

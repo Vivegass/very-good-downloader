@@ -67,7 +67,11 @@ pub fn audio_id(url: &str) -> Option<String> {
     if id.starts_with("_playlist") || id.starts_with('s') || !id.contains('_') {
         return None;
     }
-    let ok = id.trim_start_matches('-').split('_').next().is_some_and(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit()));
+    let ok = id
+        .trim_start_matches('-')
+        .split('_')
+        .next()
+        .is_some_and(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit()));
     ok.then(|| id.to_string())
 }
 
@@ -82,7 +86,12 @@ mod tests {
     struct Fake;
     impl VkBackend for Fake {
         fn search(&self, q: &str, count: u32) -> Result<Vec<VkHit>, String> {
-            Ok((0..count).map(|i| VkHit { title: format!("{q} {i}"), ..Default::default() }).collect())
+            Ok((0..count)
+                .map(|i| VkHit {
+                    title: format!("{q} {i}"),
+                    ..Default::default()
+                })
+                .collect())
         }
         fn logged_in(&self) -> bool {
             true
@@ -91,8 +100,14 @@ mod tests {
 
     #[test]
     fn audio_ids() {
-        assert_eq!(audio_id("https://vk.com/audio-2001949618_118949618").as_deref(), Some("-2001949618_118949618"));
-        assert_eq!(audio_id("https://vk.ru/audio371745461_456289486?x=1").as_deref(), Some("371745461_456289486"));
+        assert_eq!(
+            audio_id("https://vk.com/audio-2001949618_118949618").as_deref(),
+            Some("-2001949618_118949618")
+        );
+        assert_eq!(
+            audio_id("https://vk.ru/audio371745461_456289486?x=1").as_deref(),
+            Some("371745461_456289486")
+        );
         assert_eq!(audio_id("https://vk.com/audio_playlist-2000_1"), None);
         assert_eq!(audio_id("https://vk.com/audios123"), None);
         assert_eq!(audio_id("https://vk.com/audio"), None);

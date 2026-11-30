@@ -67,7 +67,17 @@ fn is_transient_status(code: u16) -> bool {
 
 impl Request {
     fn new(method: Method, url: &str) -> Self {
-        Request { method, url: url.to_string(), headers: Vec::new(), form: None, timeout: 40, connect_timeout: None, retries: 0, follow: true, proxy: None }
+        Request {
+            method,
+            url: url.to_string(),
+            headers: Vec::new(),
+            form: None,
+            timeout: 40,
+            connect_timeout: None,
+            retries: 0,
+            follow: true,
+            proxy: None,
+        }
     }
 
     /// Заголовок `Имя: значение`.
@@ -97,7 +107,12 @@ impl Request {
 
     /// Тело `application/x-www-form-urlencoded` (`curl --data-urlencode k=v`).
     pub fn form(mut self, pairs: &[(&str, &str)]) -> Self {
-        self.form = Some(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        self.form = Some(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        );
         self
     }
 
@@ -149,7 +164,10 @@ impl Request {
     }
 
     /// Одна попытка; `sink` получает тело по частям. Возвращает код и итоговый адрес.
-    fn once(&self, sink: &mut dyn FnMut(&mut dyn Read) -> std::io::Result<()>) -> Result<(u16, String), String> {
+    fn once(
+        &self,
+        sink: &mut dyn FnMut(&mut dyn Read) -> std::io::Result<()>,
+    ) -> Result<(u16, String), String> {
         let agent = self.agent()?;
         let result = match self.method {
             Method::Get => {
@@ -179,7 +197,10 @@ impl Request {
     }
 
     /// С повторами при временных сбоях.
-    fn run(&self, sink: &mut dyn FnMut(&mut dyn Read) -> std::io::Result<()>) -> Result<(u16, String), String> {
+    fn run(
+        &self,
+        sink: &mut dyn FnMut(&mut dyn Read) -> std::io::Result<()>,
+    ) -> Result<(u16, String), String> {
         let mut attempt = 0;
         loop {
             let r = self.once(sink);
@@ -213,22 +234,28 @@ impl Request {
     /// Тело ответа как JSON.
     pub fn json(&self) -> Result<serde_json::Value, String> {
         let r = self.send()?;
-        serde_json::from_slice(&r.body).map_err(|_| format!("непонятный ответ от {}", host(&self.url)))
+        serde_json::from_slice(&r.body)
+            .map_err(|_| format!("непонятный ответ от {}", host(&self.url)))
     }
 
     /// Только код ответа (тело не читается целиком).
     pub fn status(&self) -> Result<u16, String> {
-        self.run(&mut |r| std::io::copy(&mut r.take(1 << 16), &mut std::io::sink()).map(|_| ())).map(|(s, _)| s)
+        self.run(&mut |r| std::io::copy(&mut r.take(1 << 16), &mut std::io::sink()).map(|_| ()))
+            .map(|(s, _)| s)
     }
 
     /// Адрес после всех редиректов (`curl -w %{url_effective}`): короткие ссылки spotify.link и т. п.
     pub fn final_url(&self) -> Result<String, String> {
-        self.run(&mut |r| std::io::copy(&mut r.take(1 << 20), &mut std::io::sink()).map(|_| ())).map(|(_, u)| u)
+        self.run(&mut |r| std::io::copy(&mut r.take(1 << 20), &mut std::io::sink()).map(|_| ()))
+            .map(|(_, u)| u)
     }
 
     /// Скачать в файл (`curl -o`). Файл пишется рядом с расширением `.part` и переименовывается в конце.
     pub fn download(&self, path: &Path) -> Result<u16, String> {
-        let part = path.with_extension(format!("{}.part", path.extension().and_then(|e| e.to_str()).unwrap_or("")));
+        let part = path.with_extension(format!(
+            "{}.part",
+            path.extension().and_then(|e| e.to_str()).unwrap_or("")
+        ));
         let result = self.run(&mut |r| {
             let mut f = std::fs::File::create(&part)?;
             std::io::copy(r, &mut f)?;
@@ -248,7 +275,10 @@ impl Request {
 
 /// Хост из ссылки — для сообщений об ошибках.
 pub fn host(url: &str) -> &str {
-    url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(url)
+    url.split("://")
+        .nth(1)
+        .and_then(|r| r.split('/').next())
+        .unwrap_or(url)
 }
 
 /// Текст ошибки с ключевыми словами, по которым `net::is_network_error` узнаёт обрыв связи.
@@ -307,13 +337,20 @@ mod tests {
     }
 
     fn ok(body: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     #[test]
     fn get_text_headers_and_ua() {
         let (addr, h) = serve(vec![ok("привет")]);
-        let t = get(&format!("{addr}/x")).ua("VGD-test").header_line("X-A: 1").text().unwrap();
+        let t = get(&format!("{addr}/x"))
+            .ua("VGD-test")
+            .header_line("X-A: 1")
+            .text()
+            .unwrap();
         assert_eq!(t, "привет");
         let seen = h.join().unwrap();
         let req = seen[0].to_ascii_lowercase();
@@ -333,7 +370,8 @@ mod tests {
 
     #[test]
     fn retries_on_503_then_ok() {
-        let busy = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        let busy =
+            "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
         let (addr, h) = serve(vec![busy, ok("{\"a\":1}")]);
         let v = get(&addr).retries(2).json().unwrap();
         assert_eq!(v["a"], 1);
@@ -343,11 +381,19 @@ mod tests {
     #[test]
     fn post_form_and_basic_auth() {
         let (addr, h) = serve(vec![ok("{}")]);
-        post(&addr).basic_auth("id", "secret").form(&[("grant_type", "client_credentials"), ("q", "а б")]).text().unwrap();
+        post(&addr)
+            .basic_auth("id", "secret")
+            .form(&[("grant_type", "client_credentials"), ("q", "а б")])
+            .text()
+            .unwrap();
         let req = h.join().unwrap().remove(0);
         assert!(req.starts_with("POST "));
         assert!(req.contains("Basic aWQ6c2VjcmV0"), "{req}");
-        assert!(req.contains("grant_type=client_credentials&q=%D0%B0+%D0%B1") || req.contains("q=%D0%B0%20%D0%B1"), "{req}");
+        assert!(
+            req.contains("grant_type=client_credentials&q=%D0%B0+%D0%B1")
+                || req.contains("q=%D0%B0%20%D0%B1"),
+            "{req}"
+        );
     }
 
     #[test]
@@ -387,7 +433,10 @@ mod live {
     #[test]
     #[ignore]
     fn live_https() {
-        let v = super::get("https://api.deezer.com/search?q=daft%20punk&limit=1").timeout(20).json().unwrap();
+        let v = super::get("https://api.deezer.com/search?q=daft%20punk&limit=1")
+            .timeout(20)
+            .json()
+            .unwrap();
         assert!(v["data"].is_array(), "{v}");
         assert!(crate::net::online());
     }

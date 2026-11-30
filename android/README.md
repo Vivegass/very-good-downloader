@@ -74,7 +74,7 @@ Debug-сборка ставится как отдельное приложени
 | Файл | Что делает |
 |---|---|
 | `Vgd.kt` | распаковка Python/yt-dlp/ffmpeg (youtubedl-android), пути → `init` в Rust, очередь `Core` → `StateFlow`, MediaScanner |
-| `ShareActivity.kt` | «Поделиться», «Открыть с помощью» (youtube.com, youtu.be), выделенный текст: ссылка сразу в очередь, экран не открывается |
+| `ShareActivity.kt` | «Поделиться», «Открыть с помощью» (youtube.com, youtu.be, magnet), выделенный текст: ссылка сразу в очередь, экран не открывается |
 | `ClipTileService.kt` + `ClipActivity.kt` | плитка в шторке «Скачать из буфера» |
 | `DownloadService.kt` | служба переднего плана `dataSync`: прогресс, WakeLock + WifiLock, `onTimeout` (Android 15) → пауза |
 | `Notifications.kt` | уведомления прогресса и «скачано / не скачалось» |

@@ -29,12 +29,20 @@ pub fn spotify_dir() -> Option<PathBuf> {
 /// Spotify из Microsoft Store: Spicetify его не поддерживает.
 pub fn store_spotify() -> bool {
     std::fs::read_dir(env_dir("LOCALAPPDATA").join("Packages"))
-        .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with("SpotifyAB.SpotifyMusic")))
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("SpotifyAB.SpotifyMusic")
+            })
+        })
         .unwrap_or(false)
 }
 
 pub fn spicetify_exe() -> Option<PathBuf> {
-    let p = env_dir("LOCALAPPDATA").join("spicetify").join("spicetify.exe");
+    let p = env_dir("LOCALAPPDATA")
+        .join("spicetify")
+        .join("spicetify.exe");
     p.exists().then_some(p)
 }
 
@@ -66,7 +74,11 @@ pub enum Status {
 /// Есть ли кнопки в Spotify сейчас: Spicetify распаковал интерфейс в `Apps\xpui` и в нём наше расширение.
 pub fn status() -> Status {
     let Some(dir) = spotify_dir() else {
-        return if store_spotify() { Status::Store } else { Status::NoSpotify };
+        return if store_spotify() {
+            Status::Store
+        } else {
+            Status::NoSpotify
+        };
     };
     let xpui = dir.join("Apps").join("xpui");
     let patched = xpui.join("index.html").exists() && !dir.join("Apps").join("xpui.spa").exists();
@@ -83,7 +95,11 @@ fn run(exe: &Path, args: &[&str], log: &dyn Fn(String)) -> Result<String, String
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("не удалось запустить spicetify: {e}"))?;
-    let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
     // Spicetify раскрашивает вывод — убираем escape-коды.
     let clean: String = strip_ansi(&text);
     for l in clean.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -92,7 +108,13 @@ fn run(exe: &Path, args: &[&str], log: &dyn Fn(String)) -> Result<String, String
     if o.status.success() && !clean.contains("error") {
         Ok(clean)
     } else {
-        Err(clean.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("ошибка").trim().to_string())
+        Err(clean
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("ошибка")
+            .trim()
+            .to_string())
     }
 }
 
@@ -121,7 +143,11 @@ fn latest_spicetify() -> Result<(String, String), String> {
         .timeout(30)
         .json()
         .map_err(|_| "GitHub не ответил".to_string())?;
-    let ver = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+    let ver = v["tag_name"]
+        .as_str()
+        .unwrap_or("")
+        .trim_start_matches('v')
+        .to_string();
     let url = v["assets"]
         .as_array()
         .into_iter()
@@ -135,7 +161,9 @@ fn latest_spicetify() -> Result<(String, String), String> {
 
 fn installed_version(exe: &Path) -> Option<String> {
     let o = command(exe).arg("-v").output().ok()?;
-    let v = strip_ansi(&String::from_utf8_lossy(&o.stdout)).trim().to_string();
+    let v = strip_ansi(&String::from_utf8_lossy(&o.stdout))
+        .trim()
+        .to_string();
     (!v.is_empty()).then_some(v)
 }
 
@@ -146,27 +174,45 @@ fn ensure_spicetify(log: &dyn Fn(String)) -> Result<PathBuf, String> {
     match (&have, &latest) {
         (Some((exe, v)), Ok((lv, _))) if vtuple(v) >= vtuple(lv) => return Ok(exe.clone()),
         (Some((exe, v)), Err(e)) => {
-            log(format!("Не узнал, есть ли новый Spicetify ({e}) — оставляю {v}."));
+            log(format!(
+                "Не узнал, есть ли новый Spicetify ({e}) — оставляю {v}."
+            ));
             return Ok(exe.clone());
         }
         _ => {}
     }
     let (ver, url) = latest?;
     log(match &have {
-        Some((_, v)) => format!("Обновляю Spicetify {v} → {ver} (новые версии Spotify нужен свежий Spicetify)…"),
+        Some((_, v)) => {
+            format!("Обновляю Spicetify {v} → {ver} (новые версии Spotify нужен свежий Spicetify)…")
+        }
         None => format!("Ставлю Spicetify {ver}…"),
     });
     let dir = env_dir("LOCALAPPDATA").join("spicetify");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let zip = std::env::temp_dir().join(format!("spicetify-{ver}.zip"));
-    let ok = crate::http::get(&url).ua("VeryGoodDownloader").timeout(300).download(&zip).is_ok_and(|code| code < 400);
+    let ok = crate::http::get(&url)
+        .ua("VeryGoodDownloader")
+        .timeout(300)
+        .download(&zip)
+        .is_ok_and(|code| code < 400);
     if !ok {
         return Err("не удалось скачать Spicetify".into());
     }
     // tar в Windows 10+ умеет zip.
     // Именно tar из Windows (bsdtar): GNU tar из Git принимает «C:» за сетевой адрес.
     let tar = env_dir("SystemRoot").join("System32").join("tar.exe");
-    let ok = command(if tar.exists() { tar } else { PathBuf::from("tar") }).arg("-xf").arg(&zip).arg("-C").arg(&dir).status().is_ok_and(|s| s.success());
+    let ok = command(if tar.exists() {
+        tar
+    } else {
+        PathBuf::from("tar")
+    })
+    .arg("-xf")
+    .arg(&zip)
+    .arg("-C")
+    .arg(&dir)
+    .status()
+    .is_ok_and(|s| s.success());
     let _ = std::fs::remove_file(&zip);
     if !ok {
         return Err("не удалось распаковать Spicetify".into());
@@ -186,7 +232,9 @@ fn ini_value(ini: &str, key: &str) -> Option<String> {
 /// `backup`: убираем её в сторону (не удаляем) и сбрасываем запись о ней.
 fn reset_foreign_backup(spotify: &Path, log: &dyn Fn(String)) {
     let ini_path = config_dir().join("config-xpui.ini");
-    let Ok(ini) = std::fs::read_to_string(&ini_path) else { return };
+    let Ok(ini) = std::fs::read_to_string(&ini_path) else {
+        return;
+    };
     let path_same = ini_value(&ini, "spotify_path").is_some_and(|p| Path::new(&p) == spotify);
     let backup_ver = ini_value(&ini, "version").unwrap_or_default();
     // Чистый Spotify (xpui.spa на месте) + старая запись о копии = копия устарела (Spotify обновился).
@@ -196,16 +244,24 @@ fn reset_foreign_backup(spotify: &Path, log: &dyn Fn(String)) {
     }
     let old = config_dir().join("Backup");
     if old.exists() {
-        let to = config_dir().join(format!("Backup-{}", backup_ver.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_")));
+        let to = config_dir().join(format!(
+            "Backup-{}",
+            backup_ver.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_")
+        ));
         let _ = std::fs::remove_dir_all(&to);
         if std::fs::rename(&old, &to).is_ok() {
-            log(format!("Старую копию Spicetify (Spotify {backup_ver}) отложил в {}", to.display()));
+            log(format!(
+                "Старую копию Spicetify (Spotify {backup_ver}) отложил в {}",
+                to.display()
+            ));
         }
     }
     let fixed: Vec<String> = ini
         .lines()
         .map(|l| match l.split_once('=') {
-            Some((k, _)) if k.trim() == "version" || k.trim() == "with" => format!("{} = ", k.trim_end()),
+            Some((k, _)) if k.trim() == "version" || k.trim() == "with" => {
+                format!("{} = ", k.trim_end())
+            }
             _ => l.to_string(),
         })
         .collect();
@@ -215,11 +271,20 @@ fn reset_foreign_backup(spotify: &Path, log: &dyn Fn(String)) {
 /// Поставить кнопки в Spotify (или вернуть их после обновления Spotify).
 /// `restart` — Spicetify сам перезапустит Spotify, если он открыт.
 pub fn install(restart: bool, log: &dyn Fn(String)) -> Result<(), String> {
-    let spotify = match status() {
-        Status::NoSpotify => return Err("Spotify для Windows не найден (нужна версия с spotify.com, не из Microsoft Store)".into()),
-        Status::Store => return Err("Spotify из Microsoft Store не поддерживается — поставьте версию с spotify.com".into()),
-        _ => spotify_dir().unwrap(),
-    };
+    let spotify =
+        match status() {
+            Status::NoSpotify => return Err(
+                "Spotify для Windows не найден (нужна версия с spotify.com, не из Microsoft Store)"
+                    .into(),
+            ),
+            Status::Store => {
+                return Err(
+                    "Spotify из Microsoft Store не поддерживается — поставьте версию с spotify.com"
+                        .into(),
+                )
+            }
+            _ => spotify_dir().unwrap(),
+        };
     let exe = ensure_spicetify(log)?;
     // Первый запуск создаёт config-xpui.ini.
     if !config_dir().join("config-xpui.ini").exists() {
@@ -227,7 +292,8 @@ pub fn install(restart: bool, log: &dyn Fn(String)) -> Result<(), String> {
     }
     let ext_dir = config_dir().join("Extensions");
     std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
-    std::fs::write(ext_dir.join(EXT_NAME), EXTENSION_JS).map_err(|e| format!("не записал {EXT_NAME}: {e}"))?;
+    std::fs::write(ext_dir.join(EXT_NAME), EXTENSION_JS)
+        .map_err(|e| format!("не записал {EXT_NAME}: {e}"))?;
     reset_foreign_backup(&spotify, log);
     let prefs = spotify.join("prefs");
     let spotify_s = spotify.to_string_lossy().into_owned();
@@ -239,12 +305,21 @@ pub fn install(restart: bool, log: &dyn Fn(String)) -> Result<(), String> {
     run(&exe, &cfg, log)?;
     // Добавить vgd.js к уже включённым расширениям (не трогая остальные).
     let ini = std::fs::read_to_string(config_dir().join("config-xpui.ini")).unwrap_or_default();
-    if !ini_value(&ini, "extensions").unwrap_or_default().split('|').any(|e| e.trim() == EXT_NAME) {
+    if !ini_value(&ini, "extensions")
+        .unwrap_or_default()
+        .split('|')
+        .any(|e| e.trim() == EXT_NAME)
+    {
         run(&exe, &["config", "extensions", EXT_NAME], log)?;
     }
     // Spicetify уже применён к этому Spotify — достаточно `apply`; чистый Spotify — сначала `backup`.
-    let applied = !spotify.join("Apps").join("xpui.spa").exists() && spotify.join("Apps").join("xpui").is_dir();
-    let mut args = if applied { vec!["apply"] } else { vec!["backup", "apply"] };
+    let applied = !spotify.join("Apps").join("xpui.spa").exists()
+        && spotify.join("Apps").join("xpui").is_dir();
+    let mut args = if applied {
+        vec!["apply"]
+    } else {
+        vec!["backup", "apply"]
+    };
     if !restart {
         args.push("--no-restart");
     }
@@ -268,24 +343,43 @@ pub fn repair(log: &dyn Fn(String)) -> Option<Result<(), String>> {
     if spotify_running() {
         return None;
     }
-    log(if outdated { "Обновляю кнопки «скачать» в Spotify…".into() } else { "Spotify обновился — возвращаю кнопки «скачать»…".into() });
+    log(if outdated {
+        "Обновляю кнопки «скачать» в Spotify…".into()
+    } else {
+        "Spotify обновился — возвращаю кнопки «скачать»…".into()
+    });
     Some(install(false, log))
 }
 
 /// В Spotify стоит `vgd.js` от другой версии программы (после обновления программы).
 fn extension_outdated() -> bool {
-    let Some(dir) = spotify_dir() else { return false };
+    let Some(dir) = spotify_dir() else {
+        return false;
+    };
     let same = |a: &str, b: &str| a.replace('\r', "") == b.replace('\r', "");
-    std::fs::read_to_string(dir.join("Apps").join("xpui").join("extensions").join(EXT_NAME)).is_ok_and(|have| !same(&have, EXTENSION_JS))
+    std::fs::read_to_string(
+        dir.join("Apps")
+            .join("xpui")
+            .join("extensions")
+            .join(EXT_NAME),
+    )
+    .is_ok_and(|have| !same(&have, EXTENSION_JS))
 }
 
 /// Проверка при входе в Windows: `Very Good Downloader.exe --spotify-repair` (без окна).
 #[cfg(windows)]
 pub fn set_autorepair(on: bool, exe: &Path) {
     use winreg::enums::HKEY_CURRENT_USER;
-    let Ok((key, _)) = winreg::RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") else { return };
+    let Ok((key, _)) = winreg::RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+    else {
+        return;
+    };
     if on {
-        let _ = key.set_value("VeryGoodDownloader-Spotify", &format!("\"{}\" --spotify-repair", exe.display()));
+        let _ = key.set_value(
+            "VeryGoodDownloader-Spotify",
+            &format!("\"{}\" --spotify-repair", exe.display()),
+        );
     } else {
         let _ = key.delete_value("VeryGoodDownloader-Spotify");
     }
@@ -301,7 +395,10 @@ mod tests {
     #[test]
     fn ini_and_ansi() {
         let ini = "[Setting]\nspotify_path           = C:\\Spotify\nextensions            = a.js|vgd.js\n[Backup]\nversion = 1.1.96\n";
-        assert_eq!(ini_value(ini, "spotify_path").as_deref(), Some("C:\\Spotify"));
+        assert_eq!(
+            ini_value(ini, "spotify_path").as_deref(),
+            Some("C:\\Spotify")
+        );
         assert_eq!(ini_value(ini, "version").as_deref(), Some("1.1.96"));
         assert_eq!(strip_ansi("\u{1b}[32mok\u{1b}[0m done"), "ok done");
         assert!(EXTENSION_JS.contains("ContextMenu"));

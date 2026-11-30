@@ -8,27 +8,45 @@ use crate::appinfo::data_dir;
 
 pub const HEIGHTS: [u32; 6] = [0, 2160, 1440, 1080, 720, 480];
 pub const FPS_LIMITS: [u32; 5] = [0, 60, 30, 25, 24];
-pub const EDIT_FORMATS: [(&str, &str); 3] =
-    [("none", "Нет"), ("h264", "H.264 MP4 + AAC"), ("prores", "ProRes 422 HQ MOV + PCM")];
-pub const BROWSERS: [&str; 9] =
-    ["none", "firefox", "chrome", "edge", "brave", "opera", "vivaldi", "chromium", "file"];
+pub const EDIT_FORMATS: [(&str, &str); 3] = [
+    ("none", "Нет"),
+    ("h264", "H.264 MP4 + AAC"),
+    ("prores", "ProRes 422 HQ MOV + PCM"),
+];
+pub const BROWSERS: [&str; 9] = [
+    "none", "firefox", "chrome", "edge", "brave", "opera", "vivaldi", "chromium", "file",
+];
 
 pub fn edit_name(key: &str) -> &'static str {
-    EDIT_FORMATS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v).unwrap_or("Нет")
+    EDIT_FORMATS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| *v)
+        .unwrap_or("Нет")
 }
 
 pub fn default_out() -> String {
     if let Some(d) = crate::appinfo::default_out() {
         return d.to_string_lossy().into_owned();
     }
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-    home.join("Videos").join("Very Good Downloader").to_string_lossy().into_owned()
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join("Videos")
+        .join("Very Good Downloader")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Папка по умолчанию до версии 1.4.
 fn old_default_out() -> String {
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-    home.join("Videos").join("YouTube").to_string_lossy().into_owned()
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join("Videos")
+        .join("YouTube")
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,27 +125,40 @@ pub struct Settings {
     pub theme: String,
     /// Яндекс Музыка от аккаунта: звук прямо с Яндекса и поиск замены там
     pub yandex_acc: bool,
-    /// ключ API song.link (Odesli): точные ссылки на тот же трек на других сервисах
-    pub odesli_key: String,
     /// YouTube Music от аккаунта (куки браузера): с Premium — AAC 256 kbps, поиск там раньше остальных
     pub ytm_acc: bool,
     /// SoundCloud от аккаунта (куки браузера): с Go+ — AAC 256 kbps и полные треки Go+
     pub sc_acc: bool,
-    /// порядок источников звука (ключи accounts::SOURCES); пусто — по умолчанию. Вошедшие — всегда первыми
+    /// Строго следовать составу и порядку music_order, без автоматического подъёма аккаунтов и P2P.
+    pub custom_source_priority: bool,
+    /// Порядок источников звука (ключи accounts::SOURCES). В строгом режиме отсутствующие источники отключены.
     pub music_order: Vec<String>,
-    /// Soulseek: поиск отдельных FLAC-треков (только desktop)
+    /// Soulseek: поиск отдельных FLAC-треков на ПК и Android
     pub slsk_username: String,
     pub slsk_password: String,
     /// 0 — свободный входящий порт
     pub slsk_listen_port: u16,
-    /// P2P-источники при поиске FLAC (desktop)
+    /// Устарело: P2P всегда включено в сборках с feature `p2p`. Поле сохранено для совместимости JSON.
     pub p2p_enabled: bool,
 }
 
 /// Что можно поменять пресетом или у отдельной ссылки (имена полей Settings).
-pub const PRESET_KEYS: [&str; 13] = [
-    "out_dir", "max_height", "max_fps", "edit", "edit_replace", "music_format", "subs", "thumbnail",
-    "sponsorblock", "split_chapters", "sort", "playlist", "lyrics",
+pub const PRESET_KEYS: [&str; 15] = [
+    "out_dir",
+    "max_height",
+    "max_fps",
+    "edit",
+    "edit_replace",
+    "music_format",
+    "subs",
+    "thumbnail",
+    "sponsorblock",
+    "split_chapters",
+    "sort",
+    "playlist",
+    "lyrics",
+    "custom_source_priority",
+    "music_order",
 ];
 
 /// Пресет: название и значения полей из PRESET_KEYS.
@@ -181,8 +212,16 @@ impl JobOpts {
 
     /// «*1:30-2:45» для yt-dlp --download-sections
     pub fn section(&self) -> String {
-        let f = if self.from.trim().is_empty() { "0" } else { self.from.trim() };
-        let t = if self.to.trim().is_empty() { "inf" } else { self.to.trim() };
+        let f = if self.from.trim().is_empty() {
+            "0"
+        } else {
+            self.from.trim()
+        };
+        let t = if self.to.trim().is_empty() {
+            "inf"
+        } else {
+            self.to.trim()
+        };
         format!("*{f}-{t}")
     }
 
@@ -235,14 +274,14 @@ impl Default for Settings {
             spotify_app: false,
             vk_search: false,
             yandex_acc: false,
-            odesli_key: String::new(),
             ytm_acc: false,
             sc_acc: false,
+            custom_source_priority: false,
             music_order: Vec::new(),
             slsk_username: String::new(),
             slsk_password: String::new(),
             slsk_listen_port: 0,
-            p2p_enabled: false,
+            p2p_enabled: true,
             theme: String::new(),
         }
     }
@@ -296,13 +335,19 @@ impl Settings {
 
     /// Текущие значения полей, которые входят в пресет.
     pub fn preset_values(&self) -> Map<String, Value> {
-        let Ok(Value::Object(all)) = serde_json::to_value(self) else { return Map::new() };
-        all.into_iter().filter(|(k, _)| PRESET_KEYS.contains(&k.as_str())).collect()
+        let Ok(Value::Object(all)) = serde_json::to_value(self) else {
+            return Map::new();
+        };
+        all.into_iter()
+            .filter(|(k, _)| PRESET_KEYS.contains(&k.as_str()))
+            .collect()
     }
 
     /// Те же настройки, но с подменёнными полями (неизвестные поля и неверные значения пропускаются).
     pub fn with_values(&self, m: &Map<String, Value>) -> Settings {
-        let Ok(Value::Object(mut all)) = serde_json::to_value(self) else { return self.clone() };
+        let Ok(Value::Object(mut all)) = serde_json::to_value(self) else {
+            return self.clone();
+        };
         for (k, v) in m {
             if PRESET_KEYS.contains(&k.as_str()) {
                 all.insert(k.clone(), v.clone());
@@ -317,16 +362,73 @@ impl Settings {
             Some(p) if !o.preset.is_empty() => self.with_values(&p.values),
             _ => self.clone(),
         };
-        if o.over.is_empty() { base } else { base.with_values(&o.over) }
+        if o.over.is_empty() {
+            base
+        } else {
+            base.with_values(&o.over)
+        }
     }
 
     pub fn sub_lang_list(&self) -> Vec<String> {
-        let v: Vec<String> =
-            self.sub_langs.split(',').map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        let v: Vec<String> = self
+            .sub_langs
+            .split(',')
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
         if v.is_empty() {
             vec!["ru".into(), "en".into()]
         } else {
             v
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_load_and_keep_default_priority_mode() {
+        let s: Settings = serde_json::from_str(
+            r#"{"odesli_key":"old","p2p_enabled":false,"music_order":["youtube"]}"#,
+        )
+        .unwrap();
+        assert!(!s.custom_source_priority);
+        assert!(!s.p2p_enabled); // Старое значение читается, но загрузчиком больше не используется.
+        assert_eq!(s.music_order, vec!["youtube"]);
+        assert!(Settings::default().p2p_enabled);
+    }
+
+    #[test]
+    fn priority_fields_work_in_presets_and_job_overrides() {
+        let mut values = Map::new();
+        values.insert("custom_source_priority".into(), Value::Bool(true));
+        values.insert(
+            "music_order".into(),
+            serde_json::json!(["soundcloud", "ytmusic"]),
+        );
+        let s = Settings {
+            presets: vec![Preset {
+                name: "Музыка".into(),
+                values,
+            }],
+            ..Settings::default()
+        };
+        let applied = s.for_job(&JobOpts {
+            preset: "Музыка".into(),
+            ..Default::default()
+        });
+        assert!(applied.custom_source_priority);
+        assert_eq!(applied.music_order, vec!["soundcloud", "ytmusic"]);
+
+        let mut over = Map::new();
+        over.insert("custom_source_priority".into(), Value::Bool(false));
+        let applied = s.for_job(&JobOpts {
+            preset: "Музыка".into(),
+            over,
+            ..Default::default()
+        });
+        assert!(!applied.custom_source_priority);
     }
 }

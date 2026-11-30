@@ -93,7 +93,9 @@ impl CancelHandle {
 /// yt-dlp.exe — это распаковщик + процесс Python + ffmpeg; гасим всё дерево.
 #[cfg(windows)]
 fn kill_tree(pid: u32) {
-    let _ = command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+    let _ = command("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .output();
 }
 
 /// Linux/Android: процесс запущен в своей группе (`appinfo::command`) — гасим всю группу.
@@ -203,18 +205,24 @@ impl Downloader {
 
     /// Возвращает список итоговых файлов (оригиналы и копии для монтажа).
     pub fn run(&mut self, url: &str) -> R<Vec<String>> {
-        self.p = Progress { stage: "info".into(), title: url.into(), message: "Получаю информацию…".into(), ..Default::default() };
+        self.p = Progress {
+            stage: "info".into(),
+            title: url.into(),
+            message: "Получаю информацию…".into(),
+            ..Default::default()
+        };
         self.emit();
         self.results.clear();
         self.errors = 0;
         self.use_cookies = false;
         self.cookies_broken = false;
-        std::fs::create_dir_all(self.out()).map_err(|e| DlError::Failed(format!("Не удалось создать папку: {e}")))?;
+        std::fs::create_dir_all(self.out())
+            .map_err(|e| DlError::Failed(format!("Не удалось создать папку: {e}")))?;
         check_disk(&self.s.out_dir)?;
         self.wait_proxy()?;
         self.tiktok = url.contains("tiktok.com");
         self.asked = url.to_string();
-        // Magnet/раздача — напрямую в P2P-движок (desktop-сборка), без yt-dlp.
+        // Magnet/раздача — напрямую в P2P-движок (ПК и Android), без yt-dlp.
         #[cfg(feature = "p2p")]
         if crate::p2p::is_magnet(url) || url.trim_start().starts_with("torrent:") {
             return self.run_p2p_torrent(url);
@@ -240,9 +248,19 @@ impl Downloader {
             for (_, e) in &todo {
                 append_archive(&self.out(), &archive_key(e));
             }
-            let msg = format!("Подписка «{}»: запомнил {} видео — дальше буду качать только новые.", listing.title, todo.len());
+            let msg = format!(
+                "Подписка «{}»: запомнил {} видео — дальше буду качать только новые.",
+                listing.title,
+                todo.len()
+            );
             self.log(msg.clone());
-            self.p = Progress { stage: "done".into(), percent: 100.0, message: msg, title: listing.title.clone(), ..Default::default() };
+            self.p = Progress {
+                stage: "done".into(),
+                percent: 100.0,
+                message: msg,
+                title: listing.title.clone(),
+                ..Default::default()
+            };
             self.emit();
             return Ok(Vec::new());
         }
@@ -250,7 +268,11 @@ impl Downloader {
             self.log(format!(
                 "Плейлист «{}»: {n} видео{}",
                 listing.title,
-                if n > todo.len() { format!(" (скачано раньше: {})", n - todo.len()) } else { String::new() }
+                if n > todo.len() {
+                    format!(" (скачано раньше: {})", n - todo.len())
+                } else {
+                    String::new()
+                }
             ));
         }
 
@@ -258,7 +280,11 @@ impl Downloader {
         let mut last_download: Option<Instant> = None;
         for (i, e) in &todo {
             self.check_cancel()?;
-            let single = if listing.is_playlist { None } else { listing.single_info.clone() };
+            let single = if listing.is_playlist {
+                None
+            } else {
+                listing.single_info.clone()
+            };
             match self.video_with_pauses(&listing, *i, n, e, single, &mut last_download) {
                 Ok(()) => {
                     archive.insert(archive_key(e));
@@ -266,7 +292,10 @@ impl Downloader {
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => {
                     if m.contains("HTTP Error 403") {
-                        self.log(format!("YouTube временно отказал (403): {} — повторю в конце.", e.id));
+                        self.log(format!(
+                            "YouTube временно отказал (403): {} — повторю в конце.",
+                            e.id
+                        ));
                         retry_403.push((*i, e.clone()));
                     } else {
                         self.error(&e.id, &m);
@@ -312,15 +341,33 @@ impl Downloader {
         if self.errors > 0 {
             msg += &format!(", ошибок: {} (см. журнал)", self.errors);
         }
-        self.log(if n > 1 { format!("{msg} · видео в ссылке: {n}") } else { msg.clone() });
-        self.p = Progress { stage: "done".into(), percent: 100.0, files: self.results.clone(), message: msg, title: self.p.title.clone(), item: String::new(), ..Default::default() };
+        self.log(if n > 1 {
+            format!("{msg} · видео в ссылке: {n}")
+        } else {
+            msg.clone()
+        });
+        self.p = Progress {
+            stage: "done".into(),
+            percent: 100.0,
+            files: self.results.clone(),
+            message: msg,
+            title: self.p.title.clone(),
+            item: String::new(),
+            ..Default::default()
+        };
         self.emit();
         Ok(self.results.clone())
     }
 
     fn error(&mut self, id: &str, msg: &str) {
         self.errors += 1;
-        let first = msg.lines().next().unwrap_or("").chars().take(300).collect::<String>();
+        let first = msg
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect::<String>();
         self.log(format!("Ошибка: {id}: {first}"));
     }
 
@@ -344,7 +391,11 @@ impl Downloader {
                 }
             }
             self.wait_proxy()?;
-            self.p.item = if listing.is_playlist { format!("{}/{}", i + 1, n) } else { String::new() };
+            self.p.item = if listing.is_playlist {
+                format!("{}/{}", i + 1, n)
+            } else {
+                String::new()
+            };
             let r = self.video(listing, i, n, e, single.clone());
             *last = Some(Instant::now());
             match r {
@@ -356,7 +407,10 @@ impl Downloader {
                 // (yt-dlp докачивает .part-файл с того места, где остановился).
                 Err(DlError::Failed(m)) if is_network_error(&m) && net_retries < 30 => {
                     net_retries += 1;
-                    self.log(format!("Связь оборвалась ({}) — жду и продолжу это видео.", first_line(&m)));
+                    self.log(format!(
+                        "Связь оборвалась ({}) — жду и продолжу это видео.",
+                        first_line(&m)
+                    ));
                     self.wait_online()?;
                     continue;
                 }
@@ -372,11 +426,16 @@ impl Downloader {
 
     /// Если прокси/VPN не отвечает — понятное сообщение и пауза до его возвращения (с отменой).
     fn wait_proxy(&mut self) -> R<()> {
-        let Some(proxy) = current_proxy() else { return Ok(()) };
+        let Some(proxy) = current_proxy() else {
+            return Ok(());
+        };
         if proxy.alive() {
             return Ok(());
         }
-        let msg = format!("{} — жду, пока он заработает (Отменить — остановить)…", proxy.describe());
+        let msg = format!(
+            "{} — жду, пока он заработает (Отменить — остановить)…",
+            proxy.describe()
+        );
         self.log(format!("Внимание: {msg}"));
         let saved = (self.p.stage.clone(), self.p.message.clone());
         self.p.stage = "wait".into();
@@ -447,18 +506,32 @@ impl Downloader {
         if kind == "playlist" || kind == "multi_video" {
             self.collect_entries(&info, &mut entries, 0)?;
             let title = str_of(&info, &["title", "id"]);
-            return Ok(Listing { title, id: str_of(&info, &["id"]), is_playlist: true, entries, single_info: None });
+            return Ok(Listing {
+                title,
+                id: str_of(&info, &["id"]),
+                is_playlist: true,
+                entries,
+                single_info: None,
+            });
         }
         let e = Entry {
             url: str_of(&info, &["webpage_url", "original_url"]).if_empty(url),
             id: str_of(&info, &["id"]),
             extractor: str_of(&info, &["extractor_key", "ie_key"]).to_lowercase(),
         };
-        Ok(Listing { title: String::new(), id: String::new(), is_playlist: false, entries: vec![e], single_info: Some(info) })
+        Ok(Listing {
+            title: String::new(),
+            id: String::new(),
+            is_playlist: false,
+            entries: vec![e],
+            single_info: Some(info),
+        })
     }
 
     fn collect_entries(&mut self, info: &Value, out: &mut Vec<Entry>, depth: usize) -> R<()> {
-        let Some(list) = info.get("entries").and_then(Value::as_array) else { return Ok(()) };
+        let Some(list) = info.get("entries").and_then(Value::as_array) else {
+            return Ok(());
+        };
         for e in list.iter().filter(|e| e.is_object()) {
             let ie = str_of(e, &["ie_key", "extractor_key"]);
             let url = str_of(e, &["url", "webpage_url"]);
@@ -476,7 +549,10 @@ impl Downloader {
                         match self.json_with_login_retry(&args, &url) {
                             Ok(v) => v,
                             Err(DlError::Failed(m)) => {
-                                self.log(format!("Предупреждение: пропускаю {url}: {}", first_line(&m)));
+                                self.log(format!(
+                                    "Предупреждение: пропускаю {url}: {}",
+                                    first_line(&m)
+                                ));
                                 continue;
                             }
                             Err(c) => return Err(c),
@@ -490,8 +566,16 @@ impl Downloader {
             if id.is_empty() && url.is_empty() {
                 continue;
             }
-            let extractor = if ie.is_empty() { "youtube".into() } else { ie.to_lowercase() };
-            let url = if url.is_empty() { format!("https://www.youtube.com/watch?v={id}") } else { url };
+            let extractor = if ie.is_empty() {
+                "youtube".into()
+            } else {
+                ie.to_lowercase()
+            };
+            let url = if url.is_empty() {
+                format!("https://www.youtube.com/watch?v={id}")
+            } else {
+                url
+            };
             if !out.iter().any(|x: &Entry| x.id == id && !id.is_empty()) {
                 out.push(Entry { url, id, extractor });
             }
@@ -501,7 +585,14 @@ impl Downloader {
 
     // ---------- одно видео ----------
 
-    fn video(&mut self, listing: &Listing, i: usize, n: usize, e: &Entry, single: Option<Value>) -> R<()> {
+    fn video(
+        &mut self,
+        listing: &Listing,
+        i: usize,
+        n: usize,
+        e: &Entry,
+        single: Option<Value>,
+    ) -> R<()> {
         self.p.stage = "info".into();
         self.p.percent = 0.0;
         self.p.speed.clear();
@@ -523,7 +614,10 @@ impl Downloader {
         if self.opts.max_age_days > 0 {
             if let Some(age) = upload_age_days(&str_of(&info, &["upload_date"])) {
                 if age > self.opts.max_age_days as i64 {
-                    self.log(format!("Пропускаю (старше {} дн.): {title}", self.opts.max_age_days));
+                    self.log(format!(
+                        "Пропускаю (старше {} дн.): {title}",
+                        self.opts.max_age_days
+                    ));
                     append_archive(&self.out(), &archive_key_info(&info, e));
                     return Ok(());
                 }
@@ -552,7 +646,13 @@ impl Downloader {
         };
         // Фрагмент — своё имя файла, чтобы не затереть полное видео.
         let tmpl = if self.opts.has_section() {
-            let tag = format!(" (фрагмент {}–{})", self.opts.from.trim(), self.opts.to.trim()).replace(':', "-").replace(['/', '\\', '%'], "_");
+            let tag = format!(
+                " (фрагмент {}–{})",
+                self.opts.from.trim(),
+                self.opts.to.trim()
+            )
+            .replace(':', "-")
+            .replace(['/', '\\', '%'], "_");
             tmpl.replace(".%(ext)s", &format!("{tag}.%(ext)s"))
         } else {
             tmpl
@@ -562,12 +662,18 @@ impl Downloader {
         // по нему «разложить папку» узнаёт видео, раз в имени файла id больше нет.
         let vid = str_of(&info, &["id"]);
         if !vid.is_empty() {
-            info["meta_comment"] = Value::String(crate::media::id_comment(&vid, &str_of(&info, &["webpage_url", "original_url"])));
+            info["meta_comment"] = Value::String(crate::media::id_comment(
+                &vid,
+                &str_of(&info, &["webpage_url", "original_url"]),
+            ));
         }
 
         let parts = self.out().join(".parts");
         crate::appinfo::hidden_dir(&parts);
-        let json_path = parts.join(format!("{}.vgd.info.json", if e.id.is_empty() { "video" } else { &e.id }));
+        let json_path = parts.join(format!(
+            "{}.vgd.info.json",
+            if e.id.is_empty() { "video" } else { &e.id }
+        ));
         std::fs::write(&json_path, serde_json::to_vec(&info).unwrap_or_default())
             .map_err(|err| DlError::Failed(format!("Не удалось записать временный файл: {err}")))?;
         let result = self.download(&json_path, &tmpl, &info);
@@ -588,7 +694,10 @@ impl Downloader {
                 return Err(DlError::Cancelled(m));
             }
             Err(DlError::Failed(m)) => {
-                let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 self.errors += 1;
                 self.log(format!("Ошибка: обработка {name}: {}", first_line(&m)));
             }
@@ -624,23 +733,39 @@ impl Downloader {
         if self.opts.audio_only {
             args.push("-x".into());
             match self.s.music_format.as_str() {
-                "mp3" => args.extend(["--audio-format", "mp3", "--audio-quality", "320K"].map(String::from)),
-                "m4a" => args.extend(["--audio-format", "m4a", "--audio-quality", "0"].map(String::from)),
-                "flac" => args.extend(["--audio-format", "flac"].map(String::from)),
+                "mp3" => args
+                    .extend(["--audio-format", "mp3", "--audio-quality", "320K"].map(String::from)),
+                "m4a" => {
+                    args.extend(["--audio-format", "m4a", "--audio-quality", "0"].map(String::from))
+                }
+                "flac" if crate::media::info_has_lossless_audio(info) => {
+                    args.extend(["--audio-format", "flac"].map(String::from));
+                }
+                "flac" => {} // lossy остаётся в исходном контейнере, как в режиме best
                 _ => {}
             }
             args.push("--embed-thumbnail".into());
         }
         if self.opts.has_section() {
             // Точный рез по времени (ffmpeg перекодирует края фрагмента).
-            args.extend(["--download-sections".into(), self.opts.section(), "--force-keyframes-at-cuts".into()]);
+            args.extend([
+                "--download-sections".into(),
+                self.opts.section(),
+                "--force-keyframes-at-cuts".into(),
+            ]);
         }
         if self.s.sponsorblock {
-            args.extend(["--sponsorblock-remove".into(), "sponsor,selfpromo,interaction".into()]);
+            args.extend([
+                "--sponsorblock-remove".into(),
+                "sponsor,selfpromo,interaction".into(),
+            ]);
         }
         if self.s.split_chapters && !self.opts.has_section() {
             // Главы — отдельными файлами в папке «<видео> — главы» рядом с полным видео.
-            let dir = tmpl.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
+            let dir = tmpl
+                .rsplit_once('/')
+                .map(|(d, _)| format!("{d}/"))
+                .unwrap_or_default();
             args.extend([
                 "--split-chapters".into(),
                 "-o".into(),
@@ -648,7 +773,11 @@ impl Downloader {
             ]);
         }
         if self.s.thumbnail {
-            args.extend(["--write-thumbnail".into(), "--convert-thumbnails".into(), "jpg".into()]);
+            args.extend([
+                "--write-thumbnail".into(),
+                "--convert-thumbnails".into(),
+                "jpg".into(),
+            ]);
         }
         if self.use_cookies {
             args.extend(self.cookie_args());
@@ -666,12 +795,22 @@ impl Downloader {
             }
         })?;
         if !r.ok {
-            return fail(r.errors.last().cloned().unwrap_or_else(|| "yt-dlp завершился с ошибкой".into()));
+            return fail(
+                r.errors
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "yt-dlp завершился с ошибкой".into()),
+            );
         }
         match final_path {
             Some(p) if Path::new(&p).exists() => Ok(PathBuf::from(p)),
             Some(p) => fail(format!("Файл не найден после загрузки: {p}")),
-            None => fail(r.errors.last().cloned().unwrap_or_else(|| "yt-dlp не сообщил, куда сохранил файл".into())),
+            None => fail(
+                r.errors
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "yt-dlp не сообщил, куда сохранил файл".into()),
+            ),
         }
     }
 
@@ -686,13 +825,23 @@ impl Downloader {
                 let total = num(2).or(num(3)).unwrap_or(0.0);
                 let done = num(1).unwrap_or(0.0);
                 self.p.stage = kind.into();
-                self.p.percent = if total > 0.0 { (done / total * 100.0).min(100.0) as f32 } else { 0.0 };
-                self.p.speed = num(4).map(|s| format!("{}/с", fmt_bytes(s))).unwrap_or_default();
+                self.p.percent = if total > 0.0 {
+                    (done / total * 100.0).min(100.0) as f32
+                } else {
+                    0.0
+                };
+                self.p.speed = num(4)
+                    .map(|s| format!("{}/с", fmt_bytes(s)))
+                    .unwrap_or_default();
                 self.p.eta = num(5).map(fmt_eta).unwrap_or_default();
                 let note = if get(7) != "NA" { get(7) } else { get(8) };
                 self.p.message = format!(
                     "{} {} · {}",
-                    if kind == "audio" { "Звук" } else { "Видео" },
+                    if kind == "audio" {
+                        "Звук"
+                    } else {
+                        "Видео"
+                    },
                     note,
                     fmt_bytes(total)
                 );
@@ -736,9 +885,24 @@ impl Downloader {
         if replace {
             let ext = if edit == "prores" { "mov" } else { "mp4" };
             let new = path.with_extension(ext);
-            let tmp = if new == path { path.with_extension(format!("vgdtmp.{ext}")) } else { new.clone() };
-            let label = if too_fast { format!("{} -> {} fps", edit_name(&edit), self.s.max_fps) } else { String::new() };
-            match self.make_edit_copy(&path, info, &edit, too_fast.then_some(self.s.max_fps), Some(tmp.clone()), &label) {
+            let tmp = if new == path {
+                path.with_extension(format!("vgdtmp.{ext}"))
+            } else {
+                new.clone()
+            };
+            let label = if too_fast {
+                format!("{} -> {} fps", edit_name(&edit), self.s.max_fps)
+            } else {
+                String::new()
+            };
+            match self.make_edit_copy(
+                &path,
+                info,
+                &edit,
+                too_fast.then_some(self.s.max_fps),
+                Some(tmp.clone()),
+                &label,
+            ) {
                 Ok(_) => {
                     let _ = std::fs::remove_file(&path);
                     if tmp != new {
@@ -749,7 +913,10 @@ impl Downloader {
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => {
                     self.errors += 1;
-                    self.log(format!("Ошибка: перекодирование, оставил оригинал: {}", first_line(&m)));
+                    self.log(format!(
+                        "Ошибка: перекодирование, оставил оригинал: {}",
+                        first_line(&m)
+                    ));
                 }
             }
             edit = "none".into();
@@ -760,9 +927,20 @@ impl Downloader {
             let new = path.with_extension("mp4");
             // Pinterest, VK и др. отдают сразу MP4: ffmpeg не может писать в свой же входной файл —
             // сначала во временный, потом подменяем.
-            let tmp = if new == path { path.with_extension("vgdfps.mp4") } else { new.clone() };
+            let tmp = if new == path {
+                path.with_extension("vgdfps.mp4")
+            } else {
+                new.clone()
+            };
             let label = format!("{} -> {} fps", trim_float(fps), self.s.max_fps);
-            match self.make_edit_copy(&path, info, "h264", Some(self.s.max_fps), Some(tmp.clone()), &label) {
+            match self.make_edit_copy(
+                &path,
+                info,
+                "h264",
+                Some(self.s.max_fps),
+                Some(tmp.clone()),
+                &label,
+            ) {
                 Ok(_) => {
                     let _ = std::fs::remove_file(&path);
                     if tmp != new {
@@ -796,7 +974,12 @@ impl Downloader {
     fn note_video_source(&self, info: &Value, path: &Path) {
         if self.s.source_log {
             let site = str_of(info, &["extractor_key", "extractor"]).if_empty("сайт");
-            note_source(path, &site, &str_of(info, &["webpage_url", "original_url"]), &self.asked);
+            note_source(
+                path,
+                &site,
+                &str_of(info, &["webpage_url", "original_url"]),
+                &self.asked,
+            );
         }
     }
 
@@ -809,8 +992,10 @@ impl Downloader {
         let auto: Vec<String> = keys(info.get("automatic_captions"));
         let mut out = Vec::new();
         for lang in self.s.sub_lang_list() {
-            let m: Vec<&String> =
-                manual.iter().filter(|k| *k == &lang || k.starts_with(&format!("{lang}-"))).collect();
+            let m: Vec<&String> = manual
+                .iter()
+                .filter(|k| *k == &lang || k.starts_with(&format!("{lang}-")))
+                .collect();
             if !m.is_empty() {
                 out.extend(m.into_iter().cloned());
             } else if self.s.auto_subs {
@@ -827,11 +1012,17 @@ impl Downloader {
     fn download_subs(&mut self, info: &Value, json_path: &Path, video: &Path) -> R<()> {
         let langs = self.pick_subs(info);
         if langs.is_empty() {
-            self.log(format!("Субтитры: нет дорожек {} (автоперевод не берём).", self.s.sub_langs));
+            self.log(format!(
+                "Субтитры: нет дорожек {} (автоперевод не берём).",
+                self.s.sub_langs
+            ));
             return Ok(());
         }
         let dir = video.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let stem = video.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let stem = video
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
         self.p.stage = "subs".into();
         self.p.percent = 0.0;
         self.p.speed.clear();
@@ -840,12 +1031,18 @@ impl Downloader {
         self.emit();
         let before = sub_files(&dir, &stem, "srt");
         let mut args: Vec<String> = vec![
-            "--load-info-json".into(), json_path.to_string_lossy().into_owned(),
-            "--skip-download".into(), "--write-subs".into(),
-            "--sub-langs".into(), langs.join(","),
-            "--sleep-subtitles".into(), "2".into(),
-            "-P".into(), format!("home:{}", dir.display()),
-            "-o".into(), format!("{}.%(ext)s", stem.replace('%', "%%")),
+            "--load-info-json".into(),
+            json_path.to_string_lossy().into_owned(),
+            "--skip-download".into(),
+            "--write-subs".into(),
+            "--sub-langs".into(),
+            langs.join(","),
+            "--sleep-subtitles".into(),
+            "2".into(),
+            "-P".into(),
+            format!("home:{}", dir.display()),
+            "-o".into(),
+            format!("{}.%(ext)s", stem.replace('%', "%%")),
             "--ignore-errors".into(),
         ];
         if self.s.auto_subs {
@@ -923,7 +1120,10 @@ impl Downloader {
             // HDR (PQ/HLG, BT.2020) → SDR BT.709, иначе в AE/Premiere будут блёклые цвета.
             vf.push("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv".into());
         }
-        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let (dst, codec, acodec): (PathBuf, Vec<&str>, Vec<&str>) = if fmt == "prores" {
             vf.push("format=yuv422p10le".into());
             (
@@ -935,25 +1135,69 @@ impl Downloader {
             vf.push("format=yuv420p".into());
             (
                 dst.unwrap_or_else(|| src.with_file_name(format!("{stem}_edit.mp4"))),
-                vec!["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-profile:v", "high", "-movflags", "+faststart"],
+                vec![
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "medium",
+                    "-crf",
+                    "16",
+                    "-profile:v",
+                    "high",
+                    "-movflags",
+                    "+faststart",
+                ],
                 vec!["-c:a", "aac", "-b:a", "320k"],
             )
         };
-        let mut args: Vec<String> = vec!["-hide_banner".into(), "-nostdin".into(), "-y".into(), "-i".into(), src.to_string_lossy().into_owned(), "-map".into(), "0:v:0".into()];
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-nostdin".into(),
+            "-y".into(),
+            "-i".into(),
+            src.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0:v:0".into(),
+        ];
         if m.has_audio {
             args.extend(["-map".into(), "0:a:0".into()]);
         }
         args.extend(["-vf".into(), vf.join(",")]);
         args.extend(codec.iter().map(|s| s.to_string()));
         // Постоянная частота кадров — AE и Premiere не любят VFR.
-        args.extend(["-fps_mode", "cfr", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"].map(String::from));
+        args.extend(
+            [
+                "-fps_mode",
+                "cfr",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-colorspace",
+                "bt709",
+            ]
+            .map(String::from),
+        );
         if m.has_audio {
             args.extend(acodec.iter().map(|s| s.to_string()));
             args.extend(["-ar".into(), "48000".into()]);
         }
-        args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into(), dst.to_string_lossy().into_owned()]);
+        args.extend([
+            "-progress".into(),
+            "pipe:1".into(),
+            "-nostats".into(),
+            dst.to_string_lossy().into_owned(),
+        ]);
 
-        let label = format!("{}{}", if label.is_empty() { edit_name(fmt) } else { label }, if m.hdr { " (HDR→SDR)" } else { "" });
+        let label = format!(
+            "{}{}",
+            if label.is_empty() {
+                edit_name(fmt)
+            } else {
+                label
+            },
+            if m.hdr { " (HDR→SDR)" } else { "" }
+        );
         self.p.stage = "edit".into();
         self.p.percent = 0.0;
         self.p.speed.clear();
@@ -961,7 +1205,10 @@ impl Downloader {
         self.p.title = str_of(info, &["title"]).if_empty(&stem);
         self.p.message = format!("Перекодирую: {label}");
         self.emit();
-        self.log(format!("Перекодирую: {} ({label})", dst.file_name().unwrap_or_default().to_string_lossy()));
+        self.log(format!(
+            "Перекодирую: {} ({label})",
+            dst.file_name().unwrap_or_default().to_string_lossy()
+        ));
 
         let duration = m.duration;
         let mut speed = String::new();
@@ -984,8 +1231,16 @@ impl Downloader {
                     let done = us / 1e6;
                     let sp: f64 = speed.trim_end_matches('x').trim().parse().unwrap_or(0.0);
                     me.p.percent = (done / duration * 100.0).clamp(0.0, 100.0) as f32;
-                    me.p.speed = if speed == "N/A" { String::new() } else { speed.clone() };
-                    me.p.eta = if sp > 0.0 { fmt_eta((duration - done) / sp) } else { String::new() };
+                    me.p.speed = if speed == "N/A" {
+                        String::new()
+                    } else {
+                        speed.clone()
+                    };
+                    me.p.eta = if sp > 0.0 {
+                        fmt_eta((duration - done) / sp)
+                    } else {
+                        String::new()
+                    };
                     me.emit();
                 }
             }
@@ -998,7 +1253,9 @@ impl Downloader {
             let _ = std::fs::remove_file(&dst);
             let err = tail.join("\n");
             let start = err.len().saturating_sub(1500);
-            let start = (start..err.len()).find(|i| err.is_char_boundary(*i)).unwrap_or(err.len());
+            let start = (start..err.len())
+                .find(|i| err.is_char_boundary(*i))
+                .unwrap_or(err.len());
             return fail(format!("ffmpeg завершился с ошибкой:\n{}", &err[start..]));
         }
         Ok(dst)
@@ -1059,8 +1316,16 @@ impl Downloader {
             return parse_json(&r.stdout);
         }
         let err = r.errors.join("\n");
-        let original = r.errors.last().cloned().unwrap_or_else(|| "yt-dlp завершился с ошибкой".into());
-        if !self.use_cookies && !self.cookies_broken && needs_login(&err) && !self.cookie_args().is_empty() {
+        let original = r
+            .errors
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "yt-dlp завершился с ошибкой".into());
+        if !self.use_cookies
+            && !self.cookies_broken
+            && needs_login(&err)
+            && !self.cookie_args().is_empty()
+        {
             self.log("Видео требует входа в аккаунт — повторяю с куки браузера.");
             self.use_cookies = true;
             match self.json_with_login_retry(args, url) {
@@ -1095,7 +1360,8 @@ impl Downloader {
         // --encoding: иначе пути с кириллицей yt-dlp печатает в кодировке консоли (cp1251).
         // --no-warnings: мелкие предупреждения ([generic] URL could be a direct video link
         // и подобные) не должны попадать в пользовательский журнал.
-        let mut full: Vec<String> = vec!["--encoding".into(), "utf-8".into(), "--no-warnings".into()];
+        let mut full: Vec<String> =
+            vec!["--encoding".into(), "utf-8".into(), "--no-warnings".into()];
         full.extend_from_slice(args);
         let (ok, _) = self.spawn_lines(tool("yt-dlp"), &full, false, |me, line, is_err| {
             if line.starts_with("VGDP|") || line.starts_with("VGDF|") {
@@ -1160,13 +1426,29 @@ impl Downloader {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| DlError::Failed(format!("Не удалось запустить {}: {e}", program.display())))?;
+            .map_err(|e| {
+                DlError::Failed(format!("Не удалось запустить {}: {e}", program.display()))
+            })?;
         let pid = child.id();
         self.cancel.child.lock().unwrap().push(pid);
         let (tx, rx) = mpsc::channel::<(bool, String)>();
         let mut readers = Vec::new();
-        for (is_err, pipe) in [(false, child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)),
-                               (true, child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>))] {
+        for (is_err, pipe) in [
+            (
+                false,
+                child
+                    .stdout
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            ),
+            (
+                true,
+                child
+                    .stderr
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            ),
+        ] {
             let Some(pipe) = pipe else { continue };
             let tx = tx.clone();
             let flag = is_err && !merge_stderr;
@@ -1216,7 +1498,8 @@ fn read_lines(pipe: Box<dyn Read + Send>, is_err: bool, tx: mpsc::Sender<(bool, 
 /// Превью для карточки: у YouTube — небольшое (320×180), у остальных — что дал сайт.
 pub fn thumb_of(info: &Value) -> String {
     let id = str_of(info, &["id"]);
-    if str_of(info, &["extractor_key", "ie_key"]).eq_ignore_ascii_case("youtube") && !id.is_empty() {
+    if str_of(info, &["extractor_key", "ie_key"]).eq_ignore_ascii_case("youtube") && !id.is_empty()
+    {
         return format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
     }
     str_of(info, &["thumbnail"])
@@ -1247,7 +1530,9 @@ fn str_of(v: &Value, keys: &[&str]) -> String {
 }
 
 fn keys(v: Option<&Value>) -> Vec<String> {
-    v.and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    v.and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 fn first_line(s: &str) -> String {
@@ -1259,7 +1544,11 @@ fn parse_json(stdout: &str) -> R<Value> {
     let text = stdout.trim();
     serde_json::from_str(text)
         .or_else(|_| {
-            text.lines().rev().find(|l| l.trim_start().starts_with('{')).map(serde_json::from_str).unwrap_or(Ok(Value::Null))
+            text.lines()
+                .rev()
+                .find(|l| l.trim_start().starts_with('{'))
+                .map(serde_json::from_str)
+                .unwrap_or(Ok(Value::Null))
         })
         .ok()
         .filter(Value::is_object)
@@ -1270,9 +1559,22 @@ fn parse_json(stdout: &str) -> R<Value> {
 pub fn needs_login(err: &str) -> bool {
     let e = err.to_lowercase();
     [
-        "sign in", "log in", "login", "age-restrict", "age restrict", "inappropriate", "members",
-        "join this channel", "private video", "not a bot", "premium", "logged-in", "logged in",
-        "authentication", "registered users", "cookies",
+        "sign in",
+        "log in",
+        "login",
+        "age-restrict",
+        "age restrict",
+        "inappropriate",
+        "members",
+        "join this channel",
+        "private video",
+        "not a bot",
+        "premium",
+        "logged-in",
+        "logged in",
+        "authentication",
+        "registered users",
+        "cookies",
     ]
     .iter()
     .any(|k| e.contains(k))
@@ -1280,7 +1582,10 @@ pub fn needs_login(err: &str) -> bool {
 
 fn describe(info: &Value) -> String {
     let mut parts = Vec::new();
-    if let (Some(w), Some(h)) = (info.get("width").and_then(Value::as_u64), info.get("height").and_then(Value::as_u64)) {
+    if let (Some(w), Some(h)) = (
+        info.get("width").and_then(Value::as_u64),
+        info.get("height").and_then(Value::as_u64),
+    ) {
         parts.push(format!("{w}x{h}"));
     }
     if let Some(f) = info.get("fps").and_then(Value::as_f64) {
@@ -1313,12 +1618,25 @@ fn archive_key(e: &Entry) -> String {
 fn archive_key_info(info: &Value, e: &Entry) -> String {
     let ex = str_of(info, &["extractor_key"]).to_lowercase();
     let id = str_of(info, &["id"]);
-    format!("{} {}", if ex.is_empty() { e.extractor.clone() } else { ex }, if id.is_empty() { e.id.clone() } else { id })
+    format!(
+        "{} {}",
+        if ex.is_empty() {
+            e.extractor.clone()
+        } else {
+            ex
+        },
+        if id.is_empty() { e.id.clone() } else { id }
+    )
 }
 
 fn read_archive(out: &Path) -> HashSet<String> {
     std::fs::read_to_string(out.join(ARCHIVE_NAME))
-        .map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .map(|t| {
+            t.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -1335,11 +1653,23 @@ fn note_source(file: &Path, from: &str, url: &str, asked: &str) {
     let Some(dir) = file.parent() else { return };
     let log = dir.join(SOURCE_LOG);
     let new = !log.exists();
-    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) else { return };
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+    else {
+        return;
+    };
     if new {
-        let _ = writeln!(f, "\u{feff}Дата | Файл | Откуда | Ссылка | Что просили скачать");
+        let _ = writeln!(
+            f,
+            "\u{feff}Дата | Файл | Откуда | Ссылка | Что просили скачать"
+        );
     }
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let asked = if asked == url { "" } else { asked };
     let _ = writeln!(f, "{} | {name} | {from} | {url} | {asked}", local_stamp());
 }
@@ -1365,18 +1695,31 @@ fn local_stamp() -> String {
     }
     let mut t = SystemTime::default();
     unsafe { GetLocalTime(&mut t) };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute)
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        t.year, t.month, t.day, t.hour, t.minute
+    )
 }
 
 #[cfg(unix)]
 fn local_stamp() -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as libc::time_t;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as libc::time_t;
     // SAFETY: localtime_r пишет только в переданную структуру.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
         return format!("unix {now}");
     }
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
 }
 
 /// Файлы «<stem>.<язык>.<ext>» рядом с видео.
@@ -1388,8 +1731,13 @@ fn sub_files(dir: &Path, stem: &str, ext: &str) -> Vec<PathBuf> {
             rd.flatten()
                 .map(|e| e.path())
                 .filter(|p| {
-                    let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    n.len() > prefix.len() + suffix.len() && n.starts_with(&prefix) && n.ends_with(&suffix)
+                    let n = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    n.len() > prefix.len() + suffix.len()
+                        && n.starts_with(&prefix)
+                        && n.ends_with(&suffix)
                 })
                 .collect()
         })
@@ -1400,7 +1748,9 @@ fn sub_files(dir: &Path, stem: &str, ext: &str) -> Vec<PathBuf> {
 
 /// Пустые временные папки, которые yt-dlp оставляет в `.parts`.
 fn remove_empty_dirs(dir: &Path) -> bool {
-    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
     let mut empty = true;
     for e in rd.flatten() {
         let p = e.path();
@@ -1416,7 +1766,11 @@ fn upload_age_days(date: &str) -> Option<i64> {
     if date.len() != 8 {
         return None;
     }
-    let (y, m, d): (i64, i64, i64) = (date[..4].parse().ok()?, date[4..6].parse().ok()?, date[6..].parse().ok()?);
+    let (y, m, d): (i64, i64, i64) = (
+        date[..4].parse().ok()?,
+        date[4..6].parse().ok()?,
+        date[6..].parse().ok()?,
+    );
     // Дни от 1970-01-01 (алгоритм «days from civil»).
     let y2 = if m <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
@@ -1425,12 +1779,18 @@ fn upload_age_days(date: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64 / 86400;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64
+        / 86400;
     Some(now - days)
 }
 
 fn rand_u64() -> u64 {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
     let mut x = t.as_nanos() as u64 ^ 0x9E37_79B9_7F4A_7C15;
     x ^= x << 13;
     x ^= x >> 7;
@@ -1445,7 +1805,12 @@ pub fn free_gb(folder: &str) -> Option<f64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            avail: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
     }
     let mut root = PathBuf::from(folder);
     while !root.exists() {
@@ -1454,7 +1819,11 @@ pub fn free_gb(folder: &str) -> Option<f64> {
             _ => break,
         }
     }
-    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = root
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
     let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
     (ok != 0).then(|| avail as f64 / (1u64 << 30) as f64)
@@ -1503,10 +1872,29 @@ pub fn fetch_infos(
         if cancel.is_some_and(CancelHandle::is_cancelled) {
             break;
         }
-        log(format!("[{}–{} из {total}] Узнаю каналы и темы…", n * 25 + 1, n * 25 + chunk.len()));
+        log(format!(
+            "[{}–{} из {total}] Узнаю каналы и темы…",
+            n * 25 + 1,
+            n * 25 + chunk.len()
+        ));
         let mut c = command(tool("yt-dlp"));
-        c.args(["--encoding", "utf-8", "-j", "--skip-download", "--ignore-errors", "--no-warnings", "--no-playlist", "--sleep-requests", "0.5", "--"]);
-        c.args(chunk.iter().map(|id| format!("https://www.youtube.com/watch?v={id}")));
+        c.args([
+            "--encoding",
+            "utf-8",
+            "-j",
+            "--skip-download",
+            "--ignore-errors",
+            "--no-warnings",
+            "--no-playlist",
+            "--sleep-requests",
+            "0.5",
+            "--",
+        ]);
+        c.args(
+            chunk
+                .iter()
+                .map(|id| format!("https://www.youtube.com/watch?v={id}")),
+        );
         let mut child = c
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1516,7 +1904,10 @@ pub fn fetch_infos(
         if let Some(h) = cancel {
             h.child.lock().unwrap().push(child.id());
         }
-        let stderr = child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>);
+        let stderr = child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>);
         let (tx, rx) = mpsc::channel();
         let reader = stderr.map(|p| std::thread::spawn(move || read_lines(p, true, tx)));
         let mut stdout = String::new();
@@ -1534,7 +1925,10 @@ pub fn fetch_infos(
         }
         for (_, line) in rx.try_iter() {
             if let Some(m) = line.strip_prefix("ERROR: ") {
-                log(format!("  пропускаю: {}", m.chars().take(160).collect::<String>()));
+                log(format!(
+                    "  пропускаю: {}",
+                    m.chars().take(160).collect::<String>()
+                ));
             }
         }
         for line in stdout.lines().filter(|l| l.starts_with('{')) {
@@ -1552,7 +1946,10 @@ pub fn fetch_infos(
 /// скачанным раньше, — оно заменяется.
 fn strip_id_from_names(path: &Path, id: &str) -> PathBuf {
     let tag = format!(" [{id}]");
-    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem().map(|s| s.to_string_lossy().into_owned())) else {
+    let (Some(dir), Some(stem)) = (
+        path.parent(),
+        path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+    ) else {
         return path.to_path_buf();
     };
     let clean = stem.replacen(&tag, "", 1);
@@ -1560,13 +1957,24 @@ fn strip_id_from_names(path: &Path, id: &str) -> PathBuf {
         return path.to_path_buf();
     }
     let names: Vec<String> = std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
         .unwrap_or_default();
     let mut new = clean.clone();
     let mut n = 1;
     loop {
-        let taken: Vec<&String> = names.iter().filter(|x| crate::sort::same_stem(x, &new)).collect();
-        if taken.is_empty() || taken.iter().any(|x| crate::sort::is_media(x) && probe(&dir.join(x)).video_id.as_deref() == Some(id)) {
+        let taken: Vec<&String> = names
+            .iter()
+            .filter(|x| crate::sort::same_stem(x, &new))
+            .collect();
+        if taken.is_empty()
+            || taken.iter().any(|x| {
+                crate::sort::is_media(x) && probe(&dir.join(x)).video_id.as_deref() == Some(id)
+            })
+        {
             break;
         }
         n += 1;
@@ -1585,7 +1993,10 @@ fn strip_id_from_names(path: &Path, id: &str) -> PathBuf {
         let _ = std::fs::remove_file(&dst);
         let _ = std::fs::rename(dir.join(name), &dst);
     }
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
     let moved = dir.join(format!("{new}{ext}"));
     if moved.exists() {
         moved
@@ -1641,17 +2052,30 @@ pub fn update_ytdlp(log: &dyn Fn(String)) -> Result<String, String> {
     if !target.exists() {
         std::fs::create_dir_all(&user_bin).map_err(|e| e.to_string())?;
         if current.is_file() {
-            std::fs::copy(&current, &target).map_err(|e| format!("не удалось скопировать yt-dlp: {e}"))?;
+            std::fs::copy(&current, &target)
+                .map_err(|e| format!("не удалось скопировать yt-dlp: {e}"))?;
         } else {
             return Err("yt-dlp.exe не найден".into());
         }
     }
     let before = ytdlp_version().unwrap_or_default();
     log("Проверяю новую версию yt-dlp…".into());
-    let o = command(&target).arg("-U").output().map_err(|e| e.to_string())?;
-    let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let o = command(&target)
+        .arg("-U")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
     if !o.status.success() {
-        return Err(text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("ошибка").to_string());
+        return Err(text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("ошибка")
+            .to_string());
     }
     let after = command(&target)
         .arg("--version")
@@ -1670,10 +2094,22 @@ pub fn update_ytdlp(log: &dyn Fn(String)) -> Result<String, String> {
 fn update_ytdlp_in_place(log: &dyn Fn(String)) -> Result<String, String> {
     let before = ytdlp_version().unwrap_or_default();
     log("Проверяю новую версию yt-dlp…".into());
-    let o = command(tool("yt-dlp")).arg("-U").output().map_err(|e| e.to_string())?;
-    let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let o = command(tool("yt-dlp"))
+        .arg("-U")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
     if !o.status.success() {
-        return Err(text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("ошибка").to_string());
+        return Err(text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("ошибка")
+            .to_string());
     }
     let after = ytdlp_version().unwrap_or_default();
     if vtuple(&after) > vtuple(&before) {
@@ -1690,8 +2126,12 @@ mod tests {
 
     #[test]
     fn login() {
-        assert!(needs_login("Sign in to confirm your age. This video may be inappropriate"));
-        assert!(needs_login("Private video. Sign in if you've been granted access"));
+        assert!(needs_login(
+            "Sign in to confirm your age. This video may be inappropriate"
+        ));
+        assert!(needs_login(
+            "Private video. Sign in if you've been granted access"
+        ));
         assert!(!needs_login("HTTP Error 403: Forbidden"));
     }
 }

@@ -10,13 +10,21 @@ use std::sync::OnceLock;
 
 /// Папка с расширением для браузера: рядом с программой (установка) или в исходниках (разработка).
 pub fn extension_dir() -> Option<PathBuf> {
-    app_dir().ancestors().take(5).map(|d| d.join("extension")).find(|d| d.join("manifest.json").is_file())
+    app_dir()
+        .ancestors()
+        .take(5)
+        .map(|d| d.join("extension"))
+        .find(|d| d.join("manifest.json").is_file())
 }
 
 /// Установленные браузеры на движке Chromium: (название, exe, страница расширений).
 pub fn browsers() -> Vec<(&'static str, PathBuf, &'static str)> {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from).unwrap_or_default();
-    let (la, pf, pf86) = (env("LOCALAPPDATA"), env("ProgramFiles"), env("ProgramFiles(x86)"));
+    let (la, pf, pf86) = (
+        env("LOCALAPPDATA"),
+        env("ProgramFiles"),
+        env("ProgramFiles(x86)"),
+    );
     let candidates: [(&str, Vec<PathBuf>, &str); 3] = [
         (
             "Яндекс.Браузер",
@@ -38,13 +46,21 @@ pub fn browsers() -> Vec<(&'static str, PathBuf, &'static str)> {
         ),
         (
             "Edge",
-            vec![pf86.join(r"Microsoft\Edge\Application\msedge.exe"), pf.join(r"Microsoft\Edge\Application\msedge.exe")],
+            vec![
+                pf86.join(r"Microsoft\Edge\Application\msedge.exe"),
+                pf.join(r"Microsoft\Edge\Application\msedge.exe"),
+            ],
             "edge://extensions",
         ),
     ];
     candidates
         .into_iter()
-        .filter_map(|(name, paths, url)| paths.into_iter().find(|p| p.is_file()).map(|p| (name, p, url)))
+        .filter_map(|(name, paths, url)| {
+            paths
+                .into_iter()
+                .find(|p| p.is_file())
+                .map(|p| (name, p, url))
+        })
         .collect()
 }
 
@@ -64,7 +80,12 @@ pub fn firefox() -> Option<PathBuf> {
 /// или последнее собранное в `rust\_dl\firefox` (разработка).
 pub fn firefox_xpi() -> Option<PathBuf> {
     let app = app_dir();
-    if let Some(p) = app.ancestors().take(5).map(|d| d.join("extension-firefox.xpi")).find(|p| p.is_file()) {
+    if let Some(p) = app
+        .ancestors()
+        .take(5)
+        .map(|d| d.join("extension-firefox.xpi"))
+        .find(|p| p.is_file())
+    {
         return Some(p);
     }
     app.ancestors()
@@ -113,7 +134,9 @@ fn register_toast_app() -> bool {
     static DONE: OnceLock<bool> = OnceLock::new();
     *DONE.get_or_init(|| {
         use winreg::enums::HKEY_CURRENT_USER;
-        let Ok((key, _)) = winreg::RegKey::predef(HKEY_CURRENT_USER).create_subkey(format!(r"Software\Classes\AppUserModelId\{TOAST_APP_ID}")) else {
+        let Ok((key, _)) = winreg::RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(format!(r"Software\Classes\AppUserModelId\{TOAST_APP_ID}"))
+        else {
             return false;
         };
         if key.set_value("DisplayName", &APP_NAME).is_err() {
@@ -138,15 +161,30 @@ fn register_toast_app() -> bool {
 
 /// Уведомление Windows («тост»). Щелчок по нему открывает папку `open`.
 pub fn toast(title: &str, text: &str, open: &Path) {
-    let uri = format!("file:///{}", open.display().to_string().replace('\\', "/").replace(' ', "%20"));
+    let uri = format!(
+        "file:///{}",
+        open.display()
+            .to_string()
+            .replace('\\', "/")
+            .replace(' ', "%20")
+    );
     toast_uri(title, text, &uri);
 }
 
 /// Уведомление Windows, щелчок по которому открывает ссылку (`https://…`, `vgd://show`).
 pub fn toast_uri(title: &str, text: &str, uri: &str) {
     // Не удалось записать своё имя — показываем от имени PowerShell, как раньше: лучше так, чем никак.
-    let app_id = if register_toast_app() { TOAST_APP_ID } else { r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe" };
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let app_id = if register_toast_app() {
+        TOAST_APP_ID
+    } else {
+        r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+    };
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
     let xml = format!(
         "<toast activationType=\"protocol\" launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
         esc(uri),
@@ -160,7 +198,14 @@ pub fn toast_uri(title: &str, text: &str, uri: &str) {
         $t = New-Object Windows.UI.Notifications.ToastNotification $x; \
         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:VGD_TOAST_APP).Show($t)";
     let _ = command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
         .env("VGD_TOAST", xml)
         .env("VGD_TOAST_APP", app_id)
         .spawn();
@@ -169,7 +214,9 @@ pub fn toast_uri(title: &str, text: &str, uri: &str) {
 /// Открыть ссылку в браузере по умолчанию.
 pub fn open_url(url: &str) {
     if url.starts_with("https://") {
-        let _ = Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+        let _ = Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
     }
 }
 
@@ -214,9 +261,16 @@ pub fn autostart() -> bool {
 #[cfg(windows)]
 pub fn set_autostart(on: bool, exe: &Path) {
     use winreg::enums::HKEY_CURRENT_USER;
-    let Ok((key, _)) = winreg::RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") else { return };
+    let Ok((key, _)) = winreg::RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+    else {
+        return;
+    };
     if on {
-        let _ = key.set_value(AUTOSTART_KEY, &format!("\"{}\" --background", exe.display()));
+        let _ = key.set_value(
+            AUTOSTART_KEY,
+            &format!("\"{}\" --background", exe.display()),
+        );
     } else {
         let _ = key.delete_value(AUTOSTART_KEY);
     }

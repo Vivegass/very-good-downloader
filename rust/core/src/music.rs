@@ -59,17 +59,30 @@ pub struct MusicList {
 /// название. Ссылки без `https://` (`youtu.be/…`, `www.site.ru`, `site.com`) поиском не считаются.
 pub fn is_search(line: &str) -> bool {
     let t = line.trim();
-    if t.is_empty() || t.len() > 200 || t.contains('\n') || t.starts_with("vgdlist:") || t.contains("://") {
+    if t.is_empty()
+        || t.len() > 200
+        || t.contains('\n')
+        || t.starts_with("vgdlist:")
+        || t.contains("://")
+    {
         return false;
     }
-    let first = t.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let first = t
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let domain_like = |w: &str| {
         let host = w.split('/').next().unwrap_or("");
         host.contains('.')
-            && host.rsplit('.').next().is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+            && host
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
             && host.split('.').all(|p| !p.is_empty())
     };
-    let link = first.starts_with("www.") || (domain_like(&first) && (first.contains('/') || !t.contains(' ')));
+    let link = first.starts_with("www.")
+        || (domain_like(&first) && (first.contains('/') || !t.contains(' ')));
     !link && t.chars().any(char::is_alphanumeric)
 }
 
@@ -88,7 +101,8 @@ pub fn is_music_url(url: &str) -> bool {
         || u.contains("tidal.com/")
         || u.contains("splice.com/")
         || other_service(&u).is_some()
-        || ((u.contains("vk.com/") || u.contains("vk.ru/")) && (u.contains("/music") || u.contains("/audio")))
+        || ((u.contains("vk.com/") || u.contains("vk.ru/"))
+            && (u.contains("/music") || u.contains("/audio")))
 }
 
 /// Небольшая музыка (трек, альбом или список до 20 треков) — её можно качать параллельно
@@ -101,21 +115,40 @@ pub fn is_small_music(url: &str) -> bool {
         return false;
     }
     let u = url.to_ascii_lowercase();
-    let path = u.split("://").nth(1).unwrap_or(&u).split(['?', '#']).next().unwrap_or("");
+    let path = u
+        .split("://")
+        .nth(1)
+        .unwrap_or(&u)
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if u.contains("soundcloud.com/") {
         // soundcloud.com/автор/трек — один трек; /sets/, /likes, /tracks и сам автор — нет.
-        return segs.len() == 3 && !["sets", "likes", "tracks", "reposts", "albums", "popular-tracks"].contains(&segs[2]);
+        return segs.len() == 3
+            && ![
+                "sets",
+                "likes",
+                "tracks",
+                "reposts",
+                "albums",
+                "popular-tracks",
+            ]
+            .contains(&segs[2]);
     }
     if u.contains("music.youtube.com/") {
         return u.contains("watch?v=") && !u.contains("list=");
     }
     if u.contains("vk.com/") || u.contains("vk.ru/") {
         // vk.com/audio-123_456 — один трек; плейлисты и «моя музыка» — нет.
-        return segs.last().is_some_and(|s| s.starts_with("audio") && !s.starts_with("audio_playlist") && s.contains('_'));
+        return segs.last().is_some_and(|s| {
+            s.starts_with("audio") && !s.starts_with("audio_playlist") && s.contains('_')
+        });
     }
     // Spotify, Яндекс, Apple, Deezer: трек или альбом.
-    segs.iter().any(|s| matches!(*s, "track" | "album" | "song")) || u.contains("?i=")
+    segs.iter()
+        .any(|s| matches!(*s, "track" | "album" | "song"))
+        || u.contains("?i=")
 }
 
 /// Список треков по ссылке. SoundCloud и YouTube Music разворачивает yt-dlp (в `downloader.rs`),
@@ -151,7 +184,7 @@ pub fn resolve(url: &str, s: &Settings, log: &dyn Fn(String)) -> Option<Result<M
         return Some(Err(splice(url)));
     }
     if let Some(service) = other_service(&u) {
-        return Some(other_music(url, service, s, log));
+        return Some(other_music(service));
     }
     if u.contains("vk.com/") || u.contains("vk.ru/") {
         return Some(vk_link(url, log));
@@ -169,9 +202,18 @@ fn vk_link(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
          и нажмите кнопку «скачать плейлист» расширения Very Good Downloader."
     };
     let Some(id) = crate::vk::audio_id(url) else {
-        return Err(format!("VK отдаёт плейлисты только после входа в аккаунт. {how}"));
+        return Err(format!(
+            "VK отдаёт плейлисты только после входа в аккаунт. {how}"
+        ));
     };
-    let single = |t: Track| MusicList { name: t.display(), service: "VK".into(), tracks: vec![t], note: None, by_album: false, single: true };
+    let single = |t: Track| MusicList {
+        name: t.display(),
+        service: "VK".into(),
+        tracks: vec![t],
+        note: None,
+        by_album: false,
+        single: true,
+    };
     if crate::vk::logged_in() {
         match crate::vk::by_id(&id) {
             Ok(hits) if !hits.is_empty() => {
@@ -192,10 +234,19 @@ fn vk_link(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     }
     // Без входа: название со страницы (если VK его показывает), дальше — поиск на других сайтах.
     if let Some((artist, title)) = vk_page_title(url) {
-        log(format!("VK без входа: нашёл название «{artist} — {title}», ищу на других сайтах."));
-        return Ok(single(Track { artist, title, key: format!("vkname:{id}"), ..Default::default() }));
+        log(format!(
+            "VK без входа: нашёл название «{artist} — {title}», ищу на других сайтах."
+        ));
+        return Ok(single(Track {
+            artist,
+            title,
+            key: format!("vkname:{id}"),
+            ..Default::default()
+        }));
     }
-    Err(format!("VK не показывает трек без входа в аккаунт, а название по ссылке узнать не удалось. {how}"))
+    Err(format!(
+        "VK не показывает трек без входа в аккаунт, а название по ссылке узнать не удалось. {how}"
+    ))
 }
 
 /// Трек по названию. Сначала каталог Deezer (открытый API, без входа): точные исполнитель, название, альбом,
@@ -205,30 +256,64 @@ fn search_track(q: &str, log: &dyn Fn(String)) -> MusicList {
     let q = q.trim();
     // Первый результат — нужная песня, но часто из сборника; из её записей (то же название и исполнитель)
     // берём самую популярную (`rank`) — обычно это оригинальный альбом.
-    let hit = get_json(&format!("https://api.deezer.com/search?q={}&limit=15", qenc(q)), &[]).ok().and_then(|v| {
+    let hit = get_json(
+        &format!("https://api.deezer.com/search?q={}&limit=15", qenc(q)),
+        &[],
+    )
+    .ok()
+    .and_then(|v| {
         let data = v["data"].as_array()?.clone();
         let top = data.first()?;
-        let same = |d: &Value| normalize(&s(d, "title")) == normalize(&s(top, "title")) && s(&d["artist"], "name") == s(&top["artist"], "name");
-        let best = data.iter().filter(|d| same(d)).max_by_key(|d| d["rank"].as_i64().unwrap_or(0)).unwrap_or(top);
+        let same = |d: &Value| {
+            normalize(&s(d, "title")) == normalize(&s(top, "title"))
+                && s(&d["artist"], "name") == s(&top["artist"], "name")
+        };
+        let best = data
+            .iter()
+            .filter(|d| same(d))
+            .max_by_key(|d| d["rank"].as_i64().unwrap_or(0))
+            .unwrap_or(top);
         deezer_track(best, None, None)
     });
     let t = match hit {
         Some(t) => {
-            log(format!("Поиск «{q}»: нашёл «{}»{}.", t.display(), if t.album.is_empty() { String::new() } else { format!(", альбом «{}»", t.album) }));
+            log(format!(
+                "Поиск «{q}»: нашёл «{}»{}.",
+                t.display(),
+                if t.album.is_empty() {
+                    String::new()
+                } else {
+                    format!(", альбом «{}»", t.album)
+                }
+            ));
             t
         }
         None => {
-            log(format!("Поиск «{q}»: в каталоге Deezer не нашёл — ищу звук прямо по этим словам."));
+            log(format!(
+                "Поиск «{q}»: в каталоге Deezer не нашёл — ищу звук прямо по этим словам."
+            ));
             let (artist, title) = q
                 .split_once(" — ")
                 .or_else(|| q.split_once(" – "))
                 .or_else(|| q.split_once(" - "))
                 .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
                 .unwrap_or_else(|| (String::new(), q.to_string()));
-            Track { artist, title, key: format!("search:{}", q.to_lowercase()), ..Default::default() }
+            Track {
+                artist,
+                title,
+                key: format!("search:{}", q.to_lowercase()),
+                ..Default::default()
+            }
         }
     };
-    MusicList { name: t.display(), service: "Поиск".into(), tracks: vec![t], note: None, by_album: false, single: true }
+    MusicList {
+        name: t.display(),
+        service: "Поиск".into(),
+        tracks: vec![t],
+        note: None,
+        by_album: false,
+        single: true,
+    }
 }
 
 /// («исполнитель», «название») из og:title / <title> страницы трека VK, если она открыта без входа.
@@ -243,7 +328,11 @@ fn vk_page_title(url: &str) -> Option<(String, String)> {
 
 fn page_title_track(raw: &str) -> Option<(String, String)> {
     let t = html_unescape(raw);
-    let t = t.trim().trim_end_matches("| ВКонтакте").trim_end_matches("| VK").trim();
+    let t = t
+        .trim()
+        .trim_end_matches("| ВКонтакте")
+        .trim_end_matches("| VK")
+        .trim();
     if t.is_empty() || t.contains("ВКонтакте") || t == "VK" {
         return None;
     }
@@ -260,7 +349,12 @@ fn meta_content(html: &str, prop: &str) -> Option<String> {
 }
 
 fn html_unescape(s: &str) -> String {
-    s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&#8212;", "—")
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#8212;", "—")
 }
 
 // ---------- HTTP (crate::http; раньше curl.exe) ----------
@@ -298,8 +392,16 @@ pub(crate) fn s(v: &Value, k: &str) -> String {
 /// (тип, id) из ссылки вида open.spotify.com/intl-ru/playlist/ID?si=…
 fn spotify_ref(url: &str) -> Option<(String, String)> {
     let path = url.split("open.spotify.com/").nth(1)?;
-    let parts: Vec<&str> = path.split(['?', '#']).next()?.split('/').filter(|p| !p.is_empty()).collect();
-    let parts: Vec<&str> = parts.into_iter().filter(|p| !p.starts_with("intl-") && *p != "embed").collect();
+    let parts: Vec<&str> = path
+        .split(['?', '#'])
+        .next()?
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect();
+    let parts: Vec<&str> = parts
+        .into_iter()
+        .filter(|p| !p.starts_with("intl-") && *p != "embed")
+        .collect();
     let kind = parts.first()?.to_string();
     let id = parts.get(1)?.to_string();
     matches!(kind.as_str(), "playlist" | "album" | "track" | "artist").then_some((kind, id))
@@ -317,7 +419,11 @@ fn spotify(url: &str, st: &Settings, log: &dyn Fn(String)) -> Result<MusicList, 
     if kind == "artist" {
         // Исполнитель — вся дискография: имя со страницы плеера, альбомы из каталога Deezer.
         let l = spotify_embed(&kind, &id)?;
-        let name = if l.name.is_empty() { artist_of(&l) } else { l.name.clone() };
+        let name = if l.name.is_empty() {
+            artist_of(&l)
+        } else {
+            l.name.clone()
+        };
         return deezer_discography(&name, log);
     }
     if kind == "playlist" {
@@ -333,7 +439,11 @@ fn spotify(url: &str, st: &Settings, log: &dyn Fn(String)) -> Result<MusicList, 
                 let mut l = spotify_embed(&kind, &id)?;
                 l.note = Some(format!(
                     "Ключ Spotify не сработал ({e}). {}",
-                    if l.tracks.len() >= 100 { "Без него видны только первые 100 треков." } else { "Список взят без ключа." }
+                    if l.tracks.len() >= 100 {
+                        "Без него видны только первые 100 треков."
+                    } else {
+                        "Список взят без ключа."
+                    }
                 ));
                 return Ok(l);
             }
@@ -352,14 +462,18 @@ pub trait SpotifyPage: Send + Sync {
     fn playlist(&self, id: &str) -> Result<String, String>;
 }
 
-static SPOTIFY_PAGE: std::sync::RwLock<Option<std::sync::Arc<dyn SpotifyPage>>> = std::sync::RwLock::new(None);
+static SPOTIFY_PAGE: std::sync::RwLock<Option<std::sync::Arc<dyn SpotifyPage>>> =
+    std::sync::RwLock::new(None);
 
 pub fn set_spotify_page(p: std::sync::Arc<dyn SpotifyPage>) {
     *SPOTIFY_PAGE.write().unwrap_or_else(|e| e.into_inner()) = Some(p);
 }
 
 fn spotify_page() -> Option<std::sync::Arc<dyn SpotifyPage>> {
-    SPOTIFY_PAGE.read().unwrap_or_else(|e| e.into_inner()).clone()
+    SPOTIFY_PAGE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Как получить весь плейлист, если программе видны только первые 100 треков.
@@ -381,7 +495,10 @@ fn spotify_playlist(id: &str, log: &dyn Fn(String)) -> Result<MusicList, String>
             log("Spotify: собираю весь плейлист со страницы open.spotify.com…".into());
             match page.playlist(id).and_then(|j| tracks_from_page(&j)) {
                 Ok(l) if !l.tracks.is_empty() => {
-                    log(format!("Spotify: со страницы — {} трек(ов).", l.tracks.len()));
+                    log(format!(
+                        "Spotify: со страницы — {} трек(ов).",
+                        l.tracks.len()
+                    ));
                     return Ok(l);
                 }
                 Ok(_) => log("Внимание: Spotify: на странице плейлиста нет треков.".into()),
@@ -398,7 +515,8 @@ fn spotify_playlist(id: &str, log: &dyn Fn(String)) -> Result<MusicList, String>
 
 /// Ответ страницы-агента → список треков.
 fn tracks_from_page(json: &str) -> Result<MusicList, String> {
-    let v: Value = serde_json::from_str(json).map_err(|_| "непонятный ответ страницы".to_string())?;
+    let v: Value =
+        serde_json::from_str(json).map_err(|_| "непонятный ответ страницы".to_string())?;
     if let Some(e) = v["error"].as_str() {
         return Err(e.to_string());
     }
@@ -414,28 +532,51 @@ fn tracks_from_page(json: &str) -> Result<MusicList, String> {
                 title,
                 album: s(t, "album"),
                 duration: t["duration"].as_f64(),
-                cover: t["cover"].as_str().filter(|c| c.starts_with("http")).map(String::from),
+                cover: t["cover"]
+                    .as_str()
+                    .filter(|c| c.starts_with("http"))
+                    .map(String::from),
                 ..Default::default()
             })
         })
         .collect();
     let total = v["total"].as_u64().unwrap_or(0) as usize;
-    let note = (total > tracks.len()).then(|| format!("Со страницы Spotify собрано {} из {total} треков.", tracks.len()));
-    Ok(MusicList { name: s(&v, "name").if_empty("Spotify"), service: "Spotify".into(), tracks, note, by_album: false, single: false })
+    let note = (total > tracks.len()).then(|| {
+        format!(
+            "Со страницы Spotify собрано {} из {total} треков.",
+            tracks.len()
+        )
+    });
+    Ok(MusicList {
+        name: s(&v, "name").if_empty("Spotify"),
+        service: "Spotify".into(),
+        tracks,
+        note,
+        by_album: false,
+        single: false,
+    })
 }
 
 /// Встраиваемый плеер: без ключей, но не больше 100 треков.
 fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
-    let r = req(&format!("https://open.spotify.com/embed/{kind}/{id}")).header("Accept-Language", "en-US,en;q=0.9").send()?;
+    let r = req(&format!("https://open.spotify.com/embed/{kind}/{id}"))
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .send()?;
     let html = String::from_utf8_lossy(&r.body).into_owned();
     let Some(start) = html.find("<script id=\"__NEXT_DATA__\"") else {
         // Бывает с некоторых адресов (VPN): вместо плеера — другая страница. Код и размер — для разбора по журналу.
-        let page = html.find("<title>").and_then(|a| html[a + 7..].find("</title>").map(|b| html[a + 7..a + 7 + b].trim().to_string()));
+        let page = html.find("<title>").and_then(|a| {
+            html[a + 7..]
+                .find("</title>")
+                .map(|b| html[a + 7..a + 7 + b].trim().to_string())
+        });
         let why = format!(
             "Spotify не отдал страницу плеера (HTTP {}, {} байт{})",
             r.status,
             r.body.len(),
-            page.filter(|t| !t.is_empty()).map(|t| format!(", «{}»", t.chars().take(60).collect::<String>())).unwrap_or_default()
+            page.filter(|t| !t.is_empty())
+                .map(|t| format!(", «{}»", t.chars().take(60).collect::<String>()))
+                .unwrap_or_default()
         );
         // Трек: название — из oEmbed Spotify, дальше обычный поиск по сайтам.
         if kind == "track" {
@@ -443,7 +584,11 @@ fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
                 return Ok(MusicList {
                     name: t.clone(),
                     service: "Spotify".into(),
-                    tracks: vec![Track { title: t, key: format!("spotify:{id}"), ..Default::default() }],
+                    tracks: vec![Track {
+                        title: t,
+                        key: format!("spotify:{id}"),
+                        ..Default::default()
+                    }],
                     note: Some(format!("{why}; ищу по названию трека.")),
                     by_album: false,
                     single: true,
@@ -452,19 +597,37 @@ fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
         }
         return Err(why);
     };
-    let body_start = html[start..].find('>').map(|i| start + i + 1).ok_or("Spotify: нет данных")?;
-    let end = html[body_start..].find("</script>").map(|i| body_start + i).ok_or("Spotify: нет данных")?;
-    let d: Value = serde_json::from_str(&html[body_start..end]).map_err(|_| "Spotify: непонятные данные")?;
+    let body_start = html[start..]
+        .find('>')
+        .map(|i| start + i + 1)
+        .ok_or("Spotify: нет данных")?;
+    let end = html[body_start..]
+        .find("</script>")
+        .map(|i| body_start + i)
+        .ok_or("Spotify: нет данных")?;
+    let d: Value =
+        serde_json::from_str(&html[body_start..end]).map_err(|_| "Spotify: непонятные данные")?;
     let e = &d["props"]["pageProps"]["state"]["data"]["entity"];
     if e.is_null() {
         return Err("Spotify: плейлист не найден или закрыт".into());
     }
     let name = s(e, "name").to_string();
-    let entity_cover = e["coverArt"]["sources"].as_array().and_then(|a| a.first()).map(|c| s(c, "url"));
+    let entity_cover = e["coverArt"]["sources"]
+        .as_array()
+        .and_then(|a| a.first())
+        .map(|c| s(c, "url"));
     let mut tracks = Vec::new();
     if kind == "track" {
         tracks.push(Track {
-            artist: e["artists"].as_array().map(|a| a.iter().map(|x| s(x, "name")).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+            artist: e["artists"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|x| s(x, "name"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default(),
             title: name.clone(),
             duration: e["duration"].as_f64().map(|ms| ms / 1000.0),
             cover: entity_cover.clone(),
@@ -477,20 +640,39 @@ fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
             tracks.push(Track {
                 artist: s(t, "subtitle").replace('\u{a0}', " "),
                 title: s(t, "title"),
-                album: if kind == "album" { name.clone() } else { String::new() },
+                album: if kind == "album" {
+                    name.clone()
+                } else {
+                    String::new()
+                },
                 duration: t["duration"].as_f64().map(|ms| ms / 1000.0),
-                cover: if kind == "album" { entity_cover.clone() } else { None },
+                cover: if kind == "album" {
+                    entity_cover.clone()
+                } else {
+                    None
+                },
                 key: format!("spotify:{tid}"),
                 ..Default::default()
             });
         }
     }
-    Ok(MusicList { name, service: "Spotify".into(), tracks, note: None, by_album: false, single: kind == "track" })
+    Ok(MusicList {
+        name,
+        service: "Spotify".into(),
+        tracks,
+        note: None,
+        by_album: false,
+        single: kind == "track",
+    })
 }
 
 /// Название трека из oEmbed (официальный ответ для вставки плеера; исполнителя там нет).
 fn spotify_oembed_title(id: &str) -> Option<String> {
-    let v = get_json(&format!("https://open.spotify.com/oembed?url=https://open.spotify.com/track/{id}"), &[]).ok()?;
+    let v = get_json(
+        &format!("https://open.spotify.com/oembed?url=https://open.spotify.com/track/{id}"),
+        &[],
+    )
+    .ok()?;
     Some(s(&v, "title")).filter(|t| !t.is_empty())
 }
 
@@ -503,10 +685,12 @@ fn spotify_token(st: &Settings) -> Result<String, String> {
         .form(&[("grant_type", "client_credentials")])
         .text()?;
     let v: Value = serde_json::from_str(&text).map_err(|_| "непонятный ответ")?;
-    v["access_token"]
-        .as_str()
-        .map(String::from)
-        .ok_or_else(|| format!("ключ не подошёл ({})", s(&v, "error_description").if_empty(&s(&v, "error"))))
+    v["access_token"].as_str().map(String::from).ok_or_else(|| {
+        format!(
+            "ключ не подошёл ({})",
+            s(&v, "error_description").if_empty(&s(&v, "error"))
+        )
+    })
 }
 
 trait IfEmpty {
@@ -514,17 +698,39 @@ trait IfEmpty {
 }
 impl IfEmpty for String {
     fn if_empty(self, o: &str) -> String {
-        if self.is_empty() { o.to_string() } else { self }
+        if self.is_empty() {
+            o.to_string()
+        } else {
+            self
+        }
     }
 }
 
-fn spotify_track(t: &Value, album_name: Option<&str>, album_cover: Option<&String>) -> Option<Track> {
+fn spotify_track(
+    t: &Value,
+    album_name: Option<&str>,
+    album_cover: Option<&String>,
+) -> Option<Track> {
     let id = t["id"].as_str()?;
-    let cover = t["album"]["images"].as_array().and_then(|a| a.first()).map(|i| s(i, "url")).or_else(|| album_cover.cloned());
+    let cover = t["album"]["images"]
+        .as_array()
+        .and_then(|a| a.first())
+        .map(|i| s(i, "url"))
+        .or_else(|| album_cover.cloned());
     Some(Track {
-        artist: t["artists"].as_array().map(|a| a.iter().map(|x| s(x, "name")).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+        artist: t["artists"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|x| s(x, "name"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
         title: s(t, "name"),
-        album: album_name.map(String::from).unwrap_or_else(|| s(&t["album"], "name")),
+        album: album_name
+            .map(String::from)
+            .unwrap_or_else(|| s(&t["album"], "name")),
         duration: t["duration_ms"].as_f64().map(|ms| ms / 1000.0),
         isrc: t["external_ids"]["isrc"].as_str().map(String::from),
         cover,
@@ -548,7 +754,10 @@ fn spotify_api(kind: &str, id: &str, st: &Settings) -> Result<MusicList, String>
         "album" => {
             let a = get_json(&format!("{api}/albums/{id}"), &h)?;
             let name = s(&a, "name");
-            let cover = a["images"].as_array().and_then(|x| x.first()).map(|i| s(i, "url"));
+            let cover = a["images"]
+                .as_array()
+                .and_then(|x| x.first())
+                .map(|i| s(i, "url"));
             let mut next = Some(format!("{api}/albums/{id}/tracks?limit=50"));
             while let Some(u) = next {
                 let page = get_json(&u, &h)?;
@@ -563,7 +772,14 @@ fn spotify_api(kind: &str, id: &str, st: &Settings) -> Result<MusicList, String>
         // исполнитель — дискография из Deezer.
         _ => return Err("плейлисты и исполнители Spotify через ключ недоступны".into()),
     };
-    Ok(MusicList { name, service: "Spotify".into(), tracks, note: None, by_album: false, single })
+    Ok(MusicList {
+        name,
+        service: "Spotify".into(),
+        tracks,
+        note: None,
+        by_album: false,
+        single,
+    })
 }
 
 // ---------- Apple Music (iTunes Lookup API и данные страницы плейлиста; звука не отдаёт) ----------
@@ -598,7 +814,10 @@ fn apple_lookup_track(t: &Value) -> Option<Track> {
 }
 
 fn apple(url: &str) -> Result<MusicList, String> {
-    let rest = url.split("music.apple.com/").nth(1).ok_or("не понял ссылку Apple Music")?;
+    let rest = url
+        .split("music.apple.com/")
+        .nth(1)
+        .ok_or("не понял ссылку Apple Music")?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let p: Vec<&str> = path.split(['/', '#']).filter(|x| !x.is_empty()).collect();
     // /us/album/название/123 · /us/song/название/123 · /us/playlist/название/pl.xxx · /us/artist/название/123
@@ -608,8 +827,16 @@ fn apple(url: &str) -> Result<MusicList, String> {
         _ => return Err("не понял ссылку Apple Music".into()),
     };
     let id = p.last().copied().unwrap_or("").to_string();
-    let song_in_album = query.split('&').find_map(|kv| kv.strip_prefix("i=")).map(String::from);
-    let lookup = |q: &str| get_json(&format!("https://itunes.apple.com/lookup?{q}&country={cc}"), &[]);
+    let song_in_album = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("i="))
+        .map(String::from);
+    let lookup = |q: &str| {
+        get_json(
+            &format!("https://itunes.apple.com/lookup?{q}&country={cc}"),
+            &[],
+        )
+    };
     let arr = |v: &Value| v["results"].as_array().cloned().unwrap_or_default();
     match kind.as_str() {
         "song" | "album" if kind == "song" || song_in_album.is_some() => {
@@ -617,21 +844,50 @@ fn apple(url: &str) -> Result<MusicList, String> {
             let v = lookup(&format!("id={tid}"))?;
             let tracks: Vec<Track> = arr(&v).iter().filter_map(apple_lookup_track).collect();
             let name = tracks.first().map(|t| t.display()).unwrap_or_default();
-            Ok(MusicList { name, service: "Apple Music".into(), tracks, note: None, by_album: false, single: true })
+            Ok(MusicList {
+                name,
+                service: "Apple Music".into(),
+                tracks,
+                note: None,
+                by_album: false,
+                single: true,
+            })
         }
         "album" => {
             let v = lookup(&format!("id={id}&entity=song&limit=200"))?;
             let r = arr(&v);
-            let name = r.iter().find(|x| s(x, "wrapperType") == "collection").map(|x| s(x, "collectionName")).unwrap_or_default();
+            let name = r
+                .iter()
+                .find(|x| s(x, "wrapperType") == "collection")
+                .map(|x| s(x, "collectionName"))
+                .unwrap_or_default();
             let tracks = r.iter().filter_map(apple_lookup_track).collect();
-            Ok(MusicList { name, service: "Apple Music".into(), tracks, note: None, by_album: false, single: false })
+            Ok(MusicList {
+                name,
+                service: "Apple Music".into(),
+                tracks,
+                note: None,
+                by_album: false,
+                single: false,
+            })
         }
         "artist" => {
             let v = lookup(&format!("id={id}&entity=song&limit=200"))?;
             let r = arr(&v);
-            let name = r.iter().find(|x| s(x, "wrapperType") == "artist").map(|x| s(x, "artistName")).unwrap_or_default();
+            let name = r
+                .iter()
+                .find(|x| s(x, "wrapperType") == "artist")
+                .map(|x| s(x, "artistName"))
+                .unwrap_or_default();
             let tracks = r.iter().filter_map(apple_lookup_track).collect();
-            Ok(MusicList { name, service: "Apple Music".into(), tracks, note: None, by_album: false, single: false })
+            Ok(MusicList {
+                name,
+                service: "Apple Music".into(),
+                tracks,
+                note: None,
+                by_album: false,
+                single: false,
+            })
         }
         "playlist" => apple_playlist(url),
         _ => Err("Apple Music: поддерживаются трек, альбом, плейлист и исполнитель".into()),
@@ -641,11 +897,23 @@ fn apple(url: &str) -> Result<MusicList, String> {
 /// Плейлист: список лежит в данных страницы (`serialized-server-data`).
 fn apple_playlist(url: &str) -> Result<MusicList, String> {
     let html = fetch(url)?;
-    let start = html.find("id=\"serialized-server-data\"").ok_or("Apple Music не отдал страницу плейлиста")?;
-    let body = html[start..].find('>').map(|i| start + i + 1).ok_or("Apple Music: нет данных")?;
-    let end = html[body..].find("</script>").map(|i| body + i).ok_or("Apple Music: нет данных")?;
-    let d: Value = serde_json::from_str(&html[body..end]).map_err(|_| "Apple Music: непонятные данные")?;
-    let sections = d["data"][0]["data"]["sections"].as_array().cloned().unwrap_or_default();
+    let start = html
+        .find("id=\"serialized-server-data\"")
+        .ok_or("Apple Music не отдал страницу плейлиста")?;
+    let body = html[start..]
+        .find('>')
+        .map(|i| start + i + 1)
+        .ok_or("Apple Music: нет данных")?;
+    let end = html[body..]
+        .find("</script>")
+        .map(|i| body + i)
+        .ok_or("Apple Music: нет данных")?;
+    let d: Value =
+        serde_json::from_str(&html[body..end]).map_err(|_| "Apple Music: непонятные данные")?;
+    let sections = d["data"][0]["data"]["sections"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let mut name = String::new();
     let mut tracks = Vec::new();
     for sec in &sections {
@@ -662,14 +930,26 @@ fn apple_playlist(url: &str) -> Result<MusicList, String> {
             let id = s(&it["contentDescriptor"]["identifiers"], "storeAdamID");
             let artist = s(it, "artistName");
             let artist = if artist.is_empty() {
-                it["subtitleLinks"].as_array().map(|a| a.iter().map(|x| s(x, "title")).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+                it["subtitleLinks"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| s(x, "title"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default()
             } else {
                 artist
             };
             tracks.push(Track {
                 artist,
                 title: s(it, "title"),
-                album: it["tertiaryLinks"].as_array().and_then(|a| a.first()).map(|x| s(x, "title")).unwrap_or_default(),
+                album: it["tertiaryLinks"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .map(|x| s(x, "title"))
+                    .unwrap_or_default(),
                 duration: it["duration"].as_f64().map(|ms| ms / 1000.0),
                 isrc: None,
                 cover: apple_art(&s(&it["artwork"]["dictionary"], "url")),
@@ -683,23 +963,52 @@ fn apple_playlist(url: &str) -> Result<MusicList, String> {
          в браузере и нажмите кнопку расширения ↓."
             .to_string()
     });
-    Ok(MusicList { name: if name.is_empty() { "Apple Music".into() } else { name }, service: "Apple Music".into(), tracks, note, by_album: false, single: false })
+    Ok(MusicList {
+        name: if name.is_empty() {
+            "Apple Music".into()
+        } else {
+            name
+        },
+        service: "Apple Music".into(),
+        tracks,
+        note,
+        by_album: false,
+        single: false,
+    })
 }
 
 // ---------- Яндекс Музыка (открытый API: только списки, без звука) ----------
 
 fn yandex_track(t: &Value) -> Option<Track> {
-    let id = t["id"].as_str().map(String::from).or_else(|| t["id"].as_i64().map(|i| i.to_string()))?;
+    let id = t["id"]
+        .as_str()
+        .map(String::from)
+        .or_else(|| t["id"].as_i64().map(|i| i.to_string()))?;
     let mut title = s(t, "title");
     let version = s(t, "version");
     if !version.is_empty() {
         title = format!("{title} ({version})");
     }
-    let cover = t["coverUri"].as_str().filter(|c| !c.is_empty()).map(|c| format!("https://{}", c.replace("%%", "600x600")));
+    let cover = t["coverUri"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .map(|c| format!("https://{}", c.replace("%%", "600x600")));
     Some(Track {
-        artist: t["artists"].as_array().map(|a| a.iter().map(|x| s(x, "name")).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+        artist: t["artists"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|x| s(x, "name"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
         title,
-        album: t["albums"].as_array().and_then(|a| a.first()).map(|a| s(a, "title")).unwrap_or_default(),
+        album: t["albums"]
+            .as_array()
+            .and_then(|a| a.first())
+            .map(|a| s(a, "title"))
+            .unwrap_or_default(),
         duration: t["durationMs"].as_f64().map(|ms| ms / 1000.0),
         isrc: None,
         cover,
@@ -710,24 +1019,49 @@ fn yandex_track(t: &Value) -> Option<Track> {
 
 fn yandex(url: &str) -> Result<MusicList, String> {
     let api = "https://api.music.yandex.net";
-    let path = url.split("music.yandex.").nth(1).and_then(|r| r.split_once('/')).map(|(_, p)| p).unwrap_or("");
+    let path = url
+        .split("music.yandex.")
+        .nth(1)
+        .and_then(|r| r.split_once('/'))
+        .map(|(_, p)| p)
+        .unwrap_or("");
     let path = path.split(['?', '#']).next().unwrap_or("");
     let p: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
     // С входом в Яндекс — от аккаунта: без него API иногда отвечает «Unavailable For Legal Reasons» (VPN, страна).
-    let none: Vec<String> = crate::yandex_acc::token().map(|t| vec![format!("Authorization: OAuth {t}")]).unwrap_or_default();
+    let none: Vec<String> = crate::yandex_acc::token()
+        .map(|t| vec![format!("Authorization: OAuth {t}")])
+        .unwrap_or_default();
     let arr = |v: &Value| -> Vec<Value> { v.as_array().cloned().unwrap_or_default() };
     match p.as_slice() {
         ["album", _, "track", tid, ..] | ["track", tid, ..] => {
             let v = get_json(&format!("{api}/tracks/{tid}"), &none)?;
             let tracks: Vec<Track> = arr(&v["result"]).iter().filter_map(yandex_track).collect();
             let name = tracks.first().map(|t| t.display()).unwrap_or_default();
-            Ok(MusicList { name, service: "Яндекс Музыка".into(), tracks, note: None, by_album: false, single: true })
+            Ok(MusicList {
+                name,
+                service: "Яндекс Музыка".into(),
+                tracks,
+                note: None,
+                by_album: false,
+                single: true,
+            })
         }
         ["album", aid, ..] => {
             let v = get_json(&format!("{api}/albums/{aid}/with-tracks"), &none)?;
             let r = &v["result"];
-            let tracks = arr(&r["volumes"]).iter().flat_map(|vol| arr(vol)).filter_map(|t| yandex_track(&t)).collect();
-            Ok(MusicList { name: s(r, "title"), service: "Яндекс Музыка".into(), tracks, note: None, by_album: false, single: false })
+            let tracks = arr(&r["volumes"])
+                .iter()
+                .flat_map(|vol| arr(vol))
+                .filter_map(|t| yandex_track(&t))
+                .collect();
+            Ok(MusicList {
+                name: s(r, "title"),
+                service: "Яндекс Музыка".into(),
+                tracks,
+                note: None,
+                by_album: false,
+                single: false,
+            })
         }
         ["artist", aid, ..] => {
             let info = get_json(&format!("{api}/artists/{aid}/brief-info"), &none)?;
@@ -735,7 +1069,10 @@ fn yandex(url: &str) -> Result<MusicList, String> {
             let mut tracks = Vec::new();
             let mut page = 0;
             loop {
-                let v = get_json(&format!("{api}/artists/{aid}/tracks?page={page}&page-size=100"), &none)?;
+                let v = get_json(
+                    &format!("{api}/artists/{aid}/tracks?page={page}&page-size=100"),
+                    &none,
+                )?;
                 let got = arr(&v["result"]["tracks"]);
                 if got.is_empty() {
                     break;
@@ -747,10 +1084,20 @@ fn yandex(url: &str) -> Result<MusicList, String> {
                     break;
                 }
             }
-            Ok(MusicList { name, service: "Яндекс Музыка".into(), tracks, note: None, by_album: false, single: false })
+            Ok(MusicList {
+                name,
+                service: "Яндекс Музыка".into(),
+                tracks,
+                note: None,
+                by_album: false,
+                single: false,
+            })
         }
         ["users", user, "playlists", kind, ..] => {
-            let v = get_json(&format!("{api}/users/{user}/playlists/{kind}?rich-tracks=true"), &none)?;
+            let v = get_json(
+                &format!("{api}/users/{user}/playlists/{kind}?rich-tracks=true"),
+                &none,
+            )?;
             yandex_playlist(&v["result"])
         }
         ["playlists", uuid, ..] => {
@@ -769,19 +1116,40 @@ fn yandex_playlist(r: &Value) -> Result<MusicList, String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|it| yandex_track(if it["track"].is_object() { &it["track"] } else { it }))
+        .filter_map(|it| {
+            yandex_track(if it["track"].is_object() {
+                &it["track"]
+            } else {
+                it
+            })
+        })
         .collect();
-    Ok(MusicList { name: s(r, "title"), service: "Яндекс Музыка".into(), tracks, note: None, by_album: false, single: false })
+    Ok(MusicList {
+        name: s(r, "title"),
+        service: "Яндекс Музыка".into(),
+        tracks,
+        note: None,
+        by_album: false,
+        single: false,
+    })
 }
 
 // ---------- список из расширения браузера (VK) ----------
 
 /// Сохранить список треков, присланный расширением, и вернуть ссылку `vgdlist:` для очереди.
 /// `diag` — что расширение смогло узнать на странице (для разбора, если звук не нашёлся).
-pub fn save_list(name: &str, service: &str, tracks: &Value, diag: Option<&Value>) -> Option<String> {
+pub fn save_list(
+    name: &str,
+    service: &str,
+    tracks: &Value,
+    diag: Option<&Value>,
+) -> Option<String> {
     let dir = data_dir().join("lists");
     std::fs::create_dir_all(&dir).ok()?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
     let path = dir.join(format!("{stamp}.json"));
     let body = json!({ "name": name, "service": service, "tracks": tracks, "diag": diag });
     std::fs::write(&path, body.to_string()).ok()?;
@@ -811,14 +1179,27 @@ fn read_list(path: &Path) -> Result<MusicList, String> {
                 album: s(t, "album"),
                 duration: t["duration"].as_f64(),
                 isrc: None,
-                cover: t["cover"].as_str().filter(|c| c.starts_with("http")).map(String::from),
+                cover: t["cover"]
+                    .as_str()
+                    .filter(|c| c.starts_with("http"))
+                    .map(String::from),
                 // ссылка на звук (HLS), которую расширение получило на странице VK
-                source: t["url"].as_str().filter(|u| u.starts_with("http")).map(String::from),
+                source: t["url"]
+                    .as_str()
+                    .filter(|u| u.starts_with("http"))
+                    .map(String::from),
             })
         })
         .collect();
     let single = tracks.len() == 1;
-    Ok(MusicList { name: s(&v, "name").if_empty("VK"), service, tracks, note: None, by_album: false, single })
+    Ok(MusicList {
+        name: s(&v, "name").if_empty("VK"),
+        service,
+        tracks,
+        note: None,
+        by_album: false,
+        single,
+    })
 }
 
 // ---------- дополнительные источники для поиска ----------
@@ -827,7 +1208,9 @@ pub(crate) fn qenc(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -838,9 +1221,16 @@ pub(crate) fn qenc(s: &str) -> String {
 /// ровно ту запись (ту же версию, тот же мастер), а не кавер или ремикс.
 pub fn deezer_isrc(t: &Track) -> Option<String> {
     let artist = t.artist.split(',').next().unwrap_or("").trim();
-    let queries = [format!("artist:\"{artist}\" track:\"{}\"", t.title), format!("{artist} {}", t.title)];
+    let queries = [
+        format!("artist:\"{artist}\" track:\"{}\"", t.title),
+        format!("{artist} {}", t.title),
+    ];
     for q in queries {
-        let v = get_json(&format!("https://api.deezer.com/search?q={}&limit=5", qenc(&q)), &[]).ok()?;
+        let v = get_json(
+            &format!("https://api.deezer.com/search?q={}&limit=5", qenc(&q)),
+            &[],
+        )
+        .ok()?;
         for d in v["data"].as_array().into_iter().flatten() {
             let id = d["id"].as_i64()?;
             let dur = d["duration"].as_f64();
@@ -863,14 +1253,27 @@ pub fn deezer_isrc(t: &Track) -> Option<String> {
 /// 30-секундный отрывок трека с Deezer (mp3) — образец для проверки по звуку.
 /// По ISRC, по id трека Deezer или поиском по исполнителю и названию.
 pub fn deezer_preview(t: &Track) -> Option<String> {
-    let pick = |v: &Value| v["preview"].as_str().filter(|x| !x.is_empty()).map(String::from);
+    let pick = |v: &Value| {
+        v["preview"]
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .map(String::from)
+    };
     if let Some(isrc) = &t.isrc {
-        if let Some(p) = get_json(&format!("https://api.deezer.com/track/isrc:{isrc}"), &[]).ok().as_ref().and_then(pick) {
+        if let Some(p) = get_json(&format!("https://api.deezer.com/track/isrc:{isrc}"), &[])
+            .ok()
+            .as_ref()
+            .and_then(pick)
+        {
             return Some(p);
         }
     }
     if let Some(id) = t.key.strip_prefix("deezer:") {
-        if let Some(p) = get_json(&format!("https://api.deezer.com/track/{id}"), &[]).ok().as_ref().and_then(pick) {
+        if let Some(p) = get_json(&format!("https://api.deezer.com/track/{id}"), &[])
+            .ok()
+            .as_ref()
+            .and_then(pick)
+        {
             return Some(p);
         }
     }
@@ -879,48 +1282,23 @@ pub fn deezer_preview(t: &Track) -> Option<String> {
         return None;
     }
     let q = format!("artist:\"{artist}\" track:\"{}\"", t.title);
-    let v = get_json(&format!("https://api.deezer.com/search?q={}&limit=5", qenc(&q)), &[]).ok()?;
+    let v = get_json(
+        &format!("https://api.deezer.com/search?q={}&limit=5", qenc(&q)),
+        &[],
+    )
+    .ok()?;
     v["data"]
         .as_array()?
         .iter()
-        .find(|d| matches(t, &s(d, "title"), &s(&d["artist"], "name"), d["duration"].as_f64()))
+        .find(|d| {
+            matches(
+                t,
+                &s(d, "title"),
+                &s(&d["artist"], "name"),
+                d["duration"].as_f64(),
+            )
+        })
         .and_then(pick)
-}
-
-/// Тот же трек на других сервисах через song.link (Odesli): точное совпадение, без поиска по названию.
-/// Порядок: YouTube Music, SoundCloud, YouTube. С октября 2026 открытый API требует ключ (`key`);
-/// без ключа или после отказа — сразу пусто (обычный поиск). Не чаще раза в 6,5 с (лимит 10 в минуту).
-pub fn odesli(t: &Track, key: &str) -> Vec<(&'static str, String)> {
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if key.trim().is_empty() || REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
-        return Vec::new();
-    }
-    let (platform, id) = match t.key.split_once(':') {
-        Some(("spotify", id)) => ("spotify", id),
-        Some(("deezer", id)) => ("deezer", id),
-        Some(("yandex", id)) => ("yandex", id),
-        Some(("apple", id)) if id.chars().all(|c| c.is_ascii_digit()) => ("appleMusic", id),
-        _ => return Vec::new(),
-    };
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|l| l.elapsed() < std::time::Duration::from_millis(6500)) {
-            return Vec::new();
-        }
-        *last = Some(std::time::Instant::now());
-    }
-    let url = format!("https://api.song.link/v1-alpha.1/links?platform={platform}&type=song&id={}&userCountry=RU&key={}", qenc(id), qenc(key.trim()));
-    let Ok(v) = get_json(&url, &[]) else { return Vec::new() };
-    if v["statusCode"].as_i64().is_some_and(|c| c == 401 || c == 403) {
-        REFUSED.store(true, std::sync::atomic::Ordering::Relaxed); // ключ не подошёл — больше не спрашиваем
-        return Vec::new();
-    }
-    let links = &v["linksByPlatform"];
-    [("youtubeMusic", "YouTube Music"), ("soundcloud", "SoundCloud"), ("youtube", "YouTube")]
-        .iter()
-        .filter_map(|(k, label)| links[*k]["url"].as_str().map(|u| (*label, u.to_string())))
-        .collect()
 }
 
 /// Скачать файл по ссылке.
@@ -934,13 +1312,22 @@ pub fn download_to(url: &str, path: &Path) -> Result<(), String> {
 
 pub fn deezer_track_isrc(id: &str) -> Option<String> {
     let v = get_json(&format!("https://api.deezer.com/track/{id}"), &[]).ok()?;
-    v["isrc"].as_str().filter(|x| !x.is_empty()).map(String::from)
+    v["isrc"]
+        .as_str()
+        .filter(|x| !x.is_empty())
+        .map(String::from)
 }
 
 /// Audius — открытая площадка музыкантов (много электроники, ремиксов и треков, которых нет
 /// на YouTube/SoundCloud). Отдаёт полный mp3 без входа. (ссылка на звук, название, автор, длительность)
 pub fn audius_search(q: &str) -> Result<Vec<(String, String, String, Option<f64>)>, String> {
-    let v = get_json(&format!("https://api.audius.co/v1/tracks/search?query={}&app_name=very-good-downloader", qenc(q)), &[])?;
+    let v = get_json(
+        &format!(
+            "https://api.audius.co/v1/tracks/search?query={}&app_name=very-good-downloader",
+            qenc(q)
+        ),
+        &[],
+    )?;
     Ok(v["data"]
         .as_array()
         .into_iter()
@@ -950,7 +1337,9 @@ pub fn audius_search(q: &str) -> Result<Vec<(String, String, String, Option<f64>
         .filter_map(|t| {
             let id = t["id"].as_str()?;
             Some((
-                format!("https://api.audius.co/v1/tracks/{id}/stream?app_name=very-good-downloader"),
+                format!(
+                    "https://api.audius.co/v1/tracks/{id}/stream?app_name=very-good-downloader"
+                ),
                 s(t, "title"),
                 s(&t["user"], "name"),
                 t["duration"].as_f64(),
@@ -965,7 +1354,11 @@ pub fn lrclib(t: &Track) -> Option<(Option<String>, Option<String>)> {
     if artist.is_empty() || t.title.is_empty() {
         return None;
     }
-    let mut url = format!("https://lrclib.net/api/get?artist_name={}&track_name={}", qenc(artist), qenc(&t.title));
+    let mut url = format!(
+        "https://lrclib.net/api/get?artist_name={}&track_name={}",
+        qenc(artist),
+        qenc(&t.title)
+    );
     if !t.album.is_empty() {
         url += &format!("&album_name={}", qenc(&t.album));
     }
@@ -976,8 +1369,14 @@ pub fn lrclib(t: &Track) -> Option<(Option<String>, Option<String>)> {
         if v["instrumental"].as_bool() == Some(true) {
             return None;
         }
-        let synced = v["syncedLyrics"].as_str().filter(|x| !x.trim().is_empty()).map(String::from);
-        let plain = v["plainLyrics"].as_str().filter(|x| !x.trim().is_empty()).map(String::from);
+        let synced = v["syncedLyrics"]
+            .as_str()
+            .filter(|x| !x.trim().is_empty())
+            .map(String::from);
+        let plain = v["plainLyrics"]
+            .as_str()
+            .filter(|x| !x.trim().is_empty())
+            .map(String::from);
         (synced.is_some() || plain.is_some()).then_some((synced, plain))
     };
     if let Ok(v) = get_json(&url, &[]) {
@@ -986,20 +1385,36 @@ pub fn lrclib(t: &Track) -> Option<(Option<String>, Option<String>)> {
         }
     }
     // Точного совпадения нет — поиск, с проверкой длительности.
-    let q = format!("https://lrclib.net/api/search?track_name={}&artist_name={}", qenc(&t.title), qenc(artist));
+    let q = format!(
+        "https://lrclib.net/api/search?track_name={}&artist_name={}",
+        qenc(&t.title),
+        qenc(artist)
+    );
     let v = get_json(&q, &[]).ok()?;
     v.as_array()?.iter().find_map(|x| {
         let ok = match (t.duration, x["duration"].as_f64()) {
             (Some(a), Some(b)) => (a - b).abs() <= 3.0,
             _ => true,
         };
-        if ok { pick(x) } else { None }
+        if ok {
+            pick(x)
+        } else {
+            None
+        }
     })
 }
 
 fn artist_of(l: &MusicList) -> String {
-    let a = l.tracks.first().map(|t| t.artist.split(',').next().unwrap_or("").trim().to_string()).unwrap_or_default();
-    if a.is_empty() { l.name.clone() } else { a }
+    let a = l
+        .tracks
+        .first()
+        .map(|t| t.artist.split(',').next().unwrap_or("").trim().to_string())
+        .unwrap_or_default();
+    if a.is_empty() {
+        l.name.clone()
+    } else {
+        a
+    }
 }
 
 /// Ссылки Deezer: альбом, плейлист, трек, исполнитель (дискография) и «поиск исполнителя» от расширения.
@@ -1007,11 +1422,19 @@ fn deezer(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     let path = url.split("deezer.com/").nth(1).unwrap_or("");
     let (path, frag) = path.split_once('#').unwrap_or((path, ""));
     let p: Vec<&str> = path.split(['/', '?']).filter(|x| !x.is_empty()).collect();
-    let find = |kind: &str| p.iter().position(|x| *x == kind).and_then(|i| p.get(i + 1)).map(|x| x.to_string());
+    let find = |kind: &str| {
+        p.iter()
+            .position(|x| *x == kind)
+            .and_then(|i| p.get(i + 1))
+            .map(|x| x.to_string())
+    };
     // Окно дискографии: выбранные релизы (#vgd-pick=1,2,3) или популярные треки (#vgd-top).
     if let Some(id) = find("artist").and_then(|x| x.parse::<i64>().ok()) {
         if let Some(ids) = frag.split('&').find_map(|f| f.strip_prefix("vgd-pick=")) {
-            let only: std::collections::HashSet<i64> = ids.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let only: std::collections::HashSet<i64> = ids
+                .split(',')
+                .filter_map(|x| x.trim().parse().ok())
+                .collect();
             return deezer_discography_sel(id, Some(&only), log);
         }
         if frag.contains("vgd-top") {
@@ -1029,7 +1452,14 @@ fn deezer(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     if let Some(id) = find("album") {
         let a = get_json(&format!("{api}/album/{id}"), &[])?;
         let tracks = deezer_album_tracks(&a);
-        return Ok(MusicList { name: s(&a, "title"), service: "Deezer".into(), tracks, note: None, by_album: false, single: false });
+        return Ok(MusicList {
+            name: s(&a, "title"),
+            service: "Deezer".into(),
+            tracks,
+            note: None,
+            by_album: false,
+            single: false,
+        });
     }
     if let Some(id) = find("playlist") {
         let pl = get_json(&format!("{api}/playlist/{id}"), &[])?;
@@ -1037,16 +1467,36 @@ fn deezer(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
         let mut next = Some(format!("{api}/playlist/{id}/tracks?limit=100"));
         while let Some(u) = next {
             let page = get_json(&u, &[])?;
-            tracks.extend(page["data"].as_array().into_iter().flatten().filter_map(|t| deezer_track(t, None, None)));
+            tracks.extend(
+                page["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| deezer_track(t, None, None)),
+            );
             next = page["next"].as_str().map(String::from);
         }
-        return Ok(MusicList { name: s(&pl, "title"), service: "Deezer".into(), tracks, note: None, by_album: false, single: false });
+        return Ok(MusicList {
+            name: s(&pl, "title"),
+            service: "Deezer".into(),
+            tracks,
+            note: None,
+            by_album: false,
+            single: false,
+        });
     }
     if let Some(id) = find("track") {
         let t = get_json(&format!("{api}/track/{id}"), &[])?;
         let tracks: Vec<Track> = deezer_track(&t, None, None).into_iter().collect();
         let name = tracks.first().map(|t| t.display()).unwrap_or_default();
-        return Ok(MusicList { name, service: "Deezer".into(), tracks, note: None, by_album: false, single: true });
+        return Ok(MusicList {
+            name,
+            service: "Deezer".into(),
+            tracks,
+            note: None,
+            by_album: false,
+            single: true,
+        });
     }
     Err("не понял ссылку Deezer".into())
 }
@@ -1057,7 +1507,9 @@ fn percent_decode_str(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+            if let Ok(v) =
+                u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16)
+            {
                 out.push(v);
                 i += 3;
                 continue;
@@ -1082,10 +1534,17 @@ fn deezer_track(t: &Value, album: Option<&str>, cover: Option<&String>) -> Optio
     Some(Track {
         artist: s(&t["artist"], "name"),
         title,
-        album: album.map(String::from).unwrap_or_else(|| s(&t["album"], "title")),
+        album: album
+            .map(String::from)
+            .unwrap_or_else(|| s(&t["album"], "title")),
         duration: t["duration"].as_f64(),
-        isrc: t["isrc"].as_str().filter(|x| !x.is_empty()).map(String::from),
-        cover: cover.cloned().or_else(|| t["album"]["cover_xl"].as_str().map(String::from)),
+        isrc: t["isrc"]
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .map(String::from),
+        cover: cover
+            .cloned()
+            .or_else(|| t["album"]["cover_xl"].as_str().map(String::from)),
         source: None,
         key: format!("deezer:{id}"),
     })
@@ -1094,7 +1553,12 @@ fn deezer_track(t: &Value, album: Option<&str>, cover: Option<&String>) -> Optio
 fn deezer_album_tracks(a: &Value) -> Vec<Track> {
     let album = s(a, "title");
     let cover = a["cover_xl"].as_str().map(String::from);
-    a["tracks"]["data"].as_array().into_iter().flatten().filter_map(|t| deezer_track(t, Some(&album), cover.as_ref())).collect()
+    a["tracks"]["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| deezer_track(t, Some(&album), cover.as_ref()))
+        .collect()
 }
 
 /// Дискография по имени исполнителя (каталог Deezer — полный, с ISRC и обложками).
@@ -1108,11 +1572,24 @@ pub fn deezer_discography(name: &str, log: &dyn Fn(String)) -> Result<MusicList,
 
 /// Исполнитель в каталоге Deezer по имени: точное совпадение (из самых популярных), иначе — первый в выдаче.
 pub fn deezer_artist_id(name: &str) -> Result<i64, String> {
-    let v = get_json(&format!("https://api.deezer.com/search/artist?q={}&limit=10", qenc(name.trim())), &[])?;
+    let v = get_json(
+        &format!(
+            "https://api.deezer.com/search/artist?q={}&limit=10",
+            qenc(name.trim())
+        ),
+        &[],
+    )?;
     let want = normalize(name);
     let list = v["data"].as_array().cloned().unwrap_or_default();
-    let pick = list.iter().find(|a| normalize(&s(a, "name")) == want).or(list.first()).ok_or("исполнитель не найден в каталоге")?;
-    pick["id"].as_i64().filter(|i| *i > 0).ok_or_else(|| "исполнитель не найден в каталоге".into())
+    let pick = list
+        .iter()
+        .find(|a| normalize(&s(a, "name")) == want)
+        .or(list.first())
+        .ok_or("исполнитель не найден в каталоге")?;
+    pick["id"]
+        .as_i64()
+        .filter(|i| *i > 0)
+        .ok_or_else(|| "исполнитель не найден в каталоге".into())
 }
 
 /// Ссылка на исполнителя (Deezer, Spotify, Apple Music) → он же в каталоге Deezer: для окна дискографии.
@@ -1120,7 +1597,13 @@ pub fn deezer_artist_id(name: &str) -> Result<i64, String> {
 pub fn artist_link(url: &str) -> Option<Result<i64, String>> {
     let u = url.to_lowercase();
     if u.contains("deezer.com/") && u.contains("/artist/") && !u.contains('#') {
-        let id = u.split("/artist/").nth(1)?.split(['/', '?']).next()?.parse::<i64>().ok()?;
+        let id = u
+            .split("/artist/")
+            .nth(1)?
+            .split(['/', '?'])
+            .next()?
+            .parse::<i64>()
+            .ok()?;
         return Some(Ok(id));
     }
     if u.contains("open.spotify.com/") && u.contains("/artist/") {
@@ -1128,7 +1611,13 @@ pub fn artist_link(url: &str) -> Option<Result<i64, String>> {
         if kind != "artist" {
             return None;
         }
-        return Some(spotify_embed(&kind, &id).and_then(|l| deezer_artist_id(&if l.name.is_empty() { artist_of(&l) } else { l.name.clone() })));
+        return Some(spotify_embed(&kind, &id).and_then(|l| {
+            deezer_artist_id(&if l.name.is_empty() {
+                artist_of(&l)
+            } else {
+                l.name.clone()
+            })
+        }));
     }
     if u.contains("music.apple.com/") && u.contains("/artist/") {
         return Some(apple(url).and_then(|l| deezer_artist_id(&artist_of(&l))));
@@ -1141,8 +1630,20 @@ fn deezer_top(id: i64) -> Result<MusicList, String> {
     let api = "https://api.deezer.com";
     let artist = get_json(&format!("{api}/artist/{id}"), &[])?;
     let v = get_json(&format!("{api}/artist/{id}/top?limit=50"), &[])?;
-    let tracks: Vec<Track> = v["data"].as_array().into_iter().flatten().filter_map(|t| deezer_track(t, None, None)).collect();
-    Ok(MusicList { name: format!("{} — популярное", s(&artist, "name")), service: "Deezer".into(), tracks, note: None, by_album: false, single: false })
+    let tracks: Vec<Track> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| deezer_track(t, None, None))
+        .collect();
+    Ok(MusicList {
+        name: format!("{} — популярное", s(&artist, "name")),
+        service: "Deezer".into(),
+        tracks,
+        note: None,
+        by_album: false,
+        single: false,
+    })
 }
 
 fn deezer_discography_id(id: i64, log: &dyn Fn(String)) -> Result<MusicList, String> {
@@ -1150,7 +1651,11 @@ fn deezer_discography_id(id: i64, log: &dyn Fn(String)) -> Result<MusicList, Str
 }
 
 /// Дискография; `only` — только эти релизы (выбор в окне дискографии).
-fn deezer_discography_sel(id: i64, only: Option<&std::collections::HashSet<i64>>, log: &dyn Fn(String)) -> Result<MusicList, String> {
+fn deezer_discography_sel(
+    id: i64,
+    only: Option<&std::collections::HashSet<i64>>,
+    log: &dyn Fn(String),
+) -> Result<MusicList, String> {
     let api = "https://api.deezer.com";
     let artist = get_json(&format!("{api}/artist/{id}"), &[])?;
     let name = s(&artist, "name");
@@ -1176,14 +1681,27 @@ fn deezer_discography_sel(id: i64, only: Option<&std::collections::HashSet<i64>>
         "compile" => 3,
         _ => 2,
     };
-    albums.sort_by(|a, b| rank(a).cmp(&rank(b)).then(s(a, "release_date").cmp(&s(b, "release_date"))));
-    log(format!("Дискография «{name}»: альбомов и синглов — {}", albums.len()));
+    albums.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then(s(a, "release_date").cmp(&s(b, "release_date")))
+    });
+    log(format!(
+        "Дискография «{name}»: альбомов и синглов — {}",
+        albums.len()
+    ));
     let mut tracks = Vec::new();
     let mut have = std::collections::HashSet::new();
     for a in &albums {
-        let Ok(full) = get_json(&format!("{api}/album/{}", a["id"]), &[]) else { continue };
+        let Ok(full) = get_json(&format!("{api}/album/{}", a["id"]), &[]) else {
+            continue;
+        };
         let year = s(&full, "release_date").chars().take(4).collect::<String>();
-        let folder = if year.is_empty() { s(&full, "title") } else { format!("{year} - {}", s(&full, "title")) };
+        let folder = if year.is_empty() {
+            s(&full, "title")
+        } else {
+            format!("{year} - {}", s(&full, "title"))
+        };
         for mut t in deezer_album_tracks(&full) {
             // Трек уже есть в другом альбоме (сингл → альбом) — второй раз не качаем.
             if !have.insert(format!("{}|{}", normalize(&t.artist), normalize(&t.title))) {
@@ -1194,13 +1712,24 @@ fn deezer_discography_sel(id: i64, only: Option<&std::collections::HashSet<i64>>
         }
         std::thread::sleep(std::time::Duration::from_millis(120)); // Deezer: не больше 50 запросов за 5 с
     }
-    Ok(MusicList { name, service: "Дискография".into(), tracks, note: None, by_album: true, single: false })
+    Ok(MusicList {
+        name,
+        service: "Дискография".into(),
+        tracks,
+        note: None,
+        by_album: true,
+        single: false,
+    })
 }
 
 /// Название для очереди вместо «vgdlist:C:\…»: «плейлист · VK · 25 треков».
 pub fn list_title(url: &str) -> Option<String> {
     let l = read_list(Path::new(url.strip_prefix("vgdlist:")?)).ok()?;
-    Some(if l.single { l.tracks.first()?.display() } else { format!("{} · {} · треков: {}", l.name, l.service, l.tracks.len()) })
+    Some(if l.single {
+        l.tracks.first()?.display()
+    } else {
+        format!("{} · {} · треков: {}", l.name, l.service, l.tracks.len())
+    })
 }
 
 // ---------- сравнение найденного трека с нужным ----------
@@ -1218,12 +1747,20 @@ pub fn normalize(s: &str) -> String {
             _ => out.push(' '),
         }
     }
-    let words: Vec<&str> = out.split_whitespace().take_while(|w| !matches!(*w, "feat" | "ft" | "featuring")).collect();
+    let words: Vec<&str> = out
+        .split_whitespace()
+        .take_while(|w| !matches!(*w, "feat" | "ft" | "featuring"))
+        .collect();
     words.join(" ")
 }
 
 /// Подходит ли найденное: длительность (если известна) и слова названия.
-pub fn matches(want: &Track, cand_title: &str, cand_artist: &str, cand_duration: Option<f64>) -> bool {
+pub fn matches(
+    want: &Track,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_duration: Option<f64>,
+) -> bool {
     if let (Some(a), Some(b)) = (want.duration, cand_duration) {
         if (a - b).abs() > (a * 0.05).max(8.0) {
             return false;
@@ -1235,13 +1772,30 @@ pub fn matches(want: &Track, cand_title: &str, cand_artist: &str, cand_duration:
     if words.is_empty() {
         return true;
     }
-    let hit = words.iter().filter(|w| hay.split_whitespace().any(|h| h == **w)).count();
+    let hit = words
+        .iter()
+        .filter(|w| hay.split_whitespace().any(|h| h == **w))
+        .count();
     // Каверы, концертные и ускоренные версии — только если их просили.
     let want_all = normalize(&format!("{} {}", want.title, want.artist));
-    for bad in ["cover", "live", "karaoke", "sped", "slowed", "nightcore", "reverb", "8d", "instrumental", "remix"] {
+    for bad in [
+        "cover",
+        "live",
+        "karaoke",
+        "sped",
+        "slowed",
+        "nightcore",
+        "reverb",
+        "8d",
+        "instrumental",
+        "remix",
+    ] {
         let raw = cand_title.to_lowercase();
         let in_cand = raw.split(|c: char| !c.is_alphanumeric()).any(|w| w == bad);
-        let in_want = format!("{} {}", want.title, want.artist).to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == bad);
+        let in_want = format!("{} {}", want.title, want.artist)
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == bad);
         let _ = &want_all;
         if in_cand && !in_want {
             return false;
@@ -1257,7 +1811,7 @@ pub fn music_root(s: &Settings) -> PathBuf {
 
 // ---------- Tidal, МТС Музыка, Splice и другие сервисы ----------
 
-/// Сервисы, у которых по ссылке берём только название трека (через song.link, если задан ключ),
+/// Сервисы, для которых пока нужны «исполнитель — название» или список от расширения,
 /// а звук ищем на YouTube Music, SoundCloud и других. Страницы у них открываются только в браузере.
 const OTHER_MUSIC: &[(&str, &str)] = &[
     ("music.amazon.", "Amazon Music"),
@@ -1274,14 +1828,21 @@ const OTHER_MUSIC: &[(&str, &str)] = &[
 ];
 
 fn other_service(u: &str) -> Option<&'static str> {
-    OTHER_MUSIC.iter().find(|(h, _)| u.contains(h)).map(|(_, name)| *name)
+    OTHER_MUSIC
+        .iter()
+        .find(|(h, _)| u.contains(h))
+        .map(|(_, name)| *name)
 }
 
 /// Сегменты пути ссылки в нижнем регистре: tidal.com/browse/track/123 → ["browse", "track", "123"].
 fn path_segs(url: &str) -> Vec<String> {
     let u = url.split("://").nth(1).unwrap_or(url);
     let path = u.split(['?', '#']).next().unwrap_or("");
-    path.split('/').skip(1).filter(|s| !s.is_empty()).map(|s| percent_decode_str(s)).collect()
+    path.split('/')
+        .skip(1)
+        .filter(|s| !s.is_empty())
+        .map(|s| percent_decode_str(s))
+        .collect()
 }
 
 /// Первый блок schema.org (`<script type="application/ld+json">`) нужного типа.
@@ -1310,7 +1871,11 @@ fn iso_duration(d: &str) -> Option<f64> {
             '0'..='9' | '.' => num.push(c),
             'H' | 'M' | 'S' => {
                 let n: f64 = num.parse().ok()?;
-                total += n * match c { 'H' => 3600.0, 'M' => 60.0, _ => 1.0 };
+                total += n * match c {
+                    'H' => 3600.0,
+                    'M' => 60.0,
+                    _ => 1.0,
+                };
                 num.clear();
             }
             _ => return None,
@@ -1323,11 +1888,23 @@ fn iso_duration(d: &str) -> Option<f64> {
 /// находит ту же запись); альбом — по названию из каталога Deezer. Список треков плейлиста Tidal без входа не показывает.
 fn tidal(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     let segs = path_segs(url);
-    let kind_at = segs.iter().position(|s| matches!(s.to_ascii_lowercase().as_str(), "track" | "album" | "playlist" | "mix" | "video"))
+    let kind_at = segs
+        .iter()
+        .position(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "track" | "album" | "playlist" | "mix" | "video"
+            )
+        })
         .ok_or("Tidal: не понял ссылку — нужна ссылка на трек или альбом")?;
     let kind = segs[kind_at].to_ascii_lowercase();
     // tidal.com/album/midnights/255207222 — id последним; tidal.com/browse/track/123/u — первым числом после вида
-    let id = segs[kind_at + 1..].iter().find(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && s.chars().any(|c| c.is_ascii_digit()))
+    let id = segs[kind_at + 1..]
+        .iter()
+        .find(|s| {
+            s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && s.chars().any(|c| c.is_ascii_digit())
+        })
         .cloned()
         .ok_or("Tidal: в ссылке нет номера трека или альбома")?;
     match kind.as_str() {
@@ -1377,40 +1954,38 @@ fn tidal(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     }
 }
 
-/// Amazon Music, Qobuz, Звук, Beatport и другие: страницы открываются только в браузере (или за проверкой
-/// на бота), поэтому название берём у song.link — если задан его ключ. Иначе — подсказка вставить название.
-fn other_music(url: &str, service: &str, st: &Settings, log: &dyn Fn(String)) -> Result<MusicList, String> {
-    let hint = format!(
-        "{service}: по ссылке программа не может узнать название трека. Вставьте вместо ссылки «исполнитель — название» \
-         (можно несколько, по одной в строке) — программа найдёт трек сама{}.",
-        if cfg!(target_os = "android") { "" } else { ", или задайте ключ song.link в «настройки → музыка»" }
-    );
-    let key = st.odesli_key.trim();
-    if key.is_empty() {
-        return Err(hint);
-    }
-    let v = get_json(&format!("https://api.song.link/v1-alpha.1/links?url={}&userCountry=RU&key={}", qenc(url), qenc(key)), &[])
-        .map_err(|e| format!("{service}: song.link не ответил ({e}). {hint}"))?;
-    let uid = s(&v, "entityUniqueId");
-    let e = &v["entitiesByUniqueId"][uid.as_str()];
-    let title = s(e, "title");
-    if title.is_empty() {
-        return Err(hint);
-    }
-    log(format!("{service}: song.link узнал трек «{} — {title}».", s(e, "artistName")));
-    let t = Track { artist: s(e, "artistName"), title, cover: e["thumbnailUrl"].as_str().map(String::from), key: format!("songlink:{uid}"), ..Default::default() };
-    Ok(MusicList { name: t.display(), service: service.into(), tracks: vec![t], note: None, by_album: false, single: true })
+/// Amazon Music, Qobuz, Звук, Beatport и другие: до появления собственного способа
+/// получения метаданных предлагаем вставить название или передать список расширением.
+fn other_music(service: &str) -> Result<MusicList, String> {
+    Err(format!(
+        "{service}: по ссылке программа пока не может узнать название трека. Вставьте вместо ссылки «исполнитель — название» \
+         (можно несколько, по одной в строке) или передайте список через расширение браузера — программа найдёт трек сама."
+    ))
 }
 
 /// Splice: сэмплы продаются по подписке и скачиваются только в приложении Splice. Программа показывает,
 /// что это за сэмпл (название, пак, темп, тональность), и не ищет его копии на других сайтах.
 fn splice(url: &str) -> String {
     let segs = path_segs(url);
-    let pack = segs.iter().position(|s| s == "packs").and_then(|i| segs.get(i + 2)).map(|p| slug_words(p));
-    let sample = segs.iter().position(|s| s == "sample" || s == "samples").and_then(|i| segs.get(i + 2).or(segs.get(i + 1)))
+    let pack = segs
+        .iter()
+        .position(|s| s == "packs")
+        .and_then(|i| segs.get(i + 2))
+        .map(|p| slug_words(p));
+    let sample = segs
+        .iter()
+        .position(|s| s == "sample" || s == "samples")
+        .and_then(|i| segs.get(i + 2).or(segs.get(i + 1)))
         .filter(|s| !s.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
-        .map(|s| s.trim_end_matches(".wav").trim_end_matches(".mp3").to_string());
-    let page_title = fetch(url).ok().and_then(|h| meta_content(&h, "og:title")).map(|t| html_unescape(&t))
+        .map(|s| {
+            s.trim_end_matches(".wav")
+                .trim_end_matches(".mp3")
+                .to_string()
+        });
+    let page_title = fetch(url)
+        .ok()
+        .and_then(|h| meta_content(&h, "og:title"))
+        .map(|t| html_unescape(&t))
         .filter(|t| !t.starts_with("Royalty-Free") && !t.is_empty())
         .map(|t| t.trim_end_matches("| Splice").trim().to_string());
     let name = page_title.or(sample.clone());
@@ -1425,14 +2000,21 @@ fn splice(url: &str) -> String {
     if let Some(bpm) = src.split(['_', '-', ' ']).find_map(|w| {
         let w = w.to_ascii_lowercase();
         let n = w.trim_end_matches("bpm");
-        (n.len() >= 2 && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit())).then(|| n.parse::<u32>().ok()).flatten().filter(|n| (60..=200).contains(n))
+        (n.len() >= 2 && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit()))
+            .then(|| n.parse::<u32>().ok())
+            .flatten()
+            .filter(|n| (60..=200).contains(n))
     }) {
         parts.push(format!("{bpm} BPM"));
     }
     if let Some(k) = src.split(['_', '-', ' ']).find(|w| splice_key(w)) {
         parts.push(format!("тональность {k}"));
     }
-    let what = if parts.is_empty() { "это ссылка на Splice".to_string() } else { format!("Splice: {}", parts.join(", ")) };
+    let what = if parts.is_empty() {
+        "это ссылка на Splice".to_string()
+    } else {
+        format!("Splice: {}", parts.join(", "))
+    };
     format!(
         "{what}. Сэмплы Splice продаются по подписке и скачиваются только в приложении Splice — откройте ссылку там. \
          Искать копии платных сэмплов на других сайтах программа не будет."
@@ -1440,7 +2022,10 @@ fn splice(url: &str) -> String {
 }
 
 fn slug_words(s: &str) -> String {
-    s.split(['-', '_']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+    s.split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// «Cmin», «F#maj», «Am», «Bb» — похоже на тональность из имени сэмпла.
@@ -1451,8 +2036,14 @@ fn splice_key(w: &str) -> bool {
         return false;
     }
     let rest: String = c.collect();
-    let rest = rest.strip_prefix('#').or_else(|| rest.strip_prefix('b')).unwrap_or(&rest).to_ascii_lowercase();
-    matches!(rest.as_str(), "" | "m" | "min" | "maj" | "minor" | "major") && w.len() <= 7 && w.len() > 1
+    let rest = rest
+        .strip_prefix('#')
+        .or_else(|| rest.strip_prefix('b'))
+        .unwrap_or(&rest)
+        .to_ascii_lowercase();
+    matches!(rest.as_str(), "" | "m" | "min" | "maj" | "minor" | "major")
+        && w.len() <= 7
+        && w.len() > 1
 }
 
 #[cfg(test)]
@@ -1471,8 +2062,14 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(l.tracks.len(), 2);
         assert_eq!(l.tracks[0].key, "vk:-2001_123");
-        assert_eq!(l.tracks[0].source.as_deref(), Some("https://cs1.vkuseraudio.net/s/v1/ac/x/index.m3u8?siren=1"));
-        assert_eq!(l.tracks[0].cover.as_deref(), Some("https://sun9.userapi.com/c.jpg"));
+        assert_eq!(
+            l.tracks[0].source.as_deref(),
+            Some("https://cs1.vkuseraudio.net/s/v1/ac/x/index.m3u8?siren=1")
+        );
+        assert_eq!(
+            l.tracks[0].cover.as_deref(),
+            Some("https://sun9.userapi.com/c.jpg")
+        );
         assert_eq!(l.tracks[1].source, None); // нет ссылки — программа ищет замену
     }
 
@@ -1487,16 +2084,26 @@ mod tests {
         assert_eq!(l.tracks.len(), 2);
         assert_eq!(l.tracks[0].key, "spotify:a1");
         assert_eq!(l.tracks[0].duration, Some(295.0));
-        assert!(l.note.is_some(), "собрано меньше, чем в заголовке, — сказать об этом");
+        assert!(
+            l.note.is_some(),
+            "собрано меньше, чем в заголовке, — сказать об этом"
+        );
         assert!(tracks_from_page(r#"{"error":"нет списка"}"#).is_err());
     }
 
     #[test]
     fn vk_page_titles() {
         assert_eq!(page_title_track("ВКонтакте | ВКонтакте"), None);
-        assert_eq!(page_title_track("Steve Lacy &#8212; Dark Red | VK"), Some(("Steve Lacy".into(), "Dark Red".into())));
         assert_eq!(
-            meta_content(r#"<meta property="og:title" content="A — B" />"#, "og:title").as_deref(),
+            page_title_track("Steve Lacy &#8212; Dark Red | VK"),
+            Some(("Steve Lacy".into(), "Dark Red".into()))
+        );
+        assert_eq!(
+            meta_content(
+                r#"<meta property="og:title" content="A — B" />"#,
+                "og:title"
+            )
+            .as_deref(),
             Some("A — B")
         );
     }
@@ -1516,14 +2123,23 @@ mod tests {
     #[test]
     fn music_links() {
         assert!(is_music_url("https://vk.ru/music/playlist/429566295_18"));
-        assert!(is_music_url("https://music.yandex.ru/artist/357420?utm_source=web"));
+        assert!(is_music_url(
+            "https://music.yandex.ru/artist/357420?utm_source=web"
+        ));
         assert!(!is_music_url("https://vk.com/video-77521_162222515"));
         assert!(!is_music_url("https://www.youtube.com/watch?v=x"));
     }
 
     #[test]
     fn search_lines() {
-        for q in ["The Weeknd — Blinding Lights", "Кино - Группа крови", "numb", "Mr. Brightside", "AC/DC Thunderstruck", "Земфира искала"] {
+        for q in [
+            "The Weeknd — Blinding Lights",
+            "Кино - Группа крови",
+            "numb",
+            "Mr. Brightside",
+            "AC/DC Thunderstruck",
+            "Земфира искала",
+        ] {
             assert!(is_search(q), "{q}");
             assert!(is_music_url(q), "{q}");
         }
@@ -1544,10 +2160,30 @@ mod tests {
 
     #[test]
     fn matching() {
-        let t = Track { artist: "Radiohead".into(), title: "Bullet Proof ... I Wish I Was".into(), duration: Some(208.7), ..Default::default() };
-        assert!(matches(&t, "Bullet Proof ... I Wish I Was", "Radiohead", Some(209.0)));
-        assert!(!matches(&t, "Bullet Proof ... I Wish I Was (Live)", "Radiohead", Some(209.0)));
-        assert!(!matches(&t, "Bullet Proof ... I Wish I Was", "Radiohead", Some(260.0)));
+        let t = Track {
+            artist: "Radiohead".into(),
+            title: "Bullet Proof ... I Wish I Was".into(),
+            duration: Some(208.7),
+            ..Default::default()
+        };
+        assert!(matches(
+            &t,
+            "Bullet Proof ... I Wish I Was",
+            "Radiohead",
+            Some(209.0)
+        ));
+        assert!(!matches(
+            &t,
+            "Bullet Proof ... I Wish I Was (Live)",
+            "Radiohead",
+            Some(209.0)
+        ));
+        assert!(!matches(
+            &t,
+            "Bullet Proof ... I Wish I Was",
+            "Radiohead",
+            Some(260.0)
+        ));
         assert!(!matches(&t, "Creep", "Radiohead", Some(208.0)));
         assert_eq!(normalize("Song (Official Video) feat. X"), "song");
     }
@@ -1564,7 +2200,10 @@ mod live_spotify {
             Ok(x) => println!("status {} len {}", x.status, x.body.len()),
             Err(e) => println!("err {e}"),
         }
-        assert_eq!(super::spotify_oembed_title("3EaJDYHA0KnX88JvDhL9oa").as_deref(), Some("Dark Red"));
+        assert_eq!(
+            super::spotify_oembed_title("3EaJDYHA0KnX88JvDhL9oa").as_deref(),
+            Some("Dark Red")
+        );
         let l = super::spotify_embed("track", "3EaJDYHA0KnX88JvDhL9oa");
         println!("{:?}", l.as_ref().map(|l| (&l.name, l.tracks.len())));
         assert!(l.is_ok());
@@ -1577,9 +2216,18 @@ mod search_live {
     #[test]
     #[ignore]
     fn find() {
-        for q in ["Rick Ashley - Never Gonna Give You Up", "Кино Группа крови", "daft punk get lucky"] {
+        for q in [
+            "Rick Ashley - Never Gonna Give You Up",
+            "Кино Группа крови",
+            "daft punk get lucky",
+        ] {
             let l = super::search_track(q, &|m| println!("{m}"));
-            println!("  → {} | альбом {} | {:?}", l.tracks[0].display(), l.tracks[0].album, l.tracks[0].duration);
+            println!(
+                "  → {} | альбом {} | {:?}",
+                l.tracks[0].display(),
+                l.tracks[0].album,
+                l.tracks[0].duration
+            );
         }
     }
 }
@@ -1606,8 +2254,11 @@ mod sites_tests {
         assert!(splice_key("Cmin") && splice_key("F#maj") && splice_key("Am") && splice_key("Bb"));
         assert!(!splice_key("Bass") && !splice_key("C") && !splice_key("Kick"));
         let m = splice("https://splice.com/sounds/sample/0123abcd/KSHMR_Lead_Loop_128_Cmin");
-        assert!(m.contains("128 BPM") && m.contains("Cmin") && m.contains("приложении Splice"), "{m}");
-        let e = other_music("https://music.amazon.com/tracks/B00BWPRX50", "Amazon Music", &Settings::default(), &|_| {}).unwrap_err();
+        assert!(
+            m.contains("128 BPM") && m.contains("Cmin") && m.contains("приложении Splice"),
+            "{m}"
+        );
+        let e = other_music("Amazon Music").unwrap_err();
         assert!(e.contains("исполнитель — название"), "{e}");
     }
 
@@ -1616,12 +2267,27 @@ mod sites_tests {
     #[ignore]
     fn sites_live() {
         let log = |m: String| println!("{m}");
-        for u in ["https://tidal.com/browse/track/255207223", "https://tidal.com/album/midnights/255207222", "https://tidal.com/browse/playlist/36ea71a8-445e-41a4-82ab-6628c581535d"] {
+        for u in [
+            "https://tidal.com/browse/track/255207223",
+            "https://tidal.com/album/midnights/255207222",
+            "https://tidal.com/browse/playlist/36ea71a8-445e-41a4-82ab-6628c581535d",
+        ] {
             match resolve(u, &Settings::default(), &log).unwrap() {
-                Ok(l) => println!("{u}\n  → {} · {} · треков {} · первый {:?} {:?} {:?}", l.name, l.service, l.tracks.len(), l.tracks[0].display(), l.tracks[0].isrc, l.tracks[0].duration),
+                Ok(l) => println!(
+                    "{u}\n  → {} · {} · треков {} · первый {:?} {:?} {:?}",
+                    l.name,
+                    l.service,
+                    l.tracks.len(),
+                    l.tracks[0].display(),
+                    l.tracks[0].isrc,
+                    l.tracks[0].duration
+                ),
                 Err(e) => println!("{u}\n  ✗ {e}"),
             }
         }
-        println!("{}", splice("https://splice.com/sounds/packs/splice/kshmr-vol-1/samples"));
+        println!(
+            "{}",
+            splice("https://splice.com/sounds/packs/splice/kshmr-vol-1/samples")
+        );
     }
 }

@@ -65,14 +65,20 @@ pub struct M3 {
 
 impl Default for M3 {
     fn default() -> Self {
-        M3 { seed: BASELINE_SEED, dark: true, scheme: None }
+        M3 {
+            seed: BASELINE_SEED,
+            dark: true,
+            scheme: None,
+        }
     }
 }
 
 impl M3 {
     /// Роли: заданные в файле или выведенные из seed.
     pub fn roles(&self) -> Scheme {
-        self.scheme.clone().unwrap_or_else(|| Scheme::from_seed(self.seed, self.dark))
+        self.scheme
+            .clone()
+            .unwrap_or_else(|| Scheme::from_seed(self.seed, self.dark))
     }
 }
 
@@ -83,22 +89,38 @@ pub const BASELINE_SEED: Rgb = Rgb::hex(0x6750a4);
 
 fn lin(c: u8) -> f64 {
     let c = c as f64 / 255.0;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 fn delin(c: f64) -> f64 {
-    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 const WHITE: [f64; 3] = [0.95047, 1.0, 1.08883];
 
 fn f_lab(t: f64) -> f64 {
-    if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 }
+    if t > 216.0 / 24389.0 {
+        t.cbrt()
+    } else {
+        (24389.0 / 27.0 * t + 16.0) / 116.0
+    }
 }
 
 fn f_inv(t: f64) -> f64 {
     let t3 = t * t * t;
-    if t3 > 216.0 / 24389.0 { t3 } else { (116.0 * t - 16.0) / (24389.0 / 27.0) }
+    if t3 > 216.0 / 24389.0 {
+        t3
+    } else {
+        (116.0 * t - 16.0) / (24389.0 / 27.0)
+    }
 }
 
 /// (L*, C, h°) цвета.
@@ -107,7 +129,11 @@ pub fn lch(c: Rgb) -> (f64, f64, f64) {
     let x = 0.4124 * r + 0.3576 * g + 0.1805 * b;
     let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     let z = 0.0193 * r + 0.1192 * g + 0.9505 * b;
-    let (fx, fy, fz) = (f_lab(x / WHITE[0]), f_lab(y / WHITE[1]), f_lab(z / WHITE[2]));
+    let (fx, fy, fz) = (
+        f_lab(x / WHITE[0]),
+        f_lab(y / WHITE[1]),
+        f_lab(z / WHITE[2]),
+    );
     let (l, a, bb) = (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
     (l, a.hypot(bb), bb.atan2(a).to_degrees().rem_euclid(360.0))
 }
@@ -116,7 +142,11 @@ pub fn lch(c: Rgb) -> (f64, f64, f64) {
 fn from_lch(l: f64, c: f64, h: f64) -> Option<Rgb> {
     let (a, b) = (c * h.to_radians().cos(), c * h.to_radians().sin());
     let fy = (l + 16.0) / 116.0;
-    let (x, y, z) = (WHITE[0] * f_inv(fy + a / 500.0), WHITE[1] * f_inv(fy), WHITE[2] * f_inv(fy - b / 200.0));
+    let (x, y, z) = (
+        WHITE[0] * f_inv(fy + a / 500.0),
+        WHITE[1] * f_inv(fy),
+        WHITE[2] * f_inv(fy - b / 200.0),
+    );
     let r = 3.2406 * x - 1.5372 * y - 0.4986 * z;
     let g = -0.9689 * x + 1.8758 * y + 0.0415 * z;
     let bl = 0.0557 * x - 0.2040 * y + 1.0570 * z;
@@ -150,14 +180,21 @@ impl Palette {
         }
         for _ in 0..24 {
             let mid = (lo + hi) / 2.0;
-            if from_lch(t, mid, self.hue).is_some() { lo = mid } else { hi = mid }
+            if from_lch(t, mid, self.hue).is_some() {
+                lo = mid
+            } else {
+                hi = mid
+            }
         }
         from_lch(t, lo, self.hue).unwrap_or(Rgb([0, 0, 0]))
     }
 }
 
 fn pal_of(c: Rgb, chroma: f64) -> Palette {
-    Palette { hue: lch(c).2, chroma }
+    Palette {
+        hue: lch(c).2,
+        chroma,
+    }
 }
 
 /// Палитры «tonal spot» из seed: основная, вторичная, третичная (оттенок +60°), нейтральные, ошибка.
@@ -174,11 +211,26 @@ impl Palettes {
     pub fn from_seed(seed: Rgb) -> Self {
         let (_, c, h) = lch(seed);
         Palettes {
-            primary: Palette { hue: h, chroma: c.max(48.0) },
-            secondary: Palette { hue: h, chroma: 16.0 },
-            tertiary: Palette { hue: (h + 60.0).rem_euclid(360.0), chroma: 24.0 },
-            neutral: Palette { hue: h, chroma: 4.0 },
-            neutral_variant: Palette { hue: h, chroma: 8.0 },
+            primary: Palette {
+                hue: h,
+                chroma: c.max(48.0),
+            },
+            secondary: Palette {
+                hue: h,
+                chroma: 16.0,
+            },
+            tertiary: Palette {
+                hue: (h + 60.0).rem_euclid(360.0),
+                chroma: 24.0,
+            },
+            neutral: Palette {
+                hue: h,
+                chroma: 4.0,
+            },
+            neutral_variant: Palette {
+                hue: h,
+                chroma: 8.0,
+            },
             error: pal_of(Rgb::hex(0xb3261e), 84.0),
         }
     }
@@ -198,7 +250,14 @@ impl Scheme {
         let p = Palettes::from_seed(seed);
         // тона ролей — по спецификации M3 (тёмная / светлая)
         let t = |light: f64, dark_t: f64| if dark { dark_t } else { light };
-        let (pr, se, te, n, nv, er) = (p.primary, p.secondary, p.tertiary, p.neutral, p.neutral_variant, p.error);
+        let (pr, se, te, n, nv, er) = (
+            p.primary,
+            p.secondary,
+            p.tertiary,
+            p.neutral,
+            p.neutral_variant,
+            p.error,
+        );
         Scheme {
             primary: pr.tone(t(40.0, 80.0)),
             on_primary: pr.tone(t(100.0, 20.0)),

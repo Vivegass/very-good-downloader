@@ -12,7 +12,12 @@ pub fn watch(root: &Path) -> ! {
     enable_ansi();
     let log = root.join("download_log.txt");
     loop {
-        let screen = render(root, &std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default());
+        let screen = render(
+            root,
+            &std::fs::read(&log)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default(),
+        );
         print!("{ANSI_CLEAR}{screen}\n");
         let _ = std::io::Write::flush(&mut std::io::stdout());
         std::thread::sleep(Duration::from_secs(2));
@@ -38,8 +43,16 @@ fn parse_progress(line: &str) -> Option<(String, String, f64, String, String)> {
         [] => (String::new(), String::new()),
         [one] if one.contains(':') => (String::new(), one.to_string()),
         rest => {
-            let eta = rest.last().filter(|s| s.contains(':')).map(|s| s.to_string()).unwrap_or_default();
-            let n = if eta.is_empty() { rest.len() } else { rest.len() - 1 };
+            let eta = rest
+                .last()
+                .filter(|s| s.contains(':'))
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let n = if eta.is_empty() {
+                rest.len()
+            } else {
+                rest.len() - 1
+            };
             (rest[..n].join(" "), eta)
         }
     };
@@ -47,9 +60,21 @@ fn parse_progress(line: &str) -> Option<(String, String, f64, String, String)> {
 }
 
 pub fn render(root: &Path, text: &str) -> String {
-    let lines: Vec<&str> = text.split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty()).collect();
-    let done: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("Скачано:")).collect();
-    let errors: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("Ошибка")).collect();
+    let lines: Vec<&str> = text
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let done: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("Скачано:"))
+        .collect();
+    let errors: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("Ошибка"))
+        .collect();
     let total: usize = lines
         .iter()
         .rev()
@@ -59,7 +84,12 @@ pub fn render(root: &Path, text: &str) -> String {
             after.split(' ').next()?.parse().ok()
         })
         .unwrap_or(0);
-    let progress = lines.iter().rev().find(|l| parse_progress(l).is_some()).copied().unwrap_or("");
+    let progress = lines
+        .iter()
+        .rev()
+        .find(|l| parse_progress(l).is_some())
+        .copied()
+        .unwrap_or("");
     // Архив переживает перезапуски, журнал — нет.
     let archived = std::fs::read_to_string(root.join(".ytdl_archive.txt"))
         .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
@@ -69,8 +99,18 @@ pub fn render(root: &Path, text: &str) -> String {
     if let Some((item, what, pct, speed, eta)) = parse_progress(progress) {
         let filled = ((pct / 2.5) as usize).min(40);
         let bar = "█".repeat(filled) + &"░".repeat(40 - filled);
-        out.push(format!("Сейчас: {what}{}", if item.is_empty() { String::new() } else { format!("   (видео {item})") }));
-        out.push(format!("[{bar}] {pct:.1}%   {speed}   осталось {}", if eta.is_empty() { "—".into() } else { eta }));
+        out.push(format!(
+            "Сейчас: {what}{}",
+            if item.is_empty() {
+                String::new()
+            } else {
+                format!("   (видео {item})")
+            }
+        ));
+        out.push(format!(
+            "[{bar}] {pct:.1}%   {speed}   осталось {}",
+            if eta.is_empty() { "—".into() } else { eta }
+        ));
     }
     out.push(String::new());
     let mut ready = format!("Готово видео: {archived}");
@@ -89,7 +129,12 @@ pub fn render(root: &Path, text: &str) -> String {
     if !done.is_empty() {
         out.push("Последние:".into());
         for l in done.iter().rev().take(5).rev() {
-            let p = l.trim_start_matches("Скачано:").trim().split("  [").next().unwrap_or("");
+            let p = l
+                .trim_start_matches("Скачано:")
+                .trim()
+                .split("  [")
+                .next()
+                .unwrap_or("");
             let shown = PathBuf::from(p)
                 .strip_prefix(root)
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -103,7 +148,9 @@ pub fn render(root: &Path, text: &str) -> String {
         out.push(format!("  {}", e.chars().take(200).collect::<String>()));
     }
     let tail_start = lines.len().saturating_sub(3);
-    let finished = lines[tail_start..].iter().any(|l| l.starts_with("Готово:") || l.starts_with("Новых видео нет"));
+    let finished = lines[tail_start..]
+        .iter()
+        .any(|l| l.starts_with("Готово:") || l.starts_with("Новых видео нет"));
     out.push(String::new());
     out.push(if finished {
         "Загрузка завершена.".into()
@@ -141,8 +188,10 @@ mod tests {
 
     #[test]
     fn progress_line() {
-        let (item, what, pct, speed, eta) =
-            parse_progress("3/25 Видео 1080p · 120.0 МБ                     42.5%    3.1 МБ/с     0:31").unwrap();
+        let (item, what, pct, speed, eta) = parse_progress(
+            "3/25 Видео 1080p · 120.0 МБ                     42.5%    3.1 МБ/с     0:31",
+        )
+        .unwrap();
         assert_eq!(item, "3/25");
         assert_eq!(what, "Видео 1080p · 120.0 МБ");
         assert!((pct - 42.5).abs() < 1e-9);

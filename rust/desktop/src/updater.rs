@@ -54,7 +54,9 @@ pub fn prepare(platform: Platform, file: &Path, version: &str) -> Result<Ready, 
             let dest = update::dir().join(format!("portable-{version}"));
             let _ = std::fs::remove_dir_all(&dest);
             unzip(file, &dest)?;
-            find_app(&dest).map(Ready::Portable).ok_or_else(|| format!("в архиве нет «{GUI_EXE}»"))
+            find_app(&dest)
+                .map(Ready::Portable)
+                .ok_or_else(|| format!("в архиве нет «{GUI_EXE}»"))
         }
         _ => Ok(Ready::Installer(file.to_path_buf())),
     }
@@ -63,17 +65,29 @@ pub fn prepare(platform: Platform, file: &Path, version: &str) -> Result<Ready, 
 /// Распаковать zip средствами .NET (есть в любой Windows 10/11; имена в UTF-8 читает правильно,
 /// пути за пределами папки не пропускает).
 fn unzip(zip: &Path, dest: &Path) -> Result<(), String> {
-    let script = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+    let script =
+        "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; \
         [IO.Compression.ZipFile]::ExtractToDirectory($env:VGD_ZIP, $env:VGD_DEST)";
     let out = vgd_core::appinfo::command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
         .env("VGD_ZIP", zip)
         .env("VGD_DEST", dest)
         .output()
         .map_err(|e| format!("powershell: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        let line = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("ошибка распаковки");
+        let line = err
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("ошибка распаковки");
         return Err(format!("не удалось распаковать: {line}"));
     }
     Ok(())
@@ -84,7 +98,12 @@ fn find_app(root: &Path) -> Option<PathBuf> {
     if root.join(GUI_EXE).is_file() {
         return Some(root.to_path_buf());
     }
-    std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).find_map(|p| find_app_shallow(&p))
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .find_map(|p| find_app_shallow(&p))
 }
 
 fn find_app_shallow(dir: &Path) -> Option<PathBuf> {
@@ -161,15 +180,27 @@ pub fn launch(ready: &Ready, version: &str, background: bool) -> Result<(), Stri
     let mark = serde_json::json!({ "from": APP_VERSION, "to": version, "mode": mode, "at": update::now() });
     std::fs::write(marker(), mark.to_string()).map_err(|e| e.to_string())?;
     let mut c = Command::new("powershell");
-    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", HELPER])
-        .env("VGD_UPD_LOG", log_file())
-        .env("VGD_UPD_MODE", mode)
-        .env("VGD_UPD_SRC", &src)
-        .env("VGD_UPD_DST", &app)
-        .env("VGD_UPD_EXE", &exe)
-        .env("VGD_UPD_BG", if background { "background" } else { "window" })
-        .env("VGD_UPD_PID", std::process::id().to_string())
-        .current_dir(&dir);
+    c.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        HELPER,
+    ])
+    .env("VGD_UPD_LOG", log_file())
+    .env("VGD_UPD_MODE", mode)
+    .env("VGD_UPD_SRC", &src)
+    .env("VGD_UPD_DST", &app)
+    .env("VGD_UPD_EXE", &exe)
+    .env(
+        "VGD_UPD_BG",
+        if background { "background" } else { "window" },
+    )
+    .env("VGD_UPD_PID", std::process::id().to_string())
+    .current_dir(&dir);
     spawn_detached(&mut c).map_err(|e| {
         let _ = std::fs::remove_file(marker());
         format!("не удалось запустить установку: {e}")
@@ -209,15 +240,21 @@ pub enum AfterUpdate {
 /// Недокачанные `.part` и файлы версии `keep` остаются.
 pub fn after_start(keep: Option<&str>) -> Option<AfterUpdate> {
     let dir = update::dir();
-    let result = std::fs::read_to_string(marker()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).map(|m| {
-        let to = m["to"].as_str().unwrap_or("").to_string();
-        let from = m["from"].as_str().unwrap_or("").to_string();
-        if to == APP_VERSION {
-            AfterUpdate::Updated { from, to }
-        } else {
-            AfterUpdate::Failed { to, log: log_tail(8) }
-        }
-    });
+    let result = std::fs::read_to_string(marker())
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .map(|m| {
+            let to = m["to"].as_str().unwrap_or("").to_string();
+            let from = m["from"].as_str().unwrap_or("").to_string();
+            if to == APP_VERSION {
+                AfterUpdate::Updated { from, to }
+            } else {
+                AfterUpdate::Failed {
+                    to,
+                    log: log_tail(8),
+                }
+            }
+        });
     let _ = std::fs::remove_file(marker());
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
@@ -225,12 +262,20 @@ pub fn after_start(keep: Option<&str>) -> Option<AfterUpdate> {
             let keep_it = name.ends_with(".part")
                 || name == "update.log"
                 || name == "setup.log"
-                || keep.is_some_and(|k| !k.is_empty() && name.contains(&format!("-{k}")) && !name.starts_with("portable-"));
+                || keep.is_some_and(|k| {
+                    !k.is_empty()
+                        && name.contains(&format!("-{k}"))
+                        && !name.starts_with("portable-")
+                });
             if keep_it {
                 continue;
             }
             let p = e.path();
-            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            let _ = if p.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
         }
     }
     // журнал не растёт бесконечно
@@ -271,8 +316,18 @@ mod tests {
         let d = std::env::temp_dir().join(format!("vgd-unzip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("src").join("VeryGoodDownloader").join("bin")).unwrap();
-        std::fs::write(d.join("src").join("VeryGoodDownloader").join(GUI_EXE), b"new").unwrap();
-        std::fs::write(d.join("src").join("VeryGoodDownloader").join("Как установить.txt"), "текст").unwrap();
+        std::fs::write(
+            d.join("src").join("VeryGoodDownloader").join(GUI_EXE),
+            b"new",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("src")
+                .join("VeryGoodDownloader")
+                .join("Как установить.txt"),
+            "текст",
+        )
+        .unwrap();
         let zip = d.join("p.zip");
         let mk = "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
             [IO.Compression.ZipFile]::CreateFromDirectory($env:S, $env:Z, 'Optimal', $false)";

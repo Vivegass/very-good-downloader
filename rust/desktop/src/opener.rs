@@ -20,23 +20,54 @@ pub enum Target {
 
 /// Сопутствующие файлы — не «главный» результат загрузки.
 fn is_sidecar(p: &Path) -> bool {
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "srt" | "vtt" | "ass" | "ssa" | "lrc" | "jpg" | "jpeg" | "png" | "webp" | "txt" | "json" | "part" | "ytdl" | "nfo"
+        "srt"
+            | "vtt"
+            | "ass"
+            | "ssa"
+            | "lrc"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "txt"
+            | "json"
+            | "part"
+            | "ytdl"
+            | "nfo"
     )
 }
 
 /// Копия для монтажа: `<имя>_edit.mp4` / `<имя>_edit.mov`.
 fn is_edit_copy(p: &Path) -> bool {
-    p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with("_edit"))
+    p.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.ends_with("_edit"))
 }
 
 /// Медиафайлы загрузки по порядку: сначала оригиналы, копии для монтажа — после.
 fn media(files: &[String]) -> Vec<PathBuf> {
-    let all: Vec<PathBuf> = files.iter().map(|f| PathBuf::from(f.trim())).filter(|p| !p.as_os_str().is_empty()).collect();
-    let mut main: Vec<PathBuf> = all.iter().filter(|p| !is_sidecar(p) && !is_edit_copy(p)).cloned().collect();
-    main.extend(all.iter().filter(|p| !is_sidecar(p) && is_edit_copy(p)).cloned());
+    let all: Vec<PathBuf> = files
+        .iter()
+        .map(|f| PathBuf::from(f.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    let mut main: Vec<PathBuf> = all
+        .iter()
+        .filter(|p| !is_sidecar(p) && !is_edit_copy(p))
+        .cloned()
+        .collect();
+    main.extend(
+        all.iter()
+            .filter(|p| !is_sidecar(p) && is_edit_copy(p))
+            .cloned(),
+    );
     if main.is_empty() {
         main = all; // одни субтитры/обложки — пусть хоть они
     }
@@ -62,7 +93,10 @@ pub fn is_collection(files: &[String]) -> bool {
 /// Главный файл загрузки: первый существующий оригинал (не копия для монтажа), иначе первый по списку.
 pub fn main_file(files: &[String]) -> Option<PathBuf> {
     let m = media(files);
-    m.iter().find(|p| p.is_file()).cloned().or_else(|| m.into_iter().next())
+    m.iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .or_else(|| m.into_iter().next())
 }
 
 /// Что показать/открыть для готовой загрузки с файлами `files`.

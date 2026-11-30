@@ -30,12 +30,16 @@ pub fn extension_version() -> Option<String> {
 /// Что пришло извне: ссылки (с номером заявки, если пришли по сети) или «покажи окно».
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
-    Add { urls: Vec<String>, ticket: Option<u64> },
+    Add {
+        urls: Vec<String>,
+        ticket: Option<u64>,
+    },
     Show,
 }
 
 /// Заявки `POST /add`: номер → (состояние, пояснение). Последние 300.
-static TICKETS: std::sync::Mutex<Vec<(u64, &'static str, String)>> = std::sync::Mutex::new(Vec::new());
+static TICKETS: std::sync::Mutex<Vec<(u64, &'static str, String)>> =
+    std::sync::Mutex::new(Vec::new());
 static NEXT_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn new_ticket() -> u64 {
@@ -63,7 +67,12 @@ pub fn set_ticket(t: u64, state: &'static str, text: &str) {
 }
 
 fn ticket(t: u64) -> Option<(&'static str, String)> {
-    TICKETS.lock().ok()?.iter().find(|e| e.0 == t).map(|e| (e.1, e.2.clone()))
+    TICKETS
+        .lock()
+        .ok()?
+        .iter()
+        .find(|e| e.0 == t)
+        .map(|e| (e.1, e.2.clone()))
 }
 
 /// Именованный мьютекс Windows: `true` — мы первая копия программы (мьютекс наш до выхода),
@@ -73,12 +82,19 @@ fn ticket(t: u64) -> Option<(&'static str, String)> {
 pub fn single_instance() -> bool {
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateMutexW(attrs: *const std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+        fn CreateMutexW(
+            attrs: *const std::ffi::c_void,
+            owner: i32,
+            name: *const u16,
+        ) -> *mut std::ffi::c_void;
         fn GetLastError() -> u32;
         fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
     }
     const ERROR_ALREADY_EXISTS: u32 = 183;
-    let name: Vec<u16> = r"Local\VeryGoodDownloader.SingleInstance".encode_utf16().chain(std::iter::once(0)).collect();
+    let name: Vec<u16> = r"Local\VeryGoodDownloader.SingleInstance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if h.is_null() {
@@ -120,7 +136,9 @@ pub fn launch_urls<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
 
 pub fn is_web_url(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
-    (l.starts_with("http://") || l.starts_with("https://")) && s.len() > 10 && !s.contains(char::is_whitespace)
+    (l.starts_with("http://") || l.starts_with("https://"))
+        && s.len() > 10
+        && !s.contains(char::is_whitespace)
 }
 
 /// `vgd://add?url=https%3A%2F%2F…` (браузер иногда добавляет `/` перед `?`) → ссылка.
@@ -155,9 +173,15 @@ fn percent_decode(s: &str) -> String {
 /// Передать ссылки уже запущенной программе; без ссылок — попросить показать окно (`show`)
 /// или ничего (запуск в фоне). `true` — программа есть и всё приняла (тогда второму выходить).
 pub fn forward(urls: &[String], show: bool) -> bool {
-    let Ok(mut s) = TcpStream::connect_timeout(&addr(), Duration::from_millis(400)) else { return false };
+    let Ok(mut s) = TcpStream::connect_timeout(&addr(), Duration::from_millis(400)) else {
+        return false;
+    };
     let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-    let path = if urls.is_empty() && show { "/show" } else { "/add" };
+    let path = if urls.is_empty() && show {
+        "/show"
+    } else {
+        "/add"
+    };
     let body = serde_json::json!({ "urls": urls }).to_string();
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-VGD: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -173,7 +197,9 @@ pub fn forward(urls: &[String], show: bool) -> bool {
 
 /// Запустить приём ссылок. `false` — порт занят (например, окно уже открыто).
 pub fn serve(on_urls: impl Fn(Incoming) + Send + Sync + 'static) -> bool {
-    let Ok(listener) = TcpListener::bind(addr()) else { return false };
+    let Ok(listener) = TcpListener::bind(addr()) else {
+        return false;
+    };
     let on_urls = std::sync::Arc::new(on_urls);
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
@@ -195,7 +221,10 @@ struct Request {
 
 impl Request {
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -240,7 +269,12 @@ fn read_request(conn: &mut TcpStream) -> Option<Request> {
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(len);
-    Some(Request { method, path, headers, body })
+    Some(Request {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
 
 /// Ответ; для приложения Spotify (`cors`) — с заголовками CORS, иначе его страница ответ не прочитает.
@@ -268,7 +302,10 @@ fn allowed(req: &Request) -> bool {
     match req.header("origin") {
         None => true,
         Some(o) => {
-            o.starts_with("chrome-extension://") || o.starts_with("moz-extension://") || o.starts_with("extension://") || o == SPOTIFY_ORIGIN
+            o.starts_with("chrome-extension://")
+                || o.starts_with("moz-extension://")
+                || o.starts_with("extension://")
+                || o == SPOTIFY_ORIGIN
         }
     }
 }
@@ -283,12 +320,23 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
             respond_to(&mut conn, cors, "204 No Content", "");
         }
         ("GET", "/ping") if allowed(&req) => {
-            respond_to(&mut conn, cors, "200 OK", &format!("{{\"app\":\"vgd\",\"version\":\"{APP_VERSION}\"}}"));
+            respond_to(
+                &mut conn,
+                cors,
+                "200 OK",
+                &format!("{{\"app\":\"vgd\",\"version\":\"{APP_VERSION}\"}}"),
+            );
         }
         ("GET", "/status") if allowed(&req) => {
-            let t: u64 = req.path.split_once("t=").and_then(|(_, v)| v.split('&').next()?.parse().ok()).unwrap_or(0);
+            let t: u64 = req
+                .path
+                .split_once("t=")
+                .and_then(|(_, v)| v.split('&').next()?.parse().ok())
+                .unwrap_or(0);
             let body = match ticket(t) {
-                Some((state, text)) => serde_json::json!({ "state": state, "text": text }).to_string(),
+                Some((state, text)) => {
+                    serde_json::json!({ "state": state, "text": text }).to_string()
+                }
                 None => "{\"state\":\"unknown\",\"text\":\"\"}".to_string(),
             };
             respond_to(&mut conn, cors, "200 OK", &body);
@@ -299,7 +347,9 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
         }
         ("POST", "/hello") if allowed(&req) => {
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            if let (Ok(mut e), Some(ver)) = (EXTENSION.lock(), v.get("version").and_then(|x| x.as_str())) {
+            if let (Ok(mut e), Some(ver)) =
+                (EXTENSION.lock(), v.get("version").and_then(|x| x.as_str()))
+            {
                 *e = Some(ver.chars().take(20).collect());
             }
             respond_to(&mut conn, cors, "200 OK", "{\"ok\":true}");
@@ -307,20 +357,42 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
         // Вход в YouTube / SoundCloud: расширение присылает куки вошедшего браузера (только если в программе
         // включено «брать звук от аккаунта»). Только от расширения — не от второго запуска и не от Spotify.
         // Сначала расширение спрашивает, нужен ли вход (GET /cookies?service=…): если нет — куки не присылает.
-        ("GET", "/cookies") if allowed(&req) && req.header("origin").is_some_and(|o| o != SPOTIFY_ORIGIN) => {
-            let service = req.path.split_once("service=").map(|(_, v)| v.split('&').next().unwrap_or("")).unwrap_or("");
+        ("GET", "/cookies")
+            if allowed(&req) && req.header("origin").is_some_and(|o| o != SPOTIFY_ORIGIN) =>
+        {
+            let service = req
+                .path
+                .split_once("service=")
+                .map(|(_, v)| v.split('&').next().unwrap_or(""))
+                .unwrap_or("");
             let wanted = crate::accounts::wanted(&crate::settings::Settings::load(), service);
-            respond_to(&mut conn, cors, "200 OK", if wanted { "{\"ok\":true,\"state\":\"wanted\"}" } else { "{\"ok\":true,\"state\":\"unwanted\"}" });
+            respond_to(
+                &mut conn,
+                cors,
+                "200 OK",
+                if wanted {
+                    "{\"ok\":true,\"state\":\"wanted\"}"
+                } else {
+                    "{\"ok\":true,\"state\":\"unwanted\"}"
+                },
+            );
         }
-        ("POST", "/cookies") if allowed(&req) && req.header("origin").is_some_and(|o| o != SPOTIFY_ORIGIN) => {
+        ("POST", "/cookies")
+            if allowed(&req) && req.header("origin").is_some_and(|o| o != SPOTIFY_ORIGIN) =>
+        {
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
             let service = v.get("service").and_then(|s| s.as_str()).unwrap_or("");
             let s = crate::settings::Settings::load();
             let body = if !crate::accounts::wanted(&s, service) {
                 serde_json::json!({ "ok": true, "state": "unwanted" })
             } else {
-                match crate::accounts::save_json(service, v.get("cookies").unwrap_or(&serde_json::Value::Null)) {
-                    Ok((n, logged)) => serde_json::json!({ "ok": true, "state": "saved", "count": n, "logged": logged }),
+                match crate::accounts::save_json(
+                    service,
+                    v.get("cookies").unwrap_or(&serde_json::Value::Null),
+                ) {
+                    Ok((n, logged)) => {
+                        serde_json::json!({ "ok": true, "state": "saved", "count": n, "logged": logged })
+                    }
                     Err(e) => serde_json::json!({ "ok": false, "state": "error", "error": e }),
                 }
             };
@@ -335,9 +407,16 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
             if let Some(a) = v.get("urls").and_then(|a| a.as_array()) {
                 urls.extend(a.iter().filter_map(|u| u.as_str()).map(String::from));
             }
-            let mut urls: Vec<String> = urls.into_iter().map(|u| u.trim().to_string()).filter(|u| is_web_url(u)).collect();
+            let mut urls: Vec<String> = urls
+                .into_iter()
+                .map(|u| u.trim().to_string())
+                .filter(|u| is_web_url(u))
+                .collect();
             // Список треков со страницы (VK): сохраняем в файл и ставим в очередь ссылкой vgdlist:.
-            if let Some(tracks) = v.get("tracks").filter(|t| t.as_array().is_some_and(|a| !a.is_empty())) {
+            if let Some(tracks) = v
+                .get("tracks")
+                .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
+            {
                 let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("VK");
                 let service = v.get("service").and_then(|n| n.as_str()).unwrap_or("VK");
                 if let Some(u) = crate::music::save_list(name, service, tracks, v.get("diag")) {
@@ -349,8 +428,16 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
                 respond_to(&mut conn, cors, "200 OK", "{\"ok\":true,\"added\":0}");
             } else {
                 let t = new_ticket();
-                on_urls(Incoming::Add { urls, ticket: Some(t) });
-                respond_to(&mut conn, cors, "200 OK", &format!("{{\"ok\":true,\"added\":{n},\"ticket\":{t}}}"));
+                on_urls(Incoming::Add {
+                    urls,
+                    ticket: Some(t),
+                });
+                respond_to(
+                    &mut conn,
+                    cors,
+                    "200 OK",
+                    &format!("{{\"ok\":true,\"added\":{n},\"ticket\":{t}}}"),
+                );
             }
         }
         _ => respond_to(&mut conn, cors, "403 Forbidden", "{\"ok\":false}"),
@@ -406,7 +493,8 @@ mod tests {
     #[test]
     fn vgd_links() {
         assert_eq!(
-            decode_vgd("vgd://add?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DjNQXAC9IVRw").as_deref(),
+            decode_vgd("vgd://add?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DjNQXAC9IVRw")
+                .as_deref(),
             Some("https://www.youtube.com/watch?v=jNQXAC9IVRw")
         );
         assert_eq!(
@@ -414,8 +502,18 @@ mod tests {
             Some("https://www.pinterest.com/pin/123")
         );
         assert_eq!(decode_vgd("vgd://add?url=javascript%3Aalert(1)"), None);
-        let args = vec!["--page=log".to_string(), "https://vimeo.com/1".to_string(), "vgd://add?url=https%3A%2F%2Fx.com%2Fa".to_string()];
-        assert_eq!(launch_urls(args), vec!["https://vimeo.com/1".to_string(), "https://x.com/a".to_string()]);
+        let args = vec![
+            "--page=log".to_string(),
+            "https://vimeo.com/1".to_string(),
+            "vgd://add?url=https%3A%2F%2Fx.com%2Fa".to_string(),
+        ];
+        assert_eq!(
+            launch_urls(args),
+            vec![
+                "https://vimeo.com/1".to_string(),
+                "https://x.com/a".to_string()
+            ]
+        );
     }
 
     /// Запрос из приложения Spotify: предварительный OPTIONS и POST /add — с заголовками CORS;
@@ -437,12 +535,22 @@ mod tests {
             out
         };
         let pre = ask(format!("OPTIONS /add HTTP/1.1\r\nOrigin: {SPOTIFY_ORIGIN}\r\nAccess-Control-Request-Headers: x-vgd,content-type\r\n\r\n"));
-        assert!(pre.starts_with("HTTP/1.1 204") && pre.contains("Access-Control-Allow-Headers: X-VGD"), "{pre}");
+        assert!(
+            pre.starts_with("HTTP/1.1 204") && pre.contains("Access-Control-Allow-Headers: X-VGD"),
+            "{pre}"
+        );
         let body = r#"{"name":"P","service":"Spotify","tracks":[]}"#;
         let post = ask(format!("POST /add HTTP/1.1\r\nOrigin: {SPOTIFY_ORIGIN}\r\nX-VGD: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
-        assert!(post.starts_with("HTTP/1.1 200") && post.contains(&format!("Access-Control-Allow-Origin: {SPOTIFY_ORIGIN}")), "{post}");
+        assert!(
+            post.starts_with("HTTP/1.1 200")
+                && post.contains(&format!("Access-Control-Allow-Origin: {SPOTIFY_ORIGIN}")),
+            "{post}"
+        );
         let evil = ask("OPTIONS /add HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n".into());
-        assert!(evil.starts_with("HTTP/1.1 403") && !evil.contains("Allow-Origin"), "{evil}");
+        assert!(
+            evil.starts_with("HTTP/1.1 403") && !evil.contains("Allow-Origin"),
+            "{evil}"
+        );
     }
 
     /// `POST /add` даёт номер заявки, `GET /status` отдаёт её состояние; `/show` — просьба показать окно.
@@ -464,10 +572,20 @@ mod tests {
             (out, t.join().unwrap())
         };
         let body = r#"{"url":"https://vimeo.com/1"}"#;
-        let (out, got) = ask(format!("POST /add HTTP/1.1\r\nX-VGD: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
-        let v: serde_json::Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let (out, got) = ask(format!(
+            "POST /add HTTP/1.1\r\nX-VGD: 1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        let v: serde_json::Value =
+            serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let t = v["ticket"].as_u64().expect("номер заявки");
-        assert_eq!(got, vec![Incoming::Add { urls: vec!["https://vimeo.com/1".into()], ticket: Some(t) }]);
+        assert_eq!(
+            got,
+            vec![Incoming::Add {
+                urls: vec!["https://vimeo.com/1".into()],
+                ticket: Some(t)
+            }]
+        );
         let (st, _) = ask(format!("GET /status?t={t} HTTP/1.1\r\nX-VGD: 1\r\n\r\n"));
         assert!(st.contains(r#""state":"queued""#), "{st}");
         set_ticket(t, "done", "файлов: 1");

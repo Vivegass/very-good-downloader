@@ -1,5 +1,6 @@
 //! ffmpeg: сведения о файле (без ffprobe — экономит 100 МБ в установщике) и запуск с прогрессом.
 
+use serde_json::Value;
 use std::path::Path;
 
 use crate::appinfo::{command, tool};
@@ -11,8 +12,52 @@ pub struct MediaInfo {
     pub hdr: bool,
     pub has_audio: bool,
     pub has_video: bool,
+    /// Кодек первой аудиодорожки по выводу ffmpeg (`opus`, `aac`, `flac`, `pcm_s16le`…).
+    pub audio_codec: String,
     /// id видео, записанный программой в тег «комментарий» (`[id] ссылка`) — вместо `[id]` в имени файла
     pub video_id: Option<String>,
+}
+
+/// Кодек без потерь, а не просто расширение файла: m4a может содержать как AAC, так и ALAC.
+pub fn is_lossless_codec(codec: &str) -> bool {
+    let codec = codec.trim().to_ascii_lowercase();
+    matches!(
+        codec.as_str(),
+        "flac"
+            | "alac"
+            | "ape"
+            | "wv"
+            | "wavpack"
+            | "tta"
+            | "tak"
+            | "mlp"
+            | "truehd"
+            | "wmalossless"
+            | "pcm"
+            | "wav"
+            | "aiff"
+    ) || codec.starts_with("pcm_")
+        || codec.starts_with("dsd_")
+}
+
+pub fn is_lossless_extension(ext: &str) -> bool {
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "flac" | "ape" | "wv" | "wav" | "aif" | "aiff" | "tta" | "tak"
+    )
+}
+
+/// Решение по сведениям yt-dlp до скачивания. Если кодек неизвестен, безопаснее сохранить
+/// исходный поток без `--audio-format flac`, чем случайно сделать lossy → FLAC.
+pub fn info_has_lossless_audio(info: &Value) -> bool {
+    let codec = info.get("acodec").and_then(Value::as_str).unwrap_or("");
+    if !codec.is_empty() && codec != "none" {
+        return is_lossless_codec(codec);
+    }
+    info.get("audio_ext")
+        .and_then(Value::as_str)
+        .or_else(|| info.get("ext").and_then(Value::as_str))
+        .is_some_and(is_lossless_extension)
 }
 
 /// Значение тега «комментарий», по которому программа узнаёт своё видео.
@@ -27,8 +72,13 @@ fn id_in_comment(value: &str) -> Option<String> {
 
 /// Разбирает вывод `ffmpeg -i файл` (он пишет сведения в stderr и завершается с ошибкой — это нормально).
 pub fn probe(path: &Path) -> MediaInfo {
-    let out = command(tool("ffmpeg")).args(["-hide_banner", "-nostdin", "-i"]).arg(path).output();
-    let text = out.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
+    let out = command(tool("ffmpeg"))
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(path)
+        .output();
+    let text = out
+        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+        .unwrap_or_default();
     parse_probe(&text)
 }
 
@@ -52,6 +102,18 @@ pub fn parse_probe(text: &str) -> MediaInfo {
                 }
             }
         } else if l.starts_with("Stream #") && l.contains(": Audio:") {
+            if !m.has_audio {
+                m.audio_codec = l
+                    .split_once(": Audio:")
+                    .map(|(_, rest)| {
+                        rest.trim()
+                            .split([',', ' ', '('])
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                    })
+                    .unwrap_or_default();
+            }
             m.has_audio = true;
         } else if m.video_id.is_none() {
             // «    COMMENT         : [jNQXAC9IVRw] https://…» (в MKV ключ заглавными, в MP4 — строчными)
@@ -120,14 +182,38 @@ mod tests {
         assert!((m.duration - 36.04).abs() < 1e-6);
         assert!((m.fps - 47.95).abs() < 1e-6);
         assert!(m.hdr && m.has_audio && m.has_video);
+        assert_eq!(m.audio_codec, "opus");
         assert_eq!(m.video_id, None);
+    }
+
+    #[test]
+    fn lossless_detection_uses_codec_before_container() {
+        assert!(is_lossless_codec("flac"));
+        assert!(is_lossless_codec("alac"));
+        assert!(is_lossless_codec("pcm_s24le"));
+        assert!(is_lossless_codec("wv"));
+        assert!(!is_lossless_codec("mp4a.40.2"));
+        assert!(!is_lossless_codec("vorbis"));
+        assert!(info_has_lossless_audio(
+            &serde_json::json!({"acodec": "alac", "ext": "m4a"})
+        ));
+        assert!(!info_has_lossless_audio(
+            &serde_json::json!({"acodec": "aac", "ext": "m4a"})
+        ));
+        assert!(info_has_lossless_audio(
+            &serde_json::json!({"acodec": "none", "ext": "flac"})
+        ));
+        assert!(!info_has_lossless_audio(&serde_json::json!({"ext": "mp3"})));
     }
 
     #[test]
     fn id_from_comment() {
         let t = "Input #0, matroska,webm, from 'a.mkv':\n  Metadata:\n    title           : Me at the zoo\n    COMMENT         : [jNQXAC9IVRw] https://www.youtube.com/watch?v=jNQXAC9IVRw\n  Duration: 00:00:19.00, start: 0.000000, bitrate: 300 kb/s\n";
         assert_eq!(parse_probe(t).video_id.as_deref(), Some("jNQXAC9IVRw"));
-        assert_eq!(parse_probe("    comment         : просто описание [не id]\n").video_id, None);
+        assert_eq!(
+            parse_probe("    comment         : просто описание [не id]\n").video_id,
+            None
+        );
         assert_eq!(id_comment("abc", "https://x/abc"), "[abc] https://x/abc");
     }
 }

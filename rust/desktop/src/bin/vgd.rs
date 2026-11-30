@@ -47,6 +47,8 @@ fn help(s: &Settings) -> String {
   vgd sync                 проверить подписки (из окна программы) и скачать новые видео —
                            удобно для Планировщика заданий Windows
       --music-format <ф>   музыка: best (как есть) / mp3 / m4a / flac
+      --source-priority <список>  строгий порядок через запятую: vk,yandex,ytmusic,soundcloud,audius,youtube,soulseek,trackers
+      --no-custom-source-priority  использовать обычный автоматический порядок источников
       --no-substitutes     не искать замену трекам, недоступным на самом сервисе (VK, SoundCloud…)
       --no-verify          не сверять найденную замену по звуку с отрывком оригинала (Deezer)
       --watch [папка]      показывать прогресс фоновой загрузки (по download_log.txt)
@@ -81,6 +83,8 @@ struct Args {
     watch: Option<Option<String>>,
     limit: Option<usize>,
     music_format: Option<String>,
+    source_priority: Option<String>,
+    no_custom_source_priority: bool,
     section: Option<String>,
     audio: bool,
     sponsorblock: bool,
@@ -94,10 +98,38 @@ struct Args {
 fn parse() -> Result<Args, lexopt::Error> {
     use lexopt::prelude::*;
     let mut a = Args {
-        urls: vec![], out: None, edit: None, max_height: None, max_fps: None, cookies: None, sub_langs: None,
-        no_playlist: false, no_subs: false, edit_only: false, no_verify: false, split_tracks: false, preset: None, no_substitutes: false, no_thumb: false, no_sort: false, sort_existing: false, yes: false,
-        update: false, watch: None, help: false, limit: None, music_format: None, section: None, audio: false,
-        sponsorblock: false, chapters: false, sync: false, spotify: false, yandex: false,
+        urls: vec![],
+        out: None,
+        edit: None,
+        max_height: None,
+        max_fps: None,
+        cookies: None,
+        sub_langs: None,
+        no_playlist: false,
+        no_subs: false,
+        edit_only: false,
+        no_verify: false,
+        split_tracks: false,
+        preset: None,
+        no_substitutes: false,
+        no_thumb: false,
+        no_sort: false,
+        sort_existing: false,
+        yes: false,
+        update: false,
+        watch: None,
+        help: false,
+        limit: None,
+        music_format: None,
+        source_priority: None,
+        no_custom_source_priority: false,
+        section: None,
+        audio: false,
+        sponsorblock: false,
+        chapters: false,
+        sync: false,
+        spotify: false,
+        yandex: false,
     };
     let mut p = lexopt::Parser::from_env();
     while let Some(arg) = p.next()? {
@@ -106,7 +138,9 @@ fn parse() -> Result<Args, lexopt::Error> {
             Short('e') | Long("edit") => {
                 let v = p.value()?.string()?;
                 if !EDIT_FORMATS.iter().any(|(k, _)| *k == v) {
-                    return Err(format!("--edit: ожидается none, h264 или prores, а не «{v}»").into());
+                    return Err(
+                        format!("--edit: ожидается none, h264 или prores, а не «{v}»").into(),
+                    );
                 }
                 a.edit = Some(v);
             }
@@ -134,6 +168,8 @@ fn parse() -> Result<Args, lexopt::Error> {
             Long("sponsorblock") => a.sponsorblock = true,
             Long("chapters") => a.chapters = true,
             Long("music-format") => a.music_format = Some(p.value()?.string()?),
+            Long("source-priority") => a.source_priority = Some(p.value()?.string()?),
+            Long("no-custom-source-priority") => a.no_custom_source_priority = true,
             Value(v) if v == "sync" && a.urls.is_empty() => a.sync = true,
             Value(v) if v == "spotify" && a.urls.is_empty() => a.spotify = true,
             Value(v) if v == "yandex" && a.urls.is_empty() => a.yandex = true,
@@ -186,7 +222,9 @@ fn main() -> ExitCode {
             Ok(()) => {
                 s2.spotify_app = true;
                 s2.save();
-                if let Ok(gui) = std::env::current_exe().map(|e| e.with_file_name("Very Good Downloader.exe")) {
+                if let Ok(gui) =
+                    std::env::current_exe().map(|e| e.with_file_name("Very Good Downloader.exe"))
+                {
                     if gui.exists() {
                         vgd::spotify_app::set_autorepair(true, &gui);
                     }
@@ -207,7 +245,14 @@ fn main() -> ExitCode {
             Some(p) => s = s.with_values(&p.values),
             None => {
                 let names: Vec<&str> = s.presets.iter().map(|p| p.name.as_str()).collect();
-                eprintln!("vgd: нет пресета «{name}». Есть: {}", if names.is_empty() { "—".into() } else { names.join(", ") });
+                eprintln!(
+                    "vgd: нет пресета «{name}». Есть: {}",
+                    if names.is_empty() {
+                        "—".into()
+                    } else {
+                        names.join(", ")
+                    }
+                );
                 return ExitCode::from(2);
             }
         }
@@ -246,6 +291,27 @@ fn main() -> ExitCode {
     if let Some(f) = a.music_format {
         s.music_format = f;
     }
+    if a.no_custom_source_priority {
+        s.custom_source_priority = false;
+    }
+    if let Some(list) = a.source_priority {
+        let mut order = Vec::new();
+        for key in list.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            if !vgd::accounts::SOURCES.iter().any(|(k, _)| *k == key) {
+                eprintln!("vgd: неизвестный источник «{key}»");
+                return ExitCode::from(2);
+            }
+            if !order.iter().any(|k| k == key) {
+                order.push(key.to_string());
+            }
+        }
+        if order.is_empty() {
+            eprintln!("vgd: --source-priority: список источников пуст");
+            return ExitCode::from(2);
+        }
+        s.music_order = order;
+        s.custom_source_priority = true;
+    }
     if let Some(l) = a.sub_langs {
         s.sub_langs = l;
     }
@@ -278,8 +344,15 @@ fn main() -> ExitCode {
         let last = last.clone();
         Arc::new(move |p: &Progress| {
             let msg: String = p.message.chars().take(60).collect();
-            let item = if p.item.is_empty() { String::new() } else { format!("{} ", p.item) };
-            let line = format!("\r{item}{msg:<60} {:5.1}%  {:>12}  {:>8}", p.percent, p.speed, p.eta);
+            let item = if p.item.is_empty() {
+                String::new()
+            } else {
+                format!("{} ", p.item)
+            };
+            let line = format!(
+                "\r{item}{msg:<60} {:5.1}%  {:>12}  {:>8}",
+                p.percent, p.speed, p.eta
+            );
             let mut l = last.lock().unwrap();
             if *l != line {
                 let mut out = std::io::stdout().lock();
@@ -316,7 +389,14 @@ fn main() -> ExitCode {
                 }
             }
             Err(DlError::Cancelled(m)) => {
-                println!("\n{}", if m.is_empty() { "Отменено.".to_string() } else { m });
+                println!(
+                    "\n{}",
+                    if m.is_empty() {
+                        "Отменено.".to_string()
+                    } else {
+                        m
+                    }
+                );
                 return ExitCode::from(130);
             }
             Err(DlError::Failed(m)) => {
@@ -343,7 +423,14 @@ fn sync(s: &mut Settings) -> ExitCode {
     let mut failed = 0;
     let subs = s.subscriptions.clone();
     for (i, sub) in subs.iter().enumerate() {
-        println!("\n▶ {}", if sub.name.is_empty() { &sub.url } else { &sub.name });
+        println!(
+            "\n▶ {}",
+            if sub.name.is_empty() {
+                &sub.url
+            } else {
+                &sub.name
+            }
+        );
         let mut dl = Downloader::new(s.clone(), show.clone(), log.clone());
         dl.opts.audio_only = sub.audio_only;
         dl.opts.max_age_days = sub.max_age_days;
@@ -363,7 +450,11 @@ fn sync(s: &mut Settings) -> ExitCode {
         }
     }
     s.save();
-    if failed > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if failed > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn sort_existing(root: &str, yes: bool, _cookies: Option<&str>) -> ExitCode {
@@ -376,8 +467,15 @@ fn sort_existing(root: &str, yes: bool, _cookies: Option<&str>) -> ExitCode {
         }
     };
     for (src, dst) in &plan {
-        let rel = dst.parent().and_then(|p| p.strip_prefix(&root_p).ok()).map(|p| p.display().to_string()).unwrap_or_default();
-        println!("  {}  ->  {rel}", src.file_name().unwrap_or_default().to_string_lossy());
+        let rel = dst
+            .parent()
+            .and_then(|p| p.strip_prefix(&root_p).ok())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        println!(
+            "  {}  ->  {rel}",
+            src.file_name().unwrap_or_default().to_string_lossy()
+        );
     }
     if plan.is_empty() {
         println!("В корне папки нет неразложенных видео, скачанных программой.");
