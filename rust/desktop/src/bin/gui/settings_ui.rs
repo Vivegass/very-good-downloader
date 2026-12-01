@@ -1,0 +1,1396 @@
+//! Экран настроек: пять разделов, общий поиск и переходы к найденным полям.
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    General,
+    Video,
+    Music,
+    Accounts,
+    Appearance,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Video,
+        Self::Music,
+        Self::Accounts,
+        Self::Appearance,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "общие",
+            Self::Video => "видео",
+            Self::Music => "музыка и источники",
+            Self::Accounts => "аккаунты и доступ",
+            Self::Appearance => "вид и обновления",
+        }
+    }
+
+    fn from_group(group: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|tab| group.starts_with(tab.label()))
+            .unwrap_or(Self::General)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SettingsUi {
+    active: Option<SettingsTab>,
+    lists_open: bool,
+    slsk_edit: bool,
+    extension_jump_pending: bool,
+}
+
+impl SettingsUi {
+    pub(crate) fn new(extension: bool) -> Self {
+        Self {
+            active: Some(if extension {
+                SettingsTab::Accounts
+            } else {
+                SettingsTab::General
+            }),
+            extension_jump_pending: extension,
+            ..Self::default()
+        }
+    }
+
+    fn active(&self) -> SettingsTab {
+        self.active.unwrap_or(SettingsTab::General)
+    }
+}
+
+fn set_group(tab: SettingsTab, section: &str) {
+    SET_GROUP.with(|g| *g.borrow_mut() = format!("{} / {section}", tab.label()));
+}
+
+fn section(ui: &mut egui::Ui, tab: SettingsTab, title: &str) {
+    set_group(tab, title);
+    ui.add_space(ui_kit::Spacing::current().md);
+    ui.label(ui_kit::text(title, ui_kit::TextRole::SectionHeader));
+    ui.add_space(ui_kit::Spacing::current().xs);
+}
+
+fn paint_jump(ui: &mut egui::Ui, group: &str, label: &str, rect: egui::Rect) {
+    let now = ui.input(|i| i.time);
+    let hit = SET_JUMP.with(|j| {
+        let mut j = j.borrow_mut();
+        match j.as_mut() {
+            Some((g, l, at, scrolled)) if *g == group && l == label => {
+                let first = !*scrolled;
+                *scrolled = true;
+                let left = 2.2 - (now - *at);
+                if left <= 0.0 {
+                    *j = None;
+                    None
+                } else {
+                    Some((first, left))
+                }
+            }
+            _ => None,
+        }
+    });
+    if let Some((first, left)) = hit {
+        let rect = rect.expand2(Vec2::new(6.0, 1.0));
+        if first {
+            ui.scroll_to_rect(rect, Some(Align::Center));
+        }
+        let alpha = (left.min(1.0) * 0.55) as f32;
+        ui.painter().rect_stroke(
+            rect,
+            rad(8),
+            Stroke::new(1.5, pal().text.gamma_multiply(alpha.max(0.15))),
+            StrokeKind::Outside,
+        );
+        ui.ctx().request_repaint();
+    }
+}
+
+pub(crate) fn indexed_row<'a>(
+    ui: &mut egui::Ui,
+    label: &'a str,
+    tip: &'a str,
+    badge: Option<ui_kit::StatusBadge<'a>>,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    indexed_row_inner(ui, label, tip, None, badge, add);
+}
+
+fn indexed_caption_row<'a>(
+    ui: &mut egui::Ui,
+    label: &'a str,
+    tip: &'a str,
+    caption: &'a str,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    indexed_row_inner(ui, label, tip, Some(caption), None, add);
+}
+
+fn indexed_row_inner<'a>(
+    ui: &mut egui::Ui,
+    label: &'a str,
+    tip: &'a str,
+    caption: Option<&'a str>,
+    badge: Option<ui_kit::StatusBadge<'a>>,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let group = SET_GROUP.with(|g| g.borrow().clone());
+    SET_INDEX.with(|index| {
+        if let Some(rows) = index.borrow_mut().as_mut() {
+            rows.push((group.clone(), label.to_string(), tip.to_string()));
+        }
+    });
+    let mut row = ui_kit::SettingRow::new(label);
+    if let Some(caption) = caption {
+        row = row.caption(caption);
+    }
+    if !tip.is_empty() {
+        row = row.help(tip);
+    }
+    if let Some(badge) = badge {
+        row = row.badge(badge);
+    }
+    let response = row.show(ui, add);
+    paint_jump(ui, &group, label, response.response.rect);
+}
+
+fn small_button(label: &str) -> ui_kit::Button<'_> {
+    ui_kit::Button::new(label).size(ui_kit::ButtonSize::Small)
+}
+
+fn account_badge(logged: bool, waiting: bool, extension: bool) -> ui_kit::StatusBadge<'static> {
+    if logged {
+        ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "вход выполнен")
+    } else if waiting {
+        ui_kit::StatusBadge::new(ui_kit::StatusKind::Warn, "жду браузер…")
+    } else if !extension {
+        ui_kit::StatusBadge::new(ui_kit::StatusKind::Warn, "нужно расширение")
+    } else {
+        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "нет входа")
+    }
+}
+
+impl App {
+    pub(crate) fn open_account_source(&mut self, source: &str) {
+        let label = match source {
+            "vk" => "vk",
+            "yandex" => "яндекс музыка",
+            "ytmusic" => "youtube и youtube music",
+            "soundcloud" => "soundcloud",
+            _ => "soulseek",
+        };
+        self.settings_ui.active = Some(SettingsTab::Accounts);
+        let now = self.ctx.input(|i| i.time);
+        SET_JUMP.with(|jump| {
+            *jump.borrow_mut() = Some((
+                "аккаунты и доступ / вход в сервисы".into(),
+                label.into(),
+                now,
+                false,
+            ));
+        });
+    }
+
+    pub(crate) fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let before = self.s.clone();
+        if std::mem::take(&mut self.settings_ui.extension_jump_pending) {
+            self.set_search.clear();
+            self.settings_ui.active = Some(SettingsTab::Accounts);
+            let now = ctx.input(|i| i.time);
+            SET_JUMP.with(|jump| {
+                *jump.borrow_mut() = Some((
+                    "аккаунты и доступ / интеграции".into(),
+                    "расширение для браузера".into(),
+                    now,
+                    false,
+                ));
+            });
+        }
+        let query = self.set_search.trim().to_lowercase();
+        let found = if query.is_empty() {
+            Vec::new()
+        } else {
+            SET_INDEX.with(|index| *index.borrow_mut() = Some(Vec::new()));
+            SET_FORCE_OPEN.with(|force| force.set(true));
+            egui::Area::new(egui::Id::unique("settings-index"))
+                .fixed_pos(egui::pos2(-30000.0, -30000.0))
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    ui.set_invisible();
+                    ui.set_width(700.0);
+                    self.settings_body(ui, &ctx, None);
+                });
+            SET_FORCE_OPEN.with(|force| force.set(false));
+            let all = SET_INDEX
+                .with(|index| index.borrow_mut().take())
+                .unwrap_or_default();
+            let words: Vec<&str> = query.split_whitespace().collect();
+            let mut seen = std::collections::HashSet::new();
+            all.into_iter()
+                .filter(|(group, label, tip)| {
+                    let hay = format!("{group} {label} {tip}")
+                        .to_lowercase()
+                        .replace('ё', "е");
+                    words
+                        .iter()
+                        .all(|word| hay.contains(&word.replace('ё', "е")))
+                })
+                .filter(|(group, label, _)| seen.insert((group.clone(), label.clone())))
+                .collect::<Vec<_>>()
+        };
+
+        egui::ScrollArea::vertical()
+            .id_salt("settings")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                centered(ui, |ui| {
+                    ui.add_space(ui_kit::Spacing::current().xl);
+                    ui_kit::PageHeader::new("настройки").show(ui, |_| {});
+                    ui.add_space(ui_kit::Spacing::current().lg);
+                    ui_kit::SearchBar::new(
+                        egui::Id::unique("settings-search"),
+                        &mut self.set_search,
+                        "поиск по настройкам…",
+                    )
+                    .show(ui);
+                    if query.is_empty() {
+                        ui.add_space(ui_kit::Spacing::current().sm);
+                        let active = self.settings_ui.active();
+                        let mut chips = [
+                            (SettingsTab::General.label(), active == SettingsTab::General),
+                            (SettingsTab::Video.label(), active == SettingsTab::Video),
+                            (SettingsTab::Music.label(), active == SettingsTab::Music),
+                            (SettingsTab::Accounts.label(), active == SettingsTab::Accounts),
+                            (
+                                SettingsTab::Appearance.label(),
+                                active == SettingsTab::Appearance,
+                            ),
+                        ];
+                        if let Some(index) = ui_kit::FilterChips::show(ui, &mut chips) {
+                            self.settings_ui.active = Some(SettingsTab::ALL[index]);
+                        }
+                        self.settings_body(ui, &ctx, Some(self.settings_ui.active()));
+                    } else {
+                        ui.add_space(ui_kit::Spacing::current().sm);
+                        if found.is_empty() {
+                            hint(ui, "ничего не нашлось — попробуйте другое слово");
+                        } else {
+                            let mut go = None;
+                            ui_kit::SettingCard::show(ui, |ui| {
+                                let mut last_group = String::new();
+                                for (group, label, tip) in &found {
+                                    if *group != last_group {
+                                        if !last_group.is_empty() {
+                                            ui_kit::SettingCard::divider(ui);
+                                        }
+                                        ui.label(ui_kit::text(
+                                            group,
+                                            ui_kit::TextRole::SectionHeader,
+                                        ));
+                                        last_group = group.clone();
+                                    }
+                                    let response = ui
+                                        .scope(|ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.add_space(6.0);
+                                            ui.label(ui_kit::text(label, ui_kit::TextRole::Body));
+                                            if !tip.is_empty() {
+                                                let short: String = tip.chars().take(160).collect();
+                                                ui.add(
+                                                    egui::Label::new(ui_kit::caption(
+                                                        short,
+                                                        ui_kit::CaptionTone::Muted,
+                                                    ))
+                                                    .wrap(),
+                                                );
+                                            }
+                                            ui.add_space(6.0);
+                                        })
+                                        .response;
+                                    let response = ui
+                                        .interact(
+                                            response.rect,
+                                            egui::Id::unique(("set-hit", group, label)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if response.hovered() {
+                                        ui.painter().rect_filled(
+                                            response.rect,
+                                            rad(6),
+                                            pal().text.gamma_multiply(0.05),
+                                        );
+                                    }
+                                    if response.clicked() {
+                                        go = Some((group.clone(), label.clone()));
+                                    }
+                                }
+                            });
+                            if let Some((group, label)) = go {
+                                self.set_search.clear();
+                                self.settings_ui.active = Some(SettingsTab::from_group(&group));
+                                if group.contains("витрины") {
+                                    self.settings_ui.lists_open = true;
+                                }
+                                let now = ctx.input(|i| i.time);
+                                SET_JUMP.with(|jump| {
+                                    *jump.borrow_mut() = Some((group, label, now, false));
+                                });
+                            }
+                        }
+                    }
+                    if !self.status.is_empty() && self.side_task {
+                        hint(ui, &self.status);
+                    }
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{APP_NAME} {APP_VERSION} · yt-dlp + ffmpeg · настройки сохраняются сразу"
+                        ))
+                        .size(10.5)
+                        .color(pal().faint),
+                    );
+                });
+            });
+        if !same(&before, &self.s) {
+            self.save_settings();
+        }
+    }
+
+    fn settings_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, only: Option<SettingsTab>) {
+        for tab in SettingsTab::ALL {
+            if only.is_some_and(|selected| selected != tab) {
+                continue;
+            }
+            match tab {
+                SettingsTab::General => self.ui_settings_general(ui, ctx),
+                SettingsTab::Video => self.ui_settings_video(ui),
+                SettingsTab::Music => self.ui_settings_music(ui),
+                SettingsTab::Accounts => self.ui_settings_accounts(ui),
+                SettingsTab::Appearance => self.ui_settings_appearance(ui, ctx),
+            }
+        }
+        SET_GROUP.with(|group| group.borrow_mut().clear());
+    }
+
+    fn ui_settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        section(ui, SettingsTab::General, "сохранение");
+        ui_kit::SettingCard::show(ui, |ui| {
+            let out_dir = self.s.out_dir.clone();
+            indexed_caption_row(
+                ui,
+                "папка загрузок",
+                "куда сохраняются новые загрузки",
+                &out_dir,
+                |ui| {
+                    if small_button("открыть").show(ui).clicked() {
+                        let _ = std::fs::create_dir_all(&self.s.out_dir);
+                        open_path(Path::new(&self.s.out_dir));
+                    }
+                    if small_button("выбрать").show(ui).clicked() {
+                        self.pick_out_dir();
+                    }
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "раскладывать по папкам категория / канал",
+                "категория выбирается по ключевым словам, тегам, каналу и плейлисту",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.sort);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "категории и уже скачанное",
+                "настройте категории или разложите уже скачанные файлы после предпросмотра плана",
+                None,
+                |ui| {
+                    if small_button("разложить…")
+                        .enabled(!self.side_task)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.sort_existing(ctx);
+                    }
+                    if small_button("категории…").show(ui).clicked() {
+                        self.open_topics();
+                    }
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "плейлисты и каналы целиком",
+                "выключено — из ссылки с плейлистом берётся только само видео",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.playlist);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "файл «откуда скачано»",
+                "рядом появляется «_откуда скачано.txt» с именем файла, сайтом и исходной ссылкой",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.source_log);
+                },
+            );
+        });
+
+        section(ui, SettingsTab::General, "пресеты");
+        ui_kit::SettingCard::show(ui, |ui| {
+            let mut remove = None;
+            let mut update = None;
+            for (index, preset) in self.s.presets.iter().enumerate() {
+                if index > 0 {
+                    ui_kit::SettingCard::divider(ui);
+                }
+                let label = preset.name.to_lowercase();
+                let summary = preset_summary(&preset.values);
+                indexed_row(ui, &label, &summary, None, |ui| {
+                    if small_button("удалить").show(ui).clicked() {
+                        remove = Some(index);
+                    }
+                    if small_button("взять текущие").show(ui).clicked() {
+                        update = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = update {
+                self.s.presets[index].values = self.s.preset_values();
+            }
+            if let Some(index) = remove {
+                self.s.presets.remove(index);
+            }
+            if !self.s.presets.is_empty() {
+                ui_kit::SettingCard::divider(ui);
+            }
+            indexed_row(
+                ui,
+                "сохранить текущие как пресет",
+                "пресет можно выбрать в параметрах на главной или у отдельной ссылки в очереди",
+                None,
+                |ui| {
+                    let name = self.preset_new.trim().to_string();
+                    if small_button("сохранить")
+                        .enabled(!name.is_empty())
+                        .show(ui)
+                        .clicked()
+                        && !name.is_empty()
+                    {
+                        let values = self.s.preset_values();
+                        match self
+                            .s
+                            .presets
+                            .iter_mut()
+                            .find(|preset| preset.name.eq_ignore_ascii_case(&name))
+                        {
+                            Some(preset) => preset.values = values,
+                            None => self.s.presets.push(vgd::settings::Preset { name, values }),
+                        }
+                        self.preset_new.clear();
+                    }
+                    ui_kit::CompactInput::new(
+                        egui::Id::unique("preset-new-name"),
+                        &mut self.preset_new,
+                        "название",
+                    )
+                    .width(150.0)
+                    .show(ui);
+                },
+            );
+        });
+
+        section(ui, SettingsTab::General, "окно и система");
+        ui_kit::SettingCard::show(ui, |ui| {
+            indexed_row(
+                ui,
+                "предлагать скачать скопированную ссылку",
+                "на главной появится предложение скачать новую ссылку из буфера обмена",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.clipboard_watch);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "уведомление, когда скачалось",
+                "уведомление windows; щелчок открывает папку с файлом",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.notify_done);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "закрывать в трей",
+                "крестик прячет окно к часам, а загрузки и приём ссылок продолжаются",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.tray);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "запускать при входе в windows",
+                "программа стартует в трее без открытия окна",
+                None,
+                |ui| {
+                    if ui_kit::Switch::show(ui, &mut self.autostart) {
+                        if let Ok(exe) = std::env::current_exe() {
+                            vgd::appinfo::set_autostart(self.autostart, &exe);
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    fn ui_settings_video(&mut self, ui: &mut egui::Ui) {
+        let force = SET_FORCE_OPEN.with(|force| force.get());
+        section(ui, SettingsTab::Video, "качество и монтаж");
+        ui_kit::SettingCard::show(ui, |ui| {
+            indexed_row(
+                ui,
+                "качество",
+                "по меньшей стороне кадра; если нужного разрешения нет, берётся ближайшее ниже",
+                None,
+                |ui| {
+                    let options: Vec<(u32, String)> = vgd::settings::HEIGHTS
+                        .iter()
+                        .map(|height| (*height, height_short(*height).to_string()))
+                        .collect();
+                    ui_kit::SegmentedControl::show(ui, &mut self.s.max_height, &options);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "макс. fps",
+                "если нужной частоты нет, видео пересчитывается в h.264 mp4",
+                None,
+                |ui| {
+                    let options: Vec<(u32, String)> = vgd::settings::FPS_LIMITS
+                        .iter()
+                        .map(|fps| {
+                            (
+                                *fps,
+                                if *fps == 0 {
+                                    "нет".into()
+                                } else {
+                                    fps.to_string()
+                                },
+                            )
+                        })
+                        .collect();
+                    ui_kit::SegmentedControl::show(ui, &mut self.s.max_fps, &options);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "копия для монтажа",
+                "рядом с оригиналом создаётся h.264 mp4 или prores mov; hdr переводится в sdr",
+                None,
+                |ui| {
+                    let options = vec![
+                        ("none".to_string(), "нет".into()),
+                        ("h264".to_string(), "h.264".into()),
+                        ("prores".to_string(), "prores".into()),
+                    ];
+                    ui_kit::SegmentedControl::show(ui, &mut self.s.edit, &options);
+                },
+            );
+            if self.s.edit != "none" || force {
+                ui_kit::SettingCard::divider(ui);
+                indexed_row(
+                    ui,
+                    "вместо оригинала",
+                    "сохранить только выбранную монтажную версию без исходного mkv",
+                    None,
+                    |ui| {
+                        ui_kit::Switch::show(ui, &mut self.s.edit_replace);
+                    },
+                );
+            }
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "обложка .jpg",
+                "сохранить картинку-обложку рядом с видео",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.thumbnail);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "субтитры",
+                "языки через запятую; автосубтитры берутся только на языке оригинала",
+                None,
+                |ui| {
+                    if self.s.subs || force {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.s.sub_langs)
+                                .desired_width(70.0)
+                                .align(Align2::CENTER_CENTER),
+                        );
+                    }
+                    ui_kit::Switch::show(ui, &mut self.s.subs);
+                },
+            );
+            if self.s.subs || force {
+                ui_kit::SettingCard::divider(ui);
+                indexed_row(
+                    ui,
+                    "автосубтитры (язык оригинала)",
+                    "сохранять автоматические субтитры языка оригинала",
+                    None,
+                    |ui| {
+                        ui_kit::Switch::show(ui, &mut self.s.auto_subs);
+                    },
+                );
+            }
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "вырезать рекламу (sponsorblock)",
+                "вырезать спонсорские вставки и саморекламу по базе sponsorblock для youtube",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.sponsorblock);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "разбить по главам",
+                "сохранить каждую главу отдельным файлом в папке рядом с видео",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.split_chapters);
+                },
+            );
+        });
+    }
+
+    fn ui_settings_music(&mut self, ui: &mut egui::Ui) {
+        let force = SET_FORCE_OPEN.with(|force| force.get());
+        section(ui, SettingsTab::Music, "формат и файлы");
+        ui_kit::SettingCard::show(ui, |ui| {
+            indexed_row(
+                ui,
+                "формат",
+                "«как есть» — лучший звук без перекодирования; mp3 320 и m4a — для совместимости",
+                None,
+                |ui| {
+                    let options = vec![
+                        ("best".to_string(), "как есть".into()),
+                        ("mp3".to_string(), "mp3 320".into()),
+                        ("m4a".to_string(), "m4a".into()),
+                        ("flac".to_string(), "flac".into()),
+                    ];
+                    ui_kit::SegmentedControl::show(ui, &mut self.s.music_format, &options);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "номер трека в имени файла",
+                "«01 - исполнитель - название» сохраняет порядок плейлиста в любой папке",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.music_numbers);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "тексты песен",
+                "сохранить текст внутри файла и .lrc рядом с ним",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.lyrics);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "сверять замену по звуку",
+                "сравнить найденный трек с 30-секундным отрывком оригинала deezer",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.music_verify);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "искать замену недоступным трекам",
+                "искать трек на других поддерживаемых сервисах, если оригинал недоступен",
+                None,
+                |ui| {
+                    let mut enabled = !self.s.music_no_replace;
+                    if ui_kit::Switch::show(ui, &mut enabled) {
+                        self.s.music_no_replace = !enabled;
+                    }
+                },
+            );
+            if !self.s.music_no_replace || force {
+                ui_kit::SettingCard::divider(ui);
+                indexed_row(
+                    ui,
+                    "замены — в отдельную папку",
+                    "класть найденные на других сервисах треки в «_из других мест»",
+                    None,
+                    |ui| {
+                        ui_kit::Switch::show(ui, &mut self.s.music_replace_dir);
+                    },
+                );
+            }
+        });
+        self.ui_source_priority(ui);
+        section(ui, SettingsTab::Music, "сеть p2p");
+        ui_kit::SettingCard::show(ui, |ui| {
+            let available = vgd::accounts::p2p_available();
+            indexed_row(ui, "soulseek и трекеры", "p2p включено в поддерживающих сборках; порядок и участие источников задаются списком выше", Some(ui_kit::StatusBadge::new(if available { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if available { "включено" } else { "недоступно" })), |_| {});
+        });
+    }
+
+    fn ui_source_priority(&mut self, ui: &mut egui::Ui) {
+        section(ui, SettingsTab::Music, "приоритет источников звука");
+        let mut go_account = None;
+        ui_kit::SettingCard::show(ui, |ui| {
+            indexed_caption_row(
+                ui,
+                "свой список приоритетов",
+                "строго следовать составу и порядку списка; без автоматического подъёма аккаунтов и p2p",
+                "ищет звук строго по вашему порядку, перебивая даже родной сервис",
+                |ui| {
+                    let mut custom = self.s.custom_source_priority;
+                    if ui_kit::Switch::show(ui, &mut custom) && custom {
+                        self.s.music_order = vgd::accounts::user_order(&self.s)
+                            .iter()
+                            .map(|key| key.to_string())
+                            .collect();
+                    }
+                    self.s.custom_source_priority = custom;
+                },
+            );
+            let custom = self.s.custom_source_priority;
+            let included = vgd::accounts::custom_order(&self.s);
+            let mut order: Vec<String> = vgd::accounts::user_order(&self.s)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            if custom {
+                order.sort_by_key(|key| !included.contains(&key.as_str()));
+            }
+            let draggable: Vec<bool> = order
+                .iter()
+                .map(|key| !custom || included.contains(&key.as_str()))
+                .collect();
+            let original = order.clone();
+            let mut include_change = None;
+            let t = ui.ctx().animate_bool_with_time_and_easing(
+                ui.make_persistent_id("src_prio_anim"),
+                self.s.custom_source_priority,
+                0.24,
+                egui::emath::easing::cubic_out,
+            );
+            if t > 0.001 {
+                ui_kit::SettingCard::divider_with_opacity(ui, t);
+                let full_h = ui_kit::reorderable_list_height(order.len());
+                let fully_open = t >= 0.999;
+                let anim_h = if fully_open {
+                    full_h
+                } else {
+                    (full_h * t).round()
+                };
+                let (clip_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), anim_h), Sense::hover());
+                let list_rect =
+                    egui::Rect::from_min_size(clip_rect.min, Vec2::new(clip_rect.width(), full_h));
+                let mut list_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(list_rect)
+                        .layout(Layout::top_down(Align::LEFT)),
+                );
+                if !fully_open {
+                    list_ui.set_clip_rect(clip_rect);
+                }
+                list_ui.set_opacity(t);
+                ui_kit::ReorderableList::new(egui::Id::unique("music-source-order"), &mut order)
+                    .drag_enabled(draggable)
+                    .show(&mut list_ui, |ui, key| {
+                        let excluded = custom && !included.contains(&key.as_str());
+                        let name = vgd::accounts::SOURCES
+                            .iter()
+                            .find(|(source, _)| source == key)
+                            .map(|(_, name)| name.to_lowercase())
+                            .unwrap_or_else(|| key.to_lowercase());
+                        let p = pal();
+                        let source_color = if excluded { p.faint } else { p.text };
+                        ui.label(ui_kit::text(name, ui_kit::TextRole::Body).color(source_color));
+                        let mut exclusions = Vec::new();
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = ui_kit::Spacing::current().sm;
+                            if custom {
+                                let mut enabled = included.contains(&key.as_str());
+                                let switch = ui.scope(|ui| {
+                                    if ui_kit::Switch::show(ui, &mut enabled) {
+                                        include_change = Some((key.clone(), enabled));
+                                    }
+                                });
+                                exclusions.push(switch.response.rect);
+                            }
+                            let logged = match key.as_str() {
+                                "vk" => vgd::vk_web::logged_in(),
+                                "yandex" => vgd::yandex_acc::logged_in(),
+                                "ytmusic" => vgd::accounts::logged_in("youtube"),
+                                "soundcloud" => vgd::accounts::logged_in("soundcloud"),
+                                "soulseek" => {
+                                    !self.s.slsk_username.is_empty()
+                                        && !self.s.slsk_password.is_empty()
+                                }
+                                "trackers" => vgd::accounts::p2p_available(),
+                                _ => true,
+                            };
+                            let requires_login = matches!(
+                                key.as_str(),
+                                "vk" | "yandex" | "ytmusic" | "soundcloud" | "soulseek"
+                            );
+                            let badge = if excluded {
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "отключён")
+                            } else if requires_login && !logged {
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "нет входа")
+                                    .clickable()
+                            } else if logged && requires_login {
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "вход выполнен")
+                            } else {
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готов")
+                            };
+                            let badge_response = badge.show(ui);
+                            if !excluded && requires_login && !logged {
+                                exclusions.push(badge_response.rect);
+                                if badge_response.clicked() {
+                                    go_account = Some(key.clone());
+                                }
+                            }
+                        });
+                        exclusions
+                    });
+            }
+            if t > 0.0 && t < 1.0 {
+                ui.ctx().request_repaint();
+            }
+            if let Some((key, enabled)) = &include_change {
+                if *enabled && !self.s.music_order.iter().any(|item| item == key) {
+                    self.s.music_order.push(key.clone());
+                } else if !*enabled {
+                    self.s.music_order.retain(|item| item != key);
+                }
+            }
+            if custom {
+                if order != original || include_change.is_some() {
+                    self.s.music_order = order
+                        .into_iter()
+                        .filter(|key| {
+                            if let Some((changed, enabled)) = &include_change {
+                                if changed == key {
+                                    return *enabled;
+                                }
+                            }
+                            included.contains(&key.as_str())
+                        })
+                        .collect();
+                }
+            } else if order != original {
+                self.s.music_order = order;
+            }
+        });
+        if let Some(source) = go_account {
+            self.open_account_source(&source);
+        }
+    }
+
+    fn ui_settings_accounts(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
+        let waiting = match self.acc_wait {
+            Some((key, at)) if !vgd::accounts::logged_in(key) && now - at < 180.0 => {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+                Some(key)
+            }
+            Some(_) => {
+                self.acc_wait = None;
+                None
+            }
+            None => None,
+        };
+        let extension = ipc::extension_version().is_some() || !self.s.ext_version.is_empty();
+        section(ui, SettingsTab::Accounts, "вход в сервисы");
+        ui_kit::SettingCard::show(ui, |ui| {
+            let logged = vgd::vk_web::logged_in();
+            indexed_row(
+                ui,
+                "vk",
+                "звук и поиск замены от вашего аккаунта; пароль вводится только на странице vk",
+                Some(ui_kit::StatusBadge::new(
+                    if logged {
+                        ui_kit::StatusKind::Ok
+                    } else {
+                        ui_kit::StatusKind::Neutral
+                    },
+                    if logged {
+                        "вход выполнен"
+                    } else {
+                        "нет входа"
+                    },
+                )),
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.vk_search);
+                    if small_button(if logged {
+                        "войти заново"
+                    } else {
+                        "войти в vk"
+                    })
+                    .min_width(dens(156.0))
+                    .show(ui)
+                    .clicked()
+                    {
+                        if let Err(error) = vgd::vk_web::open_login() {
+                            self.status = format!("vk: {error}");
+                        }
+                    }
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            let logged = vgd::yandex_acc::logged_in();
+            indexed_row(ui, "яндекс музыка", "вход кодом на странице яндекса; с подпиской плюс доступны прямые треки и поиск замены", Some(ui_kit::StatusBadge::new(if logged { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if logged { "вход выполнен" } else { "нет входа" })), |ui| {
+                ui_kit::Switch::show(ui, &mut self.s.yandex_acc);
+                if logged {
+                    if small_button("выйти").min_width(dens(156.0)).show(ui).clicked() {
+                        vgd::yandex_acc::logout();
+                    }
+                } else if small_button("войти в яндекс").min_width(dens(156.0)).enabled(!self.side_task).show(ui).clicked() && !self.side_task {
+                    self.side_task = true;
+                    let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let stx = tx.clone();
+                        let sctx = ctx.clone();
+                        let result = vgd::yandex_acc::login(&|code, url| {
+                            let _ = stx.send(Event::YandexCode(Some((code.to_string(), url.to_string()))));
+                            let _ = stx.send(Event::Log(format!("Вход в Яндекс Музыку: код {code} — {url}")));
+                            vgd::appinfo::open_url(url);
+                            sctx.request_repaint();
+                        });
+                        let _ = tx.send(Event::YandexCode(None));
+                        let _ = tx.send(Event::Status(match result {
+                            Ok(()) => "яндекс музыка: вход выполнен".into(),
+                            Err(error) => format!("яндекс музыка: {error}"),
+                        }));
+                        ctx.request_repaint();
+                    });
+                }
+            });
+            if let Some((code, url)) = self.ya_code.clone() {
+                egui::Frame::new()
+                    .fill(pal().surface_hi)
+                    .corner_radius(rad(10))
+                    .inner_margin(margin(12.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.label(ui_kit::caption(
+                            "введите этот код на странице яндекса:",
+                            ui_kit::CaptionTone::Muted,
+                        ));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&code).size(26.0).color(pal().text).strong());
+                            if small_button("открыть страницу").show(ui).clicked() {
+                                vgd::appinfo::open_url(&url);
+                            }
+                            if small_button("копировать").show(ui).clicked() {
+                                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                                    let _ = clipboard.set_text(code.clone());
+                                }
+                            }
+                        });
+                    });
+            }
+            for (key, label, url) in [
+                (
+                    "youtube",
+                    "youtube и youtube music",
+                    "https://music.youtube.com/#vgd-login",
+                ),
+                (
+                    "soundcloud",
+                    "soundcloud",
+                    "https://soundcloud.com/#vgd-login",
+                ),
+            ] {
+                ui_kit::SettingCard::divider(ui);
+                let logged = vgd::accounts::logged_in(key);
+                let tip = acc_gives(key);
+                indexed_row(
+                    ui,
+                    label,
+                    tip,
+                    Some(account_badge(logged, waiting == Some(key), extension)),
+                    |ui| {
+                        let enabled = if key == "youtube" {
+                            &mut self.s.ytm_acc
+                        } else {
+                            &mut self.s.sc_acc
+                        };
+                        let mut start = ui_kit::Switch::show(ui, enabled) && *enabled && !logged;
+                        if logged {
+                            if small_button("выйти")
+                                .min_width(dens(156.0))
+                                .show(ui)
+                                .clicked()
+                            {
+                                vgd::accounts::logout(key);
+                                *enabled = false;
+                            }
+                        } else if small_button("войти через браузер")
+                            .min_width(dens(156.0))
+                            .show(ui)
+                            .clicked()
+                        {
+                            *enabled = true;
+                            start = true;
+                        }
+                        if start {
+                            vgd::appinfo::open_url(url);
+                            self.acc_wait = Some((key, now));
+                        }
+                    },
+                );
+            }
+            ui_kit::SettingCard::divider(ui);
+            self.ui_soulseek_row(ui);
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(ui, "куки для 18+ и закрытых", "берутся только при необходимости; firefox или cookies.txt обычно удобнее зашифрованных кук chrome", None, |ui| {
+                let previous = self.s.cookies.clone();
+                egui::ComboBox::from_id_salt("cookies").width(120.0).selected_text(browser_name(&self.s.cookies)).show_ui(ui, |ui| {
+                    for browser in BROWSERS {
+                        ui.selectable_value(&mut self.s.cookies, browser.to_string(), browser_name(browser));
+                    }
+                });
+                if self.s.cookies == "file" && previous != "file" {
+                    match rfd::FileDialog::new().set_title("Файл cookies.txt (формат Netscape)").add_filter("cookies.txt", &["txt"]).pick_file() {
+                        Some(file) => self.s.cookies_file = file.display().to_string(),
+                        None => self.s.cookies = previous,
+                    }
+                }
+            });
+        });
+        self.ui_integrations(ui);
+        self.ui_list_accounts(ui, extension);
+    }
+
+    fn ui_soulseek_row(&mut self, ui: &mut egui::Ui) {
+        let filled = !self.s.slsk_username.is_empty() && !self.s.slsk_password.is_empty();
+        let editing = !filled || self.settings_ui.slsk_edit;
+        indexed_row(ui, "soulseek", "логин и пароль для поиска отдельных flac-треков; после смены данных перезапустите программу", Some(ui_kit::StatusBadge::new(if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if filled { "данные заданы" } else { "нет входа" })), |ui| {
+            if editing {
+                if filled {
+                    if small_button("готово").show(ui).clicked() {
+                        self.settings_ui.slsk_edit = false;
+                    }
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.s.slsk_password).password(true).hint_text("пароль").desired_width(100.0));
+                ui.add(egui::TextEdit::singleline(&mut self.s.slsk_username).hint_text("логин").desired_width(100.0));
+            } else {
+                if small_button("очистить").show(ui).clicked() {
+                    self.s.slsk_username.clear();
+                    self.s.slsk_password.clear();
+                }
+                if small_button("изменить").show(ui).clicked() {
+                    self.settings_ui.slsk_edit = true;
+                }
+            }
+        });
+    }
+
+    fn ui_integrations(&mut self, ui: &mut egui::Ui) {
+        section(ui, SettingsTab::Accounts, "интеграции");
+        self.ui_extension(ui);
+        ui.add_space(ui_kit::Spacing::current().sm);
+        self.ui_spotify_app(ui);
+    }
+
+    fn browser_buttons(&mut self, ui: &mut egui::Ui) {
+        let browsers = vgd::appinfo::browsers();
+        let firefox = vgd::appinfo::firefox();
+        if browsers.is_empty() && firefox.is_none() {
+            ui.label(ui_kit::caption(
+                "поддерживаемые браузеры не найдены",
+                ui_kit::CaptionTone::Muted,
+            ));
+        }
+        if let Some(browser) = firefox {
+            if small_button("Firefox").show(ui).clicked() {
+                self.install_firefox(&browser);
+            }
+        }
+        for (name, exe, page) in browsers.iter().rev() {
+            if small_button(name).show(ui).clicked() {
+                self.install_extension(name, &exe.clone(), page);
+            }
+        }
+    }
+
+    fn ui_extension(&mut self, ui: &mut egui::Ui) {
+        let seen = ipc::extension_version()
+            .or_else(|| (!self.s.ext_version.is_empty()).then(|| self.s.ext_version.clone()));
+        let browsers_available =
+            !vgd::appinfo::browsers().is_empty() || vgd::appinfo::firefox().is_some();
+        if self.ext_wizard && seen.is_none() {
+            egui::Frame::new()
+                .fill(pal().ok_bg)
+                .corner_radius(rad(12))
+                .inner_margin(margin(14.0, 10.0))
+                .show(ui, |ui| {
+                    ui.label(ui_kit::text(
+                        "поставьте расширение — на сайтах появятся кнопки ↓",
+                        ui_kit::TextRole::Body,
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        self.browser_buttons(ui);
+                        if small_button("позже").show(ui).clicked() {
+                            self.ext_wizard = false;
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        ui_kit::SettingCard::show(ui, |ui| {
+            indexed_row(ui, "расширение для браузера", "кнопки ↓ на youtube, spotify, soundcloud, яндекс музыке, apple music, vk и других сайтах", Some(ui_kit::StatusBadge::new(if seen.is_some() { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if seen.is_some() { "подключено" } else { "не подключено" })), |_| {});
+            if seen.is_none() || browsers_available {
+                ui_kit::SettingCard::divider(ui);
+                indexed_row(
+                    ui,
+                    "установить в браузер",
+                    "программа подготовит расширение и откроет страницу установки",
+                    None,
+                    |ui| self.browser_buttons(ui),
+                );
+            }
+        });
+        if let Some(name) = self.ext_steps {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(pal().ok_bg)
+                .corner_radius(rad(12))
+                .inner_margin(margin(12.0, 8.0))
+                .show(ui, |ui| {
+                    let firefox = name == "Firefox";
+                    let steps: &[&str] = if firefox {
+                        &[
+                            "1. подтвердите «добавить» в firefox;",
+                            "2. разрешите доступ к сайтам;",
+                            "3. при первом запуске разрешите открытие ссылок vgd://.",
+                        ]
+                    } else {
+                        &[
+                            "1. включите «режим разработчика»;",
+                            "2. перетащите выделенную папку extension на страницу расширений;",
+                            "3. если расширение уже было — обновите его.",
+                        ]
+                    };
+                    ui.label(ui_kit::text(
+                        format!("установка в {name}"),
+                        ui_kit::TextRole::Body,
+                    ));
+                    for step in steps {
+                        ui.add(
+                            egui::Label::new(ui_kit::caption(*step, ui_kit::CaptionTone::Muted))
+                                .wrap(),
+                        );
+                    }
+                    if small_button("понятно, скрыть").show(ui).clicked() {
+                        self.ext_steps = None;
+                    }
+                });
+        }
+    }
+
+    fn ui_spotify_app(&mut self, ui: &mut egui::Ui) {
+        use vgd::spotify_app::Status;
+        let now = ui.input(|i| i.time);
+        let id = egui::Id::unique("spotify-status");
+        let cached: Option<(f64, u8)> = ui.data(|data| data.get_temp(id));
+        let status = match cached {
+            Some((time, status)) if now - time < 3.0 => status,
+            _ => {
+                let status = vgd::spotify_app::status() as u8;
+                ui.data_mut(|data| data.insert_temp(id, (now, status)));
+                status
+            }
+        };
+        let status = [Status::NoSpotify, Status::Store, Status::Off, Status::On][status as usize];
+        let (text, kind) = match status {
+            Status::On => ("кнопки на месте", ui_kit::StatusKind::Ok),
+            Status::Off if self.s.spotify_app => {
+                ("ожидает закрытия spotify", ui_kit::StatusKind::Warn)
+            }
+            Status::Off => ("не установлено", ui_kit::StatusKind::Neutral),
+            Status::Store => (
+                "microsoft store не поддерживается",
+                ui_kit::StatusKind::Error,
+            ),
+            Status::NoSpotify => ("spotify не найден", ui_kit::StatusKind::Neutral),
+        };
+        ui_kit::SettingCard::show(ui, |ui| {
+            indexed_row(ui, "приложение spotify", "кнопки скачивания в интерфейсе spotify через spicetify; автоматическое восстановление после обновлений", Some(ui_kit::StatusBadge::new(kind, text)), |ui| {
+                if self.s.spotify_app && small_button("не следить").show(ui).clicked() {
+                    self.s.spotify_app = false;
+                    if let Ok(exe) = std::env::current_exe() {
+                        vgd::spotify_app::set_autorepair(false, &exe);
+                    }
+                }
+                let can = matches!(status, Status::On | Status::Off) && !self.side_task;
+                if small_button(if status == Status::On { "переустановить" } else { "установить" }).enabled(can).show(ui).clicked() && can {
+                    self.side_task = true;
+                    self.status = "ставлю кнопки в spotify (spotify перезапустится)…".into();
+                    let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let log_tx = tx.clone();
+                        let result = vgd::spotify_app::install(true, &|message| {
+                            let _ = log_tx.send(Event::Log(message));
+                        });
+                        let _ = tx.send(Event::SpotifyDone(result));
+                        ctx.request_repaint();
+                    });
+                }
+            });
+        });
+    }
+
+    fn ui_list_accounts(&mut self, ui: &mut egui::Ui, extension: bool) {
+        section(
+            ui,
+            SettingsTab::Accounts,
+            "витрины только со списками треков",
+        );
+        let force = SET_FORCE_OPEN.with(|force| force.get());
+        let mut open = force || self.settings_ui.lists_open;
+        ui_kit::Disclosure::show(
+            ui,
+            egui::Id::unique("settings-list-accounts"),
+            "показать список сервисов",
+            &mut open,
+            |ui| {
+                ui_kit::SettingCard::show(ui, |ui| {
+                    for (index, account) in vgd::accounts::ACCOUNTS
+                        .iter()
+                        .filter(|account| !account.audio)
+                        .enumerate()
+                    {
+                        if index > 0 {
+                            ui_kit::SettingCard::divider(ui);
+                        }
+                        let label = account.name.to_lowercase();
+                        indexed_row(
+                            ui,
+                            &label,
+                            account.gives,
+                            Some(ui_kit::StatusBadge::new(
+                                if extension {
+                                    ui_kit::StatusKind::Neutral
+                                } else {
+                                    ui_kit::StatusKind::Warn
+                                },
+                                if extension {
+                                    "через браузер"
+                                } else {
+                                    "нужно расширение"
+                                },
+                            )),
+                            |ui| {
+                                if small_button("открыть").show(ui).clicked() {
+                                    vgd::appinfo::open_url(list_site(account.key));
+                                }
+                            },
+                        );
+                    }
+                });
+            },
+        );
+        if !force {
+            self.settings_ui.lists_open = open;
+        }
+    }
+
+    fn ui_settings_appearance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        section(ui, SettingsTab::Appearance, "масштаб интерфейса");
+        ui_kit::SettingCard::show(ui, |ui| {
+            indexed_row(
+                ui,
+                "масштаб",
+                "размер интерфейса в обычном окне",
+                None,
+                |ui| {
+                    let options: Vec<(u32, String)> = [80_u32, 90, 100, 110, 125, 150]
+                        .iter()
+                        .map(|value| (*value, format!("{value}%")))
+                        .collect();
+                    let mut current = (self.s.ui_scale * 100.0).round() as u32;
+                    if ui_kit::SegmentedControl::show(ui, &mut current, &options) {
+                        self.s.ui_scale = current as f32 / 100.0;
+                        self.pending_zoom = Some(self.s.ui_scale);
+                    }
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
+                "подстраивать масштаб под окно",
+                "узкое окно — мельче, развёрнутое — крупнее; выключено — фиксированный масштаб",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.auto_scale);
+                },
+            );
+        });
+        section(ui, SettingsTab::Appearance, "оформление");
+        self.ui_appearance(ui);
+        section(ui, SettingsTab::Appearance, "обновления");
+        ui_kit::SettingCard::show(ui, |ui| {
+            let version = format!("yt-dlp {}", self.ytdlp);
+            indexed_row(
+                ui,
+                &version,
+                "если видео перестали скачиваться, обновите yt-dlp",
+                None,
+                |ui| {
+                    if small_button("обновить")
+                        .enabled(!self.side_task && !self.busy())
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.update_ytdlp(ctx);
+                    }
+                },
+            );
+            self.ui_update_rows(ui);
+        });
+    }
+}

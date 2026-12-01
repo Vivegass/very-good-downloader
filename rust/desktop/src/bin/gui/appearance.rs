@@ -29,6 +29,7 @@ pub(crate) struct ThemeUi {
     preview_chips: [bool; 3],
     preview_switch: bool,
     preview_reorder: Vec<String>,
+    sandbox_open: bool,
 }
 
 fn modified(p: &std::path::Path) -> Option<std::time::SystemTime> {
@@ -191,6 +192,16 @@ impl App {
                     self.themes.msg.clear();
                     self.add_custom_theme(&ctx, t);
                 }
+                if let Some(stem) = custom.as_deref() {
+                    let del = if self.themes.confirm_delete { "точно удалить?" } else { "удалить" };
+                    if small_pill(ui, del).clicked() {
+                        if self.themes.confirm_delete {
+                            self.delete_theme(&ctx, stem);
+                        } else {
+                            self.themes.confirm_delete = true;
+                        }
+                    }
+                }
             });
         });
 
@@ -204,167 +215,183 @@ impl App {
 
         // Живая песочница ui_kit: все состояния локальны и не попадают в Settings.
         ui.add_space(10.0);
-        ui_kit::PageHeader::new("пример ui_kit").show(ui, |ui| {
-            ui_kit::Button::new("действие")
-                .size(ui_kit::ButtonSize::Small)
-                .show(ui);
-        });
-
-        ui_kit::SettingCard::show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (size, label) in [(16.0, "16 px"), (24.0, "24 px"), (34.0, "34 px")] {
-                    ui.vertical(|ui| {
-                        ui_kit::paint_app_logo(ui, size);
-                        ui.label(ui_kit::caption(label, ui_kit::CaptionTone::Faint));
+        ui_kit::Disclosure::show(
+            ui,
+            egui::Id::unique("ui-kit-sandbox"),
+            "показать песочницу компонентов",
+            &mut self.themes.sandbox_open,
+            |ui| {
+                ui_kit::SettingCard::show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for size in [16.0, 24.0, 34.0] {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(64.0, 34.0),
+                                Layout::bottom_up(Align::Center),
+                                |ui| ui_kit::paint_app_logo(ui, size),
+                            );
+                        }
                     });
+                    ui.horizontal(|ui| {
+                        for label in ["16 px", "24 px", "34 px"] {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(64.0, 16.0),
+                                Layout::top_down(Align::Center),
+                                |ui| {
+                                    ui.label(ui_kit::caption(label, ui_kit::CaptionTone::Faint));
+                                },
+                            );
+                        }
+                    });
+                    ui_kit::SettingCard::divider(ui);
+                    ui.label(ui_kit::text(
+                        "заголовок раздела",
+                        ui_kit::TextRole::SectionHeader,
+                    ));
+                    ui.label(ui_kit::text(
+                        "основной текст · 13,5 px",
+                        ui_kit::TextRole::Body,
+                    ));
+                    ui.label(ui_kit::caption(
+                        "подпись и метаданные · 12 px",
+                        ui_kit::CaptionTone::Muted,
+                    ));
+                });
+                ui.add_space(ui_kit::Spacing::current().md);
+
+                ui_kit::SettingCard::show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui_kit::Button::new("главная")
+                            .icon(I_DOWNLOAD)
+                            .variant(ui_kit::ButtonVariant::Primary)
+                            .size(ui_kit::ButtonSize::Hero)
+                            .show(ui);
+                        ui_kit::Button::new("обычная")
+                            .icon(I_PASTE)
+                            .variant(ui_kit::ButtonVariant::Secondary)
+                            .show(ui);
+                        ui_kit::Button::new("тональная")
+                            .variant(ui_kit::ButtonVariant::Tonal)
+                            .show(ui);
+                        ui_kit::Button::new("незаметная")
+                            .variant(ui_kit::ButtonVariant::Ghost)
+                            .show(ui);
+                        ui_kit::Button::new("контурная")
+                            .variant(ui_kit::ButtonVariant::Outline)
+                            .show(ui);
+                        ui_kit::Button::new("маленькая")
+                            .size(ui_kit::ButtonSize::Small)
+                            .show(ui);
+                        ui_kit::Button::new("недоступно").enabled(false).show(ui);
+                        ui_kit::Button::new("закрыть")
+                            .icon(I_CLOSE)
+                            .variant(ui_kit::ButtonVariant::IconSmall)
+                            .tooltip("закрыть")
+                            .show(ui);
+                    });
+                    ui_kit::SettingCard::divider(ui);
+                    let search_output = ui_kit::SearchBar::new(
+                        egui::Id::unique("ui-kit-preview-search"),
+                        &mut self.themes.preview_search,
+                        "поиск по настройкам",
+                    )
+                    .icon(I_SEARCH)
+                    .show(ui);
+                    let _ = search_output.response.changed() || search_output.cleared;
+                    ui.add_space(ui_kit::Spacing::current().xs);
+                    let omnibox_output = ui_kit::SearchBar::omnibox(
+                        egui::Id::unique("ui-kit-preview-omnibox"),
+                        &mut self.themes.preview_omnibox,
+                        "ссылка или название трека",
+                    )
+                    .icon(I_LINK)
+                    .show(ui);
+                    let _ = omnibox_output.response.changed() || omnibox_output.cleared;
+                    ui_kit::SettingCard::divider(ui);
+                    let options = vec![
+                        (0_u32, "макс".to_string()),
+                        (2160_u32, "4k".to_string()),
+                        (1080_u32, "1080p".to_string()),
+                    ];
+                    ui_kit::SettingRow::new("качество видео").show_segmented(
+                        ui,
+                        &mut self.themes.preview_segment,
+                        &options,
+                    );
+                    let mut chips = [
+                        ("видео", self.themes.preview_chips[0]),
+                        ("музыка", self.themes.preview_chips[1]),
+                        ("готовые", self.themes.preview_chips[2]),
+                    ];
+                    ui_kit::FilterChips::show(ui, &mut chips);
+                    self.themes.preview_chips = [chips[0].1, chips[1].1, chips[2].1];
+                });
+                ui.add_space(ui_kit::Spacing::current().md);
+
+                ui_kit::SettingCard::show(ui, |ui| {
+                    ui_kit::SettingRow::new("папка загрузок")
+                        .caption("E:\\music")
+                        .help("путь к папке и действия выровнены по общей оси строки")
+                        .show(ui, |ui| {
+                            ui_kit::Button::new("открыть")
+                                .size(ui_kit::ButtonSize::Small)
+                                .show(ui);
+                            ui_kit::Button::new("выбрать")
+                                .size(ui_kit::ButtonSize::Small)
+                                .show(ui);
+                        });
+                    ui_kit::SettingCard::divider(ui);
+                    ui_kit::SettingRow::new("автоматическая проверка")
+                        .caption("спокойный M3 Switch без дополнительного акцента")
+                        .show_switch(ui, &mut self.themes.preview_switch);
+                    ui_kit::SettingCard::divider(ui);
+                    ui.horizontal_wrapped(|ui| {
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готово").show(ui);
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Warn, "внимание").show(ui);
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Error, "ошибка").show(ui);
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "ожидание").show(ui);
+                    });
+                });
+                ui.add_space(ui_kit::Spacing::current().xl);
+
+                ui.label(ui_kit::text(
+                    "навигация m3 pill",
+                    ui_kit::TextRole::SectionHeader,
+                ));
+                let labels = ["скачать", "подписки", "настройки", "журнал"];
+                let safe_width = ui_kit::nav_safe_width(ui, pal().lay.nav_width, &labels);
+                ui.label(ui_kit::caption(
+                    format!("safe zone: {safe_width:.0} px"),
+                    ui_kit::CaptionTone::Faint,
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    ui_kit::NavPillItem::new(I_DOWNLOAD, "скачать", true).show(ui);
+                    ui_kit::NavPillItem::new(I_SUBS, "подписки", false).show(ui);
+                    ui_kit::NavPillItem::new(I_SETTINGS, "настройки", false).show(ui);
+                });
+                ui.add_space(ui_kit::Spacing::current().md);
+
+                ui.label(ui_kit::text(
+                    "перетаскиваемый список",
+                    ui_kit::TextRole::SectionHeader,
+                ));
+                if self.themes.preview_reorder.is_empty() {
+                    self.themes.preview_reorder = ["видео", "музыка", "подписки", "архив"]
+                        .into_iter()
+                        .map(String::from)
+                        .collect();
                 }
-            });
-            ui_kit::SettingCard::divider(ui);
-            ui.label(ui_kit::text(
-                "заголовок раздела",
-                ui_kit::TextRole::SectionHeader,
-            ));
-            ui.label(ui_kit::text(
-                "основной текст · 13,5 px",
-                ui_kit::TextRole::Body,
-            ));
-            ui.label(ui_kit::caption(
-                "подпись и метаданные · 12 px",
-                ui_kit::CaptionTone::Muted,
-            ));
-        });
-        ui.add_space(ui_kit::Spacing::current().md);
-
-        ui_kit::SettingCard::show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui_kit::Button::new("главная")
-                    .icon(I_DOWNLOAD)
-                    .variant(ui_kit::ButtonVariant::Primary)
-                    .size(ui_kit::ButtonSize::Hero)
-                    .show(ui);
-                ui_kit::Button::new("обычная")
-                    .icon(I_PASTE)
-                    .variant(ui_kit::ButtonVariant::Secondary)
-                    .show(ui);
-                ui_kit::Button::new("тональная")
-                    .variant(ui_kit::ButtonVariant::Tonal)
-                    .show(ui);
-                ui_kit::Button::new("незаметная")
-                    .variant(ui_kit::ButtonVariant::Ghost)
-                    .show(ui);
-                ui_kit::Button::new("контурная")
-                    .variant(ui_kit::ButtonVariant::Outline)
-                    .show(ui);
-                ui_kit::Button::new("маленькая")
-                    .size(ui_kit::ButtonSize::Small)
-                    .show(ui);
-                ui_kit::Button::new("недоступно").enabled(false).show(ui);
-                ui_kit::Button::new("закрыть")
-                    .icon(I_CLOSE)
-                    .variant(ui_kit::ButtonVariant::IconSmall)
-                    .tooltip("закрыть")
-                    .show(ui);
-            });
-            ui_kit::SettingCard::divider(ui);
-            let search_output = ui_kit::SearchBar::new(
-                egui::Id::unique("ui-kit-preview-search"),
-                &mut self.themes.preview_search,
-                "поиск по настройкам",
-            )
-            .icon(I_SEARCH)
-            .show(ui);
-            let _ = search_output.response.changed() || search_output.cleared;
-            ui.add_space(ui_kit::Spacing::current().xs);
-            let omnibox_output = ui_kit::SearchBar::omnibox(
-                egui::Id::unique("ui-kit-preview-omnibox"),
-                &mut self.themes.preview_omnibox,
-                "ссылка или название трека",
-            )
-            .icon(I_LINK)
-            .show(ui);
-            let _ = omnibox_output.response.changed() || omnibox_output.cleared;
-            ui_kit::SettingCard::divider(ui);
-            let options = vec![
-                (0_u32, "макс".to_string()),
-                (2160_u32, "4k".to_string()),
-                (1080_u32, "1080p".to_string()),
-            ];
-            ui_kit::SegmentedControl::show(ui, &mut self.themes.preview_segment, &options);
-            let mut chips = [
-                ("видео", self.themes.preview_chips[0]),
-                ("музыка", self.themes.preview_chips[1]),
-                ("готовые", self.themes.preview_chips[2]),
-            ];
-            ui_kit::FilterChips::show(ui, &mut chips);
-            self.themes.preview_chips = [chips[0].1, chips[1].1, chips[2].1];
-        });
-        ui.add_space(ui_kit::Spacing::current().md);
-
-        ui_kit::SettingCard::show(ui, |ui| {
-            ui_kit::SettingRow::new("папка загрузок")
-                .leading_icon(I_FOLDER)
-                .caption("E:\\music")
-                .help("иконка, заголовок, подпись и кнопка центрируются по общей оси строки")
-                .badge(ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готово"))
-                .show(ui, |ui| {
-                    ui_kit::Button::new("открыть")
-                        .size(ui_kit::ButtonSize::Small)
-                        .show(ui);
+                ui_kit::SettingCard::show(ui, |ui| {
+                    ui_kit::ReorderableList::new(
+                        egui::Id::unique("ui-kit-preview-reorder"),
+                        &mut self.themes.preview_reorder,
+                    )
+                    .show(ui, |ui, item| {
+                        ui.label(ui_kit::text(item.as_str(), ui_kit::TextRole::Body));
+                        Vec::new()
+                    });
                 });
-            ui_kit::SettingCard::divider(ui);
-            ui_kit::SettingRow::new("автоматическая проверка")
-                .caption("спокойный M3 Switch без дополнительного акцента")
-                .show(ui, |ui| {
-                    ui_kit::Switch::show(ui, &mut self.themes.preview_switch);
-                    let mut on = true;
-                    ui_kit::Switch::show(ui, &mut on);
-                });
-            ui_kit::SettingCard::divider(ui);
-            ui.horizontal_wrapped(|ui| {
-                ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готово").show(ui);
-                ui_kit::StatusBadge::new(ui_kit::StatusKind::Warn, "внимание").show(ui);
-                ui_kit::StatusBadge::new(ui_kit::StatusKind::Error, "ошибка").show(ui);
-                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "ожидание").show(ui);
-            });
-        });
-        ui.add_space(ui_kit::Spacing::current().xl);
-
-        ui.label(ui_kit::text(
-            "навигация m3 pill",
-            ui_kit::TextRole::SectionHeader,
-        ));
-        let labels = ["скачать", "подписки", "настройки", "журнал"];
-        let safe_width = ui_kit::nav_safe_width(ui, pal().lay.nav_width, &labels);
-        ui.label(ui_kit::caption(
-            format!("safe zone: {safe_width:.0} px"),
-            ui_kit::CaptionTone::Faint,
-        ));
-        ui.horizontal_wrapped(|ui| {
-            ui_kit::NavPillItem::new(I_DOWNLOAD, "скачать", true).show(ui);
-            ui_kit::NavPillItem::new(I_SUBS, "подписки", false).show(ui);
-            ui_kit::NavPillItem::new(I_SETTINGS, "настройки", false).show(ui);
-        });
-        ui.add_space(ui_kit::Spacing::current().md);
-
-        ui.label(ui_kit::text(
-            "перетаскиваемый список",
-            ui_kit::TextRole::SectionHeader,
-        ));
-        if self.themes.preview_reorder.is_empty() {
-            self.themes.preview_reorder = ["видео", "музыка", "подписки", "архив"]
-                .into_iter()
-                .map(String::from)
-                .collect();
-        }
-        ui_kit::SettingCard::show(ui, |ui| {
-            ui_kit::ReorderableList::new(
-                egui::Id::unique("ui-kit-preview-reorder"),
-                &mut self.themes.preview_reorder,
-            )
-            .show(ui, |ui, item| {
-                ui.label(ui_kit::text(item.as_str(), ui_kit::TextRole::Body));
-            });
-        });
+            },
+        );
 
         let Some(stem) = custom else {
             if !self.themes.msg.is_empty() {
@@ -380,7 +407,13 @@ impl App {
                 if small_pill(ui, "сохранить").clicked() {
                     self.rename_theme(&stem);
                 }
-                ui.add(egui::TextEdit::singleline(&mut self.themes.name_edit).desired_width(180.0));
+                ui_kit::CompactInput::new(
+                    egui::Id::unique("theme-name"),
+                    &mut self.themes.name_edit,
+                    "название",
+                )
+                .width(180.0)
+                .show(ui);
             });
             divider(ui);
             row(
@@ -453,14 +486,6 @@ impl App {
             ui.add_space(6.0);
             divider(ui);
             row(ui, "файл темы", "одна тема — один файл .json: его можно отправить другу, а он добавит его кнопкой «импорт».", |ui| {
-                let del = if self.themes.confirm_delete { "точно удалить?" } else { "удалить" };
-                if small_pill(ui, del).clicked() {
-                    if self.themes.confirm_delete {
-                        self.delete_theme(&ctx, &stem);
-                    } else {
-                        self.themes.confirm_delete = true;
-                    }
-                }
                 if small_pill(ui, "экспорт…").clicked() {
                     self.flush_theme();
                     if let Some(p) = rfd::FileDialog::new()

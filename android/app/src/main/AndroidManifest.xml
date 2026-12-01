@@ -25,6 +25,22 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <queries>
+        <package android:name="com.vkontakte.android" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="vkauthorize" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="vkid" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="vk" />
+        </intent>
+    </queries>
+
     <application
         android:name=".VgdApp"
         android:allowBackup="false"

@@ -86,6 +86,10 @@ impl UpdateUi {
             Phase::Checking | Phase::Downloading { .. } | Phase::Installing(_)
         )
     }
+
+    pub(crate) fn available(&self) -> bool {
+        matches!(self.phase, Phase::Available(_) | Phase::Ready { .. })
+    }
 }
 
 /// «84 МБ»
@@ -604,7 +608,7 @@ impl App {
         });
     }
 
-    /// Строки в настройках → «доступ и обновления» (внутри карточки).
+    /// Строки в настройках → «вид и обновления» (внутри карточки).
     pub(crate) fn ui_update_rows(&mut self, ui: &mut egui::Ui) {
         let title = format!("{APP_NAME} {APP_VERSION}");
         let kind = match self.upd.platform {
@@ -615,22 +619,27 @@ impl App {
             "{kind} программа скачивает обновление с github ({}), проверяет контрольную сумму sha-256 и перезапускается. настройки и очередь сохраняются.",
             update::REPO
         );
-        divider(ui);
-        row(ui, &title, &tip, |ui| {
+        ui_kit::SettingCard::divider(ui);
+        settings_ui::indexed_row(ui, &title, &tip, None, |ui| {
             let busy = self.upd.busy();
             let label = if matches!(self.upd.phase, Phase::Checking) {
                 "проверяю…"
             } else {
                 "проверить обновления"
             };
-            if small_pill_enabled(ui, label, !busy).clicked() {
+            if ui_kit::Button::new(label)
+                .size(ui_kit::ButtonSize::Small)
+                .enabled(!busy)
+                .show(ui)
+                .clicked()
+            {
                 self.upd.later = false;
                 self.check_update(true);
             }
         });
         if !self.upd.msg.is_empty() {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.upd.msg).size(11.5).color(pal().muted));
+                ui.label(ui_kit::caption(&self.upd.msg, ui_kit::CaptionTone::Muted));
                 if let Phase::Available(rel) = self.upd.phase.clone() {
                     if link(ui, "обновить").clicked() {
                         self.upd.later = false;
@@ -640,15 +649,15 @@ impl App {
             });
             ui.add_space(4.0);
         }
-        divider(ui);
-        row(ui, "проверять обновления автоматически", "при запуске программы, не чаще раза в 6 часов. найдётся новая версия — на главной появится плашка, а если окно спрятано в трей — уведомление windows.", |ui| {
-            if toggle(ui, &mut self.upd.prefs.auto) {
+        ui_kit::SettingCard::divider(ui);
+        settings_ui::indexed_row(ui, "проверять обновления автоматически", "при запуске программы, не чаще раза в 6 часов. найдётся новая версия — на главной появится плашка, а если окно спрятано в трей — уведомление windows.", None, |ui| {
+            if ui_kit::Switch::show(ui, &mut self.upd.prefs.auto) {
                 self.upd.prefs.save();
             }
         });
-        divider(ui);
-        row(ui, "бета-версии", "предлагать и предварительные версии (pre-release на github): новое раньше, но возможны ошибки.", |ui| {
-            if toggle(ui, &mut self.upd.prefs.beta) {
+        ui_kit::SettingCard::divider(ui);
+        settings_ui::indexed_row(ui, "бета-версии", "предлагать и предварительные версии (pre-release на github): новое раньше, но возможны ошибки.", None, |ui| {
+            if ui_kit::Switch::show(ui, &mut self.upd.prefs.beta) {
                 // другой набор версий — следующая проверка не ждёт 6 часов
                 self.upd.prefs.last_check = 0;
                 self.upd.prefs.known = None;
