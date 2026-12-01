@@ -22,6 +22,8 @@ use vgd::theme::{self, Rgb, Theme};
 
 #[path = "gui/appearance.rs"]
 mod appearance;
+#[path = "gui/settings_ui.rs"]
+mod settings_ui;
 #[path = "gui/ui_kit.rs"]
 mod ui_kit;
 #[path = "gui/update_ui.rs"]
@@ -89,8 +91,6 @@ struct Lay {
     /// скругление кнопок / поля для ссылок в точках; < 0 — по radius
     btn_r: f32,
     field_r: f32,
-    /// выбранный пункт навигации — «таблетка» вокруг значка (Navigation Rail)
-    nav_pill: bool,
     /// тумблеры в стиле Material 3
     m3_switch: bool,
     bg: [Color32; 3],
@@ -125,7 +125,6 @@ impl Lay {
             buttons: idx(&l.buttons, &["pill", "rect", "outline", "flat", "tonal"]),
             btn_r: l.button_radius,
             field_r: l.field_radius,
-            nav_pill: l.nav_indicator == "pill",
             m3_switch: l.switch == "m3",
             bg,
             bg_n: l.background.len().min(3),
@@ -156,7 +155,11 @@ impl Pal {
             window: rgb(t.window),
             field: rgb(t.field),
             selection: rgb(t.selection),
-            text: rgb(t.text),
+            text: if !t.is_light() && t.text.0 == [255, 255, 255] {
+                Color32::from_rgb(236, 236, 236)
+            } else {
+                rgb(t.text)
+            },
             text_hover: rgb(t.text_hover),
             muted: rgb(t.muted),
             faint: rgb(t.faint),
@@ -568,6 +571,8 @@ struct App {
     show_opts: bool,
     /// строка поиска на странице настроек
     set_search: String,
+    /// выбранный раздел и временное состояние блоков настроек
+    settings_ui: settings_ui::SettingsUi,
     /// буфер обмена: последняя увиденная ссылка и предложение её скачать
     clip_last: String,
     clip_offer: Option<String>,
@@ -618,6 +623,10 @@ impl App {
         let (tx, rx) = channel();
         // Масштаб только из настроек: Ctrl+колесо/Ctrl+= в egui отключены, чтобы не путались с сохранённым.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        cc.egui_ctx.tessellation_options_mut(|options| {
+            options.feathering = true;
+            options.round_text_to_pixels = true;
+        });
         // Ссылки из расширения браузера, Spotify и второго запуска — и те, что пришли, пока окно создавалось.
         {
             let tx = tx.clone();
@@ -748,6 +757,7 @@ impl App {
             set_search: std::env::args()
                 .find_map(|a| a.strip_prefix("--search=").map(String::from))
                 .unwrap_or_default(),
+            settings_ui: settings_ui::SettingsUi::new(ext_wizard),
             clip_last: String::new(),
             clip_offer: None,
             clip_at: 0.0,
@@ -1458,67 +1468,6 @@ impl App {
         });
     }
 
-    /// Заголовок группы настроек: щелчок сворачивает и разворачивает её (запоминается).
-    fn group(&mut self, ui: &mut egui::Ui, title: &str) -> bool {
-        SET_GROUP.with(|g| *g.borrow_mut() = title.to_string());
-        if SET_FORCE_OPEN.with(|f| f.get()) {
-            return true;
-        }
-        let open = !self.s.collapsed.iter().any(|c| c == title);
-        ui.add_space(12.0);
-        let font = if pal().lay.bold {
-            FontId::new(11.5, bold())
-        } else {
-            FontId::monospace(11.5)
-        };
-        let shown = if pal().lay.upper {
-            title.to_uppercase()
-        } else {
-            title.to_string()
-        };
-        let size = text_size(ui, &shown, &font) + Vec2::new(18.0, 4.0);
-        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        let color = if resp.hovered() {
-            pal().text
-        } else {
-            pal().muted
-        };
-        // треугольник: ▾ — открыта, ▸ — свёрнута
-        let c = egui::pos2(rect.left() + 5.0, rect.center().y);
-        let pts = if open {
-            vec![
-                c + Vec2::new(-4.0, -2.0),
-                c + Vec2::new(4.0, -2.0),
-                c + Vec2::new(0.0, 3.0),
-            ]
-        } else {
-            vec![
-                c + Vec2::new(-2.0, -4.0),
-                c + Vec2::new(3.0, 0.0),
-                c + Vec2::new(-2.0, 4.0),
-            ]
-        };
-        ui.painter()
-            .add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-        ui.painter().text(
-            egui::pos2(rect.left() + 16.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            shown,
-            font,
-            color,
-        );
-        if resp.clicked() {
-            if open {
-                self.s.collapsed.push(title.to_string());
-            } else {
-                self.s.collapsed.retain(|c| c != title);
-            }
-        }
-        ui.add_space(4.0);
-        open
-    }
-
     /// Сменить папку загрузок (старая и новая остаются в списке недавних).
     fn set_out_dir(&mut self, dir: String) {
         let old = self.s.out_dir.clone();
@@ -1818,8 +1767,8 @@ impl App {
         let badge = (running > 0).then_some(running);
         [
             (Page::Download, I_DOWNLOAD, "скачать", badge),
-            (Page::Subs, I_SUBS, "подписки", None),
             (Page::Settings, I_SETTINGS, "настройки", None),
+            (Page::Subs, I_SUBS, "подписки", None),
             (Page::Log, I_LOG, "журнал", None),
         ]
     }
@@ -1887,47 +1836,24 @@ downloader"
     }
 
     fn ui_sidebar(&mut self, ui: &mut egui::Ui) {
-        let lay = pal().lay;
-        let wide = lay.nav_width >= 140.0;
-        ui.add_space(12.0);
-        if wide {
-            // широкая панель: значок и подпись в строку
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                self.nav_header(ui, 24.0, true);
-            });
-            ui.add_space(14.0);
-            let w = ui.available_width() - 16.0;
-            for (page, icon, label, badge) in self.nav_pages() {
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    if nav_row(ui, icon, label, self.page == page, badge, w, true).clicked() {
-                        self.page = page;
-                    }
-                });
-                ui.add_space(2.0);
+        let update_available = self.upd.available();
+        ui.add_space(dens(18.0));
+        ui.vertical_centered(|ui| {
+            if pal().lay.header != 2 {
+                ui_kit::paint_app_logo(ui, dens(34.0));
+                ui.add_space(dens(14.0));
             }
-        } else {
-            ui.vertical_centered(|ui| {
-                if lay.header != 2 {
-                    if let Some(logo) = &self.logo {
-                        ui.add(egui::Image::new(logo).fit_to_exact_size(Vec2::splat(28.0)));
-                    }
-                    ui.add_space(14.0);
+            for (page, icon, label, badge) in self.nav_pages() {
+                let response = ui_kit::NavPillItem::new(icon, label, self.page == page)
+                    .badge(badge)
+                    .dot(page == Page::Settings && update_available)
+                    .show(ui);
+                if response.clicked() {
+                    self.page = page;
                 }
-                for (page, icon, label, badge) in self.nav_pages() {
-                    let r = if lay.nav_labels {
-                        nav_item(ui, icon, label, self.page == page, badge)
-                    } else {
-                        nav_row(ui, icon, label, self.page == page, badge, 44.0, false)
-                    };
-                    if r.clicked() {
-                        self.page = page;
-                    }
-                    ui.add_space(2.0);
-                }
-            });
-        }
+                ui.add_space(dens(4.0));
+            }
+        });
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(10.0);
             ui.label(
@@ -1944,103 +1870,85 @@ downloader"
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().id_salt("download").auto_shrink([false, false]).show(ui, |ui| {
             centered(ui, |ui| {
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    ui.label(heading("very good downloader", 17.0));
-                    // Обрезается «…» по ширине: иначе длинная строка раздвигает колонку шире окна, и справа всё срезается.
-                    ui.add(
-                        egui::Label::new(RichText::new("youtube · spotify · apple music · deezer · tidal · soundcloud · яндекс музыка · vk…").size(11.5).color(pal().faint))
-                            .truncate(),
-                    );
-                });
-                ui.add_space(10.0);
-                self.ui_update_banner(ui);
+                ui.add_space(ui_kit::Spacing::current().xl);
+                ui_kit::PageHeader::new("very good downloader").show(ui, |_| {});
+                ui.add_space(ui_kit::Spacing::current().lg);
 
-                // поле для ссылок
-                let focused_id = egui::Id::unique("urls");
-                let has_focus = ui.memory(|m| m.has_focus(focused_id));
-                egui::Frame::new()
-                    .fill(pal().surface)
-                    .stroke(Stroke::new(1.0, if has_focus { pal().muted } else { pal().border }))
-                    .corner_radius(if pal().lay.field_r >= 0.0 { pal().lay.field_r.round() as u8 } else { rad(12) })
-                    .inner_margin(margin(12.0, 9.0))
-                    .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            ui.label(RichText::new(glyph(I_LINK).to_string()).family(icons()).size(15.0).color(pal().muted));
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.urls)
-                                    .id(focused_id)
-                                    .frame(egui::Frame::NONE)
-                                    .desired_rows(1)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text(
-                                        RichText::new("вставь ссылку или название трека — несколько можно с новой строки").color(pal().faint),
-                                    ),
-                            );
-                        });
-                    });
+                // Поле ссылок использует тот же Omnibox, что поиск и песочница UI-кита.
+                ui_kit::SearchBar::omnibox(
+                    egui::Id::unique("urls"),
+                    &mut self.urls,
+                    "вставь ссылку или название трека — несколько можно с новой строки",
+                )
+                .show(ui);
                 ui.add_space(8.0);
                 self.ui_catalog(ui, &ctx);
 
                 // Музыкальная ссылка в поле — вместо качества видео показываем формат звука.
                 let music_mode = self.urls.lines().any(|l| vgd::music::is_music_url(l.trim()));
                 let spotify = self.urls.to_lowercase().contains("spotify");
-                ui.horizontal(|ui| {
-                    // место под кнопки справа — переключатель качества переносится, а не наезжает на них
-                    let reserve = pill_width(ui, "скачать") + pill_width(ui, "вставить") + dens(34.0) + 3.0 * ui.spacing().item_spacing.x + 6.0;
-                    let seg_w = (ui.available_width() - reserve).max(120.0);
-                    ui.scope(|ui| {
-                    ui.set_max_width(seg_w);
-                    if music_mode {
-                        let mut f = self.s.music_format.clone();
-                        let opts = vec![
-                            ("best".to_string(), "как есть".to_string()),
-                            ("mp3".to_string(), "mp3 320".to_string()),
-                            ("m4a".to_string(), "m4a".to_string()),
-                            ("flac".to_string(), "flac".to_string()),
-                        ];
-                        if segmented(ui, &mut f, &opts) {
-                            self.s.music_format = f;
-                            self.save_settings();
-                        }
-                    } else {
-                        let mut h = self.s.max_height;
-                        let opts: Vec<(u32, String)> =
-                            [0, 2160, 1440, 1080, 720].iter().map(|v| (*v, height_short(*v).to_string())).collect();
-                        if segmented(ui, &mut h, &opts) {
-                            self.s.max_height = h;
-                            self.save_settings();
-                        }
-                    }
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill(ui, Some(I_DOWNLOAD), "скачать", true, true).on_hover_text("Ctrl+Enter").clicked() {
-                            self.add_and_start(&ctx);
-                        }
-                        if pill(ui, Some(I_PASTE), "вставить", false, true).on_hover_text("вставить ссылку из буфера и сразу скачать").clicked() {
-                            self.paste();
-                            self.add_and_start(&ctx);
-                        }
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(dens(34.0)), Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("открыть папку загрузок");
-                        let style = pal().lay.buttons;
-                        let fill = match style {
-                            4 => if resp.hovered() { hover_of(pal().pill) } else { pal().pill },
-                            _ if resp.hovered() => pal().surface_hi,
-                            2 => Color32::TRANSPARENT,
-                            _ => pal().surface,
-                        };
-                        ui.painter().rect_filled(r, btn_rad(11), fill);
-                        if style != 3 && style != 4 {
-                            ui.painter().rect_stroke(r, btn_rad(11), Stroke::new(1.0, pal().border), StrokeKind::Inside);
-                        }
-                        paint_folder(ui.painter(), r.center(), pal().text);
-                        if resp.clicked() {
-                            let _ = std::fs::create_dir_all(&self.s.out_dir);
-                            open_path(Path::new(&self.s.out_dir));
-                        }
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), ui_kit::Heights::current().hero),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = ui_kit::Spacing::current().sm;
+                        // Верхняя панель не меняется при раскрытии «параметров».
+                        let reserve = pill_width(ui, "скачать") + pill_width(ui, "вставить") + dens(34.0) + 3.0 * ui.spacing().item_spacing.x + 6.0;
+                        let seg_w = (ui.available_width() - reserve).max(120.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(seg_w);
+                            if music_mode {
+                                let mut f = self.s.music_format.clone();
+                                let opts = vec![
+                                    ("best".to_string(), "как есть".to_string()),
+                                    ("mp3".to_string(), "mp3 320".to_string()),
+                                    ("m4a".to_string(), "m4a".to_string()),
+                                    ("flac".to_string(), "flac".to_string()),
+                                ];
+                                if segmented(ui, &mut f, &opts) {
+                                    self.s.music_format = f;
+                                    self.save_settings();
+                                }
+                            } else {
+                                let mut h = self.s.max_height;
+                                let opts: Vec<(u32, String)> =
+                                    [0, 2160, 1440, 1080, 720].iter().map(|v| (*v, height_short(*v).to_string())).collect();
+                                if segmented(ui, &mut h, &opts) {
+                                    self.s.max_height = h;
+                                    self.save_settings();
+                                }
+                            }
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pill(ui, Some(I_DOWNLOAD), "скачать", true, true).on_hover_text("Ctrl+Enter").clicked() {
+                                self.add_and_start(&ctx);
+                            }
+                            if pill(ui, Some(I_PASTE), "вставить", false, true).on_hover_text("вставить ссылку из буфера и сразу скачать").clicked() {
+                                self.paste();
+                                self.add_and_start(&ctx);
+                            }
+                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(dens(34.0)), Sense::click());
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("открыть папку загрузок");
+                            let style = pal().lay.buttons;
+                            let fill = match style {
+                                4 => if resp.hovered() { hover_of(pal().pill) } else { pal().pill },
+                                _ if resp.hovered() => pal().surface_hi,
+                                2 => Color32::TRANSPARENT,
+                                _ => pal().surface,
+                            };
+                            ui.painter().rect_filled(r, btn_rad(11), fill);
+                            if style != 3 && style != 4 {
+                                ui.painter().rect_stroke(r, btn_rad(11), Stroke::new(1.0, pal().border), StrokeKind::Inside);
+                            }
+                            paint_folder(ui.painter(), r.center(), pal().text);
+                            if resp.clicked() {
+                                let _ = std::fs::create_dir_all(&self.s.out_dir);
+                                open_path(Path::new(&self.s.out_dir));
+                            }
+                        });
+                    },
+                );
+                self.ui_update_banner(ui);
                 ui.add_space(6.0);
                 // кратко о текущих настройках — щелчок открывает настройки
                 if spotify {
@@ -2135,9 +2043,23 @@ downloader"
                     ui.add_space(4.0);
                     card(ui, |ui| {
                         row(ui, "фрагмент", "скачать только часть видео: время «с» и «до» — 1:30, 01:02:03 или секунды. пустое поле — с начала / до конца. края режутся точно по кадру.", |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.next_opts.to).hint_text("до").desired_width(70.0));
+                            ui_kit::CompactInput::new(
+                                egui::Id::unique("next-opt-to"),
+                                &mut self.next_opts.to,
+                                "до",
+                            )
+                            .width(70.0)
+                            .align(Align2::CENTER_CENTER)
+                            .show(ui);
                             ui.label(RichText::new("—").color(pal().muted));
-                            ui.add(egui::TextEdit::singleline(&mut self.next_opts.from).hint_text("с").desired_width(70.0));
+                            ui_kit::CompactInput::new(
+                                egui::Id::unique("next-opt-from"),
+                                &mut self.next_opts.from,
+                                "с",
+                            )
+                            .width(70.0)
+                            .align(Align2::CENTER_CENTER)
+                            .show(ui);
                         });
                         divider(ui);
                         row(ui, "только звук", "для видео — сохранить только звук (формат как в «музыка»).", |ui| {
@@ -2152,19 +2074,21 @@ downloader"
                     opts_editor(ui, &self.s, &mut self.next_opts, music_mode, true);
                     ui.add_space(4.0);
                 }
-                // Папка загрузок (щелчок — недавние папки и «другая папка…») и кратко о настройках (щелчок — настройки).
-                ui.horizontal(|ui| {
-                    if link(ui, &format!("папка: {} ▾", short_dir(&self.s.out_dir))).on_hover_text(&self.s.out_dir).clicked() {
-                        self.show_folders = !self.show_folders;
-                    }
-                    ui.label(RichText::new("·").size(11.5).color(pal().faint));
-                    let summary = if music_mode { self.music_summary() } else { self.summary() };
-                    let r = ui.add(egui::Label::new(RichText::new(summary).size(11.5).color(pal().faint)).sense(Sense::click()).truncate());
-                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("открыть настройки").clicked() {
-                        self.page = Page::Settings;
-                    }
-                });
-                if self.show_folders {
+                // В развёрнутых параметрах папка уже показана в opts_editor.
+                if !self.show_opts {
+                    ui.horizontal(|ui| {
+                        if link(ui, &format!("папка: {} ▾", short_dir(&self.s.out_dir))).on_hover_text(&self.s.out_dir).clicked() {
+                            self.show_folders = !self.show_folders;
+                        }
+                        ui.label(RichText::new("·").size(11.5).color(pal().faint));
+                        let summary = if music_mode { self.music_summary() } else { self.summary() };
+                        let r = ui.add(egui::Label::new(RichText::new(summary).size(11.5).color(pal().faint)).sense(Sense::click()).truncate());
+                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("открыть настройки").clicked() {
+                            self.page = Page::Settings;
+                        }
+                    });
+                }
+                if self.show_folders && !self.show_opts {
                     ui.add_space(4.0);
                     let mut pick: Option<String> = None;
                     let mut other = false;
@@ -2176,35 +2100,49 @@ downloader"
                         .filter(|d| !d.eq_ignore_ascii_case(&current) && Path::new(d.as_str()).is_dir())
                         .cloned()
                         .collect();
-                    card(ui, |ui| {
+                    ui_kit::SettingCard::show(ui, |ui| {
                         for d in std::iter::once(&current).chain(recent.iter()) {
                             let is_current = *d == current;
-                            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-                                let (r, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
-                                paint_folder(ui.painter(), r.center(), if is_current { pal().text } else { pal().muted });
-                                let w = (ui.available_width() - 90.0).max(60.0);
-                                ui.allocate_ui(Vec2::new(w, 20.0), |ui| {
-                                    ui.add(egui::Label::new(RichText::new(d.as_str()).size(12.5).color(if is_current { pal().text } else { pal().muted })).truncate());
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if is_current {
-                                        ui.label(RichText::new("сейчас").size(11.5).color(pal().ok));
-                                    } else if small_pill(ui, "выбрать").clicked() {
-                                        pick = Some(d.clone());
-                                    }
-                                });
-                            });
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), ui_kit::Heights::current().row),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = ui_kit::Spacing::current().sm;
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(dens(20.0)), Sense::hover());
+                                    paint_folder(ui.painter(), r.center(), if is_current { pal().text } else { pal().muted });
+                                    let w = (ui.available_width() - 90.0).max(60.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(w, ui_kit::Heights::current().control),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(egui::Label::new(RichText::new(d.as_str()).size(12.5).color(if is_current { pal().text } else { pal().muted })).truncate());
+                                        },
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if is_current {
+                                            ui_kit::StatusBadge::ok("сейчас").show(ui);
+                                        } else if small_pill(ui, "выбрать").clicked() {
+                                            pick = Some(d.clone());
+                                        }
+                                    });
+                                },
+                            );
                         }
-                        divider(ui);
-                        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
-                            if small_pill(ui, "другая папка…").clicked() {
-                                other = true;
-                            }
-                            if small_pill(ui, "открыть").clicked() {
-                                let _ = std::fs::create_dir_all(&current);
-                                open_path(Path::new(&current));
-                            }
-                        });
+                        ui_kit::SettingCard::divider(ui);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), ui_kit::Heights::current().row),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = ui_kit::Spacing::current().sm;
+                                if small_pill(ui, "другая папка…").clicked() {
+                                    other = true;
+                                }
+                                if small_pill(ui, "открыть").clicked() {
+                                    let _ = std::fs::create_dir_all(&current);
+                                    open_path(Path::new(&current));
+                                }
+                            },
+                        );
                     });
                     if let Some(d) = pick {
                         self.set_out_dir(d);
@@ -2292,848 +2230,58 @@ downloader"
 
     // ---------- настройки ----------
 
-    fn ui_settings(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let before = self.s.clone();
-        let q = self.set_search.trim().to_lowercase();
-        // Поиск: указатель пунктов собирается невидимым проходом по всем группам (как будто все открыты),
-        // а на странице — только найденное. Щелчок — открыть группу и прокрутить к пункту.
-        let found = if q.is_empty() {
-            Vec::new()
-        } else {
-            SET_INDEX.with(|i| *i.borrow_mut() = Some(Vec::new()));
-            SET_FORCE_OPEN.with(|f| f.set(true));
-            egui::Area::new(egui::Id::unique("settings-index"))
-                .fixed_pos(egui::pos2(-30000.0, -30000.0))
-                .interactable(false)
-                .show(&ctx, |ui| {
-                    ui.set_invisible();
-                    ui.set_width(700.0);
-                    self.settings_body(ui, &ctx);
-                });
-            SET_FORCE_OPEN.with(|f| f.set(false));
-            let all = SET_INDEX
-                .with(|i| i.borrow_mut().take())
-                .unwrap_or_default();
-            let words: Vec<&str> = q.split_whitespace().collect();
-            let mut seen = std::collections::HashSet::new();
-            all.into_iter()
-                .filter(|(g, l, t)| {
-                    let hay = format!("{g} {l} {t}").to_lowercase().replace('ё', "е");
-                    words.iter().all(|w| hay.contains(&w.replace('ё', "е")))
-                })
-                .filter(|(g, l, _)| seen.insert((g.clone(), l.clone())))
-                .collect::<Vec<_>>()
-        };
-        egui::ScrollArea::vertical()
-            .id_salt("settings")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                centered(ui, |ui| {
-                    ui.add_space(18.0);
-                    ui.label(heading("настройки", 17.0));
-                    ui.add_space(10.0);
-                    self.ui_settings_search(ui);
-                    if q.is_empty() {
-                        self.settings_body(ui, &ctx);
-                    } else {
-                        ui.add_space(8.0);
-                        if found.is_empty() {
-                            hint(ui, "ничего не нашлось — попробуйте другое слово");
-                        } else {
-                            let mut go = None;
-                            card(ui, |ui| {
-                                for (k, (g, l, t)) in found.iter().enumerate() {
-                                    if k > 0 {
-                                        divider(ui);
-                                    }
-                                    let r = ui
-                                        .scope(|ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.add_space(6.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(l).size(13.0).color(pal().text),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!("· {g}"))
-                                                        .size(11.5)
-                                                        .color(pal().faint),
-                                                );
-                                            });
-                                            if !t.is_empty() {
-                                                let short: String = t.chars().take(160).collect();
-                                                let short = if short.len() < t.len() {
-                                                    format!("{short}…")
-                                                } else {
-                                                    short
-                                                };
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(short)
-                                                            .size(11.5)
-                                                            .color(pal().muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            }
-                                            ui.add_space(6.0);
-                                        })
-                                        .response;
-                                    let r = ui
-                                        .interact(
-                                            r.rect,
-                                            egui::Id::unique(("set-hit", k)),
-                                            Sense::click(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if r.hovered() {
-                                        ui.painter().rect_filled(
-                                            r.rect,
-                                            rad(6),
-                                            pal().text.gamma_multiply(0.05),
-                                        );
-                                    }
-                                    if r.clicked() {
-                                        go = Some((g.clone(), l.clone()));
-                                    }
-                                }
-                            });
-                            if let Some((g, l)) = go {
-                                self.set_search.clear();
-                                self.s.collapsed.retain(|c| *c != g);
-                                let now = ctx.input(|i| i.time);
-                                SET_JUMP.with(|j| *j.borrow_mut() = Some((g, l, now, false)));
-                            }
-                        }
-                    }
-                    ui.add_space(14.0);
-                });
-            });
-        if !same(&before, &self.s) {
-            self.save_settings();
-        }
-    }
-
-    /// Аккаунты: куда вошёл пользователь — оттуда звук берётся первым и в лучшем качестве.
-    fn ui_accounts(&mut self, ui: &mut egui::Ui) {
-        let now = ui.input(|i| i.time);
-        // Ждём куки от расширения: файл проверяется раз в секунду (до 3 минут).
-        let waiting = match self.acc_wait {
-            Some((key, at)) if !vgd::accounts::logged_in(key) && now - at < 180.0 => {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_secs(1));
-                Some(key)
-            }
-            Some(_) => {
-                self.acc_wait = None;
-                None
-            }
-            None => None,
-        };
-        let ext = ipc::extension_version().is_some() || !self.s.ext_version.is_empty();
-        hint(ui, "войдите туда, где у вас подписка: звук будет браться оттуда первым и в лучшем качестве (если формат музыки — «как есть», без перекодирования). пароли программа не видит — вход на страницах самих сервисов.");
-        ui.add_space(6.0);
-        card(ui, |ui| {
-            row(ui, "vk", "звук прямо из vk и поиск замены там — от вашего аккаунта, как в самом vk: часто mp3 320 и редкие треки. программа открывает vk.com в невидимом окне (движок edge webview2); войти нужно один раз кнопкой «войти в vk» — пароль вводится на странице vk, программа его не видит. найденное сверяется по звуку, как и с других сайтов. тумблер — брать ли звук из vk.", |ui| {
-                    let logged = vgd::vk_web::logged_in();
-                    toggle(ui, &mut self.s.vk_search);
-                    if small_pill(ui, if logged { "войти заново" } else { "войти в vk" }).clicked() {
-                        if let Err(e) = vgd::vk_web::open_login() {
-                            self.status = format!("vk: {e}");
-                        }
-                    }
-                    ui.label(RichText::new(if logged { "вход выполнен" } else { "нет входа" }).size(11.5).color(if logged { pal().ok } else { pal().muted }));
-                });
-            divider(ui);
-            row(ui, "яндекс музыка", "вход кодом: программа покажет код и откроет страницу яндекса — подтвердите вход там (пароль программа не видит). с подпиской плюс треки яндекса качаются прямо с яндекса (flac, если есть — бывает и hi-res 24 бит, иначе mp3 320 / aac), а для spotify, apple и других яндекс ищется среди первых. без подписки яндекс отдаёт только отрывки — тогда трек ищется на других сайтах. зашифрованные файлы яндекса программа не берёт.", |ui| {
-                    let logged = vgd::yandex_acc::logged_in();
-                    toggle(ui, &mut self.s.yandex_acc);
-                    if logged {
-                        if small_pill(ui, "выйти").clicked() {
-                            vgd::yandex_acc::logout();
-                        }
-                    } else if small_pill_enabled(ui, "войти в яндекс", !self.side_task).clicked() && !self.side_task {
-                        self.side_task = true;
-                        let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                        std::thread::spawn(move || {
-                            let stx = tx.clone();
-                            let sctx = ctx.clone();
-                            let r = vgd::yandex_acc::login(&|code, url| {
-                                let _ = stx.send(Event::YandexCode(Some((code.to_string(), url.to_string()))));
-                                let _ = stx.send(Event::Log(format!("Вход в Яндекс Музыку: код {code} — {url}")));
-                                vgd::appinfo::open_url(url);
-                                sctx.request_repaint();
-                            });
-                            let _ = tx.send(Event::YandexCode(None));
-                            let _ = tx.send(Event::Status(match r {
-                                Ok(()) => "яндекс музыка: вход выполнен".into(),
-                                Err(e) => format!("яндекс музыка: {e}"),
-                            }));
-                            ctx.request_repaint();
-                        });
-                    }
-                    ui.label(RichText::new(if logged { "вход выполнен" } else { "нет входа" }).size(11.5).color(if logged { pal().ok } else { pal().muted }));
-                });
-            // Идёт вход: код крупно — его вводят на странице Яндекса.
-            if let Some((code, url)) = self.ya_code.clone() {
-                egui::Frame::new().fill(pal().surface_hi).corner_radius(rad(10)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new("введите этот код на странице яндекса — латиницей (английская раскладка):").size(12.0).color(pal().muted));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&code).size(26.0).color(pal().text).strong());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if small_pill(ui, "открыть страницу").clicked() {
-                                    vgd::appinfo::open_url(&url);
-                                }
-                                if small_pill(ui, "копировать").clicked() {
-                                    if let Ok(mut c) = arboard::Clipboard::new() {
-                                        let _ = c.set_text(code.clone());
-                                    }
-                                }
-                            });
-                        });
-                        ui.label(RichText::new("после подтверждения программа заметит вход сама.").size(11.0).color(pal().faint));
-                    });
-            }
-            for (key, label, url) in [
-                (
-                    "youtube",
-                    "youtube и youtube music",
-                    "https://music.youtube.com/#vgd-login",
-                ),
-                (
-                    "soundcloud",
-                    "soundcloud",
-                    "https://soundcloud.com/#vgd-login",
-                ),
-            ] {
-                divider(ui);
-                let tip = format!(
-                    "{}. куки входа передаёт расширение браузера — только в эту программу на этом компьютере. войдите на сайте в браузере и нажмите «войти через браузер»: откроется сайт, расширение скажет, что вход передан. выйти — кнопкой «выйти» (куки удаляются).",
-                    acc_gives(key)
-                );
-                row(ui, label, &tip, |ui| {
-                    let logged = vgd::accounts::logged_in(key);
-                    let on = if key == "youtube" {
-                        &mut self.s.ytm_acc
-                    } else {
-                        &mut self.s.sc_acc
-                    };
-                    let mut start = toggle(ui, on) && *on && !logged;
-                    if logged {
-                        if small_pill(ui, "выйти").clicked() {
-                            vgd::accounts::logout(key);
-                            *on = false;
-                        }
-                    } else if small_pill(ui, "войти через браузер").clicked() {
-                        *on = true;
-                        start = true;
-                    }
-                    if start {
-                        vgd::appinfo::open_url(url);
-                        self.acc_wait = Some((key, now));
-                    }
-                    let (t, c) = if logged {
-                        ("вход выполнен", pal().ok)
-                    } else if waiting == Some(key) {
-                        ("жду браузер…", pal().warn)
-                    } else if !ext {
-                        ("нужно расширение", pal().warn)
-                    } else {
-                        ("нет входа", pal().muted)
-                    };
-                    ui.label(RichText::new(t).size(11.5).color(c));
-                });
-            }
-        });
-        ui.add_space(10.0);
-        hint(ui, "только списки треков: звук этих сервисов защищён (drm, шифрование) — программа его не качает и с подпиской, а находит тот же трек в сервисах выше. войдите на сайте в браузере, откройте плейлист или избранное и нажмите кнопку ↓ расширения — весь список уйдёт в программу.");
-        ui.add_space(6.0);
-        card(ui, |ui| {
-            for (i, a) in vgd::accounts::ACCOUNTS
-                .iter()
-                .filter(|a| !a.audio)
-                .enumerate()
-            {
-                if i > 0 {
-                    divider(ui);
-                }
-                row(ui, &a.name.to_lowercase(), a.gives, |ui| {
-                    if small_pill(ui, "открыть")
-                        .on_hover_text("открыть сайт в браузере")
-                        .clicked()
-                    {
-                        vgd::appinfo::open_url(list_site(a.key));
-                    }
-                    ui.label(
-                        RichText::new(if ext {
-                            "через браузер"
-                        } else {
-                            "нужно расширение"
-                        })
-                        .size(11.5)
-                        .color(if ext { pal().muted } else { pal().warn }),
-                    );
-                });
-            }
-        });
-        ui.add_space(10.0);
-        hint(
-            ui,
-            if self.s.custom_source_priority {
-                "строгий режим: программа проверяет только включённые источники, сверху вниз. исходный сервис по прямой ссылке не получает исключения. аккаунты и p2p не поднимаются автоматически; недоступный источник просто пропускается."
-            } else {
-                "откуда брать звук, если трека нет на самом сервисе или его звук защищён. сервисы, куда вы вошли, идут первыми; vk и яндекс без входа пропускаются. при формате «как есть»/flac soulseek и трекеры поднимаются в начало — сначала ищется оригинальный lossless-файл."
-            },
-        );
-        ui.add_space(6.0);
-        card(ui, |ui| {
-            row(ui, "свой порядок источников", "строго следовать составу и порядку списка, включая прямые ссылки. выключено — привычное автоматическое поведение программы.", |ui| {
-                let mut custom = self.s.custom_source_priority;
-                if toggle(ui, &mut custom) && custom {
-                    // Начинаем строгий режим со всего видимого порядка, даже если раньше сохранена его часть.
-                    self.s.music_order = vgd::accounts::user_order(&self.s).iter().map(|k| k.to_string()).collect();
-                }
-                self.s.custom_source_priority = custom;
-            });
-            divider(ui);
-            let order = vgd::accounts::user_order(&self.s);
-            let included = vgd::accounts::custom_order(&self.s);
-            let mut swap = None;
-            let mut include_change = None;
-            for (i, k) in order.iter().enumerate() {
-                if i > 0 {
-                    divider(ui);
-                }
-                let name = vgd::accounts::SOURCES
-                    .iter()
-                    .find(|(x, _)| x == k)
-                    .map(|(_, n)| *n)
-                    .unwrap_or(k);
-                let active = vgd::accounts::active(&self.s, k);
-                row(ui, &name.to_lowercase(), "", |ui| {
-                    // В строгом режиме двигаются только включённые соседи: отключённые источники
-                    // остаются внизу и не должны неожиданно включаться от перестановки всего списка.
-                    let can_down = i + 1 < order.len()
-                        && (!self.s.custom_source_priority
-                            || (included.contains(k) && included.contains(&order[i + 1])));
-                    if can_down {
-                        if icon_button(ui, I_DOWN, "ниже").clicked() {
-                            swap = Some(i);
-                        }
-                    } else {
-                        ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                    }
-                    let can_up = i > 0
-                        && (!self.s.custom_source_priority
-                            || (included.contains(k) && included.contains(&order[i - 1])));
-                    if can_up {
-                        if icon_button(ui, I_UP, "выше").clicked() {
-                            swap = Some(i - 1);
-                        }
-                    } else {
-                        ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                    }
-                    if self.s.custom_source_priority {
-                        let mut on = included.contains(k);
-                        if toggle(ui, &mut on) {
-                            include_change = Some((*k, on));
-                        }
-                    }
-                    let (t, c) = if self.s.custom_source_priority && !included.contains(k) {
-                        ("отключён", pal().faint)
-                    } else if active {
-                        if self.s.custom_source_priority {
-                            ("доступен", pal().ok)
-                        } else {
-                            ("ваш аккаунт / p2p — первым", pal().ok)
-                        }
-                    } else if matches!(*k, "vk" | "yandex") {
-                        ("без входа пропускается", pal().faint)
-                    } else if *k == "soulseek" {
-                        if !vgd::accounts::p2p_available() {
-                            ("недоступно в этой сборке", pal().faint)
-                        } else {
-                            ("нет аккаунта — пропускается", pal().faint)
-                        }
-                    } else if *k == "trackers" && !vgd::accounts::p2p_available() {
-                        ("недоступно в этой сборке", pal().faint)
-                    } else {
-                        ("", pal().muted)
-                    };
-                    if !self.s.custom_source_priority
-                        && matches!(*k, "soulseek" | "trackers")
-                        && vgd::accounts::active(&self.s, k)
-                        && vgd::accounts::lossless(&self.s)
-                    {
-                        ui.label(
-                            RichText::new("flac: всегда первым")
-                                .size(11.5)
-                                .color(pal().ok),
-                        );
-                    }
-                    ui.label(RichText::new(t).size(11.5).color(c));
-                });
-            }
-            if let Some((k, on)) = include_change {
-                if on {
-                    if !self.s.music_order.iter().any(|x| x == k) {
-                        self.s.music_order.push(k.to_string());
-                    }
-                } else {
-                    self.s.music_order.retain(|x| x != k);
-                }
-            }
-            if let Some(i) = swap {
-                if self.s.custom_source_priority {
-                    let mut o: Vec<String> = included.iter().map(|k| k.to_string()).collect();
-                    let a = o.iter().position(|k| k == order[i]);
-                    let b = o.iter().position(|k| k == order[i + 1]);
-                    if let (Some(a), Some(b)) = (a, b) {
-                        o.swap(a, b);
-                        self.s.music_order = o;
-                    }
-                } else {
-                    let mut o: Vec<String> = order.iter().map(|k| k.to_string()).collect();
-                    o.swap(i, i + 1);
-                    self.s.music_order = o;
-                }
-            }
-        });
-    }
-
-    /// Строка поиска по настройкам.
-    fn ui_settings_search(&mut self, ui: &mut egui::Ui) {
-        let id = egui::Id::unique("settings-search");
-        let focus = ui.memory(|m| m.has_focus(id));
-        egui::Frame::new()
-            .fill(pal().surface)
-            .stroke(Stroke::new(
-                1.0,
-                if focus { pal().muted } else { pal().border },
-            ))
-            .corner_radius(if pal().lay.field_r >= 0.0 {
-                pal().lay.field_r.round() as u8
-            } else {
-                rad(12)
-            })
-            .inner_margin(margin(12.0, 7.0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(glyph(I_SEARCH).to_string())
-                            .family(icons())
-                            .size(14.0)
-                            .color(pal().muted),
-                    );
-                    let w = ui.available_width()
-                        - if self.set_search.is_empty() {
-                            0.0
-                        } else {
-                            30.0
-                        };
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.set_search)
-                            .id(id)
-                            .frame(egui::Frame::NONE)
-                            .desired_width(w)
-                            .hint_text(
-                                RichText::new("поиск по настройкам: куки, субтитры, папка, тема…")
-                                    .color(pal().faint),
-                            ),
-                    );
-                    if !self.set_search.is_empty() && icon_button(ui, I_CLOSE, "очистить").clicked()
-                    {
-                        self.set_search.clear();
-                    }
-                });
-            });
-    }
-
-    /// Все группы настроек (страница без поиска и невидимый проход для указателя поиска).
-    fn settings_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.group(ui, "расширение для браузера") || self.ext_wizard {
-            self.ui_extension(ui);
-        }
-
-        if self.group(ui, "приложение spotify") {
-            self.ui_spotify_app(ui);
-        }
-
-        if self.group(ui, "сохранение") {
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
-                    paint_folder(ui.painter(), r.center(), pal().muted);
-                    let w = (ui.available_width() - 190.0).max(80.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.s.out_dir)
-                            .frame(egui::Frame::NONE)
-                            .desired_width(w),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_pill(ui, "открыть").clicked() {
-                            let _ = std::fs::create_dir_all(&self.s.out_dir);
-                            open_path(Path::new(&self.s.out_dir));
-                        }
-                        if small_pill(ui, "выбрать").clicked() {
-                            let start = if Path::new(&self.s.out_dir).is_dir() {
-                                PathBuf::from(&self.s.out_dir)
-                            } else {
-                                PathBuf::from(vgd::settings::default_out())
-                            };
-                            if let Some(d) =
-                                rfd::FileDialog::new().set_directory(start).pick_folder()
-                            {
-                                self.set_out_dir(d.display().to_string());
-                            }
-                        }
-                    });
-                });
-                divider(ui);
-                row(ui, "раскладывать по папкам категория / канал", "категория — по ключевым словам в названии, тегах, нике и плейлисте, иначе по рубрике youtube или названию сайта. похожие ники попадают в одну папку. категории и их слова настраиваются кнопкой «категории…» ниже.", |ui| {
-                        toggle(ui, &mut self.s.sort);
-                    });
-                divider(ui);
-                row(
-                    ui,
-                    "плейлисты и каналы целиком",
-                    "выключено — из ссылки с плейлистом берётся только само видео.",
-                    |ui| {
-                        toggle(ui, &mut self.s.playlist);
-                    },
-                );
-                divider(ui);
-                row(ui, "категории и уже скачанное", "«категории» — папки, по которым раскладываются видео, и слова, по которым они выбираются. «разложить» — разложить уже скачанные программой видео из корня папки: сначала покажет план.", |ui| {
-                        if small_pill_enabled(ui, "разложить…", !self.side_task).clicked() {
-                            self.sort_existing(&ctx);
-                        }
-                        if small_pill(ui, "категории…").clicked() {
-                            self.open_topics();
-                        }
-                    });
-            });
-        }
-
-        if self.group(ui, "видео") {
-            card(ui, |ui| {
-                row(ui, "качество", "по меньшей стороне кадра: вертикальное 1080×1920 — это 1080p. если такого нет, берётся ближайшее ниже.", |ui| {
-                        let opts: Vec<(u32, String)> =
-                            vgd::settings::HEIGHTS.iter().map(|h| (*h, height_short(*h).to_string())).collect();
-                        segmented(ui, &mut self.s.max_height, &opts);
-                    });
-                divider(ui);
-                row(ui, "макс. fps", "если на сайте нет формата с нужной частотой, видео пересчитывается в h.264 mp4.", |ui| {
-                        let opts: Vec<(u32, String)> = vgd::settings::FPS_LIMITS
-                            .iter()
-                            .map(|f| (*f, if *f == 0 { "нет".to_string() } else { f.to_string() }))
-                            .collect();
-                        segmented(ui, &mut self.s.max_fps, &opts);
-                    });
-                divider(ui);
-                row(ui, "копия для монтажа", "оригинал сохраняется без перекодирования (mkv). after effects и premiere не открывают vp9/av1/opus — рядом кладётся копия h.264 mp4 или prores mov. hdr переводится в sdr.", |ui| {
-                        let opts = vec![
-                            ("none".to_string(), "нет".to_string()),
-                            ("h264".to_string(), "h.264".to_string()),
-                            ("prores".to_string(), "prores".to_string()),
-                        ];
-                        segmented(ui, &mut self.s.edit, &opts);
-                    });
-                if self.s.edit != "none" {
-                    divider(ui);
-                    row(ui, "вместо оригинала", "видео сразу сохраняется в выбранном формате (h.264 mp4 или prores mov), оригинал mkv не остаётся. выключено — оригинал + копия «…_edit» рядом.", |ui| {
-                            toggle(ui, &mut self.s.edit_replace);
-                        });
-                }
-                divider(ui);
-                row(
-                    ui,
-                    "обложка .jpg",
-                    "картинка-обложка рядом с видео.",
-                    |ui| {
-                        toggle(ui, &mut self.s.thumbnail);
-                    },
-                );
-                divider(ui);
-                row(ui, "вырезать рекламу (sponsorblock)", "по базе sponsorblock вырезаются спонсорские вставки, самореклама и просьбы подписаться. работает для youtube.", |ui| {
-                        toggle(ui, &mut self.s.sponsorblock);
-                    });
-                divider(ui);
-                row(ui, "разбить по главам", "если у видео есть главы, рядом появится папка «… — главы» с отдельным файлом на каждую.", |ui| {
-                        toggle(ui, &mut self.s.split_chapters);
-                    });
-                divider(ui);
-                row(ui, "файл «откуда скачано»", "в папке со скачанным появляется «_откуда скачано.txt»: дата, имя файла, сайт и ссылка, откуда он взят. для музыки — и пометка «замена», если трек нашёлся не там, где его просили.", |ui| {
-                        toggle(ui, &mut self.s.source_log);
-                    });
-                divider(ui);
-                row(ui, "субтитры", "языки через запятую. автосубтитры берутся только на языке оригинала: автоперевод youtube почти всегда отвечает ошибкой 429.", |ui| {
-                        toggle(ui, &mut self.s.subs);
-                        if self.s.subs {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.s.sub_langs)
-                                    .desired_width(70.0)
-                                    .align(Align2::CENTER_CENTER),
-                            );
-                        }
-                    });
-                if self.s.subs {
-                    divider(ui);
-                    row(
-                        ui,
-                        "автосубтитры (язык оригинала)",
-                        "",
-                        |ui| {
-                            toggle(ui, &mut self.s.auto_subs);
-                        },
-                    );
-                }
-            });
-        }
-
-        if self.group(ui, "аккаунты") {
-            self.ui_accounts(ui);
-        }
-
-        if self.group(ui, "музыка") {
-            card(ui, |ui| {
-                row(ui, "формат", "«как есть» — лучший звук сервиса без перекодирования (opus или m4a). mp3 320 и m4a — для старых плееров и машин. flac не добавит качества к сжатому источнику, но нужен некоторым программам. hi-res (24 бит) сервисы бесплатно не отдают.", |ui| {
-                        let opts = vec![
-                            ("best".to_string(), "как есть".to_string()),
-                            ("mp3".to_string(), "mp3 320".to_string()),
-                            ("m4a".to_string(), "m4a".to_string()),
-                            ("flac".to_string(), "flac".to_string()),
-                        ];
-                        segmented(ui, &mut self.s.music_format, &opts);
-                    });
-                divider(ui);
-                row(ui, "номер трека в имени файла", "«01 - исполнитель - название» — файлы идут по порядку плейлиста в любой папке. выключено — «исполнитель - название», порядок остаётся в плейлисте .m3u8 и тегах.", |ui| {
-                        toggle(ui, &mut self.s.music_numbers);
-                    });
-                divider(ui);
-                row(ui, "тексты песен", "текст с lrclib.net: внутри файла (видно в плеерах) и .lrc рядом — для бегущего текста.", |ui| {
-                        toggle(ui, &mut self.s.lyrics);
-                    });
-                divider(ui);
-                row(ui, "искать замену недоступным трекам", "трек есть в vk, soundcloud или youtube music, но не скачивается (заблокирован, удалён, нет прав) — программа ищет его на youtube music, soundcloud, audius и youtube. выключено — такой трек пропускается и попадает в журнал. для spotify, apple и яндекса поиск работает всегда: их звук скачать нельзя.", |ui| {
-                        let mut on = !self.s.music_no_replace;
-                        if toggle(ui, &mut on) {
-                            self.s.music_no_replace = !on;
-                        }
-                    });
-                if !self.s.music_no_replace {
-                    divider(ui);
-                    row(ui, "замены — в отдельную папку", "треки, найденные не там, где их просили, кладутся в подпапку «_из других мест» внутри плейлиста.", |ui| {
-                            toggle(ui, &mut self.s.music_replace_dir);
-                        });
-                }
-                divider(ui);
-                row(ui, "сверять замену по звуку", "найденный на youtube, soundcloud или audius трек сравнивается по звуку с 30-секундным отрывком оригинала с deezer. не совпал (кавер, ремикс, sped up, другая песня с тем же названием) — программа ищет дальше. если отрывка на deezer нет, проверка пропускается.", |ui| {
-                        toggle(ui, &mut self.s.music_verify);
-                    });
-                divider(ui);
-                row(ui, "аккаунт soulseek", "p2p включено всегда: для поиска отдельных flac-треков нужны логин и пароль soulseek. без них продолжают работать трекеры и magnet-раздачи. после смены логина перезапустите программу.", |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.s.slsk_username).hint_text("логин").desired_width(110.0));
-                            ui.add(egui::TextEdit::singleline(&mut self.s.slsk_password).password(true).hint_text("пароль").desired_width(110.0));
-                        });
-            });
-        }
-
-        if self.group(ui, "пресеты") {
-            card(ui, |ui| {
-                let mut remove = None;
-                let mut update = None;
-                for (i, p) in self.s.presets.iter().enumerate() {
-                    row(
-                        ui,
-                        &p.name.to_lowercase(),
-                        &preset_summary(&p.values),
-                        |ui| {
-                            if icon_button(ui, I_CLOSE, "удалить пресет").clicked() {
-                                remove = Some(i);
-                            }
-                            if small_pill(ui, "взять текущие")
-                                .on_hover_text("записать в пресет текущие настройки программы")
-                                .clicked()
-                            {
-                                update = Some(i);
-                            }
-                        },
-                    );
-                    divider(ui);
-                }
-                if let Some(i) = update {
-                    self.s.presets[i].values = self.s.preset_values();
-                }
-                if let Some(i) = remove {
-                    self.s.presets.remove(i);
-                }
-                row(ui, "сохранить текущие как пресет", "пресет запоминает папку, качество, fps, копию для монтажа, формат музыки, порядок её источников, субтитры, обложку, sponsorblock, главы, раскладку по папкам и тексты песен. выбрать его можно в «параметры ▾» на главной или кнопкой ⚙ у ссылки в очереди.", |ui| {
-                        let name = self.preset_new.trim().to_string();
-                        let ok = !name.is_empty();
-                        if small_pill_enabled(ui, "сохранить", ok).clicked() && ok {
-                            let values = self.s.preset_values();
-                            match self.s.presets.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&name)) {
-                                Some(p) => p.values = values,
-                                None => self.s.presets.push(vgd::settings::Preset { name, values }),
-                            }
-                            self.preset_new.clear();
-                        }
-                        ui.add(egui::TextEdit::singleline(&mut self.preset_new).hint_text("название").desired_width(150.0));
-                    });
-            });
-        }
-
-        if self.group(ui, "интерфейс") {
-            card(ui, |ui| {
-                row(ui, "предлагать скачать скопированную ссылку", "когда в буфере обмена появляется ссылка на видео или музыку, на главной появляется плашка «скачать».", |ui| {
-                        toggle(ui, &mut self.s.clipboard_watch);
-                    });
-                divider(ui);
-                row(
-                    ui,
-                    "уведомление, когда скачалось",
-                    "уведомление windows; щелчок по нему открывает папку с файлом.",
-                    |ui| {
-                        toggle(ui, &mut self.s.notify_done);
-                    },
-                );
-                divider(ui);
-                row(ui, "закрывать в трей", "крестик прячет окно в значок у часов — программа и загрузки продолжают работать, кнопки в браузере и spotify отправляют ссылки сразу. щелчок по значку — открыть окно, правая кнопка — «выход». кнопка «свернуть» сворачивает на панель задач как обычно.", |ui| {
-                        toggle(ui, &mut self.s.tray);
-                    });
-                divider(ui);
-                row(ui, "запускать при входе в windows", "программа тихо стартует в трее, без окна, — кнопки «скачать» в браузере и spotify срабатывают сразу, а о скачанном скажет уведомление. окно — щелчком по значку у часов.", |ui| {
-                        if toggle(ui, &mut self.autostart) {
-                            if let Ok(exe) = std::env::current_exe() {
-                                vgd::appinfo::set_autostart(self.autostart, &exe);
-                            }
-                        }
-                    });
-                divider(ui);
-                row(
-                    ui,
-                    "масштаб",
-                    "размер всего интерфейса в обычном окне. запоминается вместе с размером окна.",
-                    |ui| {
-                        let opts: Vec<(u32, String)> = [80u32, 90, 100, 110, 125, 150]
-                            .iter()
-                            .map(|p| (*p, format!("{p}%")))
-                            .collect();
-                        let mut cur = (self.s.ui_scale * 100.0).round() as u32;
-                        if segmented(ui, &mut cur, &opts) {
-                            self.s.ui_scale = cur as f32 / 100.0;
-                            self.pending_zoom = Some(self.s.ui_scale);
-                        }
-                    },
-                );
-                divider(ui);
-                row(ui, "подстраивать масштаб под окно", "узкое окно — интерфейс мельче, чтобы всё помещалось и ничего не обрезалось; развёрнутое на весь экран — крупнее (до +50%). выключено — всегда «масштаб» выше.", |ui| {
-                        toggle(ui, &mut self.s.auto_scale);
-                    });
-            });
-        }
-
-        if self.group(ui, "оформление") {
-            self.ui_appearance(ui);
-        }
-
-        if self.group(ui, "доступ и обновления") {
-            card(ui, |ui| {
-                row(ui, "куки для 18+ и закрытых", "берутся, только если без входа видео недоступно: с ними youtube отдаёт меньше форматов. chrome и edge шифруют куки — лучше firefox или файл cookies.txt.", |ui| {
-                        let prev = self.s.cookies.clone();
-                        egui::ComboBox::from_id_salt("cookies")
-                            .width(120.0)
-                            .selected_text(browser_name(&self.s.cookies))
-                            .show_ui(ui, |ui| {
-                                for b in BROWSERS {
-                                    ui.selectable_value(&mut self.s.cookies, b.to_string(), browser_name(b));
-                                }
-                            });
-                        if self.s.cookies == "file" && prev != "file" {
-                            match rfd::FileDialog::new()
-                                .set_title("Файл cookies.txt (формат Netscape)")
-                                .add_filter("cookies.txt", &["txt"])
-                                .pick_file()
-                            {
-                                Some(f) => self.s.cookies_file = f.display().to_string(),
-                                None => self.s.cookies = prev,
-                            }
-                        }
-                    });
-                divider(ui);
-                let ver = format!("yt-dlp {}", self.ytdlp);
-                row(
-                    ui,
-                    &ver,
-                    "youtube часто меняется — если видео перестали скачиваться, обновите yt-dlp.",
-                    |ui| {
-                        if small_pill_enabled(ui, "обновить", !self.side_task && !self.busy())
-                            .clicked()
-                        {
-                            self.update_ytdlp(&ctx);
-                        }
-                    },
-                );
-                self.ui_update_rows(ui);
-            });
-        }
-        if !self.status.is_empty() && self.side_task {
-            hint(ui, &self.status);
-        }
-        ui.add_space(14.0);
-        ui.label(
-            RichText::new(format!(
-                "{APP_NAME} {APP_VERSION} · yt-dlp + ffmpeg · настройки сохраняются сразу"
-            ))
-            .size(10.5)
-            .color(pal().faint),
-        );
-        SET_GROUP.with(|g| g.borrow_mut().clear());
-    }
-
     // ---------- подписки ----------
 
     fn ui_subs(&mut self, ui: &mut egui::Ui) {
         let before = self.s.clone();
         egui::ScrollArea::vertical().id_salt("subs").auto_shrink([false, false]).show(ui, |ui| {
             centered(ui, |ui| {
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    ui.label(heading("подписки", 17.0));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_pill_enabled(ui, "проверить все", !self.s.subscriptions.is_empty()).clicked() {
-                            self.check_subs(None);
-                        }
-                    });
+                ui.add_space(ui_kit::Spacing::current().xl);
+                ui_kit::PageHeader::new("подписки").show(ui, |ui| {
+                    if small_pill_enabled(ui, "проверить все", !self.s.subscriptions.is_empty()).clicked() {
+                        self.check_subs(None);
+                    }
                 });
-                ui.add(egui::Label::new(RichText::new(
-                    "каналы и плейлисты (youtube, soundcloud, youtube music, tiktok…): программа качает только новые видео и треки. \
-                     при первой проверке она запоминает, что уже есть, — старое не качается.",
-                ).size(11.5).color(pal().muted)).wrap());
-                ui.add_space(10.0);
-                // добавить
-                egui::Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().border)).corner_radius(rad(12)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(glyph(I_LINK).to_string()).family(icons()).size(15.0).color(pal().muted));
-                        let w = ui.available_width() - 110.0;
-                        ui.add(egui::TextEdit::singleline(&mut self.sub_new).frame(egui::Frame::NONE).desired_width(w).hint_text(RichText::new("ссылка на канал или плейлист").color(pal().faint)));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let url = self.sub_new.trim().to_string();
-                            if small_pill_enabled(ui, "добавить", ipc::is_web_url(&url)).clicked() {
-                                if !self.s.subscriptions.iter().any(|x| x.url == url) {
-                                    self.s.subscriptions.push(Subscription { url: url.clone(), ..Default::default() });
-                                    let i = self.s.subscriptions.len() - 1;
-                                    self.save_settings();
-                                    self.check_subs(Some(i));
-                                }
-                                self.sub_new.clear();
+                ui.add_space(ui_kit::Spacing::current().lg);
+                // добавить: фиксированная строка не зависит от высоты ScrollArea
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), ui_kit::Heights::current().hero),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = ui_kit::Spacing::current().sm;
+                        let url = self.sub_new.trim().to_string();
+                        if ui_kit::Button::new("добавить")
+                            .enabled(ipc::is_web_url(&url))
+                            .size(ui_kit::ButtonSize::Hero)
+                            .show(ui)
+                            .clicked()
+                        {
+                            if !self.s.subscriptions.iter().any(|x| x.url == url) {
+                                self.s.subscriptions.push(Subscription { url: url.clone(), ..Default::default() });
+                                let i = self.s.subscriptions.len() - 1;
+                                self.save_settings();
+                                self.check_subs(Some(i));
                             }
-                        });
-                    });
-                });
-                ui.add_space(10.0);
+                            self.sub_new.clear();
+                        }
+                        ui_kit::SearchBar::omnibox(
+                            egui::Id::unique("subscription-url"),
+                            &mut self.sub_new,
+                            "ссылка на канал или плейлист",
+                        )
+                        .show(ui);
+                    },
+                );
+                ui.add_space(dens(10.0));
+                ui.add(
+                    egui::Label::new(ui_kit::caption(
+                        "каналы и плейлисты (youtube, soundcloud, youtube music, tiktok…): программа качает только новые видео и треки. \
+                         при первой проверке она запоминает, что уже есть, — старое не качается.",
+                        ui_kit::CaptionTone::Muted,
+                    ))
+                    .wrap(),
+                );
+                ui.add_space(dens(14.0));
                 if self.s.subscriptions.is_empty() {
                     ui.label(RichText::new("пока нет подписок").size(12.0).color(pal().faint));
                 }
@@ -3236,288 +2384,179 @@ downloader"
         self.ext_steps = Some("Firefox");
     }
 
-    /// Кнопки браузеров для установки расширения.
-    fn browser_buttons(&mut self, ui: &mut egui::Ui) {
-        let browsers = vgd::appinfo::browsers();
-        let firefox = vgd::appinfo::firefox();
-        if browsers.is_empty() && firefox.is_none() {
-            ui.label(
-                RichText::new("chrome, edge, яндекс.браузер и firefox не найдены")
-                    .size(12.0)
-                    .color(pal().muted),
-            );
-        }
-        if let Some(ff) = firefox {
-            if small_pill(ui, "Firefox").clicked() {
-                self.install_firefox(&ff);
-            }
-        }
-        for (name, exe, page) in browsers.iter().rev() {
-            if small_pill(ui, name).clicked() {
-                let (name, exe, page) = (*name, exe.clone(), *page);
-                self.install_extension(name, &exe, page);
-            }
-        }
-    }
-
-    /// Кнопки «скачать» прямо в приложении Spotify (расширение Spicetify).
-    fn ui_spotify_app(&mut self, ui: &mut egui::Ui) {
-        use vgd::spotify_app::Status;
-        // Проверка папок дешёвая, но не каждый кадр.
-        let now = ui.input(|i| i.time);
-        let id = egui::Id::unique("spotify-status");
-        let cached: Option<(f64, u8)> = ui.data(|d| d.get_temp(id));
-        let st = match cached {
-            Some((t, s)) if now - t < 3.0 => s,
-            _ => {
-                let s = vgd::spotify_app::status() as u8;
-                ui.data_mut(|d| d.insert_temp(id, (now, s)));
-                s
-            }
-        };
-        let st = [Status::NoSpotify, Status::Store, Status::Off, Status::On][st as usize];
-        card(ui, |ui| {
-            let (text, color) = match st {
-                Status::On => ("кнопки на месте", pal().ok),
-                Status::Off if self.s.spotify_app => (
-                    "кнопки пропали (spotify обновился) — вернутся сами, когда spotify закрыт",
-                    pal().warn,
-                ),
-                Status::Off => ("не установлено", pal().muted),
-                Status::Store => ("spotify из microsoft store не поддерживается", pal().err),
-                Status::NoSpotify => ("spotify для windows не найден", pal().muted),
-            };
-            row(ui, "кнопки ↓ в приложении spotify", "в меню правой кнопки у трека, нескольких треков, плейлиста, альбома, исполнителя и «любимых треков»; кнопка рядом с большой play в шапке плейлиста и альбома; кнопка в плеере — текущий трек. плейлисты любой длины: список берётся внутри spotify. работает через spicetify (совместим с spotx): программа сама поставит или обновит его. после обновления spotify кнопки пропадают — программа возвращает их сама при запуске и при входе в windows, пока spotify закрыт.", |ui| {
-                ui.label(RichText::new(text).size(12.0).color(color));
-            });
-            divider(ui);
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), 38.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    let can = matches!(st, Status::On | Status::Off) && !self.side_task;
-                    let label = if st == Status::On {
-                        "переустановить"
-                    } else {
-                        "установить в spotify"
-                    };
-                    if small_pill_enabled(ui, label, can).clicked() && can {
-                        self.side_task = true;
-                        self.status = "ставлю кнопки в spotify (spotify перезапустится)…".into();
-                        let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                        std::thread::spawn(move || {
-                            let ltx = tx.clone();
-                            let r = vgd::spotify_app::install(true, &|m| {
-                                let _ = ltx.send(Event::Log(m));
-                            });
-                            let _ = tx.send(Event::SpotifyDone(r));
-                            ctx.request_repaint();
-                        });
-                    }
-                    if self.s.spotify_app
-                        && small_pill(ui, "не следить")
-                            .on_hover_text("не возвращать кнопки после обновлений spotify")
-                            .clicked()
-                    {
-                        self.s.spotify_app = false;
-                        if let Ok(exe) = std::env::current_exe() {
-                            vgd::spotify_app::set_autorepair(false, &exe);
-                        }
-                    }
-                },
-            );
-        });
-    }
-
-    fn ui_extension(&mut self, ui: &mut egui::Ui) {
-        let seen = ipc::extension_version()
-            .or_else(|| (!self.s.ext_version.is_empty()).then(|| self.s.ext_version.clone()));
-        if self.ext_wizard && seen.is_none() {
-            // Открыто сразу после установки программы.
-            egui::Frame::new().fill(pal().ok_bg).corner_radius(rad(12)).inner_margin(margin(14.0, 10.0)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("поставьте расширение — на сайтах появятся кнопки ↓").size(13.0).color(pal().text));
-                ui.add(egui::Label::new(RichText::new("выберите браузер: программа откроет его и подскажет, что нажать. это минута.").size(12.0).color(pal().muted)).wrap());
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    self.browser_buttons(ui);
-                    if link(ui, "позже").clicked() {
-                        self.ext_wizard = false;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-        }
-        card(ui, |ui| {
-            let status = match &seen {
-                Some(v) => format!("подключено · v{v}"),
-                None => "не подключено".to_string(),
-            };
-            // Подпись короткая: длинный список сайтов в узком окне наезжал на «подключено».
-            row(ui, "кнопки ↓ на сайтах", "youtube, tiktok, spotify, soundcloud, яндекс музыка, apple music и vk — кнопка ↓ появляется прямо на странице. на любом другом сайте — значок расширения или пункт в меню правой кнопки.", |ui| {
-                ui.label(RichText::new(status).size(12.0).color(if seen.is_some() { pal().ok } else { pal().muted }));
-            });
-            divider(ui);
-            row(ui, "установить в браузер", "chrome, edge и яндекс.браузер не дают программам ставить расширения сами — программа подготовит папку, скопирует её путь и откроет страницу расширений. в firefox расширение ставится одной кнопкой «добавить».", |ui| {
-                self.browser_buttons(ui);
-            });
-        });
-        if let Some(name) = self.ext_steps {
-            ui.add_space(6.0);
-            egui::Frame::new().fill(pal().ok_bg).corner_radius(rad(12)).inner_margin(margin(14.0, 10.0)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let firefox = name == "Firefox";
-                ui.label(RichText::new(if firefox { "осталось нажать «добавить» в firefox:".to_string() } else { format!("осталось два щелчка в «{name}»:") }).size(12.5).color(pal().text));
-                ui.add_space(4.0);
-                let steps: &[&str] = if firefox {
-                    &[
-                        "1. firefox спросит «добавить very good downloader?» — нажмите «добавить»;",
-                        "2. если firefox попросит доступ к сайтам — разрешите, без него кнопки ↓ не появятся;",
-                        "3. при первом нажатии ↓ при закрытой программе firefox спросит, чем открыть ссылку vgd:// — выберите very good downloader и отметьте «запомнить».",
-                    ]
-                } else {
-                    &[
-                        "1. на открывшейся странице расширений включите «режим разработчика» (переключатель вверху справа);",
-                        "2. в открывшемся проводнике уже выделена папка extension — перетащите её на страницу расширений. или нажмите «загрузить распакованное расширение», вставьте путь (ctrl+v — он уже скопирован) и «выбор папки»;",
-                        "3. готово — кнопки ↓ появятся на сайтах. если расширение уже было — нажмите у него ↻, чтобы обновить.",
-                    ]
-                };
-                for &step in steps {
-                    ui.add(egui::Label::new(RichText::new(step).size(12.0).color(pal().muted)).wrap());
-                }
-                ui.add_space(4.0);
-                if link(ui, "понятно, скрыть").clicked() {
-                    self.ext_steps = None;
-                }
-            });
-        }
-    }
-
     // ---------- журнал ----------
 
     fn ui_log(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::new()
-            .inner_margin(Margin {
-                left: 20,
-                right: 20,
-                top: 18,
-                bottom: 16,
-            })
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(heading("журнал", 17.0));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_pill_enabled(ui, "очистить", !self.log.is_empty()).clicked()
-                        {
-                            self.log.clear();
-                        }
-                        // С поиском копируется то, что найдено.
-                        if small_pill_enabled(ui, "копировать", !self.log.is_empty()).clicked()
-                        {
-                            let q = self.log_find.trim().to_lowercase();
-                            let lines: Vec<&str> = self
-                                .log
-                                .iter()
-                                .filter(|l| q.is_empty() || l.to_lowercase().contains(&q))
-                                .map(String::as_str)
-                                .collect();
-                            ui.ctx().copy_text(lines.join("\n"));
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-                let query = self.log_find.trim().to_lowercase();
-                let found = if query.is_empty() {
-                    self.log.len()
-                } else {
-                    self.log
-                        .iter()
-                        .filter(|l| l.to_lowercase().contains(&query))
-                        .count()
-                };
-                egui::Frame::new()
-                    .fill(pal().surface)
-                    .corner_radius(rad(10))
-                    .inner_margin(Margin::symmetric(12, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if !self.log_find.is_empty() {
-                                    if link(ui, "сбросить").clicked() {
-                                        self.log_find.clear();
-                                    }
-                                    ui.label(
-                                        RichText::new(format!("найдено: {found}"))
-                                            .size(12.0)
-                                            .color(if found > 0 {
-                                                pal().muted
-                                            } else {
-                                                pal().warn
-                                            }),
-                                    );
-                                }
-                                let field = ui.add(
-                                    egui::TextEdit::singleline(&mut self.log_find)
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(ui.available_width())
-                                        .hint_text(
-                                            RichText::new("поиск в журнале — ctrl+f")
-                                                .color(pal().faint),
-                                        ),
-                                );
-                                if std::mem::take(&mut self.log_find_focus) {
-                                    field.request_focus();
-                                }
-                                // Esc в поле поиска — сбросить его.
-                                if field.has_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
-                                {
-                                    self.log_find.clear();
-                                }
-                            });
-                        });
-                    });
-                ui.add_space(8.0);
+        centered(ui, |ui| {
+            let spacing = ui_kit::Spacing::current();
+            ui.add_space(spacing.xl);
+            ui_kit::PageHeader::new("журнал").show(ui, |_| {});
+            let query = self.log_find.trim().to_lowercase();
+            let found = if query.is_empty() {
+                self.log.len()
+            } else {
+                self.log
+                    .iter()
+                    .filter(|l| l.to_lowercase().contains(&query))
+                    .count()
+            };
+            ui.add_space(spacing.lg);
+            let field = ui_kit::SearchBar::new(
+                egui::Id::unique("log-search"),
+                &mut self.log_find,
+                "поиск в журнале — ctrl+f",
+            )
+            .show(ui)
+            .response;
+            if std::mem::take(&mut self.log_find_focus) {
+                field.request_focus();
+            }
+            // Esc в поле поиска — сбросить его.
+            if field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.log_find.clear();
+            }
+            ui.add_space(spacing.sm);
+
+            if self.log.is_empty() {
+                let height = dens(52.0);
+                let (outer_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+                let mut outer_ui = ui.new_child(egui::UiBuilder::new().max_rect(outer_rect));
                 egui::Frame::new()
                     .fill(pal().surface)
                     .corner_radius(rad(12))
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        egui::ScrollArea::vertical()
-                            .id_salt("log")
-                            .auto_shrink([false, false])
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                if self.log.is_empty() {
-                                    ui.label(RichText::new("пока пусто").color(pal().faint));
-                                } else if found == 0 {
-                                    ui.label(RichText::new("ничего не найдено").color(pal().faint));
-                                }
-                                for l in self.log.iter().filter(|l| {
-                                    query.is_empty() || l.to_lowercase().contains(&query)
-                                }) {
-                                    let color = if l.starts_with("Ошибка") {
-                                        pal().err
-                                    } else if l.starts_with("Внимание")
-                                        || l.starts_with("Предупреждение")
-                                    {
-                                        pal().warn
-                                    } else if l.starts_with("Скачано") || l.starts_with("Готово")
-                                    {
-                                        pal().text
-                                    } else {
-                                        pal().muted
-                                    };
-                                    ui.add(
-                                        egui::Label::new(RichText::new(l).size(12.0).color(color))
-                                            .wrap(),
-                                    );
-                                }
-                            });
+                    .inner_margin(Margin::symmetric(16, 0))
+                    .show(&mut outer_ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), height),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(ui_kit::caption(
+                                    "пока пусто — здесь появятся события и ошибки загрузки",
+                                    ui_kit::CaptionTone::Muted,
+                                ));
+                            },
+                        );
                     });
-            });
+                return;
+            }
+
+            let header_h = dens(36.0);
+            let divider_h = dens(1.0);
+            let max_content_h =
+                (ui.available_height() - spacing.xl - header_h - divider_h).max(dens(80.0));
+            let row_h = ui.fonts_mut(|fonts| fonts.row_height(&FontId::monospace(12.0)));
+            let content_h = if found == 0 {
+                dens(80.0)
+            } else {
+                (found as f32 * (row_h + ui.spacing().item_spacing.y) + dens(28.0))
+                    .clamp(dens(80.0), max_content_h)
+            };
+            let total_h = header_h + divider_h + content_h;
+            let (outer_rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), total_h), Sense::hover());
+            let mut outer_ui = ui.new_child(egui::UiBuilder::new().max_rect(outer_rect));
+            egui::Frame::new()
+                .fill(pal().surface)
+                .stroke(Stroke::new(1.0, pal().divider))
+                .corner_radius(rad(12))
+                .inner_margin(Margin::ZERO)
+                .show(&mut outer_ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(14, 0))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), header_h),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let count = if query.is_empty() {
+                                        format!("строк: {found}")
+                                    } else {
+                                        format!("найдено: {found}")
+                                    };
+                                    ui.label(
+                                        ui_kit::caption(count, ui_kit::CaptionTone::Muted).color(
+                                            if found > 0 { pal().muted } else { pal().warn },
+                                        ),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = spacing.sm;
+                                        if small_pill(ui, "очистить").clicked() {
+                                            self.log.clear();
+                                        }
+                                        // С поиском копируется то, что найдено.
+                                        if small_pill(ui, "копировать").clicked() {
+                                            let lines: Vec<&str> = self
+                                                .log
+                                                .iter()
+                                                .filter(|l| {
+                                                    query.is_empty()
+                                                        || l.to_lowercase().contains(&query)
+                                                })
+                                                .map(String::as_str)
+                                                .collect();
+                                            ui.ctx().copy_text(lines.join("\n"));
+                                        }
+                                    });
+                                },
+                            );
+                        });
+                    ui_kit::SettingCard::divider(ui);
+                    let (content_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), content_h),
+                        Sense::hover(),
+                    );
+                    let mut content_ui =
+                        ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+                    egui::Frame::new()
+                        .inner_margin(14)
+                        .show(&mut content_ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            egui::ScrollArea::vertical()
+                                .id_salt("log")
+                                .auto_shrink([false, false])
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                        ui.set_min_size(ui.available_size());
+                                        ui.set_width(ui.available_width());
+                                        if found == 0 {
+                                            ui.label(ui_kit::caption(
+                                                "ничего не найдено",
+                                                ui_kit::CaptionTone::Muted,
+                                            ));
+                                        }
+                                        for l in self.log.iter().filter(|l| {
+                                            query.is_empty() || l.to_lowercase().contains(&query)
+                                        }) {
+                                            let color = if l.starts_with("Ошибка") {
+                                                pal().err
+                                            } else if l.starts_with("Внимание")
+                                                || l.starts_with("Предупреждение")
+                                            {
+                                                pal().warn
+                                            } else if l.starts_with("Скачано")
+                                                || l.starts_with("Готово")
+                                            {
+                                                pal().text
+                                            } else {
+                                                pal().muted
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(l)
+                                                        .family(FontFamily::Monospace)
+                                                        .size(12.0)
+                                                        .color(color),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+                                });
+                        });
+                });
+        });
     }
 
     // ---------- окна поверх ----------
@@ -3928,8 +2967,13 @@ impl eframe::App for App {
                     .show(ui, |ui| self.ui_navbar(ui));
             }
             _ => {
+                let nav_width = ui_kit::nav_safe_width(
+                    ui,
+                    pal().lay.nav_width,
+                    &["скачать", "подписки", "настройки", "журнал"],
+                );
                 egui::Panel::left("nav")
-                    .exact_size(pal().lay.nav_width)
+                    .exact_size(nav_width)
                     .resizable(false)
                     .frame(nav_frame)
                     .show(ui, |ui| self.ui_sidebar(ui));
@@ -4195,17 +3239,24 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let t = ui.ctx().animate_bool(resp.id, *value);
+    let op = ui.opacity();
     let p = ui.painter();
     p.rect_filled(
         rect,
         rad(10),
-        pal().toggle_off.lerp_to_gamma(pal().accent, t),
+        pal()
+            .toggle_off
+            .lerp_to_gamma(pal().accent, t)
+            .gamma_multiply(op),
     );
     let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
     p.circle_filled(
         egui::pos2(x, rect.center().y),
         7.0,
-        pal().knob_off.lerp_to_gamma(pal().knob_on, t),
+        pal()
+            .knob_off
+            .lerp_to_gamma(pal().knob_on, t)
+            .gamma_multiply(op),
     );
     if resp.clicked() {
         *value = !*value;
@@ -4220,14 +3271,19 @@ fn toggle_m3(ui: &mut egui::Ui, value: &mut bool) -> bool {
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let t = ui.ctx().animate_bool(resp.id, *value);
     let c = pal();
+    let op = ui.opacity();
     let p = ui.painter();
     let r = rect.height() / 2.0;
-    p.rect_filled(rect, r as u8, c.toggle_off.lerp_to_gamma(c.accent, t));
+    p.rect_filled(
+        rect,
+        r as u8,
+        c.toggle_off.lerp_to_gamma(c.accent, t).gamma_multiply(op),
+    );
     if t < 1.0 {
         p.rect_stroke(
             rect,
             r as u8,
-            Stroke::new(2.0, c.knob_off.gamma_multiply(1.0 - t)),
+            Stroke::new(2.0, c.knob_off.gamma_multiply((1.0 - t) * op)),
             StrokeKind::Inside,
         );
     }
@@ -4236,7 +3292,7 @@ fn toggle_m3(ui: &mut egui::Ui, value: &mut bool) -> bool {
     p.circle_filled(
         egui::pos2(x, rect.center().y),
         knob,
-        c.knob_off.lerp_to_gamma(c.knob_on, t),
+        c.knob_off.lerp_to_gamma(c.knob_on, t).gamma_multiply(op),
     );
     if resp.clicked() {
         *value = !*value;
@@ -4298,65 +3354,6 @@ fn paint_folder(p: &egui::Painter, c: egui::Pos2, color: Color32) {
     p.rect_stroke(body, 2, stroke, StrokeKind::Middle);
     let tab = egui::Rect::from_min_size(body.left_top() - Vec2::new(0.0, 2.5), Vec2::new(5.5, 2.5));
     p.rect_filled(tab, 1, color);
-}
-
-fn nav_item(
-    ui: &mut egui::Ui,
-    icon: char,
-    label: &str,
-    selected: bool,
-    badge: Option<usize>,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(62.0, 52.0), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let p = ui.painter();
-    if pal().lay.nav_pill {
-        // Navigation Rail: «таблетка» вокруг значка, подпись под ней
-        let ind = egui::Rect::from_center_size(
-            rect.center_top() + Vec2::new(0.0, 18.0),
-            Vec2::new(54.0, 30.0),
-        );
-        if selected {
-            p.rect_filled(ind, 15, pal().pill);
-        } else if resp.hovered() {
-            p.rect_filled(ind, 15, pal().surface_hi);
-        }
-    } else if selected {
-        p.rect_filled(rect, rad(10), pal().surface_hi);
-    } else if resp.hovered() {
-        p.rect_filled(rect, rad(10), pal().surface);
-    }
-    let fg = if selected || resp.hovered() {
-        pal().text
-    } else {
-        pal().muted
-    };
-    p.text(
-        rect.center_top() + Vec2::new(0.0, 19.0),
-        Align2::CENTER_CENTER,
-        glyph(icon),
-        FontId::new(17.0, icons()),
-        fg,
-    );
-    p.text(
-        rect.center_bottom() - Vec2::new(0.0, 13.0),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::monospace(11.0),
-        fg,
-    );
-    if let Some(n) = badge {
-        let c = rect.right_top() + Vec2::new(-14.0, 12.0);
-        p.circle_filled(c, 8.0, pal().accent);
-        p.text(
-            c,
-            Align2::CENTER_CENTER,
-            n.min(99).to_string(),
-            FontId::monospace(10.0),
-            pal().on_accent,
-        );
-    }
-    resp
 }
 
 fn nav_row_width(ui: &egui::Ui, label: &str, labels: bool, font: &FontId) -> f32 {
@@ -4528,18 +3525,21 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
                 }
             });
         } else {
-            row(ui, "качество", "", |ui| {
-                let opts: Vec<(u32, String)> = vgd::settings::HEIGHTS
-                    .iter()
-                    .map(|h| (*h, height_short(*h).to_string()))
-                    .collect();
-                let mut v = cur.max_height;
-                if segmented(ui, &mut v, &opts) {
-                    set(o, "max_height", v.into(), base.max_height.into());
-                    changed = true;
-                }
-            });
-            divider(ui);
+            // На главной качество закреплено под Omnibox; в редакторе ссылки очереди остаётся здесь.
+            if !next {
+                row(ui, "качество", "", |ui| {
+                    let opts: Vec<(u32, String)> = vgd::settings::HEIGHTS
+                        .iter()
+                        .map(|h| (*h, height_short(*h).to_string()))
+                        .collect();
+                    let mut v = cur.max_height;
+                    if segmented(ui, &mut v, &opts) {
+                        set(o, "max_height", v.into(), base.max_height.into());
+                        changed = true;
+                    }
+                });
+                divider(ui);
+            }
             row(ui, "макс. fps", "", |ui| {
                 let opts: Vec<(u32, String)> = vgd::settings::FPS_LIMITS
                     .iter()
@@ -4957,18 +3957,23 @@ fn setup_fonts(ctx: &egui::Context, t: &Theme) {
     let dir = PathBuf::from(windir).join("Fonts");
     let scale = t.layout.font_scale;
     let data = |bytes: Vec<u8>, s: f32| {
-        let d = FontData::from_owned(bytes);
-        Arc::new(if s == 1.0 {
-            d
-        } else {
-            d.tweak(egui::epaint::text::FontTweak {
+        Arc::new(
+            FontData::from_owned(bytes).tweak(egui::epaint::text::FontTweak {
                 scale: s,
+                hinting: Some(true),
+                hinting_target: egui::epaint::text::HintingTarget::Smooth(
+                    egui::epaint::text::SmoothHinting {
+                        light: true,
+                        symmetric_rendering: false,
+                        preserve_linear_metrics: true,
+                    },
+                ),
+                subpixel_binning: Some(true),
                 ..Default::default()
-            })
-        })
+            }),
+        )
     };
-    // Моноширинный шрифт для всего интерфейса: Cascadia Mono (Windows 11 / Terminal), иначе Consolas.
-    // В теме со шрифтом «sans» — Segoe UI.
+    // Прежний характер интерфейса: Cascadia Mono / Consolas; варианты темы — Segoe UI / Roboto.
     let files: &[&str] = match t.font.as_str() {
         "sans" => &["segoeui.ttf", "CascadiaMono.ttf", "consola.ttf"],
         "roboto" => &[
@@ -4994,40 +3999,45 @@ fn setup_fonts(ctx: &egui::Context, t: &Theme) {
                 .insert(0, "mono".into());
         }
     }
-    // Жирный для заголовков: Segoe UI Bold, Cascadia Mono с толщиной 700 (шрифт переменный) или Consolas Bold.
-    let mut bold_fam = Vec::new();
-    if t.layout.bold_headings {
-        let b = match &mono {
-            // у Roboto заголовки — Medium (как title в шкале Material 3), у Segoe UI — Semibold/Bold
-            Some(("Roboto-Regular.ttf", _)) => std::fs::read(dir.join("Roboto-Medium.ttf"))
-                .ok()
-                .map(|b| data(b, scale)),
-            Some(("segoeui.ttf", _)) => {
-                let f = if t.font == "roboto" {
-                    "seguisb.ttf"
-                } else {
-                    "segoeuib.ttf"
-                };
-                std::fs::read(dir.join(f)).ok().map(|b| data(b, scale))
-            }
-            Some(("CascadiaMono.ttf", bytes)) => Some(Arc::new(
-                FontData::from_owned(bytes.clone()).tweak(egui::epaint::text::FontTweak {
-                    scale,
-                    coords: egui::epaint::text::VariationCoords::new([("wght", 700.0)]),
-                    ..Default::default()
-                }),
-            )),
-            _ => std::fs::read(dir.join("consolab.ttf"))
-                .ok()
-                .map(|b| data(b, scale)),
-        };
-        if let Some(b) = b {
-            fonts.font_data.insert("bold".into(), b);
-            bold_fam.push("bold".to_string());
+    // Отдельный полужирный вариант: заголовки, названия источников и цифры бейджей.
+    let b = match &mono {
+        Some(("Roboto-Regular.ttf", _)) => std::fs::read(dir.join("Roboto-Medium.ttf"))
+            .ok()
+            .map(|b| data(b, scale)),
+        Some(("segoeui.ttf", _)) => {
+            let f = if t.font == "roboto" {
+                "seguisb.ttf"
+            } else {
+                "segoeuib.ttf"
+            };
+            std::fs::read(dir.join(f)).ok().map(|b| data(b, scale))
         }
+        Some(("CascadiaMono.ttf", bytes)) => Some(Arc::new(
+            FontData::from_owned(bytes.clone()).tweak(egui::epaint::text::FontTweak {
+                scale,
+                hinting: Some(true),
+                hinting_target: egui::epaint::text::HintingTarget::Smooth(
+                    egui::epaint::text::SmoothHinting {
+                        light: true,
+                        symmetric_rendering: false,
+                        preserve_linear_metrics: true,
+                    },
+                ),
+                subpixel_binning: Some(true),
+                coords: egui::epaint::text::VariationCoords::new([("wght", 700.0)]),
+                ..Default::default()
+            }),
+        )),
+        _ => std::fs::read(dir.join("consolab.ttf"))
+            .ok()
+            .map(|b| data(b, scale)),
+    };
+    let mut bold_fam = Vec::new();
+    if let Some(b) = b {
+        fonts.font_data.insert("bold".into(), b);
+        bold_fam.push("bold".to_string());
     }
-    // Запасные шрифты для названий на японском, китайском, корейском и значков вроде 【】★♪ —
-    // иначе вместо них квадратики. Берутся только если моноширинному не хватает знака.
+    // Запасные шрифты для CJK и символов.
     for (key, files) in [
         ("jp", &["YuGothR.ttc", "YuGothM.ttc", "msgothic.ttc"][..]),
         ("zh", &["msyh.ttc", "simsun.ttc"][..]),
@@ -5036,7 +4046,6 @@ fn setup_fonts(ctx: &egui::Context, t: &Theme) {
     ] {
         if let Some(bytes) = files.iter().find_map(|f| std::fs::read(dir.join(f)).ok()) {
             if key == "sym" && t.icons == "symbols" {
-                // для значков — крупнее, чтобы не терялись рядом с текстом
                 fonts
                     .font_data
                     .insert("sym_icons".into(), data(bytes.clone(), 1.3));
@@ -5055,7 +4064,6 @@ fn setup_fonts(ctx: &egui::Context, t: &Theme) {
     bold_fam.extend(text_fam.iter().cloned());
     fonts.families.insert(bold(), bold_fam);
     if t.icons == "symbols" {
-        // Значки-символы: Segoe UI Symbol (крупнее), затем основной шрифт.
         let mut fam = text_fam.clone();
         if fonts.font_data.contains_key("sym_icons") {
             fam.insert(0, "sym_icons".into());
@@ -5065,7 +4073,6 @@ fn setup_fonts(ctx: &egui::Context, t: &Theme) {
         fonts.font_data.insert("icons".into(), data(bytes, scale));
         fonts.families.insert(icons(), vec!["icons".into()]);
     } else {
-        // Без значков: пусть хотя бы не будет ошибки шрифта.
         fonts.families.insert(icons(), text_fam);
     }
     ctx.set_fonts(fonts);
@@ -5094,6 +4101,13 @@ fn setup_style(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = Vec2::new(12.0, 6.0);
         s.spacing.interact_size.y = 30.0;
         let v = &mut s.visuals;
+        v.text_options.color_transfer_function = if light {
+            egui::epaint::FontColorTransferFunction::LIGHT_MODE_DEFAULT
+        } else {
+            egui::epaint::FontColorTransferFunction::DARK_MODE_DEFAULT
+        };
+        v.text_options.font_hinting = true;
+        v.text_options.subpixel_binning = true;
         v.panel_fill = pal().bg;
         v.window_fill = pal().window;
         v.window_stroke = Stroke::new(1.0, pal().border);
@@ -5217,6 +4231,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: vp,
+        multisampling: 4,
         ..Default::default()
     };
     eframe::run_native(

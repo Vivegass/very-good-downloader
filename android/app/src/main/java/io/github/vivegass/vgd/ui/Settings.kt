@@ -13,8 +13,16 @@ import android.provider.DocumentsContract
 import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,12 +44,10 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.FactCheck
 import androidx.compose.material.icons.rounded.FindReplace
@@ -51,12 +57,15 @@ import androidx.compose.material.icons.rounded.FormatListNumbered
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Search
@@ -68,6 +77,7 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -77,18 +87,26 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import io.github.vivegass.vgd.BuildConfig
 import io.github.vivegass.vgd.LoginActivity
@@ -146,7 +164,8 @@ data class SettingsEnv(
 interface SettingsHandler {
     fun save(change: (JSONObject) -> Unit) {}
     fun pickFolder() {}
-    fun vkLogin() {}
+    fun vkLogin(mode: String = LoginActivity.MODE_DEFAULT) {}
+    fun vkLogout() {}
     fun yandex() {}
     fun youtubeLogin() {}
     fun soundcloud() {}
@@ -239,6 +258,9 @@ fun SettingsContent(
     var rev by remember { mutableIntStateOf(0) }
     var sheet by remember { mutableStateOf<String?>(null) }
     var query by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf("all") }
+    var listsOpen by remember { mutableStateOf(false) }
+    fun shown(key: String) = query.isNotEmpty() || category == "all" || category == key
     // Пункты списка читают свежую копию: тот же изменённый JSONObject Compose считает «не изменился»
     // и пропускает перерисовку — тогда подпись качества и переключатели застывали на старом значении.
     val o = remember(src, rev) { src?.let { JSONObject(it.toString()) } }
@@ -267,13 +289,33 @@ fun SettingsContent(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 )
             }
+            if (query.isEmpty()) item(key = "categories") {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf("all" to "Все", "save" to "Сохранение", "video" to "Видео", "music" to "Музыка", "accounts" to "Аккаунты", "system" to "Система").forEach { (key, label) ->
+                        FilterChip(selected = category == key, onClick = { category = key }, label = { Text(label) })
+                    }
+                }
+            }
             if (o == null) {
                 item { Text("Загружаю…", modifier = Modifier.padding(24.dp)) }
                 return@LazyColumn
             }
-            item(key = "dl") {
-                Group("Загрузки") {
+            if (shown("save")) item(key = "save") {
+                Group("Сохранение") {
                     nav("Папка", value = shortPath(o.optString("out_dir")), icon = Icons.Rounded.Folder, tint = Tint.BLUE) { h.pickFolder() }
+                    toggle("Плейлисты и каналы целиком", o.optBoolean("playlist", true), icon = Icons.Rounded.PlaylistPlay, tint = Tint.PURPLE) { v -> save { it.put("playlist", v) } }
+                    toggle("Раскладывать по папкам", o.optBoolean("sort"), "Тема / Канал", Icons.Rounded.FolderSpecial, Tint.ORANGE) { v -> save { it.put("sort", v) } }
+                    nav("Разложить папку", subtitle = "По «Тема / Канал» — сначала покажу план", icon = Icons.Rounded.AutoFixHigh, tint = Tint.INDIGO) { h.sortFolder() }
+                    nav("Категории", subtitle = "Ключевые слова тем", icon = Icons.Rounded.Category, tint = Tint.ORANGE) { h.topics() }
+                    toggle("Файл «_откуда скачано.txt»", o.optBoolean("source_log", true), "Ссылки рядом с файлами", Icons.Rounded.Description, Tint.GRAY) { v -> save { it.put("source_log", v) } }
+                }
+            }
+            if (shown("video")) item(key = "video") {
+                val h264 = o.optString("edit", "none") == "h264"
+                Group("Видео", footer = "H.264 MP4 + AAC для After Effects и Premiere: VP9, AV1 и Opus они не открывают. ProRes на телефоне не делаем — медленно, телефон греется.") {
                     nav("Качество видео", value = HEIGHTS.firstOrNull { it.first == o.optInt("max_height") }?.second ?: "${o.optInt("max_height")}p", icon = Icons.Rounded.HighQuality, tint = Tint.RED) { sheet = "height" }
                     custom("Кадров в секунду fps частота") {
                         val fps = listOf(0, 60, 30, 24)
@@ -287,49 +329,47 @@ fun SettingsContent(
                             )
                         }
                     }
-                    toggle("Раскладывать по папкам", o.optBoolean("sort"), "Тема / Канал", Icons.Rounded.FolderSpecial, Tint.ORANGE) { v -> save { it.put("sort", v) } }
-                    toggle("Плейлисты и каналы целиком", o.optBoolean("playlist", true), icon = Icons.Rounded.PlaylistPlay, tint = Tint.PURPLE) { v -> save { it.put("playlist", v) } }
+                    toggle("Копия H.264", h264, icon = Icons.Rounded.Movie, tint = Tint.PINK) { v -> save { it.put("edit", if (v) "h264" else "none") } }
+                    toggle("Вместо оригинала", o.optBoolean("edit_replace"), "MKV не остаётся", Icons.Rounded.SwapHoriz, Tint.ORANGE, enabled = h264) { v -> save { it.put("edit_replace", v) } }
                     toggle("Субтитры", o.optBoolean("subs"), o.optString("sub_langs", "ru,en").replace(",", ", "), Icons.Rounded.Subtitles, Tint.GRAY) { v -> save { it.put("subs", v) } }
                     toggle("Обложка рядом с видео", o.optBoolean("thumbnail", true), icon = Icons.Rounded.Image, tint = Tint.TEAL) { v -> save { it.put("thumbnail", v) } }
                     toggle("Вырезать спонсорские вставки", o.optBoolean("sponsorblock"), "SponsorBlock", Icons.Rounded.ContentCut, Tint.GREEN) { v -> save { it.put("sponsorblock", v) } }
                     toggle("Разбивать по главам", o.optBoolean("split_chapters"), icon = Icons.Rounded.ViewAgenda, tint = Tint.INDIGO) { v -> save { it.put("split_chapters", v) } }
-                    toggle("Файл «_откуда скачано.txt»", o.optBoolean("source_log", true), "Ссылки рядом с файлами", Icons.Rounded.Description, Tint.GRAY) { v -> save { it.put("source_log", v) } }
                 }
             }
-            item(key = "edit") {
-                val h264 = o.optString("edit", "none") == "h264"
-                Group("Копия для монтажа", footer = "H.264 MP4 + AAC для After Effects и Premiere: VP9, AV1 и Opus они не открывают. ProRes на телефоне не делаем — медленно, телефон греется.") {
-                    toggle("Копия H.264", h264, icon = Icons.Rounded.Movie, tint = Tint.PINK) { v -> save { it.put("edit", if (v) "h264" else "none") } }
-                    toggle("Вместо оригинала", o.optBoolean("edit_replace"), "MKV не остаётся", Icons.Rounded.SwapHoriz, Tint.ORANGE, enabled = h264) { v -> save { it.put("edit_replace", v) } }
-                }
-            }
-            item(key = "music") {
+            if (shown("music")) item(key = "music") {
                 val replace = !o.optBoolean("music_no_replace")
-                Group("Музыка") {
+                val footer = if (o.optBoolean("custom_source_priority")) {
+                    "Свой порядок — истина в последней инстанции: источники используются строго сверху вниз, выключенные пропускаются, аккаунты и P2P автоматически не поднимаются."
+                } else {
+                    "В автоматическом режиме сервисы с входом идут первыми; Soulseek и трекеры поднимаются для «Как есть» и FLAC."
+                }
+                Group("Музыка и источники", footer = footer) {
                     nav("Формат", value = MUSIC.firstOrNull { it.first == o.optString("music_format", "best") }?.second ?: "Как есть", icon = Icons.Rounded.MusicNote, tint = Tint.PINK) { sheet = "music" }
-                    nav(
-                        "Soulseek",
-                        value = if (o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()) "Настроен" else "Нужен вход",
-                        subtitle = "P2P: отдельные FLAC-треки; magnet работает и без входа",
-                        icon = Icons.Rounded.People,
-                        tint = Tint.GRAY,
-                    ) { sheet = "soulseek" }
+                    custom("Свой порядок источников порядок источник отключение " + SOURCES.joinToString(" ") { "${it.first} ${it.second}" }) {
+                        SourcePriorityCard(o, env, ::save)
+                    }
                     toggle("Номер трека в имени файла", o.optBoolean("music_numbers", true), icon = Icons.Rounded.FormatListNumbered, tint = Tint.BLUE) { v -> save { it.put("music_numbers", v) } }
+                    toggle("Тексты песен", o.optBoolean("lyrics"), "LRCLIB, с таймингом — .lrc рядом", Icons.Rounded.Lyrics, Tint.TEAL) { v -> save { it.put("lyrics", v) } }
                     toggle("Искать замену недоступным", replace, "На YouTube Music, SoundCloud и других", Icons.Rounded.FindReplace, Tint.ORANGE) { v -> save { it.put("music_no_replace", !v) } }
                     toggle("Замены — в отдельную папку", o.optBoolean("music_replace_dir"), "«_из других мест»", Icons.Rounded.DriveFileMove, Tint.GRAY, enabled = replace) { v -> save { it.put("music_replace_dir", v) } }
                     toggle("Проверять замену по звуку", o.optBoolean("music_verify", true), "Сравнение с образцом Deezer", Icons.Rounded.GraphicEq, Tint.PURPLE) { v -> save { it.put("music_verify", v) } }
-                    toggle("Тексты песен", o.optBoolean("lyrics"), "LRCLIB, с таймингом — .lrc рядом", Icons.Rounded.Lyrics, Tint.TEAL) { v -> save { it.put("lyrics", v) } }
                 }
             }
-            item(key = "acc") {
-                Group("Аккаунты", footer = "Где вы вошли — оттуда звук берётся первым и в лучшем качестве (при формате «Как есть»). Пароли программа не видит: вход — на страницах самих сервисов.") {
-                    nav("VK", value = if (env.vkLogged) "Вход выполнен" else "Войти", icon = Icons.Rounded.People, tint = Tint.BLUE) { h.vkLogin() }
-                    toggle(
-                        "Искать музыку в VK первым",
-                        o.optBoolean("vk_search") && env.vkLogged,
-                        if (env.vkLogged) "Звук прямо из VK" else "Сначала войдите в VK",
-                        enabled = env.vkLogged,
-                    ) { v -> save { it.put("vk_search", v) } }
+            if (shown("accounts")) item(key = "accounts") {
+                val footer = if (o.optBoolean("custom_source_priority")) {
+                    "При своём порядке приоритет задаёт только список источников. Пароли программа не видит: вход — на страницах самих сервисов."
+                } else {
+                    "Где вы вошли — оттуда звук берётся первым и в лучшем качестве (при формате «Как есть»). Пароли программа не видит: вход — на страницах самих сервисов."
+                }
+                Group("Аккаунты", footer = footer) {
+                    nav(
+                        "VK",
+                        value = if (env.vkLogged) "Вход выполнен" else "Войти",
+                        subtitle = "Быстрый вход через VK ID или по паролю",
+                        icon = Icons.Rounded.People,
+                        tint = Tint.BLUE,
+                    ) { sheet = "vk" }
                     nav(
                         "Яндекс Музыка",
                         value = when {
@@ -364,116 +404,40 @@ fun SettingsContent(
                     if (env.scLogged) {
                         toggle("Музыка от аккаунта SoundCloud", o.optBoolean("sc_acc"), "Поиск там первым") { v -> save { it.put("sc_acc", v) } }
                     }
+                    nav(
+                        "Soulseek",
+                        value = if (o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()) "Настроен" else "Нужен вход",
+                        subtitle = "P2P: отдельные FLAC-треки; magnet работает и без входа",
+                        icon = Icons.Rounded.People,
+                        tint = Tint.GRAY,
+                    ) { sheet = "soulseek" }
                 }
             }
-            item(key = "acc-lists") {
-                Group(
-                    "Только списки треков",
-                    footer = "Звук этих сервисов защищён (DRM, шифрование) — программа его не качает и с подпиской, а находит тот же трек в сервисах выше. Поделитесь плейлистом или треком из их приложения — названия возьмутся сами.",
-                ) {
-                    LIST_ONLY.forEach { (name, gives, url) ->
-                        nav(name, subtitle = gives, icon = Icons.Rounded.QueueMusic, tint = Tint.GRAY) { h.openSite(url) }
-                    }
-                }
-            }
-            item(key = "acc-order") {
-                val order = sourceOrder(o)
-                val custom = o.optBoolean("custom_source_priority")
-                val included = mutableListOf<String>()
-                val savedOrder = o.optJSONArray("music_order")
-                for (i in 0 until (savedOrder?.length() ?: 0)) {
-                    val k = savedOrder!!.optString(i)
-                    if (SOURCES.any { it.first == k } && k !in included) included += k
-                }
-                val lossless = o.optString("music_format", "best") in listOf("best", "flac")
-                val soulseek = o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()
-                val active = mapOf(
-                    "vk" to (o.optBoolean("vk_search") && env.vkLogged),
-                    "yandex" to (o.optBoolean("yandex_acc") && env.yaLogged),
-                    "ytmusic" to (o.optBoolean("ytm_acc") && env.ytLogged),
-                    "soundcloud" to (o.optBoolean("sc_acc") && env.scLogged),
-                    "soulseek" to soulseek,
-                    "trackers" to true,
-                )
-                fun move(i: Int, j: Int) {
-                    val m = if (custom) included.toMutableList() else order.toMutableList()
-                    if (custom) {
-                        val from = m.indexOf(order[i])
-                        val to = m.indexOf(order[j])
-                        if (from < 0 || to < 0) return
-                        java.util.Collections.swap(m, from, to)
-                    } else {
-                        java.util.Collections.swap(m, i, j)
-                    }
-                    save { it.put("music_order", org.json.JSONArray(m)) }
-                }
-                val footer = if (custom) {
-                    "Строго сверху вниз, включая замену по прямой ссылке. Выключенные источники пропускаются; аккаунты и P2P не поднимаются автоматически."
-                } else {
-                    "Сервисы с входом идут первыми. При формате «Как есть» или FLAC Soulseek и трекеры автоматически поднимаются в начало; для точного порядка включите свой."
-                }
-                Group("Откуда брать звук", footer = footer) {
-                    toggle("Свой порядок источников", custom, "Строго следовать списку сверху вниз", Icons.Rounded.FormatListNumbered, Tint.PURPLE) { enabled ->
-                        save {
-                            it.put("custom_source_priority", enabled)
-                            if (enabled) it.put("music_order", org.json.JSONArray(order))
-                        }
-                    }
-                    order.forEachIndexed { i, k ->
-                        val name = SOURCES.first { it.first == k }.second
-                        val p2p = k == "soulseek" || k == "trackers"
-                        val status = when {
-                            custom && k !in included -> "Отключён"
-                            k == "soulseek" && !soulseek -> "Без логина пропускается"
-                            p2p && !lossless -> "Только «Как есть» и FLAC"
-                            active[k] == true && custom -> "Доступен"
-                            active[k] == true && p2p -> "FLAC: всегда первым"
-                            active[k] == true -> "Ваш аккаунт — первым"
-                            k == "vk" || k == "yandex" -> "Без входа пропускается"
-                            else -> null
-                        }
-                        item(listOfNotNull(name, status, "порядок источник").joinToString(" ")) { d ->
-                            KitRow(name, status, null, Tint.GRAY, null, d) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (custom) {
-                                        androidx.compose.material3.Switch(
-                                            checked = k in included,
-                                            onCheckedChange = { enabled ->
-                                                save {
-                                                    val current = mutableListOf<String>()
-                                                    val saved = it.optJSONArray("music_order")
-                                                    for (n in 0 until (saved?.length() ?: 0)) {
-                                                        val key = saved!!.optString(n)
-                                                        if (SOURCES.any { source -> source.first == key } && key !in current) current += key
-                                                    }
-                                                    if (enabled && k !in current) current += k
-                                                    if (!enabled) current.remove(k)
-                                                    it.put("music_order", org.json.JSONArray(current))
-                                                }
-                                            },
-                                        )
+            if (shown("accounts")) item(key = "account-lists") {
+                val expanded = listsOpen || query.isNotEmpty()
+                Group(footer = if (expanded && query.isEmpty()) "Звук этих сервисов защищён — программа находит тот же трек в источниках выше. Поделитесь плейлистом или треком, и названия возьмутся автоматически." else null) {
+                    custom("Только списки треков Spotify Deezer Tidal Qobuz Звук Splice " + LIST_ONLY.joinToString(" ") { "${it.first} ${it.second}" }) {
+                        Column {
+                            KitRow(
+                                "Только списки треков (Spotify, Deezer и др.)",
+                                icon = Icons.Rounded.QueueMusic,
+                                tint = Tint.GRAY,
+                                divider = expanded,
+                                onClick = { listsOpen = !listsOpen },
+                            ) { Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown, contentDescription = if (expanded) "Свернуть" else "Развернуть") }
+                            AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                                Column {
+                                    LIST_ONLY.forEachIndexed { i, row ->
+                                        val (name, gives, url) = row
+                                        KitRow(name, gives, Icons.Rounded.QueueMusic, Tint.GRAY, divider = i < LIST_ONLY.lastIndex, nav = true, onClick = { h.openSite(url) })
                                     }
-                                    IconButton(
-                                        onClick = { move(i, i - 1) },
-                                        enabled = i > 0 && (!custom || (k in included && order[i - 1] in included)),
-                                    ) { Icon(Icons.Rounded.KeyboardArrowUp, "Выше") }
-                                    IconButton(
-                                        onClick = { move(i, i + 1) },
-                                        enabled = i < order.lastIndex && (!custom || (k in included && order[i + 1] in included)),
-                                    ) { Icon(Icons.Rounded.KeyboardArrowDown, "Ниже") }
                                 }
                             }
                         }
                     }
                 }
             }
-            item(key = "folder") {
-                Group("Папка загрузок") {
-                    nav("Разложить папку", subtitle = "По «Тема / Канал» — сначала покажу план", icon = Icons.Rounded.AutoFixHigh, tint = Tint.INDIGO) { h.sortFolder() }
-                    nav("Категории", subtitle = "Ключевые слова тем", icon = Icons.Rounded.Category, tint = Tint.ORANGE) { h.topics() }
-                }
-            }
-            item(key = "look") {
+            if (shown("system")) item(key = "look") {
                 val colorsLabel = when {
                     colors == Palette.WALLPAPER -> "Из обоев"
                     colors.startsWith(Palette.THEME_PREFIX) -> env.themes.firstOrNull { it.first == colors.removePrefix(Palette.THEME_PREFIX) }?.second ?: "Тема с ПК"
@@ -489,7 +453,7 @@ fun SettingsContent(
                     nav("Цвета", value = colorsLabel, icon = Icons.Rounded.ColorLens, tint = Tint.PINK) { sheet = "colors" }
                 }
             }
-            item(key = "phone") {
+            if (shown("system")) item(key = "phone") {
                 Group("Телефон") {
                     nav(
                         "Не оптимизировать батарею",
@@ -501,7 +465,7 @@ fun SettingsContent(
                     ) { h.battery() }
                 }
             }
-            item(key = "update") {
+            if (shown("system")) item(key = "update") {
                 val ust by io.github.vivegass.vgd.Updater.state.collectAsState()
                 Group("Обновления", footer = "С GitHub (общий релиз с ПК), файл сверяется по SHA-256. Ставится поверх, если APK подписан тем же ключом.") {
                     nav(
@@ -522,7 +486,7 @@ fun SettingsContent(
                     toggle("Бета-версии", env.updBeta, "Предлагать предварительные выпуски", icon = Icons.Rounded.Science, tint = Tint.ORANGE) { h.updatePrefs(env.updAuto, it) }
                 }
             }
-            item(key = "ytdlp") {
+            if (shown("system")) item(key = "ytdlp") {
                 Group("yt-dlp", footer = "YouTube регулярно ломает старые версии yt-dlp — если видео перестали качаться, обновите.") {
                     nav(if (env.updating) "Обновляю…" else "Обновить yt-dlp", value = env.ytdlp, icon = Icons.Rounded.SystemUpdate, tint = Tint.BLUE, enabled = !env.updating) { h.updateYtdlp() }
                     nav(if (env.checking) "Проверяю…" else "Проверка", subtitle = "yt-dlp, ffmpeg, форматы YouTube — результат в «Журнале»", icon = Icons.Rounded.FactCheck, tint = Tint.GREEN, enabled = !env.checking) { h.check() }
@@ -597,12 +561,30 @@ fun SettingsContent(
             onSelect = { onColors(it); sheet = null },
             onDismiss = { sheet = null },
         )
+        "vk" -> ChoiceSheet(
+            "Вход в VK",
+            buildList {
+                add(Choice("app", "Быстрый вход через VK ID", "Через приложение VK на телефоне"))
+                add(Choice("web", "Войти по номеру или QR", "Страница входа m.vk.com"))
+                if (env.vkLogged) add(Choice("logout", "Выйти из аккаунта"))
+            },
+            "",
+            onSelect = { k ->
+                sheet = null
+                when (k) {
+                    "app" -> h.vkLogin(LoginActivity.MODE_VK_APP)
+                    "web" -> h.vkLogin(LoginActivity.MODE_DEFAULT)
+                    "logout" -> h.vkLogout()
+                }
+            },
+            onDismiss = { sheet = null },
+        )
         "youtube" -> ChoiceSheet(
             "YouTube",
             buildList {
-                add(Choice("login", "Войти в Google", "Во встроенном браузере; Google может не пустить"))
+                add(Choice("login", "Быстрый вход через Google", "Введите почту и нажмите «Да» в уведомлении на телефоне"))
                 add(Choice("file", "Выбрать cookies.txt", "Выгрузите на ПК расширением «Get cookies.txt»"))
-                if (env.hasCookies) add(Choice("clear", "Убрать куки"))
+                if (env.hasCookies || env.ytLogged) add(Choice("clear", "Убрать куки"))
             },
             "",
             onSelect = { k ->
@@ -615,6 +597,184 @@ fun SettingsContent(
             },
             onDismiss = { sheet = null },
         )
+    }
+}
+/** Единая карточка порядка: плавное перетаскивание пальцем с цельной M3-плашкой и сохранением по отпусканию. */
+@Composable
+private fun SourcePriorityCard(
+    o: JSONObject,
+    env: SettingsEnv,
+    save: ((JSONObject) -> Unit) -> Unit,
+) {
+    val custom = o.optBoolean("custom_source_priority")
+    val savedArr = o.optJSONArray("music_order")
+
+    // Начальное множество включённых источников (если массив ещё не задан — включены все)
+    val initialEnabled = remember(savedArr?.toString()) {
+        if (savedArr == null) {
+            SOURCES.map { it.first }.toSet()
+        } else {
+            buildSet {
+                for (i in 0 until savedArr.length()) {
+                    val k = savedArr.optString(i)
+                    if (SOURCES.any { it.first == k }) add(k)
+                }
+            }
+        }
+    }
+
+    var workingOrder by remember { mutableStateOf(sourceOrder(o)) }
+    var enabledSet by remember(initialEnabled) { mutableStateOf(initialEnabled) }
+    var draggingKey by remember { mutableStateOf<String?>(null) }
+    var dragOffset by remember { mutableFloatStateOf(0f) }
+    val heights = remember { mutableStateMapOf<String, Int>() }
+
+    val haptics = LocalHapticFeedback.current
+    val c = MaterialTheme.colorScheme
+    val cardBg = groupColor()
+    val liftedBg = if (c.isDark()) c.surfaceContainerHighest else c.surfaceContainerLow
+
+    val lossless = o.optString("music_format", "best") in listOf("best", "flac")
+    val soulseek = o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()
+    val active = mapOf(
+        "vk" to env.vkLogged,
+        "yandex" to (o.optBoolean("yandex_acc") && env.yaLogged),
+        "ytmusic" to (o.optBoolean("ytm_acc") && env.ytLogged),
+        "soundcloud" to (o.optBoolean("sc_acc") && env.scLogged),
+        "soulseek" to soulseek,
+        "trackers" to true,
+    )
+
+    fun commitToCore(order: List<String> = workingOrder, enabled: Set<String> = enabledSet) {
+        save {
+            it.put("music_order", org.json.JSONArray(order.filter { k -> k in enabled }))
+        }
+    }
+
+    fun setCustom(enabled: Boolean) {
+        save {
+            it.put("custom_source_priority", enabled)
+            if (enabled) {
+                it.put("music_order", org.json.JSONArray(workingOrder.filter { k -> k in enabledSet }))
+            }
+        }
+    }
+
+    Column {
+        KitRow(
+            "Свой порядок источников",
+            "Удерживайте строку и перетаскивайте; выключенные источники пропускаются",
+            Icons.Rounded.FormatListNumbered,
+            Tint.PURPLE,
+            divider = custom,
+            onClick = { setCustom(!custom) },
+        ) { KitSwitch(custom, ::setCustom) }
+
+        AnimatedVisibility(
+            visible = custom,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            Column {
+                workingOrder.forEachIndexed { i, key ->
+                    androidx.compose.runtime.key(key) {
+                        val isDragging = draggingKey == key
+                        val name = SOURCES.first { it.first == key }.second
+                        val sourceEnabled = key in enabledSet
+                        val p2p = key == "soulseek" || key == "trackers"
+                        val status = when {
+                            !sourceEnabled -> "Отключён"
+                            key == "soulseek" && !soulseek -> "Без логина пропускается"
+                            p2p && !lossless -> "Только «Как есть» и FLAC"
+                            active[key] == true -> "Доступен"
+                            key == "vk" || key == "yandex" -> "Без входа пропускается"
+                            else -> null
+                        }
+
+                        val liftedShape = RoundedCornerShape(if (isDragging) 14.dp else 0.dp)
+
+                        androidx.compose.material3.Surface(
+                            shape = liftedShape,
+                            color = if (isDragging) liftedBg else cardBg,
+                            shadowElevation = if (isDragging) 10.dp else 0.dp,
+                            border = if (isDragging) androidx.compose.foundation.BorderStroke(1.dp, c.outlineVariant) else null,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .zIndex(if (isDragging) 10f else 0f)
+                                .onGloballyPositioned { heights[key] = it.size.height }
+                                .graphicsLayer {
+                                    translationY = if (isDragging) dragOffset else 0f
+                                    val sc = if (isDragging) 1.02f else 1f
+                                    scaleX = sc
+                                    scaleY = sc
+                                }
+                                .pointerInput(key) {
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            draggingKey = key
+                                            dragOffset = 0f
+                                        },
+                                        onDragEnd = {
+                                            draggingKey = null
+                                            dragOffset = 0f
+                                            commitToCore()
+                                        },
+                                        onDragCancel = {
+                                            draggingKey = null
+                                            dragOffset = 0f
+                                            commitToCore()
+                                        },
+                                        onDrag = { change, amount ->
+                                            change.consume()
+                                            dragOffset += amount.y
+                                            var idx = workingOrder.indexOf(key)
+                                            while (idx >= 0) {
+                                                if (idx < workingOrder.lastIndex && dragOffset > 0f) {
+                                                    val nextH = (heights[workingOrder[idx + 1]] ?: 0).toFloat()
+                                                    if (nextH <= 0f || dragOffset <= nextH * 0.5f) break
+                                                    val moved = workingOrder.toMutableList()
+                                                    java.util.Collections.swap(moved, idx, idx + 1)
+                                                    workingOrder = moved
+                                                    dragOffset -= nextH
+                                                    idx++
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                } else if (idx > 0 && dragOffset < 0f) {
+                                                    val prevH = (heights[workingOrder[idx - 1]] ?: 0).toFloat()
+                                                    if (prevH <= 0f || -dragOffset <= prevH * 0.5f) break
+                                                    val moved = workingOrder.toMutableList()
+                                                    java.util.Collections.swap(moved, idx, idx - 1)
+                                                    workingOrder = moved
+                                                    dragOffset += prevH
+                                                    idx--
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                } else {
+                                                    break
+                                                }
+                                            }
+                                        },
+                                    )
+                                },
+                        ) {
+                            KitRow(
+                                name,
+                                status,
+                                Icons.Rounded.DragHandle,
+                                Tint.GRAY,
+                                divider = !isDragging && i < workingOrder.lastIndex,
+                                modifier = Modifier.alpha(if (sourceEnabled) 1f else 0.5f),
+                            ) {
+                                KitSwitch(sourceEnabled) { enabled ->
+                                    val next = if (enabled) enabledSet + key else enabledSet - key
+                                    enabledSet = next
+                                    commitToCore(workingOrder, next)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -733,7 +893,10 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
         val p = uri?.let { treeToPath(it) } ?: return@rememberLauncherForActivityResult
         saveNow { it.put("out_dir", p) }
     }
-    val vkLogin = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { env = env.copy(vkLogged = VkAgent.loggedIn()) }
+    val vkLogin = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        env = env.copy(vkLogged = VkAgent.loggedIn())
+        saveNow { it.put("vk_search", env.vkLogged) }
+    }
     fun accounts() = env.copy(
         hasCookies = cookies.isFile,
         ytLogged = runCatching { accountLoggedIn("youtube") }.getOrDefault(false),
@@ -765,7 +928,12 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
     val handler = object : SettingsHandler {
         override fun save(change: (JSONObject) -> Unit) = saveNow {}
         override fun pickFolder() = pickFolder.launch(null)
-        override fun vkLogin() = vkLogin.launch(LoginActivity.intent(ctx, LoginActivity.VK))
+        override fun vkLogin(mode: String) = vkLogin.launch(LoginActivity.intent(ctx, LoginActivity.VK, mode))
+        override fun vkLogout() {
+            LoginActivity.logoutVk()
+            env = env.copy(vkLogged = false)
+            saveNow { it.put("vk_search", false) }
+        }
         override fun youtubeLogin() = ytLogin.launch(LoginActivity.intent(ctx, LoginActivity.YOUTUBE))
         override fun soundcloud() {
             if (env.scLogged) {

@@ -169,7 +169,9 @@ class ScreensTest(private val style: String, private val dark: Boolean) {
             }
         }
         val rowText = "P2P: отдельные FLAC-треки; magnet работает и без входа"
-        rule.onNode(hasScrollAction()).performScrollToNode(hasText(rowText))
+        rule.onNode(androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.HorizontalScrollAxisRange))
+            .performScrollToNode(hasText("Аккаунты"))
+        rule.onNodeWithText("Аккаунты").performClick()
         rule.onNodeWithText(rowText).performClick()
         rule.onNodeWithText("Логин").performTextInput("tester")
         rule.onNodeWithText("Пароль").performTextInput("secret")
