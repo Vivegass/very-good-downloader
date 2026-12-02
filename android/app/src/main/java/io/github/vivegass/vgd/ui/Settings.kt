@@ -354,6 +354,7 @@ fun SettingsContent(
                     toggle("Искать замену недоступным", replace, "На YouTube Music, SoundCloud и других", Icons.Rounded.FindReplace, Tint.ORANGE) { v -> save { it.put("music_no_replace", !v) } }
                     toggle("Замены — в отдельную папку", o.optBoolean("music_replace_dir"), "«_из других мест»", Icons.Rounded.DriveFileMove, Tint.GRAY, enabled = replace) { v -> save { it.put("music_replace_dir", v) } }
                     toggle("Проверять замену по звуку", o.optBoolean("music_verify", true), "Сравнение с образцом Deezer", Icons.Rounded.GraphicEq, Tint.PURPLE) { v -> save { it.put("music_verify", v) } }
+                    toggle("Отсеивать фейковый FLAC", o.optBoolean("music_anti_fake_flac", true), "Проверка спектра против апскейла из MP3", Icons.Rounded.GraphicEq, Tint.GREEN) { v -> save { it.put("music_anti_fake_flac", v) } }
                 }
             }
             if (shown("accounts")) item(key = "accounts") {

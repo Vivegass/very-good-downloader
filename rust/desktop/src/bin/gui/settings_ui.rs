@@ -741,6 +741,16 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
+                "отсеивать фейковый flac",
+                "проверяет спектр высоких частот и пропускает пережатые из mp3 файлы, продолжая поиск настоящего lossless",
+                None,
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.music_anti_fake_flac);
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(
+                ui,
                 "искать замену недоступным трекам",
                 "искать трек на других поддерживаемых сервисах, если оригинал недоступен",
                 None,
