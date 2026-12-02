@@ -915,7 +915,10 @@ impl Downloader {
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) if is_network_error(&m) => break 'search fail(m),
                         Err(DlError::Failed(m)) => {
-                            last_err = format!("{label}: {}", first_line(&m))
+                            let line = first_line(&m);
+                            // Причина в журнал: «искал, не нашёл» без пояснения сбивает с толку.
+                            self.log(format!("{label}: {line}"));
+                            last_err = format!("{label}: {line}");
                         }
                     }
                     continue;
@@ -933,7 +936,12 @@ impl Downloader {
                             last_err = "нашёлся flac, но пережат из lossy".into();
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
-                        Err(DlError::Failed(m)) => last_err = m,
+                        Err(DlError::Failed(m)) => {
+                            // Причина в журнал: молчаливый переход к следующему источнику
+                            // выглядит как «не захотел брать flac».
+                            self.log(format!("{label}: {}", first_line(&m)));
+                            last_err = m;
+                        }
                     }
                     continue;
                 }
@@ -949,7 +957,10 @@ impl Downloader {
                             last_err = "нашёлся flac, но пережат из lossy".into();
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
-                        Err(DlError::Failed(m)) => last_err = m,
+                        Err(DlError::Failed(m)) => {
+                            self.log(format!("{label}: {}", first_line(&m)));
+                            last_err = m;
+                        }
                     }
                     continue;
                 }

@@ -36,6 +36,10 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 /// Откуда брать публичные ARL: известный список сообщества и его зеркала.
 const FEEDS: [&str; 2] = ["https://rentry.co/firehawk52/raw", "https://rentry.co/firehawk52"];
 
+/// Как часто ходить в фиды за новыми ARL, даже если рабочих lossless-токенов так и нет:
+/// без этого каждый трек в lossless-формате заново ждал бы отказы недоступных фидов.
+const SCRAPE_INTERVAL_SECS: u64 = 10 * 60;
+
 // ---------- криптография ----------
 
 mod crypto {
@@ -552,6 +556,8 @@ pub struct ArlPool {
     /// через сколько секунд перепроверять токены (12 ч)
     ttl: u64,
     entries: Mutex<Vec<Entry>>,
+    /// когда последний раз ходили в фиды за новыми ARL (даже безуспешно)
+    scraped_at: Mutex<u64>,
 }
 
 impl Default for ArlPool {
@@ -579,6 +585,7 @@ impl ArlPool {
             entries: Mutex::new(load(&cache)),
             feeds: FEEDS.iter().map(|s| (*s).to_string()).collect(),
             ttl: 12 * 3600,
+            scraped_at: Mutex::new(0),
             cache,
         }
     }
@@ -744,9 +751,18 @@ impl ArlPool {
     }
 
     /// Искать токены в фидах, пока рабочих не наберётся два (или попытки кончатся).
+    /// Не чаще раза в `SCRAPE_INTERVAL_SECS`: неудачный заход (фиды лежат, lossless нет)
+    /// не должен повторяться на каждом треке.
     fn scrape_into(&self, entries: &mut Vec<Entry>, lossless: bool) -> bool {
         if !(entries.is_empty() || (lossless && !entries.iter().any(|e| e.lossless))) {
             return false;
+        }
+        {
+            let mut at = self.scraped_at.lock().unwrap_or_else(|e| e.into_inner());
+            if now().saturating_sub(*at) < SCRAPE_INTERVAL_SECS {
+                return false;
+            }
+            *at = now();
         }
         let known: Vec<String> = entries.iter().map(|e| e.arl.clone()).collect();
         let mut tried = 0usize;
