@@ -129,6 +129,8 @@ pub struct Settings {
     pub spotify_app: bool,
     /// искать замену в VK от аккаунта пользователя (первым, до YouTube Music)
     pub vk_search: bool,
+    /// свой ARL-токен Deezer (192 hex): с ним Deezer отдаёт flac; без — публичные токены
+    pub deezer_arl: String,
     /// тема оформления: "" — тёмная, "light"/… — встроенная, "file:<имя файла>" — своя из папки themes
     pub theme: String,
     /// Яндекс Музыка от аккаунта: звук прямо с Яндекса и поиск замены там
@@ -282,6 +284,7 @@ impl Default for Settings {
             music_anti_fake_flac: true,
             spotify_app: false,
             vk_search: false,
+            deezer_arl: String::new(),
             yandex_acc: false,
             ytm_acc: false,
             sc_acc: false,
