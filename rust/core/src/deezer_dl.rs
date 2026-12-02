@@ -34,7 +34,13 @@ const API: &str = "https://api.deezer.com";
 /// Браузерный User-Agent (как в music.rs и http.rs).
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
 /// Откуда брать публичные ARL: известный список сообщества и его зеркала.
-const FEEDS: [&str; 2] = ["https://rentry.co/firehawk52/raw", "https://rentry.co/firehawk52"];
+const FEEDS: [&str; 3] = [
+    "https://rentry.co/firehawk52/raw",
+    "https://rentry.co/firehawk52",
+    // Telegram-канал Firehawk (веб-зеркало): свежие ARL в последних постах; мёртвые
+    // отбрасывает валидация. Сайт firehawk52.com за Cloudflare-челленджем и автоматике недоступен.
+    "https://t.me/s/deezerarls",
+];
 
 /// Как часто ходить в фиды за новыми ARL, даже если рабочих lossless-токенов так и нет:
 /// без этого каждый трек в lossless-формате заново ждал бы отказы недоступных фидов.
@@ -677,6 +683,12 @@ impl ArlPool {
             self.save(&entries);
         }
         Ok(())
+    }
+
+    /// Есть ли токен уже в пуле (сравнение в нормализованном виде).
+    pub fn contains(&self, arl: &str) -> bool {
+        let arl = arl.trim().to_ascii_lowercase();
+        self.lock().iter().any(|e| e.arl == arl)
     }
 
     /// Прогнать `op` по токенам по порядку: мёртвые выбрасываются на ходу и пробуется

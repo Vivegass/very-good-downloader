@@ -1234,6 +1234,15 @@ impl Downloader {
             })
         }
         let _ = std::fs::create_dir_all(dir);
+        // Свой ARL из настроек — в пул один раз (проверенный кешируется, повторной
+        // валидации на каждый трек нет).
+        let own = self.s.deezer_arl.trim().to_ascii_lowercase();
+        let pool = crate::deezer_dl::global();
+        if !own.is_empty() && !pool.contains(&own) {
+            if let Err(e) = pool.add_arl(&own) {
+                self.log(format!("Deezer: свой ARL не принят — {e}"));
+            }
+        }
         // Расширение подставится по факту: .flac или .mp3.
         let target = dir.join(track_stem(want, name));
         let artist = want.artist.split(',').next().unwrap_or("").trim();
@@ -1251,7 +1260,6 @@ impl Downloader {
             None => vec![search_query],
         };
         let logged = std::cell::RefCell::new(Vec::new());
-        let pool = crate::deezer_dl::global();
         let mut got = None;
         let mut err = String::new();
         for q in &queries {

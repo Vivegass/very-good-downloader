@@ -1108,6 +1108,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             self.ui_soulseek_row(ui);
             ui_kit::SettingCard::divider(ui);
+            self.ui_deezer_arl_row(ui);
+            ui_kit::SettingCard::divider(ui);
             indexed_row(ui, "куки для 18+ и закрытых", "берутся только при необходимости; firefox или cookies.txt обычно удобнее зашифрованных кук chrome", None, |ui| {
                 let previous = self.s.cookies.clone();
                 egui::ComboBox::from_id_salt("cookies").width(120.0).selected_text(browser_name(&self.s.cookies)).show_ui(ui, |ui| {
@@ -1127,8 +1129,7 @@ impl App {
         self.ui_list_accounts(ui, extension);
     }
 
-    fn ui_soulseek_row(&mut self, ui: &mut egui::Ui) {
-        let filled = !self.s.slsk_username.is_empty() && !self.s.slsk_password.is_empty();
+    fn ui_soulseek_row(&mut self, ui: &mut egui::Ui) {        let filled = !self.s.slsk_username.is_empty() && !self.s.slsk_password.is_empty();
         let editing = !filled || self.settings_ui.slsk_edit;
         indexed_row(ui, "soulseek", "логин и пароль для поиска отдельных flac-треков; после смены данных перезапустите программу", Some(ui_kit::StatusBadge::new(if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if filled { "данные заданы" } else { "нет входа" })), |ui| {
             if editing {
@@ -1149,6 +1150,27 @@ impl App {
                 }
             }
         });
+    }
+
+    fn ui_deezer_arl_row(&mut self, ui: &mut egui::Ui) {
+        let filled = !self.s.deezer_arl.trim().is_empty();
+        indexed_row(
+            ui,
+            "deezer (arl)",
+            "токен своего аккаунта: с ним Deezer отдаёт flac; без него — общедоступные токены, обычно mp3 320. Проверяется при первом скачивании, перезапуск не нужен",
+            Some(ui_kit::StatusBadge::new(
+                if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
+                if filled { "задан" } else { "не задан" },
+            )),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.s.deezer_arl)
+                        .password(true)
+                        .hint_text("arl")
+                        .desired_width(160.0),
+                );
+            },
+        );
     }
 
     fn ui_integrations(&mut self, ui: &mut egui::Ui) {
