@@ -775,6 +775,16 @@ impl App {
             }
         });
         self.ui_source_priority(ui);
+        section(ui, SettingsTab::Music, "источники без входа");
+        ui_kit::SettingCard::show(ui, |ui| {
+            indexed_row(
+                ui,
+                "deezer и hi-res шлюз",
+                "без аккаунтов: deezer отдаёт flac или mp3 320 через пул публичных токенов, hi-res шлюз (tidal/qobuz) — только настоящий lossless и в mp3-режиме пропускается; порядок задаётся списком выше",
+                None,
+                |_| {},
+            );
+        });
         section(ui, SettingsTab::Music, "сеть p2p");
         ui_kit::SettingCard::show(ui, |ui| {
             let available = vgd::accounts::p2p_available();
@@ -892,6 +902,8 @@ impl App {
                                     .clickable()
                             } else if logged && requires_login {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "вход выполнен")
+                            } else if key == "hires" && !vgd::accounts::lossless(&self.s) {
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "только lossless")
                             } else {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готов")
                             };
