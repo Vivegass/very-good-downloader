@@ -8,6 +8,9 @@
   const isTrack = () => /^\/(intl-[a-z-]+\/)?track\//.test(location.pathname);
   const isArtist = () => /^\/(intl-[a-z-]+\/)?artist\//.test(location.pathname);
   const ROW_SELECTOR = '[data-testid="tracklist-row"], [role="row"][aria-rowindex], .main-trackList-trackListRow';
+  // Плашки-рубрики в карточке трека («Клип», «Клипы», «Видео», «Clips») — не исполнитель
+  // и не название: без фильтра трек получался как «Клип — <название>».
+  const BADGES = /^(клипы?|видео|shorts?|clips?|videos?)$/i;
 
   /** Сколько треков по заголовку («201 трек», «45 songs»). Без \b: он не работает с кириллицей. */
   function totalFromHeader() {
@@ -48,10 +51,20 @@
       .filter((e) => !e.children.length)
       .map((e) => e.textContent.trim())
       .filter(Boolean))] : [];
-    const title = t?.textContent.trim() || texts.find((x) => !/^\d{1,2}:\d{2}(:\d{2})?$/.test(x) && !/^\d+$/.test(x));
+    const title =
+      t?.textContent.trim() ||
+      texts.find((x) => !BADGES.test(x) && !/^\d{1,2}:\d{2}(:\d{2})?$/.test(x) && !/^\d+$/.test(x));
     if (!title) return null;
-    const linkedArtists = [...new Set([...r.querySelectorAll('a[href*="/artist/"]')].map((a) => a.textContent.trim()))];
-    const textArtists = texts.filter((x) => x !== title && !/^(E|EXPLICIT)$/i.test(x)).join(" ").replace(/\s+•\s+/g, ", ").trim();
+    const linkedArtists = [
+      ...new Set(
+        [...r.querySelectorAll('a[href*="/artist/"]')].map((a) => a.textContent.trim()).filter((x) => !BADGES.test(x))
+      ),
+    ];
+    const textArtists = texts
+      .filter((x) => x !== title && !BADGES.test(x) && !/^(E|EXPLICIT)$/i.test(x))
+      .join(" ")
+      .replace(/\s+•\s+/g, ", ")
+      .trim();
     const album = r.querySelector('a[href*="/album/"]');
     const albumText = album?.textContent.trim() || (cells.length >= 4 ? cells[2]?.textContent.trim() : "") || (isAlbum() ? listName() : "");
     return {
@@ -194,11 +207,14 @@
     if (!w || w.querySelector(".vgd-sp-player")) return;
     const b = VGD.button("vgd-sp-row vgd-sp-player", "Скачать этот трек в Very Good Downloader", (btn) => {
       const title = w.querySelector('[data-testid="context-item-link"]')?.textContent.trim();
-      const artist = [...w.querySelectorAll('[data-testid="context-item-info-artist"]')].map((a) => a.textContent.trim()).join(", ");
+      const artist = [...w.querySelectorAll('[data-testid="context-item-info-artist"]')]
+        .map((a) => a.textContent.trim())
+        .filter((x) => x && !BADGES.test(x))
+        .join(", ");
       const href = w.querySelector('a[href*="/track/"]')?.getAttribute("href") || "";
       const id = href.split("/track/")[1]?.split(/[?#]/)[0];
       if (!title) return VGD.toast("не понял, какой трек играет", "err");
-      VGD.sendTracks(title, "Spotify", [{ id, title, artist }], btn);
+      VGD.sendTracks(BADGES.test(title) ? artist : title, "Spotify", [{ id, title, artist }], btn);
     });
     putAfterAdd(w, b);
   }
