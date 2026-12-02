@@ -188,6 +188,8 @@ pub enum MusicSource {
     Youtube,
     Soulseek,
     Trackers,
+    Deezer,
+    Hires,
 }
 
 impl MusicSource {
@@ -201,6 +203,8 @@ impl MusicSource {
             Self::Youtube => "youtube",
             Self::Soulseek => "soulseek",
             Self::Trackers => "trackers",
+            Self::Deezer => "deezer",
+            Self::Hires => "hires",
         }
     }
 
@@ -216,7 +220,9 @@ impl MusicSource {
                 4 => Self::Audius,
                 5 => Self::Youtube,
                 6 => Self::Soulseek,
-                _ => Self::Trackers,
+                7 => Self::Trackers,
+                8 => Self::Deezer,
+                _ => Self::Hires,
             })
     }
 }
@@ -224,7 +230,10 @@ impl MusicSource {
 /// Источники звука для поиска замены: ключ и название (порядок по умолчанию).
 /// `soulseek` и `trackers` — P2P (сборки ПК и Android с фичей `p2p`): в обычном
 /// режиме при lossless-формате поднимаются наверх (см. `source_order`).
-pub const SOURCES: [(&str, &str); 8] = [
+/// `deezer` — прямое скачивание с Deezer через пул публичных ARL (без входа);
+/// `hires` — Hi-Res шлюз (Tidal/Qobuz), отдаёт только настоящий lossless,
+/// в mp3-формате пропускается.
+pub const SOURCES: [(&str, &str); 10] = [
     ("vk", "VK"),
     ("yandex", "Яндекс Музыка"),
     ("ytmusic", "YouTube Music"),
@@ -233,6 +242,8 @@ pub const SOURCES: [(&str, &str); 8] = [
     ("youtube", "YouTube"),
     ("soulseek", "Soulseek"),
     ("trackers", "Трекеры"),
+    ("deezer", "Deezer"),
+    ("hires", "Hi-Res (Tidal/Qobuz)"),
 ];
 
 /// P2P-источники доступны в сборках ПК и Android с фичей `p2p`.
@@ -398,9 +409,20 @@ mod tests {
                 "ytmusic",
                 "audius",
                 "soulseek",
-                "trackers"
+                "trackers",
+                "deezer",
+                "hires"
             ]
         );
+    }
+
+    #[test]
+    fn new_sources_parse() {
+        // Deezer и Hi-Res шлюз участвуют в порядке источников наравне с остальными.
+        assert_eq!(MusicSource::parse("deezer"), Some(MusicSource::Deezer));
+        assert_eq!(MusicSource::parse("hires"), Some(MusicSource::Hires));
+        assert_eq!(MusicSource::parse("deezer").map(MusicSource::key), Some("deezer"));
+        assert_eq!(MusicSource::parse("hires").map(MusicSource::key), Some("hires"));
     }
 
     #[cfg(feature = "p2p")]
