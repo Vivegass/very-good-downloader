@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.FormatListNumbered
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lyrics
@@ -348,7 +349,7 @@ fun SettingsContent(
                 }
                 Group("Музыка и источники", footer = footer) {
                     nav("Формат", value = MUSIC.firstOrNull { it.first == o.optString("music_format", "best") }?.second ?: "Как есть", icon = Icons.Rounded.MusicNote, tint = Tint.PINK) { sheet = "music" }
-                    custom("Свой порядок источников порядок источник отключение " + SOURCES.joinToString(" ") { "${it.first} ${it.second}" }) {
+                    custom("Свой порядок источников порядок источник отключение deezer arl токен flac " + SOURCES.joinToString(" ") { "${it.first} ${it.second}" }) {
                         SourcePriorityCard(o, env, ::save)
                     }
                     toggle("Номер трека в имени файла", o.optBoolean("music_numbers", true), icon = Icons.Rounded.FormatListNumbered, tint = Tint.BLUE) { v -> save { it.put("music_numbers", v) } }
@@ -414,6 +415,13 @@ fun SettingsContent(
                         icon = Icons.Rounded.People,
                         tint = Tint.GRAY,
                     ) { sheet = "soulseek" }
+                    nav(
+                        "Deezer (ARL)",
+                        value = if (o.optString("deezer_arl").isNotBlank()) "Задан" else "Не задан",
+                        subtitle = "Токен своего аккаунта: FLAC вместо MP3 320",
+                        icon = Icons.Rounded.Key,
+                        tint = Tint.PURPLE,
+                    ) { sheet = "deezer_arl" }
                 }
             }
             if (shown("accounts")) item(key = "account-lists") {
@@ -541,6 +549,18 @@ fun SettingsContent(
                     it.put("slsk_password", password)
                     it.put("slsk_listen_port", port)
                 }
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
+        "deezer_arl" -> DeezerArlDialog(
+            initialArl = obj.optString("deezer_arl"),
+            onSave = { value ->
+                save { it.put("deezer_arl", value.trim()) }
+                sheet = null
+            },
+            onClear = {
+                save { it.put("deezer_arl", "") }
                 sheet = null
             },
             onDismiss = { sheet = null },
@@ -837,6 +857,40 @@ private fun SoulseekDialog(
             )
         },
         dismissButton = { KitButton("Отмена", onDismiss, kind = Btn.TEXT) },
+    )
+}
+
+/** Диалог токена ARL Deezer: со своим аккаунтом источник отдаёт FLAC, без него — общедоступные токены. */
+@Composable
+private fun DeezerArlDialog(
+    initialArl: String,
+    onSave: (String) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var arl by remember(initialArl) { mutableStateOf(initialArl) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Deezer (ARL)") },
+        text = {
+            Column(
+                Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "Токен своего аккаунта Deezer: с ним Deezer отдаёт FLAC. Взять: deezer.com → войти → F12 → Application → Cookies → arl",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                KitTextField(arl, { arl = it }, "ARL (192 hex)", singleLine = true)
+            }
+        },
+        confirmButton = { KitButton("Сохранить", { onSave(arl) }, kind = Btn.TEXT) },
+        dismissButton = {
+            Row {
+                KitButton("Очистить", onClear, kind = Btn.TEXT)
+                KitButton("Отмена", onDismiss, kind = Btn.TEXT)
+            }
+        },
     )
 }
 
