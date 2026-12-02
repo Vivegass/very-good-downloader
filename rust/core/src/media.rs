@@ -171,6 +171,236 @@ pub fn fmt_eta(s: f64) -> String {
     }
 }
 
+// ---------- спектральная проверка lossless («отсеивать фейковый flac») ----------
+
+/// Длина кадра анализа: 8192 отсчёта (~0,19 с) — бин ~5–6 Гц при 44,1/48 кГц.
+const AF_FRAME: usize = 8192;
+
+/// Вердикт одного окна.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfVerdict {
+    /// В окне есть настоящие высокие частоты — файл не пережат.
+    Genuine,
+    /// В окне виден ступенчатый срез спектра — след mp3/aac.
+    Fake,
+    /// Окно слишком тёмое или короткое — судить о нём нельзя.
+    Quiet,
+}
+
+/// Настоящий ли это lossless, а не пережатый из mp3/aac и пересобранный в `.flac`.
+/// `Ok(false)` — фейк, `Ok(true)` — настоящий (или неопределённо тихий), `Err` — проверить
+/// не удалось (нет ffmpeg, файл не читается): в этом случае файл не выбрасываем.
+///
+/// Берутся 2–3 окна по 4 секунды из средней части трека (начало и конец часто тихие), в каждом
+/// через ffmpeg (`f32le` через pipe) считается средний спектр. У пережатых файлов энергия выше
+/// ~16–19,5 кГц оборвана ступенькой, у настоящих записей верх продолжается. Тихие «тёмные»
+/// записи (сольное пианино, эмбиент) не судим — у них верхов и так почти нет.
+pub fn is_authentic_lossless(ffmpeg_path: &Path, audio_path: &Path) -> Result<bool, String> {
+    let (rate, dur) = ffmpeg_audio_info(ffmpeg_path, audio_path);
+    if rate == 0 || dur < 1.0 {
+        return Err("не удалось прочитать сведения о файле".into());
+    }
+    let win = 4.0_f64.min(dur);
+    let starts: Vec<f64> = if dur < win + 2.0 {
+        vec![(dur - win) / 2.0]
+    } else {
+        [0.25, 0.5, 0.75]
+            .into_iter()
+            .map(|f| (dur * f).min(dur - win))
+            .collect()
+    };
+    let mut windows: Vec<Vec<f32>> = Vec::new();
+    for start in starts {
+        if let Some(x) = decode_window(ffmpeg_path, audio_path, start, win) {
+            if x.len() >= AF_FRAME * 2 {
+                windows.push(x);
+            }
+        }
+    }
+    if windows.is_empty() {
+        return Err("ffmpeg не прочитал звук файла".into());
+    }
+    let refs: Vec<&[f32]> = windows.iter().map(Vec::as_slice).collect();
+    Ok(spectral_verdict(rate, &refs) != AfVerdict::Fake)
+}
+
+/// Частота дискретизации аудио (Гц; 0 — не удалось) и длительность (с) по выводу `ffmpeg -i`.
+fn ffmpeg_audio_info(ffmpeg: &Path, audio: &Path) -> (u32, f64) {
+    let text = crate::appinfo::command(ffmpeg)
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(audio)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+        .unwrap_or_default();
+    // «…  Stream #0:1(eng): Audio: flac, 44100 Hz, stereo, s16 …» — частота своего файла,
+    // без перекодирования: пересэмплер сам мог бы срезать верх.
+    let rate = text
+        .lines()
+        .find(|l| l.contains(": Audio:"))
+        .and_then(|l| {
+            l.split(',').find_map(|seg| {
+                let mut parts = seg.trim().split_whitespace();
+                let hz = parts.next()?;
+                hz.parse::<u32>()
+                    .ok()
+                    .filter(|_| parts.next().unwrap_or("").starts_with("Hz"))
+            })
+        })
+        .unwrap_or(0);
+    (rate, parse_probe(&text).duration)
+}
+
+/// Отрывок [start; start+secs) моно `f32le` через pipe, в исходной частоте файла.
+fn decode_window(ffmpeg: &Path, audio: &Path, start: f64, secs: f64) -> Option<Vec<f32>> {
+    let out = crate::appinfo::command(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-ss",
+            &format!("{start:.3}"),
+            "-i",
+        ])
+        .arg(audio)
+        .args([
+            "-t",
+            &format!("{secs:.3}"),
+            "-vn",
+            "-ac",
+            "1",
+            "-f",
+            "f32le",
+            "-",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 4 {
+        return None;
+    }
+    Some(
+        out.stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    )
+}
+
+/// Итог по окнам. Настоящее окно решает в пользу файла (срез кодека виден в любом громком
+/// месте, а не локально); фейк — когда «срез» нашёлся хотя бы в половине окон.
+fn spectral_verdict(rate: u32, windows: &[&[f32]]) -> AfVerdict {
+    let verdicts: Vec<AfVerdict> = windows.iter().map(|w| window_verdict(rate, w)).collect();
+    if verdicts.contains(&AfVerdict::Genuine) {
+        return AfVerdict::Genuine;
+    }
+    let fakes = verdicts.iter().filter(|v| **v == AfVerdict::Fake).count();
+    if fakes * 2 >= windows.len() {
+        AfVerdict::Fake
+    } else {
+        AfVerdict::Quiet
+    }
+}
+
+/// Средний спектр окна (кадры 8192 с перекрытием, окно Ханна) и его проверка.
+/// Пороги в дБ относительно «середины» спектра 4–14 кГц: срез кодека — падение на десятки
+/// децибел в пределах сотни герц, естественное затухание записи плавное и ступенек не делает.
+fn window_verdict(rate: u32, x: &[f32]) -> AfVerdict {
+    let nyq = rate as f64 / 2.0;
+    // Верхние полосы должны существовать, иначе сравнивать не с чем (низкие частоты файла).
+    if nyq < 21_300.0 || x.len() < AF_FRAME {
+        return AfVerdict::Quiet;
+    }
+    let n = AF_FRAME;
+    let half = n / 2;
+    let hann: Vec<f32> = (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos())
+        .collect();
+    let mut psd = vec![0f64; half + 1];
+    let mut frames = 0usize;
+    let mut pos = 0usize;
+    while pos + n <= x.len() {
+        let mut re: Vec<f32> = x[pos..pos + n]
+            .iter()
+            .zip(&hann)
+            .map(|(s, w)| s * w)
+            .collect();
+        let mut im = vec![0f32; n];
+        crate::fingerprint::fft(&mut re, &mut im);
+        for (k, v) in psd.iter_mut().enumerate() {
+            *v += (re[k] * re[k] + im[k] * im[k]) as f64;
+        }
+        frames += 1;
+        pos += half;
+    }
+    if frames == 0 {
+        return AfVerdict::Quiet;
+    }
+    let scale = 1.0 / frames as f64;
+    for v in psd.iter_mut() {
+        *v *= scale;
+    }
+    let total: f64 = psd[1..].iter().sum();
+    let mid = band_mean(&psd, rate, 4_000.0, 14_000.0);
+    let dark = band_mean(&psd, rate, 8_000.0, 15_000.0);
+    let high = band_mean(&psd, rate, 16_500.0, 20_500.0);
+    let high2 = band_mean(&psd, rate, 18_000.0, 21_000.0);
+    // Средней полосы нет (тишина или сплошной бас) — судить нечего.
+    if total <= 0.0 || band_sum(&psd, rate, 4_000.0, 14_000.0) < total * 1e-4 {
+        return AfVerdict::Quiet;
+    }
+    let db = |a: f64, b: f64| 10.0 * (a.max(1e-300) / b).log10();
+    // «Тёмная» запись: в полосе 8–15 кГц почти ничего нет — о верхах судить нельзя, не рискуем.
+    if db(dark, mid) < -38.0 {
+        return AfVerdict::Quiet;
+    }
+    // Ступенчатый срез: под частотой среза содержимое есть, сразу над — обрыв. На самом верху
+    // (20,5 кГц — типичный срез mp3 320) падение требуем резче: у настоящих записей там
+    // нередко просто полка, а не обрыв.
+    let mut fc: f64 = 14_500.0;
+    loop {
+        let above_hi = (fc + 1_000.0).min(nyq - 100.0);
+        if above_hi <= fc + 100.0 {
+            break;
+        }
+        let below = band_mean(&psd, rate, fc - 700.0, fc - 100.0);
+        let above = band_mean(&psd, rate, fc + 100.0, above_hi);
+        let drop = if fc > 19_500.0 { -35.0 } else { -25.0 };
+        if db(below, mid) > -35.0 && db(above, below) < drop {
+            return AfVerdict::Fake;
+        }
+        if fc >= 20_500.0 {
+            break;
+        }
+        fc += 1_000.0;
+    }
+    // Настоящая запись: верх соизмерим с серединой (тише не более чем на ~45–50 дБ).
+    if db(high, mid) > -45.0 && db(high2, mid) > -50.0 {
+        return AfVerdict::Genuine;
+    }
+    AfVerdict::Quiet
+}
+
+/// Границы полосы в номерах бинов среднего спектра (бины 0…N/2).
+fn band_bins(psd_len: usize, rate: u32, lo: f64, hi: f64) -> (usize, usize) {
+    let nyq = rate as f64 / 2.0;
+    let last = (psd_len - 1) as f64;
+    let bin = |f: f64| ((f / nyq) * last).round().clamp(0.0, last) as usize;
+    let a = bin(lo);
+    let b = bin(hi).clamp(a + 1, psd_len - 1);
+    (a, b)
+}
+
+/// Суммарная мощность бинов полосы [lo, hi) Гц.
+fn band_sum(psd: &[f64], rate: u32, lo: f64, hi: f64) -> f64 {
+    let (a, b) = band_bins(psd.len(), rate, lo, hi);
+    psd[a..b].iter().sum()
+}
+
+/// Средняя мощность бина полосы [lo, hi) Гц (PSD): справедливо для полос разной ширины.
+fn band_mean(psd: &[f64], rate: u32, lo: f64, hi: f64) -> f64 {
+    let (a, b) = band_bins(psd.len(), rate, lo, hi);
+    psd[a..b].iter().sum::<f64>() / (b - a) as f64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +445,84 @@ mod tests {
             None
         );
         assert_eq!(id_comment("abc", "https://x/abc"), "[abc] https://x/abc");
+    }
+
+    // ---------- антифейк: синтетические сигналы ----------
+
+    /// Обратное БПФ через сопряжение (длина — степень двойки).
+    fn ifft(re: &mut [f32], im: &mut [f32]) {
+        for v in im.iter_mut() {
+            *v = -*v;
+        }
+        crate::fingerprint::fft(re, im);
+        let n = re.len() as f32;
+        for (r, i) in re.iter_mut().zip(im.iter_mut()) {
+            *r /= n;
+            *i = -*i / n;
+        }
+    }
+
+    /// Шум со спектром 1 до `cut_hz` и нулём выше — «кирпичный» срез, как после кодека.
+    /// Спектр собирается сразу на всю длину, чтобы сигнал был непрерывным без щелчков.
+    fn cut_noise(cut_hz: f64, windows: usize) -> Vec<f32> {
+        let rate = 44_100.0;
+        let len = windows * 4 * 44_100;
+        let n = len.next_power_of_two();
+        let mut re = vec![0f32; n];
+        let mut im = vec![0f32; n];
+        let kcut = ((cut_hz / rate) * n as f64).round() as usize;
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for k in 1..kcut.min(n / 2 - 1) {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let ph = ((rng >> 11) as f64 / (1u64 << 53) as f64) * std::f64::consts::TAU;
+            re[k] = ph.cos() as f32;
+            im[k] = ph.sin() as f32;
+            re[n - k] = re[k];
+            im[n - k] = -im[k];
+        }
+        ifft(&mut re, &mut im);
+        re.truncate(len);
+        re
+    }
+
+    /// Окна анализа по 4 с из синтетического сигнала 44100 Гц.
+    fn windows_of(x: &[f32]) -> Vec<&[f32]> {
+        let w = 4 * 44_100;
+        (0..x.len() / w).map(|i| &x[i * w..(i + 1) * w]).collect()
+    }
+
+    #[test]
+    fn anti_fake_broadband_passes() {
+        // Полный спектр до самого найквиста — настоящий lossless.
+        let x = cut_noise(21_800.0, 3);
+        assert_eq!(
+            spectral_verdict(44_100, &windows_of(&x)),
+            AfVerdict::Genuine
+        );
+    }
+
+    #[test]
+    fn anti_fake_brickwall_cuts_fail() {
+        // 16 кГц — как mp3 128, 19,5 кГц — как mp3 V0/192 или AAC.
+        for cut in [16_000.0, 19_500.0] {
+            let x = cut_noise(cut, 3);
+            assert_eq!(
+                spectral_verdict(44_100, &windows_of(&x)),
+                AfVerdict::Fake,
+                "срез на {cut} Гц"
+            );
+        }
+    }
+
+    #[test]
+    fn anti_fake_quiet_ambient_is_inconclusive() {
+        // Очень тихий тёмный эмбиент: в полосе 8–15 кГц почти ничего нет — не отвергаем.
+        let x: Vec<f32> = cut_noise(6_000.0, 3)
+            .into_iter()
+            .map(|s| s * 0.02)
+            .collect();
+        assert_eq!(spectral_verdict(44_100, &windows_of(&x)), AfVerdict::Quiet);
     }
 }

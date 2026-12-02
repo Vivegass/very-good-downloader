@@ -49,6 +49,11 @@ fn old_default_out() -> String {
         .into_owned()
 }
 
+/// Включённое булево поле для settings.json, где его ещё нет (serde-атрибут `default = "default_true"`).
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -117,6 +122,9 @@ pub struct Settings {
     pub presets: Vec<Preset>,
     /// замену трека сверять по звуку с 30-секундным отрывком оригинала (Deezer)
     pub music_verify: bool,
+    /// спектральная проверка lossless-кандидатов: отбрасывать «flac», пережатый из mp3/aac
+    #[serde(default = "default_true")]
+    pub music_anti_fake_flac: bool,
     /// кнопки в приложении Spotify поставлены — следить, чтобы не пропадали после обновлений Spotify
     pub spotify_app: bool,
     /// искать замену в VK от аккаунта пользователя (первым, до YouTube Music)
@@ -271,6 +279,7 @@ impl Default for Settings {
             edit_replace: false,
             presets: Vec::new(),
             music_verify: true,
+            music_anti_fake_flac: true,
             spotify_app: false,
             vk_search: false,
             yandex_acc: false,
@@ -430,5 +439,17 @@ mod tests {
             ..Default::default()
         });
         assert!(!applied.custom_source_priority);
+    }
+
+    #[test]
+    fn anti_fake_flac_defaults_to_enabled_and_keeps_saved_value() {
+        // Старый settings.json без нового поля — проверка включена.
+        let s: Settings =
+            serde_json::from_str(r#"{"music_format":"flac","music_verify":false}"#).unwrap();
+        assert!(s.music_anti_fake_flac);
+        assert!(Settings::default().music_anti_fake_flac);
+        // Выключенное пользователем сохраняется.
+        let s: Settings = serde_json::from_str(r#"{"music_anti_fake_flac":false}"#).unwrap();
+        assert!(!s.music_anti_fake_flac);
     }
 }

@@ -664,19 +664,27 @@ impl Downloader {
                     let page = str_of(&info, &["webpage_url", "original_url"]).if_empty_else(&src);
                     match self.music_download(info, &want, num, dir, name) {
                         Ok(p) => {
-                            if t.key.starts_with("vk:") {
-                                self.log(format!("«{}» — взял из VK.", want.display()));
-                            }
-                            let from = if t.key.starts_with("vk:") {
-                                "VK".to_string()
+                            // Фейковый lossless (апскейл из mp3) — выбрасываем и ищем настоящий дальше.
+                            if !self.anti_fake_ok(&p, &want, &page) {
+                                self.log(format!(
+                                    "«{}» не подошёл с сервиса — ищу замену.",
+                                    want.display()
+                                ));
                             } else {
-                                site_of(&page)
-                            };
-                            return Ok(Got {
-                                path: p,
-                                from,
-                                url: page,
-                            });
+                                if t.key.starts_with("vk:") {
+                                    self.log(format!("«{}» — взял из VK.", want.display()));
+                                }
+                                let from = if t.key.starts_with("vk:") {
+                                    "VK".to_string()
+                                } else {
+                                    site_of(&page)
+                                };
+                                return Ok(Got {
+                                    path: p,
+                                    from,
+                                    url: page,
+                                });
+                            }
                         }
                         Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                         // Обрыв связи — не повод искать замену: вернёмся к этому же треку, когда сеть появится.
@@ -737,7 +745,15 @@ impl Downloader {
                 self.s.yandex_acc && crate::yandex_acc::logged_in(),
             ) {
                 match self.yandex_download(id, &want, num, dir, name) {
-                    Ok(g) => return Ok(g),
+                    Ok(g) => {
+                        if self.anti_fake_ok(&g.path, &want, "Яндекс Музыка") {
+                            return Ok(g);
+                        }
+                        self.log(format!(
+                            "«{}» не подошёл с Яндекса — ищу замену.",
+                            want.display()
+                        ));
+                    }
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
                     Err(DlError::Failed(m)) => self.log(format!(
@@ -882,7 +898,12 @@ impl Downloader {
                     self.p.message = format!("Ищу на {label}: {}", want.display());
                     self.emit();
                     match self.music_p2p_track(&p2p_query, &want, dir, name, kind) {
-                        Ok(g) => break 'search Ok(g),
+                        Ok(g) => {
+                            if self.anti_fake_ok(&g.path, &want, &g.from) {
+                                break 'search Ok(g);
+                            }
+                            last_err = "нашёлся flac, но пережат из lossy".into();
+                        }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) if is_network_error(&m) => break 'search fail(m),
                         Err(DlError::Failed(m)) => {
@@ -954,6 +975,11 @@ impl Downloader {
                     let page = str_of(&info, &["webpage_url", "original_url"]).if_empty_else(&url);
                     match self.music_download(info, &want, num, dir, name) {
                         Ok(p) => {
+                            // Апскейл из lossy в .flac — выбрасываем и идём к следующему источнику.
+                            if !self.anti_fake_ok(&p, &want, label) {
+                                last_err = "нашёлся flac, но пережат из lossy".into();
+                                continue;
+                            }
                             // Проверка по звуку: тот ли это трек, а не кавер, ремикс или «sped up».
                             if sample.is_none() {
                                 self.p.message = format!("Беру образец звука: {}", want.display());
@@ -1307,6 +1333,47 @@ impl Downloader {
             from: format!("Яндекс Музыка ({codec})"),
             url: format!("https://music.yandex.ru/track/{id}"),
         })
+    }
+
+    /// Спектральная проверка lossless-кандидата (настройка «отсеивать фейковый flac»).
+    /// false — файл выброшен (удалён, причина в журнале); true — проверки не было или файл настоящий.
+    fn anti_fake_ok(&mut self, p: &Path, want: &Track, source: &str) -> bool {
+        if !self.s.music_anti_fake_flac {
+            return true;
+        }
+        // Формат «flac» — проверяем любой lossless-файл, «как есть» — только .flac;
+        // lossy (mp3/m4a/opus) спектром не судят, там срез и так есть.
+        let ext = p
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let applies = match self.s.music_format.as_str() {
+            "flac" => crate::media::is_lossless_extension(&ext),
+            "best" => ext == "flac",
+            _ => false,
+        };
+        if !applies {
+            return true;
+        }
+        self.p.message = format!("Проверяю спектр: {}", want.display());
+        self.emit();
+        match crate::media::is_authentic_lossless(&crate::appinfo::tool("ffmpeg"), p) {
+            Ok(true) => true,
+            Ok(false) => {
+                self.log(format!(
+                    "пропуск фейкового FLAC (апскейл из lossy): {source}"
+                ));
+                let _ = std::fs::remove_file(p);
+                let _ = std::fs::remove_file(p.with_extension("lrc"));
+                false
+            }
+            Err(m) => {
+                self.log(format!(
+                    "Проверку спектра не удалось сделать ({m}) — оставляю файл."
+                ));
+                true
+            }
+        }
     }
 
     /// Поиск: (ссылка, название) лучших совпадений.
