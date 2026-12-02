@@ -26,7 +26,9 @@ use crate::settings::Settings;
 pub use soulseek::SoulseekProvider;
 pub use stream::{serve_async_stream, serve_stream, StreamServer};
 pub use torrent::{TorrentFile, TorrentProvider};
-pub use trackers::{pick_track_file, search_trackers, TrackerHit};
+pub use trackers::{
+    pick_track_file, search_torznab, search_trackers, TorrentCandidate, TrackerHit,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum P2pError {
