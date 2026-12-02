@@ -1,23 +1,24 @@
 //! Настоящие lossless-источники без аккаунтов: Tidal и Qobuz через публичные прокси-API
-//! (Monochrome / hifi-api / squid-совместимые JSON-шлюзы).
-//!
-//! Модуль самодостаточен и пока не подключён к загрузчику: на следующем шаге `lib.rs`
-//! получит `pub mod lossless_gw;`, а `music_dl.rs` вызовет `download_lossless_gateway`
-//! как ещё один источник в порядке приоритета (поля `music::Track` ложатся в
-//! `TrackQuery` напрямую: `artist`, `title`, `duration`, `isrc`).
+//! (Monochrome / hifi-api / squid-совместимые JSON-шлюзы). Подключён к каскаду музыки
+//! как источник `hires` (см. `music_dl.rs`).
 //!
 //! Как это работает:
-//! 1. `GatewayPool` держит список адресов шлюзов (переменная окружения
-//!    `VGD_LOSSLESS_GATEWAYS` через запятую, иначе встроенный список) и пробует их
-//!    по порядку: 403/429/5xx, страница Cloudflare или таймаут — экземпляр уходит
-//!    на кулдаун (в памяти, с ростом при повторах), запрос мгновенно идёт к следующему.
-//! 2. Трек разрешается по ISRC (если известен), иначе поиском «исполнитель + название»;
+//! 1. `GatewayPool` держит список адресов шлюзов: переменная окружения
+//!    `VGD_LOSSLESS_GATEWAYS` через запятую (она — истина, списки не трогаем), иначе —
+//!    встроенный список, который сам пополняется из машиночитаемых фидов (см. `FEED_URLS`):
+//!    инстанты сообщества мигрируют, зашитые адресы живут неделями. Больной шлюз (403/429/5xx,
+//!    страница Cloudflare или таймаут) уходит на кулдаун с ростом при повторах, запрос
+//!    мгновенно идёт к следующему.
+//! 2. Поддержаны оба поколения диалекта: новое Monochrome (`/search/?s=`, `/search/?i=`,
+//!    `/trackManifests/?…`, `/track/?…`, обёртка `data`) и прежнее hifi-api
+//!    (`/search?q=`, `/track/isrc/…`, `/track/{id}/playbackinfopostpaywall`).
+//! 3. Трек разрешается по ISRC (если известен), иначе поиском «исполнитель + название»;
 //!    кандидаты жёстко фильтруются по совпадению имени/названия и длительности (±4 с),
 //!    чтобы не взять живую версию, ремикс или чужую запись.
-//! 3. Поток запрашивается сначала в высшем lossless-качестве (Tidal `HI_RES_LOSSLESS`,
+//! 4. Поток запрашивается сначала в высшем lossless-качестве (Tidal `HI_RES_LOSSLESS`,
 //!    Qobuz format_id 27 — 24-бит FLAC), затем в LOSSLESS / 6 (16 бит, 44,1 кГц).
 //!    AAC/MP3 этот модуль не принимает никогда. Ответом может быть прямая ссылка
-//!    или base64-манифест Tidal (`application/vnd.tidal.bts` с `urls: [...]`);
+//!    или base64-манифест Tidal (`urls: [...]`, mime заявлен или опущен — Monochrome);
 //!    файл стримится в целевой `.flac` и до `Ok` проверяется по магии `fLaC`
 //!    (или MP4-контейнер с ALAC внутри).
 
@@ -49,13 +50,24 @@ const FLAC_MAGIC: &[u8; 4] = b"fLaC";
 /// Заголовок запросов к шлюзам: пустой или «урлек» у некоторых экземпляров вызывает 403.
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
 
-/// Встроенные публичные экземпляры (мигрируют — актуальный список удобнее задать через
-/// `VGD_LOSSLESS_GATEWAYS`): Tidal-совместимые Monochrome / hifi-api / squid и
-/// Qobuz-совместимые squid / qobuz-dl.
+/// Машиночитаемые списки инстантов: официальный JSON Monochrome (обновляется сообществом)
+/// и общественный gist FLACidal. Проверяются по порядку, первый удачный ответ используется.
+const FEED_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/monochrome-music/monochrome/main/public/instances.json",
+    "https://gist.githubusercontent.com/kushiemoon-dev/91914420f2d4378737dd9f1f1ac3dfc9/raw",
+];
+/// Как часто тянуть списки инстантов (в памяти; после перезапуска — при первом обращении).
+const FEED_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// Встроенные экземпляры (проверены 2026-12: домены `.tf`/`squid.wtf` пропали из DNS,
+/// vercel-деплой отключён — потому живые адреса приходят из `FEED_URLS`, а список ниже
+/// лишь стартовая точка). Свой список — `VGD_LOSSLESS_GATEWAYS`.
 const BUILTIN_GATEWAYS: &[&str] = &[
-    "https://hifi-api.vercel.app",
+    "https://monochrome-api.samidy.com",
+    "https://tracks.monochrome.st",
+    "https://dabmusic.xyz",
+    // старая гвардия: могут воскреснуть, отказы гасятся кулдаунами
     "https://tidal.monochrome.to",
-    "https://tidal.squid.wtf",
     "https://qobuz.squid.wtf",
 ];
 
@@ -136,19 +148,30 @@ pub enum TryError {
 pub struct GatewayPool {
     gateways: Mutex<Vec<Gateway>>,
     cooldown: Duration,
+    /// когда последний раз тянули списки инстантов (in-memory)
+    feed_at: Mutex<Option<Instant>>,
+    /// пул из встроенного списка (без пользовательского override) — фиды пополняют его сами
+    feeds_enabled: bool,
 }
 
 impl GatewayPool {
-    /// Пул из переменной окружения или встроенного списка.
+    /// Пул из переменной окружения или встроенного списка; последний сам пополняется
+    /// из машиночитаемых фидов, список пользователя — нет.
     pub fn from_env() -> Self {
-        let bases = std::env::var(ENV_GATEWAYS)
-            .ok()
-            .and_then(|s| {
-                let v = parse_gateways(&s);
-                (!v.is_empty()).then_some(v)
-            })
-            .unwrap_or_else(|| BUILTIN_GATEWAYS.iter().map(|s| s.to_string()).collect());
-        Self::new(bases)
+        match std::env::var(ENV_GATEWAYS).ok().and_then(|s| {
+            let v = parse_gateways(&s);
+            (!v.is_empty()).then_some(v)
+        }) {
+            Some(bases) => Self::new(bases),
+            None => Self::default_feeds(),
+        }
+    }
+
+    /// Встроенный список с включённым автообновлением из фидов.
+    fn default_feeds() -> Self {
+        let mut pool = Self::new(BUILTIN_GATEWAYS.iter().map(|s| s.to_string()).collect());
+        pool.feeds_enabled = true;
+        pool
     }
 
     /// Пул из адресов: вид API определяется по адресам (`qobuz…` — Qobuz, остальное — Tidal).
@@ -169,6 +192,8 @@ impl GatewayPool {
         Self {
             gateways: Mutex::new(gateways),
             cooldown: COOLDOWN,
+            feed_at: Mutex::new(None),
+            feeds_enabled: false,
         }
     }
 
@@ -180,6 +205,47 @@ impl GatewayPool {
         let mut pool = Self::new(bases.into_iter().map(String::from).collect());
         pool.cooldown = cooldown;
         pool
+    }
+
+    /// Потянуть машиночитаемые списки инстантов (не чаще `FEED_TTL`) и добавить новые.
+    /// Список пользователя (`VGD_LOSSLESS_GATEWAYS`) — истина: фиды отключены.
+    pub fn refresh_from_feeds(&self) {
+        if !self.feeds_enabled {
+            return;
+        }
+        {
+            let mut at = self.feed_at.lock().unwrap();
+            if at.map(|t| t.elapsed() < FEED_TTL).unwrap_or(false) {
+                return;
+            }
+            // отмечаем до запросов: упавший фид не должен долбиться при каждом скачивании
+            *at = Some(Instant::now());
+        }
+        let mut found: Vec<String> = Vec::new();
+        for url in FEED_URLS {
+            match fetch_text(url) {
+                Ok(text) => found.extend(parse_instance_feed(&text)),
+                Err(_) => continue,
+            }
+        }
+        self.add_missing(found);
+    }
+
+    /// Добавить неизвестные экземпляры (нормализация, вид API по адресу; предел `MAX_GATEWAYS`).
+    fn add_missing(&self, bases: Vec<String>) {
+        let mut gateways = self.gateways.lock().unwrap();
+        for b in bases {
+            let gw = Gateway {
+                kind: infer_kind(&b),
+                base: normalize_base(&b),
+                cool_until: None,
+                fails: 0,
+            };
+            if gateways.len() >= MAX_GATEWAYS || gateways.iter().any(|g| g.base == gw.base) {
+                continue;
+            }
+            gateways.push(gw);
+        }
     }
 
     /// Адреса шлюзов по порядку (для журнала и тестов).
@@ -273,6 +339,36 @@ pub fn parse_gateways(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Инстанты из тела фида: ключи `api`/`streaming`/`tidal` — Tidal-диалект, `qobuz` — Qobuz
+/// (адресам без слова «qobuz» добавляется префикс-пометка вида API), верхний массив строк
+/// тоже допустим. Прочие ключи (например `amazon`) не берём: их диалект модуль не знает.
+pub fn parse_instance_feed(text: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    if let Some(a) = v.as_array() {
+        return a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for key in ["api", "streaming", "tidal", "qobuz"] {
+        let Some(a) = v.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for u in a.iter().filter_map(Value::as_str) {
+            if key == "qobuz" && !u.to_ascii_lowercase().contains("qobuz") {
+                out.push(format!("qobuz:{u}"));
+            } else {
+                out.push(u.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Адрес без лишнего: префиксы `tidal:`/`qobuz:` сняты, схема добавлена, хвостовой «/» убран.
 fn normalize_base(base: &str) -> String {
     let b = base
@@ -328,11 +424,14 @@ struct Candidate {
     sample_rate: f64,
 }
 
-/// Скачать настоящий FLAC трека через общий пул шлюзов.
+/// Скачать настоящий FLAC трека через общий пул шлюзов; список шлюзов при этом
+/// сам пополняется из машиночитаемых фидов (не чаще раза в сутки).
 /// `Ok(true)` — файл готов и проверен; `Ok(false)` — lossless не нашёлся ни на одном шлюзе;
 /// `Err` — все шлюзы недоступны (сеть, кулдауны).
 pub fn download_lossless_gateway(q: &TrackQuery, dst: &Path) -> Result<bool, String> {
-    download_with_pool(GatewayPool::global(), q, dst)
+    let pool = GatewayPool::global();
+    pool.refresh_from_feeds();
+    download_with_pool(pool, q, dst)
 }
 
 /// То же с явным пулом (для проверок и отдельных списков шлюзов).
@@ -462,9 +561,21 @@ fn collect_candidates(v: &Value, q: &TrackQuery) -> Vec<Candidate> {
         }
         out.push(Candidate {
             id,
-            bit_depth: f_of(t, &["maximum_bit_depth", "bitDepth", "bit_depth"]).unwrap_or(0.0),
-            sample_rate: f_of(t, &["maximum_sampling_rate", "sampleRate", "sampling_rate"])
-                .unwrap_or(0.0),
+            bit_depth: f_of(
+                t,
+                &["maximumBitDepth", "maximum_bit_depth", "bitDepth", "bit_depth"],
+            )
+            .unwrap_or(0.0),
+            sample_rate: f_of(
+                t,
+                &[
+                    "maximumSamplingRate",
+                    "maximum_sampling_rate",
+                    "sampleRate",
+                    "sampling_rate",
+                ],
+            )
+            .unwrap_or(0.0),
         });
     };
     // одиночный объект (ответ ISRC-поиска)…
@@ -699,11 +810,47 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// URL-ы потока из ответа шлюза: base64-манифест, распакованный манифест или прямая ссылка.
+/// Некоторые шлюзы заворачивают ответ в объект `data` или массив записей (Monochrome).
 fn extract_stream_urls(v: &Value) -> Result<Vec<String>, TryError> {
-    // манифест Tidal: строка base64 с заявленным mime
+    // обёртка {"data": …} (объект или массив) — спускаемся внутрь
+    let mut v = v;
+    if let Some(d) = v.get("data") {
+        if d.is_array() {
+            return extract_stream_urls(d);
+        }
+    }
+    for _ in 0..3 {
+        match v.get("data") {
+            Some(d) if d.is_object() => v = d,
+            _ => break,
+        }
+    }
+    // массив записей (сведения трека + playback): побеждает первая со ссылкой
+    if let Some(arr) = v.as_array() {
+        let mut last = TryError::Skip("в массиве ответа нет ссылок".into());
+        for e in arr {
+            match extract_stream_urls(e) {
+                Ok(u) if !u.is_empty() => return Ok(u),
+                Ok(_) => {}
+                Err(m) => last = m,
+            }
+        }
+        return Err(last);
+    }
+    // манифест Tidal: строка base64; mime заявляют не все шлюзы (Monochrome) — тогда
+    // пробуем разобрать как стандартный манифест без проверки типа
     if let Some(man) = s_of(v, &["manifest"]) {
         let mime = s_of(v, &["manifestMimeType", "manifest_mime_type"]).unwrap_or_default();
-        return match decode_manifest(&mime, &man) {
+        let ok_mime = mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case(MANIFEST_MIME);
+        return match decode_manifest(
+            if ok_mime { &mime } else { MANIFEST_MIME },
+            &man,
+        ) {
             Ok(urls) if !urls.is_empty() => Ok(urls),
             Ok(_) => Err(TryError::Skip("в манифесте нет ссылок".into())),
             Err(m) => Err(TryError::Skip(m)),
@@ -885,6 +1032,22 @@ fn fetch_json_any(urls: &[String]) -> Result<Value, TryError> {
     Err(last)
 }
 
+/// GET текста (для фидов со списками инстантов); html не считаем ошибкой фида — парсер
+/// сам вернёт пустой список.
+fn fetch_text(url: &str) -> Result<String, String> {
+    let r = http::get(url)
+        .ua(UA)
+        .header("Accept", "application/json, text/plain, */*")
+        .timeout(READ_SECS)
+        .connect_timeout(CONNECT_SECS)
+        .send()
+        .map_err(|e| e)?;
+    if !(200..300).contains(&r.status) {
+        return Err(format!("фид вернул код {}", r.status));
+    }
+    Ok(r.text())
+}
+
 // ---------- адреса API ----------
 
 /// `{base}/{path}`.
@@ -906,11 +1069,17 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-/// Поиск по названию: у Qobuz два варианта пути (catalog/search, затем track/search).
+/// Поиск по названию: сначала новое поколение диалекта (Monochrome: `search/?s=` — треки,
+/// `search/?q=` — общий поиск), затем прежний hifi-api (`search?q=`). У Qobuz два варианта
+/// пути (catalog/search, затем track/search).
 fn search_urls(kind: ApiKind, base: &str, query: &str) -> Vec<String> {
     let q = urlencode(query);
     match kind {
-        ApiKind::Tidal => vec![api(base, &format!("search?q={q}&limit=16"))],
+        ApiKind::Tidal => vec![
+            api(base, &format!("search/?s={q}&limit=16")),
+            api(base, &format!("search/?q={q}")),
+            api(base, &format!("search?q={q}&limit=16")),
+        ],
         ApiKind::Qobuz => vec![
             api(base, &format!("catalog/search?q={q}&limit=16")),
             api(base, &format!("track/search?q={q}&limit=16")),
@@ -918,21 +1087,31 @@ fn search_urls(kind: ApiKind, base: &str, query: &str) -> Vec<String> {
     }
 }
 
-/// Разрешение по ISRC: только у Tidal-совместимых шлюзов; Qobuz ищется текстом.
+/// Разрешение по ISRC: Monochrome ищет параметром `search/?i=`, у старых шлюзов путь
+/// `track/isrc/{isrc}`; Qobuz текстом (ISRC-пути у него нет).
 fn isrc_urls(kind: ApiKind, base: &str, isrc: &str) -> Vec<String> {
     match kind {
-        ApiKind::Tidal => vec![api(base, &format!("track/isrc/{isrc}"))],
+        ApiKind::Tidal => vec![
+            api(base, &format!("search/?i={isrc}")),
+            api(base, &format!("track/isrc/{isrc}")),
+        ],
         ApiKind::Qobuz => Vec::new(),
     }
 }
 
-/// Запрос потока в ступени качества.
+/// Запрос потока в ступени качества: Monochrome (`trackManifests/?…`, затем `track/?…`),
+/// затем прежние hifi-api-пути.
 fn playback_urls(kind: ApiKind, base: &str, id: &str, quality: u32) -> Vec<String> {
     let id = safe_id(id);
     match kind {
         ApiKind::Tidal => {
             let q = kind.quality_param(quality);
             vec![
+                api(
+                    base,
+                    &format!("trackManifests/?id={id}&quality={q}&adaptive=false"),
+                ),
+                api(base, &format!("track/?id={id}&quality={q}")),
                 api(
                     base,
                     &format!(
@@ -1009,6 +1188,118 @@ mod tests {
         // ответ без ссылок
         let v: Value = serde_json::from_str(r#"{"error":"nothing"}"#).unwrap();
         assert!(extract_stream_urls(&v).is_err());
+    }
+
+    #[test]
+    fn stream_url_extraction_monochrome_shapes() {
+        let b64 =
+            base64::engine::general_purpose::STANDARD.encode(r#"{"urls":["https://cdn/m.flac"]}"#);
+        // ответ завёрнут в объект data, манифест без заявленного mime
+        let v: Value = serde_json::from_str(&format!(
+            r#"{{"data":{{"manifest":"{b64}"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(extract_stream_urls(&v).unwrap(), ["https://cdn/m.flac"]);
+        // data — массив записей: ссылка в одной из них
+        let v: Value = serde_json::from_str(&format!(
+            r#"{{"data":[{{"id":1,"duration":200}},{{"manifest":"{b64}"}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(extract_stream_urls(&v).unwrap(), ["https://cdn/m.flac"]);
+        // сам ответ — массив записей (trackManifests)
+        let v: Value = serde_json::from_str(&format!(
+            r#"[{{"id":7,"duration":180}},{{"manifestMimeType":"{MANIFEST_MIME}","manifest":"{b64}"}}]"#
+        ))
+        .unwrap();
+        assert_eq!(extract_stream_urls(&v).unwrap(), ["https://cdn/m.flac"]);
+        // data без ссылок
+        let v: Value = serde_json::from_str(r#"{"data":{"status":"nope"}}"#).unwrap();
+        assert!(extract_stream_urls(&v).is_err());
+    }
+
+    // ---------- диалект Monochrome и фиды инстансов ----------
+
+    #[test]
+    fn monochrome_dialect_urls_first() {
+        // поиск: новое поколение раньше прежнего hifi-api
+        let urls = search_urls(ApiKind::Tidal, "https://gw.example", "Daft Punk");
+        assert_eq!(
+            urls[0],
+            "https://gw.example/search/?s=Daft%20Punk&limit=16",
+            "поиск Monochrome первым"
+        );
+        assert!(urls.contains(&"https://gw.example/search/?q=Daft%20Punk".to_string()));
+        assert!(urls.contains(&"https://gw.example/search?q=Daft%20Punk&limit=16".to_string()));
+        // ISRC: параметр поиска Monochrome раньше пути hifi-api
+        let urls = isrc_urls(ApiKind::Tidal, "https://gw.example", "FRZ2174600570");
+        assert_eq!(urls[0], "https://gw.example/search/?i=FRZ2174600570");
+        assert_eq!(urls[1], "https://gw.example/track/isrc/FRZ2174600570");
+        // поток: trackManifests и track/? раньше playbackinfopostpaywall
+        let urls = playback_urls(ApiKind::Tidal, "https://gw.example", "12345", 27);
+        assert!(urls[0].starts_with("https://gw.example/trackManifests/?id=12345"));
+        assert!(urls[1].starts_with("https://gw.example/track/?id=12345"));
+        assert!(urls[2].contains("track/12345/playbackinfopostpaywall"));
+        assert!(urls[3].contains("playbackinfo/12345"));
+    }
+
+    #[test]
+    fn parse_instance_feed_shapes() {
+        // официальный JSON Monochrome: api + streaming
+        let monochrome = r#"{
+            "api": ["https://eu-central.example", "https://us-west.example"],
+            "streaming": ["https://stream.example"]
+        }"#;
+        let v = parse_instance_feed(monochrome);
+        assert_eq!(v.len(), 3);
+        assert!(v.contains(&"https://stream.example".to_string()));
+        // gist FLACidal: tidal/qobuz/amazon — amazon пропускаем, qobuz без метки получает префикс
+        let flacidal = r#"{
+            "tidal": ["https://t1.example", "https://t2.example"],
+            "qobuz": ["https://qobuz.example/api", "https://plain.example"],
+            "amazon": ["https://lucida.to"]
+        }"#;
+        let v = parse_instance_feed(flacidal);
+        assert!(v.contains(&"https://t1.example".to_string()));
+        assert!(v.contains(&"qobuz:https://plain.example".to_string()));
+        assert!(v.contains(&"https://qobuz.example/api".to_string()));
+        assert!(!v.iter().any(|u| u.contains("lucida")), "amazon не берём");
+        // верхний массив строк
+        assert_eq!(
+            parse_instance_feed(r#"["https://a.example","https://b.example"]"#).len(),
+            2
+        );
+        // мусор и html — пусто, не паника
+        assert!(parse_instance_feed("not json").is_empty());
+        assert!(parse_instance_feed("<html>instance list</html>").is_empty());
+    }
+
+    #[test]
+    fn feed_refresh_enabled_only_for_default_pool_and_dedupes() {
+        // встроенный пул — фиды включены, свой список — нет
+        let default = GatewayPool::default_feeds();
+        assert!(default.feeds_enabled);
+        let own = GatewayPool::new(vec!["https://my.example".into()]);
+        assert!(!own.feeds_enabled);
+        // новые инстанты добавляются, повторы и предел соблюдаются, вид API — по адресу
+        default.add_missing(vec![
+            "https://fresh.example".into(),                  // новый
+            default_first_base().to_string(),                // повтор (нормализованное имя)
+            "qobuz:https://plain-qobuz.example".into(),      // помеченный qobuz
+        ]);
+        {
+            let gateways = default.gateways.lock().unwrap();
+            assert!(gateways.iter().any(|g| g.base == "https://fresh.example"));
+            assert!(gateways.iter().any(|g| g.base == "https://plain-qobuz.example" && g.kind == ApiKind::Qobuz));
+            assert!(
+                gateways.iter().filter(|g| g.base == default_first_base()).count() == 1,
+                "повтор не дублируется"
+            );
+        }
+    }
+
+    /// Нормализованный адрес первого встроенного шлюза (для проверки дедупликации).
+    fn default_first_base() -> String {
+        normalize_base(BUILTIN_GATEWAYS[0])
     }
 
     // ---------- (b) проверка контейнера против html/ошибок ----------
