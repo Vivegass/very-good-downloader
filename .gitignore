@@ -3,3 +3,11 @@ release/
 
 # внутренние заметки (личные данные прежнего владельца) — только локально
 HANDOFF.md
+
+# рабочие артефакты агентов/сборки — локально
+runtime-checks/
+android/.android-build/
+android/gradle-out.txt
+android/gradle-err.txt
+.release-tools/gh/
+.release-tools/gh.zip
