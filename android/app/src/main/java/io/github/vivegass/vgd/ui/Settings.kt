@@ -194,6 +194,8 @@ private val SOURCES = listOf(
     "youtube" to "YouTube",
     "soulseek" to "Soulseek",
     "trackers" to "Трекеры",
+    "deezer" to "Deezer",
+    "hires" to "Hi-Res (Tidal/Qobuz)",
 )
 
 /** Сервисы, у которых программа берёт только список треков (звук защищён): название, что даёт, сайт. */
@@ -644,6 +646,10 @@ private fun SourcePriorityCard(
         "soundcloud" to (o.optBoolean("sc_acc") && env.scLogged),
         "soulseek" to soulseek,
         "trackers" to true,
+        // Deezer качает через пул публичных ARL-токенов — вход пользователю не нужен, готов всегда.
+        "deezer" to true,
+        // Hi-Res шлюз отдаёт настоящий FLAC, но в mp3-формате пропускается — работает только в lossless.
+        "hires" to lossless,
     )
 
     fun commitToCore(order: List<String> = workingOrder, enabled: Set<String> = enabledSet) {
@@ -687,6 +693,7 @@ private fun SourcePriorityCard(
                             !sourceEnabled -> "Отключён"
                             key == "soulseek" && !soulseek -> "Без логина пропускается"
                             p2p && !lossless -> "Только «Как есть» и FLAC"
+                            key == "hires" && !lossless -> "Только lossless"
                             active[key] == true -> "Доступен"
                             key == "vk" || key == "yandex" -> "Без входа пропускается"
                             else -> null
