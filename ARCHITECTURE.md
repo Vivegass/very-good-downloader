@@ -1,6 +1,6 @@
 # Very Good Downloader — архитектура
 
-Корень ниже — `YouTubeDownloader/`. Версия общая: `rust/Cargo.toml [workspace.package]` (сейчас `1.17.0`). Ядро Rust общее для Windows/Android; загрузку выполняют внешние `yt-dlp` + `ffmpeg` (`deno` на Windows, QuickJS на Android), а не сам Rust. Дизайн-система desktop-интерфейса описана в `docs/DESIGN_SYSTEM.md`; визуальная карта этого документа — `ARCHITECTUREmap.svg` (markmap).
+Корень ниже — `YouTubeDownloader/`. Версия общая: `rust/Cargo.toml [workspace.package]` (сейчас `1.18.0`). Ядро Rust общее для Windows/Android; загрузку выполняют внешние `yt-dlp` + `ffmpeg` (`deno` на Windows, QuickJS на Android), а не сам Rust. Дизайн-система desktop-интерфейса описана в `docs/DESIGN_SYSTEM.md`; визуальная карта этого документа — `ARCHITECTUREmap.svg` (markmap).
 
 ## 1. Репозиторий и Cargo workspace
 
@@ -30,8 +30,10 @@
 | `downloader/mix.rs` | Видео→треки: главы yt-dlp → таймкоды описания → закреплённый комментарий; одна загрузка звука, нарезка ffmpeg (lossy — стрим-копированием без пережатия, правильное расширение), теги/cover/m3u8. |
 | `music.rs` | `Track`, `MusicList`, распознавание music/search/`vgdlist:`; резолверы Spotify/Apple/Yandex/Deezer/Tidal/VK/Splice; Odesli/song.link удалён — Amazon Music/Qobuz/Звук/Beatport работают вводом «исполнитель — название» или списком из расширения; `save_list/read_list`, Deezer ISRC/preview/дискография, Audius, LRCLIB, сопоставление кандидатов. |
 | `catalog.rs` | Открытый Deezer API: параллельный поиск артистов/альбомов/треков и релизы артиста; результат превращает в Deezer URL (`#vgd-pick`, `#vgd-top`) для `music::resolve`. |
+| `deezer_dl.rs` | Источник `deezer` без входа: пул публичных ARL (`ArlPool`, фиды, кеш `deezer_arls.json` 12 ч), `Query::{Id,Isrc,Search}` → `media.deezer.com` FLAC→MP3_320, потоковая расшифровка MD5+Blowfish (`BF_CBC_STRIPE`), проверка magic-байт; общий пул — `global()`. |
+| `lossless_gw.rs` | Источник `hires` без входа: `GatewayPool` инстантов Tidal/Qobuz (env `VGD_LOSSLESS_GATEWAYS`, кулдауны с удвоением), ISRC-разрешение → поиск, фильтр совпадения (название ≥80 %, длительность ±4 с), ступень 24-бит→16-бит, AAC/MP3 отклоняются на трёх уровнях, проверка `fLaC`/`ftyp`+`alac`. |
 | `fingerprint.rs` | Проверка замены по звуку: ffmpeg mono 11025 Гц → FFT 2048/hop 512 → 24 log-полосы 200–4000 Гц → корреляция 30-сек Deezer preview по всем сдвигам; порог `SAME_MIN=0.5`. |
-| `accounts.rs` | Netscape cookies YouTube/SoundCloud в `accounts/*.txt`, фильтрация доменов; `SOURCES` — 8 источников (vk, yandex, ytmusic, soundcloud, audius, youtube, soulseek, trackers); `source_order`: обычный режим — активные аккаунты вверх, при lossless P2P поднимается (soulseek → trackers); строгий `custom_source_priority` — ровно пользовательский `music_order` сверху вниз: выключенные/неактивные пропускаются, повторы и неизвестное отбрасываются, ничего не поднимается автоматически. |
+| `accounts.rs` | Netscape cookies YouTube/SoundCloud в `accounts/*.txt`, фильтрация доменов; `SOURCES` — 10 источников (vk, yandex, ytmusic, soundcloud, audius, youtube, soulseek, trackers, deezer, hires); `source_order`: обычный режим — активные аккаунты вверх, при lossless P2P поднимается (soulseek → trackers), `hires` пропускается вне lossless-формата; строгий `custom_source_priority` — ровно пользовательский `music_order` сверху вниз: выключенные/неактивные пропускаются, повторы и неизвестное отбрасываются, ничего не поднимается автоматически. |
 | `vk.rs` + `vk_agent.js` | Абстракция `VkBackend`/`VkHit` и общий JS для WebView: `audio.search`, `audio.getById`, расшифровка `audio_api_unavailable`; реализацию ставит desktop или Android. |
 | `yandex_acc.rs` | OAuth Device Flow, токен, поиск и `get-file-info` с HMAC-SHA256; только `transports=raw`, `encraw` не расшифровывается. |
 | `spotify_agent.js` | Общий JS для Android WebView: постраничное извлечение полного Spotify-плейлиста. |
