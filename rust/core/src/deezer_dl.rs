@@ -560,6 +560,12 @@ impl Default for ArlPool {
     }
 }
 
+/// Общий пул на процесс: кеш проверенных ARL переиспользуется между треками.
+pub fn global() -> &'static ArlPool {
+    static POOL: std::sync::OnceLock<ArlPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(ArlPool::new)
+}
+
 impl ArlPool {
     /// Пул с кешем в общей папке данных программы.
     pub fn new() -> Self {

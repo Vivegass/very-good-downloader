@@ -90,6 +90,8 @@ fn source_label(kind: &str) -> &'static str {
         "audius" => "Audius",
         "soulseek" => "Soulseek",
         "trackers" => "трекерах",
+        "deezer" => "Deezer",
+        "hires" => "Hi-Res (Tidal/Qobuz)",
         _ => "YouTube",
     }
 }
@@ -832,6 +834,10 @@ impl Downloader {
             {
                 continue;
             }
+            // Hi-Res шлюз отдаёт только настоящий lossless — в mp3-формате пропускается.
+            if kind == "hires" && !crate::accounts::lossless(&self.s) {
+                continue;
+            }
             match kind {
                 // В обычном режиме исходный VK/Яндекс уже пробовали выше. В строгом — ищем на его позиции.
                 "vk" if !self.s.custom_source_priority && t.key.starts_with("vk:") => {}
@@ -842,6 +848,8 @@ impl Downloader {
                 "soulseek" | "trackers" if !base.is_empty() => {
                     queries.push((kind, label, base.clone()))
                 }
+                // Deezer и Hi-Res шлюз качают напрямую через свои API — строка поиска не нужна.
+                "deezer" | "hires" => queries.push((kind, label, base.clone())),
                 _ => {
                     if let (Some(isrc), "ytmusic") = (&want.isrc, kind) {
                         queries.push(("ytmusic", label, format!("\"{isrc}\"")));
@@ -909,6 +917,39 @@ impl Downloader {
                         Err(DlError::Failed(m)) => {
                             last_err = format!("{label}: {}", first_line(&m))
                         }
+                    }
+                    continue;
+                }
+                // Deezer: пул публичных ARL качает напрямую, без yt-dlp. Сбой его фида
+                // не должен ронять остальные источники — идём дальше.
+                if kind == "deezer" {
+                    self.p.message = format!("Ищу на {label}: {}", want.display());
+                    self.emit();
+                    match self.music_deezer_track(&want, dir, name) {
+                        Ok(g) => {
+                            if self.anti_fake_ok(&g.path, &want, "Deezer") {
+                                break 'search Ok(g);
+                            }
+                            last_err = "нашёлся flac, но пережат из lossy".into();
+                        }
+                        Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m)) => last_err = m,
+                    }
+                    continue;
+                }
+                // Hi-Res шлюз (Tidal/Qobuz): настоящий lossless без входа пользователя.
+                if kind == "hires" {
+                    self.p.message = format!("Ищу на {label}: {}", want.display());
+                    self.emit();
+                    match self.music_hires_track(&want, dir, name) {
+                        Ok(g) => {
+                            if self.anti_fake_ok(&g.path, &want, "Hi-Res шлюз") {
+                                break 'search Ok(g);
+                            }
+                            last_err = "нашёлся flac, но пережат из lossy".into();
+                        }
+                        Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m)) => last_err = m,
                     }
                     continue;
                 }
@@ -1164,6 +1205,102 @@ impl Downloader {
         };
         self.emit();
         Ok(self.results.clone())
+    }
+
+    /// Deezer без входа: общий пул публичных ARL сам находит и обновляет токены,
+    /// FLAC (если формат lossless и токены умеют), иначе MP3 320.
+    fn music_deezer_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+        fn dl(
+            pool: &crate::deezer_dl::ArlPool,
+            q: &crate::deezer_dl::Query,
+            target: &Path,
+            lossless: bool,
+            logged: &std::cell::RefCell<Vec<String>>,
+        ) -> Result<crate::deezer_dl::Downloaded, String> {
+            // Журнал пула приходит колбеком без &mut self — копим и прокидываем после.
+            crate::deezer_dl::download_with(pool, q, target, lossless, &|m| {
+                logged.borrow_mut().push(m)
+            })
+        }
+        let _ = std::fs::create_dir_all(dir);
+        // Расширение подставится по факту: .flac или .mp3.
+        let target = dir.join(track_stem(want, name));
+        let artist = want.artist.split(',').next().unwrap_or("").trim();
+        let lossless = crate::accounts::lossless(&self.s);
+        // ISRC точнее поиска по названию, но есть не у каждого трека.
+        let isrc = want
+            .isrc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let search_query = crate::deezer_dl::Query::search(artist, &want.title);
+        let queries: Vec<crate::deezer_dl::Query> = match &isrc {
+            Some(isrc) => vec![crate::deezer_dl::Query::Isrc(isrc.clone()), search_query],
+            None => vec![search_query],
+        };
+        let logged = std::cell::RefCell::new(Vec::new());
+        let pool = crate::deezer_dl::global();
+        let mut got = None;
+        let mut err = String::new();
+        for q in &queries {
+            match dl(pool, q, &target, lossless, &logged) {
+                Ok(d) => {
+                    got = Some(d);
+                    break;
+                }
+                Err(e) => err = e,
+            }
+        }
+        for m in logged.into_inner() {
+            self.log(m);
+        }
+        let Some(d) = got else {
+            return fail(err);
+        };
+        self.log(format!(
+            "«{}» — взял с Deezer ({}).",
+            want.display(),
+            d.format
+        ));
+        Ok(Got {
+            path: d.path,
+            from: "Deezer".into(),
+            url: format!("https://www.deezer.com/track/{}", d.sng_id),
+        })
+    }
+
+    /// Hi-Res шлюз (Tidal/Qobuz): настоящий lossless-FLAC без входа пользователя.
+    /// Шлюзы перебираются сами, непригодные (lossy/чужой трек) отбрасываются внутри.
+    fn music_hires_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
+        let dst = dir.join(format!("{}.flac", track_stem(want, name)));
+        let artist = want.artist.split(',').next().unwrap_or("").trim();
+        let q = crate::lossless_gw::TrackQuery {
+            artist,
+            title: want.title.as_str(),
+            duration: want.duration,
+            isrc: want
+                .isrc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        };
+        match crate::lossless_gw::download_lossless_gateway(&q, &dst) {
+            Ok(true) => {
+                self.log(format!(
+                    "«{}» — взял с Hi-Res шлюза (Tidal/Qobuz).",
+                    want.display()
+                ));
+                Ok(Got {
+                    path: dst,
+                    from: "Hi-Res (Tidal/Qobuz)".into(),
+                    url: format!("hires:{}", want.display()),
+                })
+            }
+            Ok(false) => fail("на Hi-Res шлюзах lossless не нашлось"),
+            Err(e) => fail(e),
+        }
     }
 
     /// Soulseek/трекеры: FLAC идёт через локальный Hyper Range в нативный FFmpeg.
