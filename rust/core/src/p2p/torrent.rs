@@ -2,15 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use librqbit::ManagedTorrent;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerOptions,
-    Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerOptions, Session,
+    SessionOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -31,6 +31,8 @@ const TORRENT_URL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Потолок ожидания первого куска файла при стриминге: мёртвый сид не
 /// должен вешать ffmpeg на открывающемся Range-запросе.
 const STREAM_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Потолок докачки крошечного CUE-листа.
+const CUE_FILE_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub struct TorrentProvider {
     session: Arc<Session>,
@@ -245,10 +247,13 @@ impl TorrentProvider {
         }
     }
 
-    pub async fn select_flac(
+    /// Файл раздачи по индексу среди файлов с любым из расширений.
+    /// Раздача добавляется на паузе: метаданные без скачивания.
+    pub async fn select_file(
         &self,
         locator: &SourceLocator,
         cancel: &CancellationToken,
+        extensions: &[&str],
     ) -> Result<(ManagedTorrentHandle, TorrentFile), P2pError> {
         let SourceLocator::Torrent {
             magnet,
@@ -258,9 +263,19 @@ impl TorrentProvider {
         else {
             return Err(P2pError::InvalidInput("не BitTorrent-источник".into()));
         };
-        // На паузе: метаданные без скачивания, файл выберется до старта.
-        let handle = self.add(magnet, torrent_url.as_deref(), cancel, true).await?;
-        let files = Self::flac_files(&handle)?;
+        let handle = self
+            .add(magnet, torrent_url.as_deref(), cancel, true)
+            .await?;
+        let files: Vec<TorrentFile> = Self::files(&handle)?
+            .into_iter()
+            .filter(|f| {
+                f.size > 0
+                    && f.path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
+            })
+            .collect();
         let file = files
             .iter()
             .find(|f| f.index == *file_index)
@@ -272,10 +287,20 @@ impl TorrentProvider {
                     .collect::<Vec<_>>()
                     .join(", ");
                 P2pError::NotFound(format!(
-                    "файл {file_index} не FLAC или не существует; FLAC-индексы: {available}"
+                    "файл {file_index} не {} или не существует; индексы: {available}",
+                    extensions.join("/")
                 ))
             })?;
         Ok((handle, file))
+    }
+
+    /// Только .flac — прежнее поведение для скачивания/стрима целого файла.
+    pub async fn select_flac(
+        &self,
+        locator: &SourceLocator,
+        cancel: &CancellationToken,
+    ) -> Result<(ManagedTorrentHandle, TorrentFile), P2pError> {
+        self.select_file(locator, cancel, &["flac"]).await
     }
 
     /// Все FLAC-файлы раздачи (пусто — если FLAC там нет). Порядок как в метаданных.
@@ -297,6 +322,48 @@ impl TorrentProvider {
                     && f.size > 0
             })
             .collect())
+    }
+
+    /// Все файлы раздачи, включая CUE-листы и образы WV/APE (порядок как в
+    /// метаданных). Раздача добавляется на паузе: метаданные без скачивания.
+    pub async fn all_files(
+        &self,
+        magnet: &str,
+        torrent_url: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<TorrentFile>, P2pError> {
+        let handle = self.add(magnet, torrent_url, cancel, true).await?;
+        Ok(Self::files(&handle)?
+            .into_iter()
+            .filter(|f| f.size > 0)
+            .collect())
+    }
+
+    /// Скачать один маленький файл (CUE-лист) целиком: выбрать только его и
+    /// дочитать через поток librqbit.
+    pub async fn small_file_bytes(
+        &self,
+        locator: &SourceLocator,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, P2pError> {
+        let (handle, file) = self.select_file(locator, cancel, &["cue"]).await?;
+        if file.size > super::cue::MAX_CUE_BYTES {
+            return Err(P2pError::InvalidInput(format!(
+                "файл {} слишком велик для CUE-листа ({} байт)",
+                file.path.display(),
+                file.size
+            )));
+        }
+        self.choose_only(&handle, file.index, cancel).await?;
+        // Готовность доказывает только read_exact всех байтов из потока:
+        // librqbit preallocate'ит sparse-файл полной длины, и метаданные
+        // кэша показали бы нули как «готовый CUE».
+        let input = handle
+            .clone()
+            .stream(file.index)
+            .await
+            .map_err(|e| P2pError::Unavailable(format!("librqbit: открыть поток: {e:#}")))?;
+        stream_read_exact(input, file.size, cancel).await
     }
 
     async fn choose_only(
@@ -485,17 +552,21 @@ impl AudioSourceProvider for TorrentProvider {
         locator: &SourceLocator,
         cancel: CancellationToken,
     ) -> Result<AudioStream, P2pError> {
-        let (handle, file) = self.select_flac(locator, &cancel).await?;
+        // Образы CUE-раздач бывают и WV/APE: только FLAC недостаточно.
+        let (handle, file) = self
+            .select_file(locator, &cancel, &["flac", "wv", "ape"])
+            .await?;
         self.choose_only(&handle, file.index, &cancel).await?;
         // Для HTTP используется уже заполненный torrent-файл; stream.rs может
         // читать его на любом offset, а librqbit заполняет недостающие куски.
         // Файл в cache не трогаем: stream отдаёт handle-backed логический файл.
-        let server = serve_torrent_stream(handle, file.clone(), cancel).await?;
+        let mime = audio_mime(&file.path);
+        let server = serve_torrent_stream(handle, file.clone(), mime, cancel).await?;
         let url = server.url();
         Ok(AudioStream {
             url,
             size: file.size,
-            mime: "audio/flac",
+            mime,
             provider: ProviderKind::BitTorrent,
             title: file
                 .path
@@ -512,17 +583,33 @@ impl AudioSourceProvider for TorrentProvider {
     }
 }
 
+/// Content-Type по расширению образа: у WV/APE свой MIME, а не audio/flac.
+fn audio_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wv") => "audio/x-wavpack",
+        Some("ape") => "audio/x-ape",
+        _ => "audio/flac",
+    }
+}
+
 /// Поток в torrent-cache: фабрика librqbit FileStream на каждый HTTP-запрос
 /// (ffmpeg открывает начало и конец файла параллельно), с предварительным
 /// probe первого куска — sparse-данные и мёртвые сиды отсекаются до ffmpeg.
 async fn serve_torrent_stream(
     handle: ManagedTorrentHandle,
     file: TorrentFile,
+    mime: &'static str,
     cancel: CancellationToken,
 ) -> Result<Arc<super::StreamServer>, P2pError> {
-    // Probe: librqbit реально выкачивает нулевой кусок выбранного FLAC
+    // Probe: librqbit реально выкачивает нулевой кусок выбранного файла
     // до запуска ffmpeg. Ни Soulseek, ни BitTorrent больше не стартуют
-    // ffmpeg вслепую на мёртвом пире.
+    // ffmpeg вслепую на мёртвом пире. Сигнатура — по расширению: у WV/APE
+    // магии fLaC нет и быть не должно.
     let mut probe = handle
         .clone()
         .stream(file.index)
@@ -534,12 +621,24 @@ async fn serve_torrent_stream(
         cancellable(probe.read_exact(&mut signature), &cancel),
     )
     .await;
+    let expected: &[u8; 4] = match file
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wv") => b"wvpk",  // WavPack
+        Some("ape") => b"MAC ", // Monkey's Audio
+        _ => b"fLaC",
+    };
     match probe_result {
-        Ok(Ok(Ok(_))) if &signature == b"fLaC" => {}
+        Ok(Ok(Ok(_))) if &signature == expected => {}
         Ok(Ok(Ok(_))) => {
-            return Err(P2pError::Unavailable(
-                "librqbit: выбранный файл не имеет сигнатуры fLaC".into(),
-            ));
+            return Err(P2pError::Unavailable(format!(
+                "librqbit: выбранный файл не имеет сигнатуры {}",
+                String::from_utf8_lossy(expected)
+            )));
         }
         Ok(Ok(Err(e))) => {
             return Err(P2pError::Network(format!(
@@ -568,12 +667,39 @@ async fn serve_torrent_stream(
             }
         },
         file.size,
-        "audio/flac",
+        mime,
         file.path.to_string_lossy().into_owned(),
         ProviderKind::BitTorrent,
         cancel,
     )
     .await
+}
+
+/// Дочитать `size` байт из потока librqbit. Готовым файл считается только
+/// после успешного read_exact всех байтов: размер файла в кэше
+/// (`metadata.len()`) не доказывает докачку — librqbit preallocate'ит
+/// sparse-файл полной длины, и нули выглядели бы готовым CUE.
+async fn stream_read_exact(
+    mut input: impl tokio::io::AsyncRead + Unpin,
+    size: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, P2pError> {
+    let mut bytes = vec![0u8; size.min(super::cue::MAX_CUE_BYTES) as usize];
+    match tokio::time::timeout(
+        CUE_FILE_TIMEOUT,
+        cancellable(input.read_exact(&mut bytes), cancel),
+    )
+    .await
+    {
+        Ok(Ok(Ok(_))) => Ok(bytes),
+        Ok(Ok(Err(e))) => Err(P2pError::Network(format!(
+            "librqbit: поток отдал не все байты: {e}"
+        ))),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(P2pError::Timeout(format!(
+            "источник не отдал все {size} байт за {CUE_FILE_TIMEOUT:?}"
+        ))),
+    }
 }
 
 /// Синхронный HTTP ядра в блокирующем потоке: байты .torrent-файла.
@@ -614,5 +740,39 @@ mod tests {
         let root = PathBuf::from("cache");
         let file = Path::new("Album/01 track.flac");
         assert_eq!(root.join(file), PathBuf::from("cache/Album/01 track.flac"));
+    }
+
+    #[tokio::test]
+    async fn reads_exact_bytes_from_stream() {
+        let data = b"TITLE \"x\"\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n".to_vec();
+        let read = stream_read_exact(&data[..], data.len() as u64, &CancellationToken::new())
+            .await
+            .expect("все байты читаются");
+        assert_eq!(read, data);
+        // Источник отдал меньше байт, чем заявлено: НЕ готовый файл, ошибка
+        // вместо нулей «preallocated длины».
+        assert!(
+            stream_read_exact(&data[..10], data.len() as u64, &CancellationToken::new())
+                .await
+                .is_err()
+        );
+        // Отмена операции важнее чтения.
+        let token = CancellationToken::new();
+        token.cancel();
+        assert!(matches!(
+            stream_read_exact(&data[..], data.len() as u64, &token).await,
+            Err(P2pError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn audio_mime_matches_extension() {
+        let flac = Path::new("Album/Artist - Album.flac");
+        let wv = Path::new("Album/Artist - Album.wv");
+        let ape = Path::new("Album/Artist - Album.ape");
+        assert_eq!(audio_mime(flac), "audio/flac");
+        assert_eq!(audio_mime(wv), "audio/x-wavpack");
+        assert_eq!(audio_mime(ape), "audio/x-ape");
+        assert_eq!(audio_mime(Path::new("noext")), "audio/flac");
     }
 }

@@ -112,26 +112,27 @@ impl PrefixController {
 struct AppState {
     backend: Backend,
     len: u64,
+    /// Content-Type ответа: flac → audio/flac, образы WV/APE — свои типы.
+    mime: &'static str,
     cancel: CancellationToken,
 }
 
 pub async fn serve_stream(
     path: PathBuf,
     len: u64,
-    _mime: &'static str,
+    mime: &'static str,
     _title: String,
     _provider: ProviderKind,
     cancel: CancellationToken,
 ) -> Result<Arc<StreamServer>, P2pError> {
-    let (server, _ctl) =
-        serve_prefix_stream(path, len, _mime, _title, _provider, cancel).await?;
+    let (server, _ctl) = serve_prefix_stream(path, len, mime, _title, _provider, cancel).await?;
     Ok(server)
 }
 
 pub async fn serve_prefix_stream(
     path: PathBuf,
     len: u64,
-    _mime: &'static str,
+    mime: &'static str,
     _title: String,
     _provider: ProviderKind,
     cancel: CancellationToken,
@@ -149,6 +150,7 @@ pub async fn serve_prefix_stream(
             notify,
         }),
         len,
+        mime,
         cancel: cancel.child_token(),
     };
     let server = bind(state).await?;
@@ -158,7 +160,7 @@ pub async fn serve_prefix_stream(
 pub async fn serve_seekable_factory<F, Fut, R>(
     factory: F,
     len: u64,
-    _mime: &'static str,
+    mime: &'static str,
     _title: String,
     _provider: ProviderKind,
     cancel: CancellationToken,
@@ -178,6 +180,7 @@ where
     let state = AppState {
         backend: Backend::SeekableFactory(wrapped),
         len,
+        mime,
         cancel: cancel.child_token(),
     };
     bind(state).await
@@ -261,12 +264,13 @@ async fn handle(request: Request<hyper::body::Incoming>, state: AppState) -> Res
         StatusCode::OK
     };
     let content_range = format!("bytes {}-{}/{}", range.start, range.end, state.len);
+    let mime = state.mime;
     let stream = body_stream(state, range.clone(), head);
     let body = BodyExt::boxed_unsync(StreamBody::new(stream));
     let mut response = Response::new(body);
     *response.status_mut() = status;
     let headers = response.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("audio/flac"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(mime));
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(CONNECTION, HeaderValue::from_static("close"));
     headers.insert(CONTENT_LENGTH, HeaderValue::from(range.len));
