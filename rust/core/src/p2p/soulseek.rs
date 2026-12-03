@@ -528,6 +528,9 @@ impl AudioSourceProvider for SoulseekProvider {
         // папкой не обрывает поиск раньше времени.
         let mut good_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut grace_deadline: Option<tokio::time::Instant> = None;
+        // Сколько пиров вообще ответили: ноль при found=0 значит «сеть молчала»,
+        // а не «ответы были, но без совпадений» — поиск Soulseek идёт волнами.
+        let mut responses_seen = 0usize;
         loop {
             if cancel.is_cancelled() {
                 return Err(P2pError::Cancelled);
@@ -546,6 +549,7 @@ impl AudioSourceProvider for SoulseekProvider {
                 }
             };
             let Some(response) = next else { break };
+            responses_seen += 1;
             let mut matched = 0;
             for file in &response.files {
                 if let Some(candidate) = Self::candidate(&response, file) {
@@ -587,6 +591,7 @@ impl AudioSourceProvider for SoulseekProvider {
         primary.truncate(keep);
         info!(
             query = %query.text(),
+            responses = responses_seen,
             found = primary.len(),
             peers = good_peers.len(),
             "Soulseek FLAC search finished"
