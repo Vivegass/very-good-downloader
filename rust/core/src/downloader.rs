@@ -30,6 +30,18 @@ pub const MIN_FREE_GB: f64 = 15.0;
 const VIDEO_TMPL: &str = "%(title).150B [%(id)s].%(ext)s";
 const ARCHIVE_NAME: &str = ".ytdl_archive.txt";
 
+/// Попытка одного источника в каскаде замен (для карточки в очереди): журнал отказов
+/// и успехов, который уже писал загрузчик, — в короткой форме, без секретов и ссылок.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CascadeAttempt {
+    /// стабильный ключ источника: vk/yandex/ytmusic/soundcloud/audius/youtube/soulseek/trackers/deezer/hires
+    pub source: String,
+    /// "ok" | "failed" | "skipped"
+    pub status: String,
+    /// короткая причина (первая строка журнала), без секретов и ссылок с ключами
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
     /// "info", "video", "audio", "merge", "edit", "subs", "wait", "done"
@@ -46,6 +58,8 @@ pub struct Progress {
     pub notice: String,
     /// превью видео / обложка трека (ссылка) — для карточки в очереди
     pub thumb: String,
+    /// попытки источников каскада (музыка): карточка показывает цепочку «источник: причина»
+    pub cascade: Vec<CascadeAttempt>,
 }
 
 #[derive(Debug)]
