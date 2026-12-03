@@ -6896,6 +6896,7 @@ dependencies = [
  "async-trait",
  "base64",
  "bytes",
+ "encoding_rs",
  "futures",
  "hmac",
  "http-body-util",

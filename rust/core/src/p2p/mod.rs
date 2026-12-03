@@ -4,6 +4,7 @@
 //! на каждый трек. Плеер получает локальные HTTP Range URL из [`AudioStream::url`].
 
 mod cache;
+mod cue;
 mod soulseek;
 mod stream;
 mod torrent;
@@ -386,7 +387,9 @@ pub fn locator_url(locator: &SourceLocator) -> String {
                 size
             )
         }
-        SourceLocator::Torrent { magnet, file_index, .. } => {
+        SourceLocator::Torrent {
+            magnet, file_index, ..
+        } => {
             format!("torrent:{}#file={file_index}", percent_encode(magnet))
         }
     }
@@ -410,15 +413,35 @@ pub struct StreamedAudio {
     pub stream: AudioStream,
     pub source_description: String,
     pub locator: SourceLocator,
+    /// Секция трека внутри целого образа (CUE+FLAC/WV/APE). Обычный поток —
+    /// `None`: он отдаётся как есть (`-c:a copy`).
+    pub section: Option<AudioSection>,
+}
+
+/// Границы трека из CUE-листа внутри целого образа: start — INDEX 01,
+/// end — INDEX 01 следующего трека того же файла, у последнего трека — `None`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioSection {
+    pub start_sec: f64,
+    pub end_sec: Option<f64>,
 }
 
 impl StreamedAudio {
     fn new(stream: AudioStream, locator: SourceLocator) -> Self {
+        Self::with_section(stream, locator, None)
+    }
+
+    fn with_section(
+        stream: AudioStream,
+        locator: SourceLocator,
+        section: Option<AudioSection>,
+    ) -> Self {
         let source_description = format!("{} / {}", stream.provider, stream.title);
         Self {
             stream,
             source_description,
             locator,
+            section,
         }
     }
 }
@@ -441,12 +464,7 @@ pub async fn stream_soulseek(
                 // побеждает, остальные попытки отменяются.
                 let mut iter = candidates.iter().enumerate();
                 let mut in_flight: FuturesUnordered<
-                    Pin<
-                        Box<
-                            dyn Future<Output = (usize, Result<AudioStream, P2pError>)>
-                                + Send,
-                        >,
-                    >,
+                    Pin<Box<dyn Future<Output = (usize, Result<AudioStream, P2pError>)> + Send>>,
                 > = FuturesUnordered::new();
                 // Токен каждой запущенной попытки: у проигравших отменяем,
                 // токен победителя не трогаем — он нужен для фоновой докачки.
@@ -634,9 +652,12 @@ pub async fn stream_tracker_track(
         };
         cache::register(owner, &candidate_locator);
         // Метаданные с таймаутом: мёртвая раздача пропускается, очередь не ждёт.
+        // Все файлы (не только FLAC): CUE-лист и образы WV/APE в списке нужны.
         let meta = tokio::time::timeout(
             TRACKER_META_TIMEOUT,
-            engine.torrent_files(&hit.magnet, hit.torrent_url.as_deref(), cancel.clone()),
+            engine
+                .torrent
+                .all_files(&hit.magnet, hit.torrent_url.as_deref(), &cancel),
         );
         let files = match meta.await {
             Ok(Ok(f)) => f,
@@ -653,8 +674,27 @@ pub async fn stream_tracker_track(
             }
         };
         let Some(index) = pick_track_file(query, &files) else {
-            cleanup_locator(&candidate_locator).await;
-            continue;
+            // Пофайлового FLAC нет: пробуем CUE + образ (FLAC/WV/APE).
+            match stream_cue_image(
+                &engine,
+                query,
+                &hit.magnet,
+                hit.torrent_url.as_deref(),
+                &files,
+                owner,
+                &cancel,
+            )
+            .await
+            {
+                Ok(audio) => return Ok(audio),
+                Err(P2pError::Cancelled) => return Err(P2pError::Cancelled),
+                Err(e) => {
+                    warn!(torrent = %hit.name, error = %e, "tracker CUE+image fallback failed");
+                    last_error = e;
+                    cleanup_locator(&candidate_locator).await;
+                    continue;
+                }
+            }
         };
         let locator = SourceLocator::Torrent {
             magnet: hit.magnet.clone(),
@@ -667,6 +707,92 @@ pub async fn stream_tracker_track(
             Err(P2pError::Cancelled) => return Err(P2pError::Cancelled),
             Err(e) => {
                 warn!(torrent = %hit.name, error = %e, "tracker candidate failed");
+                cleanup_locator(&locator).await;
+                last_error = e;
+            }
+        }
+    }
+    Err(last_error)
+}
+
+/// Сколько CUE-кандидатов одной раздачи пробуем, прежде чем сдаться.
+const MAX_CUE_TRIES: usize = 3;
+
+/// Fallback «CUE + образ» (FLAC/WV/APE), когда пофайлового FLAC в раздаче
+/// нет: качаем только крошечный CUE, выбираем трек запроса (название +
+/// длительность ±3 с) и стримим через существующий Range FileStream только
+/// его образ. Дискография и чужие файлы с диска не качаются.
+async fn stream_cue_image(
+    engine: &Arc<HybridEngine>,
+    query: &SearchQuery,
+    magnet: &str,
+    torrent_url: Option<&str>,
+    files: &[TorrentFile],
+    owner: &str,
+    cancel: &CancellationToken,
+) -> Result<StreamedAudio, P2pError> {
+    let mut last_error = P2pError::NotFound("в раздаче нет подходящей пары CUE + образ".into());
+    for cue_index in cue::cue_candidates(files).into_iter().take(MAX_CUE_TRIES) {
+        if cancel.is_cancelled() {
+            return Err(P2pError::Cancelled);
+        }
+        let cue_locator = SourceLocator::Torrent {
+            magnet: magnet.to_string(),
+            file_index: cue_index,
+            torrent_url: torrent_url.map(str::to_string),
+        };
+        cache::register(owner, &cue_locator);
+        let bytes = match engine.torrent.small_file_bytes(&cue_locator, cancel).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warn!(file_index = cue_index, error = %e, "CUE download failed");
+                last_error = e;
+                continue;
+            }
+        };
+        let sheet = match cue::parse(&bytes) {
+            Ok(sheet) => sheet,
+            Err(e) => {
+                warn!(file_index = cue_index, error = %e, "CUE parse failed");
+                last_error = e;
+                continue;
+            }
+        };
+        let duration = query.duration.map(|d| d.as_secs_f64());
+        let Some(track) = sheet.match_track(&query.artist, &query.title, duration) else {
+            last_error = P2pError::NotFound("в CUE-листе нет трека запроса".into());
+            continue;
+        };
+        let Some(image_index) = cue::image_for_cue(files, cue_index, track) else {
+            last_error = P2pError::NotFound("для CUE не нашёлся файл-образ".into());
+            continue;
+        };
+        info!(
+            file_index = image_index,
+            track = track.number,
+            start = track.start_sec,
+            "CUE+image: стримим только образ выбранного трека"
+        );
+        let locator = SourceLocator::Torrent {
+            magnet: magnet.to_string(),
+            file_index: image_index,
+            torrent_url: torrent_url.map(str::to_string),
+        };
+        cache::register(owner, &locator);
+        match engine.stream(&locator, cancel.clone()).await {
+            Ok(stream) => {
+                return Ok(StreamedAudio::with_section(
+                    stream,
+                    locator,
+                    Some(AudioSection {
+                        start_sec: track.start_sec,
+                        end_sec: track.end_sec,
+                    }),
+                ));
+            }
+            Err(P2pError::Cancelled) => return Err(P2pError::Cancelled),
+            Err(e) => {
+                warn!(file_index = image_index, error = %e, "CUE image stream failed");
                 cleanup_locator(&locator).await;
                 last_error = e;
             }
@@ -926,7 +1052,9 @@ pub(crate) async fn resolve_p2p_socks(
 }
 
 /// Порты, на которых обычно сидят локальные SOCKS5 прокси (порядок = приоритет).
-const SOCKS_PROBE_PORTS: [u16; 10] = [10808, 2080, 7890, 1080, 20170, 10801, 10805, 10806, 10807, 10809];
+const SOCKS_PROBE_PORTS: [u16; 10] = [
+    10808, 2080, 7890, 1080, 20170, 10801, 10805, 10806, 10807, 10809,
+];
 
 /// Найти работающий локальный SOCKS5. Только loopback: наружу пробрасывать
 /// чужие прокси нельзя. Сбоям и отсутствию прокси соответствует `None` —
@@ -988,15 +1116,15 @@ async fn verify_socks_endpoint(host: &str, port: u16) -> Option<SocksEndpoint> {
     .ok()?
     .ok()?;
     // Greeting: версия 5, один метод, без авторизации.
-    stream
-        .write_all(&[0x05, 0x01, 0x00])
-        .await
-        .ok()?;
+    stream.write_all(&[0x05, 0x01, 0x00]).await.ok()?;
     let mut greeting = [0u8; 2];
-    tokio::time::timeout(Duration::from_millis(1500), stream.read_exact(&mut greeting))
-        .await
-        .ok()?
-        .ok()?;
+    tokio::time::timeout(
+        Duration::from_millis(1500),
+        stream.read_exact(&mut greeting),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if greeting != [0x05, 0x00] {
         return None;
     }
@@ -1077,9 +1205,17 @@ impl SocksEndpoint {
     pub fn to_socks5_url(&self) -> String {
         match (&self.username, &self.password) {
             (Some(u), Some(p)) => {
-                format!("socks5://{}:{}@{}:{}", percent_encode(u), percent_encode(p), self.host, self.port)
+                format!(
+                    "socks5://{}:{}@{}:{}",
+                    percent_encode(u),
+                    percent_encode(p),
+                    self.host,
+                    self.port
+                )
             }
-            (Some(u), None) => format!("socks5://{}@{}:{}", percent_encode(u), self.host, self.port),
+            (Some(u), None) => {
+                format!("socks5://{}@{}:{}", percent_encode(u), self.host, self.port)
+            }
             _ => format!("socks5://{}:{}", self.host, self.port),
         }
     }
@@ -1120,7 +1256,9 @@ mod tests {
     fn parses_socks_settings() {
         assert!(SocksEndpoint::parse_setting("").unwrap().is_none());
         assert!(SocksEndpoint::parse_setting("   ").unwrap().is_none());
-        let e = SocksEndpoint::parse_setting("127.0.0.1:10808").unwrap().unwrap();
+        let e = SocksEndpoint::parse_setting("127.0.0.1:10808")
+            .unwrap()
+            .unwrap();
         assert_eq!(e.host, "127.0.0.1");
         assert_eq!(e.port, 10808);
         assert_eq!(e.to_socks5_url(), "socks5://127.0.0.1:10808");
