@@ -48,6 +48,19 @@ const STREAM_PREFETCH_BYTES: u64 = 64 * 1024;
 /// попытка считается неудачной и движок переходит к следующему кандидату.
 const PREFETCH_WAIT: Duration = Duration::from_secs(30);
 
+/// Итог поиска для журнала GUI: волны сети Soulseek измеримы.
+/// `responses == 0` — пиры молчали; `responses > 0, found == 0` — ответы
+/// были, но подходящих файлов не нашлось.
+#[derive(Clone, Copy, Debug)]
+pub struct SearchStats {
+    /// Пиров, приславших ответ.
+    pub responses: usize,
+    /// Подходящих FLAC-кандидатов после дедупликации по пир.
+    pub found: usize,
+    /// Быстрых пиров (free_slot + скорость) среди ответивших.
+    pub peers: usize,
+}
+
 pub struct SoulseekProvider {
     client: Client,
     username: String,
@@ -504,101 +517,8 @@ impl AudioSourceProvider for SoulseekProvider {
         query: &SearchQuery,
         cancel: CancellationToken,
     ) -> Result<Vec<AudioCandidate>, P2pError> {
-        self.ensure_connected(&cancel).await?;
-        let text = format!("{} flac", query.text());
-        debug!(query = %text, "Soulseek search");
-        let responses = self
-            .client
-            .search(text)
-            .idle_timeout(SEARCH_IDLE)
-            .maximum_duration(SEARCH_MAX)
-            .response_limit(100)
-            .file_limit(5000)
-            .into_future();
-        let mut responses = match cancellable(responses, &cancel).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return Err(map_client_error("Soulseek: поиск не удался", e)),
-            Err(e) => return Err(e),
-        };
-        let limit = query.limit.max(1);
-        let mut candidates: Vec<AudioCandidate> = Vec::new();
-        // Досрочное завершение: набрали `limit` кандидатов от РАЗНЫХ быстрых пиров
-        // (free_slot + скорость) — даём SEARCH_GRACE на более быстрых и заканчиваем.
-        // Мгновенного break по числу файлов одного пира нет: медленный пир с большой
-        // папкой не обрывает поиск раньше времени.
-        let mut good_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut grace_deadline: Option<tokio::time::Instant> = None;
-        // Сколько пиров вообще ответили: ноль при found=0 значит «сеть молчала»,
-        // а не «ответы были, но без совпадений» — поиск Soulseek идёт волнами.
-        let mut responses_seen = 0usize;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(P2pError::Cancelled);
-            }
-            // Уже набрали достаточно быстрых пиров — до конца grace, и выходим.
-            let next = if let Some(deadline) = grace_deadline {
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                match tokio::time::timeout(left, responses.next()).await {
-                    Ok(v) => v,
-                    Err(_) => break, // grace истёк
-                }
-            } else {
-                match cancellable(responses.next(), &cancel).await {
-                    Ok(v) => v,
-                    Err(e) => return Err(e),
-                }
-            };
-            let Some(response) = next else { break };
-            responses_seen += 1;
-            let mut matched = 0;
-            for file in &response.files {
-                if let Some(candidate) = Self::candidate(&response, file) {
-                    if matches_query(&candidate, query) {
-                        candidates.push(candidate);
-                        matched += 1;
-                    }
-                }
-            }
-            if response.has_free_upload_slot && response.upload_speed > GOOD_SPEED && matched > 0 {
-                good_peers.insert(response.username.clone());
-                if good_peers.len() >= limit {
-                    grace_deadline
-                        .get_or_insert_with(|| tokio::time::Instant::now() + SEARCH_GRACE);
-                }
-            }
-        }
-        candidates.sort_by(|a, b| compare_candidates(a, b, query));
-        // Один закрытый за CGNAT пир с пятью версиями трека не должен занять весь
-        // топ: сначала лучший файл от каждого уникального пира, потом дубликаты.
-        let mut seen_users = std::collections::HashSet::new();
-        let mut primary = Vec::with_capacity(candidates.len());
-        let mut secondary = Vec::new();
-        for candidate in candidates {
-            let user = match &candidate.locator {
-                SourceLocator::Soulseek { username, .. } => username.clone(),
-                _ => String::new(),
-            };
-            if seen_users.insert(user) {
-                primary.push(candidate);
-            } else {
-                secondary.push(candidate);
-            }
-        }
-        primary.extend(secondary);
-        // Для устойчивости к NAT/CGNAT держим запас кандидатов для перебора,
-        // а не только «limit для UI».
-        let keep = limit.max(12);
-        primary.truncate(keep);
-        info!(
-            query = %query.text(),
-            responses = responses_seen,
-            found = primary.len(),
-            peers = good_peers.len(),
-            "Soulseek FLAC search finished"
-        );
-        Ok(primary)
+        Ok(self.search_with_stats(query, cancel).await?.0)
     }
-
     async fn resolve(
         &self,
         locator: &SourceLocator,
@@ -878,5 +798,114 @@ mod tests {
         // Занятая очередь сильно штрафует даже быстрый пир.
         let queued = base(5_000_000, true, 30, 24);
         assert_eq!(compare_candidates(&queued, &fast, &q), Ordering::Greater);
+    }
+}
+impl SoulseekProvider {
+    /// Поиск со статистикой для журнала GUI: сколько пиров ответило,
+    /// сколько подходящих FLAC нашлось. Пусто при «волнах» сети —
+    /// пользователь должен видеть, почему трек не скачался.
+    pub async fn search_with_stats(
+        &self,
+        query: &SearchQuery,
+        cancel: CancellationToken,
+    ) -> Result<(Vec<AudioCandidate>, SearchStats), P2pError> {
+        self.ensure_connected(&cancel).await?;
+        let text = format!("{} flac", query.text());
+        debug!(query = %text, "Soulseek search");
+        let responses = self
+            .client
+            .search(text)
+            .idle_timeout(SEARCH_IDLE)
+            .maximum_duration(SEARCH_MAX)
+            .response_limit(100)
+            .file_limit(5000)
+            .into_future();
+        let mut responses = match cancellable(responses, &cancel).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(map_client_error("Soulseek: поиск не удался", e)),
+            Err(e) => return Err(e),
+        };
+        let limit = query.limit.max(1);
+        let mut candidates: Vec<AudioCandidate> = Vec::new();
+        // Досрочное завершение: набрали `limit` кандидатов от РАЗНЫХ быстрых пиров
+        // (free_slot + скорость) — даём SEARCH_GRACE на более быстрых и заканчиваем.
+        // Мгновенного break по числу файлов одного пира нет: медленный пир с большой
+        // папкой не обрывает поиск раньше времени.
+        let mut good_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        // Сколько пиров вообще ответили: ноль при found=0 значит «сеть молчала»,
+        // а не «ответы были, но без совпадений» — поиск Soulseek идёт волнами.
+        let mut responses_seen = 0usize;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(P2pError::Cancelled);
+            }
+            // Уже набрали достаточно быстрых пиров — до конца grace, и выходим.
+            let next = if let Some(deadline) = grace_deadline {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(left, responses.next()).await {
+                    Ok(v) => v,
+                    Err(_) => break, // grace истёк
+                }
+            } else {
+                match cancellable(responses.next(), &cancel).await {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                }
+            };
+            let Some(response) = next else { break };
+            responses_seen += 1;
+            let mut matched = 0;
+            for file in &response.files {
+                if let Some(candidate) = Self::candidate(&response, file) {
+                    if matches_query(&candidate, query) {
+                        candidates.push(candidate);
+                        matched += 1;
+                    }
+                }
+            }
+            if response.has_free_upload_slot && response.upload_speed > GOOD_SPEED && matched > 0 {
+                good_peers.insert(response.username.clone());
+                if good_peers.len() >= limit {
+                    grace_deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + SEARCH_GRACE);
+                }
+            }
+        }
+        candidates.sort_by(|a, b| compare_candidates(a, b, query));
+        // Один закрытый за CGNAT пир с пятью версиями трека не должен занять весь
+        // топ: сначала лучший файл от каждого уникального пира, потом дубликаты.
+        let mut seen_users = std::collections::HashSet::new();
+        let mut primary = Vec::with_capacity(candidates.len());
+        let mut secondary = Vec::new();
+        for candidate in candidates {
+            let user = match &candidate.locator {
+                SourceLocator::Soulseek { username, .. } => username.clone(),
+                _ => String::new(),
+            };
+            if seen_users.insert(user) {
+                primary.push(candidate);
+            } else {
+                secondary.push(candidate);
+            }
+        }
+        primary.extend(secondary);
+        // Для устойчивости к NAT/CGNAT держим запас кандидатов для перебора,
+        // а не только «limit для UI».
+        let keep = limit.max(12);
+        primary.truncate(keep);
+        info!(
+            query = %query.text(),
+            responses = responses_seen,
+            found = primary.len(),
+            peers = good_peers.len(),
+            "Soulseek FLAC search finished"
+        );
+        let stats = SearchStats {
+            responses: responses_seen,
+            found: primary.len(),
+            peers: good_peers.len(),
+        };
+        Ok((primary, stats))
     }
 }
