@@ -46,8 +46,10 @@ pub struct CueSheet {
 }
 
 impl CueSheet {
-    /// Трек запроса: совпадение названия/исполнителя и длительность ±3 с.
-    /// Название важнее: раздача уже найдена по нему.
+    /// Трек запроса: название обязательно (совпадение в обе стороны),
+    /// исполнитель лишь уточняет выбор; длительность ±3 с, когда обе
+    /// стороны её дают. Без обязательного названия «тот же исполнитель»
+    /// выбирал бы произвольный трек альбома.
     pub fn match_track(
         &self,
         artist: &str,
@@ -62,12 +64,12 @@ impl CueSheet {
             let tp = text_key(track.performer.as_deref().unwrap_or(""));
             let title_ok =
                 !qt.is_empty() && !tt.is_empty() && (tt.contains(&qt) || qt.contains(&tt));
+            if !title_ok {
+                continue;
+            }
             let artist_ok = !qa.is_empty()
                 && (!tp.is_empty() && (tp.contains(&qa) || qa.contains(&tp))
                     || !tt.is_empty() && (tt.contains(&qa) || qa.contains(&tt)));
-            if !title_ok && !artist_ok {
-                continue;
-            }
             // Длительность ±3 с отсеивает совпадения по названию из другого
             // релиза (remaster, live, sped up).
             let dur_ok = match (duration, track.duration_sec()) {
@@ -462,6 +464,11 @@ mod tests {
             .match_track("Daft Punk", "Digital", Some(609.99))
             .expect("найден");
         assert_eq!(hit.number, 3);
+        // Тот же исполнитель и та же длительность (~291 с у трека 2), но
+        // другое название — это другой трек: произвольный не выбирается.
+        assert!(sheet
+            .match_track("Daft Punk", "Совсем другое название", Some(291.0))
+            .is_none());
         // Ни название, ни исполнитель не совпали — трека нет.
         assert!(sheet
             .match_track("Elsewhere", "Нет такого трека", None)
