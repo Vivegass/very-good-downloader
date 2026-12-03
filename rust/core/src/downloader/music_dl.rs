@@ -821,6 +821,9 @@ impl Downloader {
             .to_string();
         // Обычный режим поднимает активные аккаунты и lossless-P2P. Строгий режим использует
         // только заданные источники в заданном порядке; недоступные безопасно пропускаются.
+        // P2P и hi-res не участвуют вне lossless-формата — молчаливый пропуск выглядел
+        // как «не качается», поэтому говорим в журнал одну строку на трек.
+        let mut lossless_skip_said = false;
         for kind in crate::accounts::source_order(&self.s) {
             let label = source_label(kind);
             #[cfg(not(feature = "p2p"))]
@@ -832,6 +835,13 @@ impl Downloader {
                 && (!crate::accounts::lossless(&self.s) // P2P отдаёт только lossless
                     || (kind == "soulseek" && (self.s.slsk_username.is_empty() || self.s.slsk_password.is_empty())))
             {
+                if !crate::accounts::lossless(&self.s) && !lossless_skip_said {
+                    self.log(format!(
+                        "soulseek, трекеры и hi-res участвуют только в формате flac/«как есть» — «{}» ищу в lossy.",
+                        want.display()
+                    ));
+                    lossless_skip_said = true;
+                }
                 continue;
             }
             // Hi-Res шлюз отдаёт только настоящий lossless — в mp3-формате пропускается.
