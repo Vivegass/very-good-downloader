@@ -92,6 +92,8 @@ fn source_label(kind: &str) -> &'static str {
         "trackers" => "трекерах",
         "deezer" => "Deezer",
         "hires" => "Hi-Res (Tidal/Qobuz)",
+        "khinsider" => "KHInsider",
+        "ia" => "Internet Archive",
         _ => "YouTube",
     }
 }
@@ -765,6 +767,48 @@ impl Downloader {
                     )),
                 }
             }
+            // KHInsider: трек из их альбома — качаем прямо с его страницы (FLAC в lossless, MP3 в lossy).
+            if let Some(k) = t.key.strip_prefix("khinsider:") {
+                match self.music_khinsider_key(k, &want, dir, name) {
+                    Ok(g) => {
+                        if self.anti_fake_ok(&g.path, &want, "KHInsider") {
+                            return Ok(g);
+                        }
+                        self.log(format!(
+                            "«{}» не подошёл с KHInsider — ищу замену.",
+                            want.display()
+                        ));
+                    }
+                    Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
+                    Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
+                    Err(DlError::Failed(m)) => self.log(format!(
+                        "«{}» не скачался с KHInsider ({}) — ищу замену.",
+                        want.display(),
+                        first_line(&m)
+                    )),
+                }
+            }
+            // Internet Archive: файл уже выбран при разборе раздачи — качаем напрямую.
+            if let Some(k) = t.key.strip_prefix("ia:") {
+                match self.music_ia_key(k, &want, dir, name) {
+                    Ok(g) => {
+                        if self.anti_fake_ok(&g.path, &want, "Internet Archive") {
+                            return Ok(g);
+                        }
+                        self.log(format!(
+                            "«{}» не подошёл с Internet Archive — ищу замену.",
+                            want.display()
+                        ));
+                    }
+                    Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
+                    Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
+                    Err(DlError::Failed(m)) => self.log(format!(
+                        "«{}» не скачался с Internet Archive ({}) — ищу замену.",
+                        want.display(),
+                        first_line(&m)
+                    )),
+                }
+            }
         }
         // Если прямой источник намеренно пропущен, для поиска по списку могут понадобиться его метаданные.
         if self.s.custom_source_priority && want.title.is_empty() {
@@ -837,7 +881,7 @@ impl Downloader {
             {
                 if !crate::accounts::lossless(&self.s) && !lossless_skip_said {
                     self.log(format!(
-                        "soulseek, трекеры и hi-res участвуют только в формате flac/«как есть» — «{}» ищу в lossy.",
+                        "soulseek, трекеры, hi-res и Internet Archive участвуют только в формате flac/«как есть» — «{}» ищу в lossy.",
                         want.display()
                     ));
                     lossless_skip_said = true;
@@ -846,6 +890,17 @@ impl Downloader {
             }
             // Hi-Res шлюз отдаёт только настоящий lossless — в mp3-формате пропускается.
             if kind == "hires" && !crate::accounts::lossless(&self.s) {
+                continue;
+            }
+            // Internet Archive отдаёт только FLAC (оригиналы) — в lossy-формате пропускается.
+            if kind == "ia" && !crate::accounts::lossless(&self.s) {
+                if !lossless_skip_said {
+                    self.log(format!(
+                        "soulseek, трекеры, hi-res и Internet Archive участвуют только в формате flac/«как есть» — «{}» ищу в lossy.",
+                        want.display()
+                    ));
+                    lossless_skip_said = true;
+                }
                 continue;
             }
             match kind {
@@ -858,8 +913,11 @@ impl Downloader {
                 "soulseek" | "trackers" if !base.is_empty() => {
                     queries.push((kind, label, base.clone()))
                 }
-                // Deezer и Hi-Res шлюз качают напрямую через свои API — строка поиска не нужна.
-                "deezer" | "hires" => queries.push((kind, label, base.clone())),
+                // Deezer, Hi-Res шлюз, KHInsider и Internet Archive качают напрямую
+                // через свои страницы/API — строка поиска им нужна только внутри.
+                "deezer" | "hires" | "khinsider" | "ia" => {
+                    queries.push((kind, label, base.clone()))
+                }
                 _ => {
                     if let (Some(isrc), "ytmusic") = (&want.isrc, kind) {
                         queries.push(("ytmusic", label, format!("\"{isrc}\"")));
@@ -962,6 +1020,44 @@ impl Downloader {
                     match self.music_hires_track(&want, dir, name) {
                         Ok(g) => {
                             if self.anti_fake_ok(&g.path, &want, "Hi-Res шлюз") {
+                                break 'search Ok(g);
+                            }
+                            last_err = "нашёлся flac, но пережат из lossy".into();
+                        }
+                        Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m)) => {
+                            self.log(format!("{label}: {}", first_line(&m)));
+                            last_err = m;
+                        }
+                    }
+                    continue;
+                }
+                // KHInsider: осты игр, FLAC (в lossless) или MP3 (в lossy), без входа.
+                if kind == "khinsider" {
+                    self.p.message = format!("Ищу на {label}: {}", want.display());
+                    self.emit();
+                    match self.music_khinsider_track(&want, dir, name) {
+                        Ok(g) => {
+                            if self.anti_fake_ok(&g.path, &want, "KHInsider") {
+                                break 'search Ok(g);
+                            }
+                            last_err = "нашёлся flac, но пережат из lossy".into();
+                        }
+                        Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m)) => {
+                            self.log(format!("{label}: {}", first_line(&m)));
+                            last_err = m;
+                        }
+                    }
+                    continue;
+                }
+                // Internet Archive: только оригинальные FLAC-раздачи (в lossless).
+                if kind == "ia" {
+                    self.p.message = format!("Ищу на {label}: {}", want.display());
+                    self.emit();
+                    match self.music_ia_track(&want, dir, name) {
+                        Ok(g) => {
+                            if self.anti_fake_ok(&g.path, &want, "Internet Archive") {
                                 break 'search Ok(g);
                             }
                             last_err = "нашёлся flac, но пережат из lossy".into();
@@ -1337,6 +1433,200 @@ impl Downloader {
             Ok(false) => fail("на Hi-Res шлюзах lossless не нашлось"),
             Err(e) => fail(e),
         }
+    }
+
+    /// KHInsider для каскада: поиск альбома по названию → трек с совпадающим названием
+    /// (и длительностью) → прямая ссылка с его страницы: `.flac` в lossless, `.mp3` в lossy.
+    fn music_khinsider_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
+        let base = format!(
+            "{} {}",
+            want.artist.split(',').next().unwrap_or("").trim(),
+            want.title
+        )
+        .trim()
+        .to_string();
+        let lossless = crate::accounts::lossless(&self.s);
+        let mut albums = crate::khinsider_dl::search_albums(&base).map_err(DlError::Failed)?;
+        // Альбом, к которому трек относится, точнее совпадения только по названию.
+        if !want.album.is_empty() {
+            let album = music::normalize(&want.album);
+            albums.sort_by_key(|(_, title)| (music::normalize(title) != album) as u8);
+        }
+        let mut last = String::from("на KHInsider похожего трека нет");
+        for (album, _) in albums.into_iter().take(3) {
+            let html = match crate::khinsider_dl::fetch(&crate::khinsider_dl::album_url(&album)) {
+                Ok(h) => h,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            let a = match crate::khinsider_dl::parse_album(&html) {
+                Ok(a) => a,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            // В lossless-формате альбомы без FLAC не подходят: MP3 туда не апскейлится.
+            if lossless && !a.has_flac() {
+                last = format!("в альбоме «{album}» нет FLAC");
+                continue;
+            }
+            let Some(row) = a
+                .tracks
+                .iter()
+                .find(|t| music::matches(want, &t.title, "", t.duration))
+            else {
+                continue;
+            };
+            let page = crate::khinsider_dl::track_page_url(&album, &row.slug);
+            self.log(format!(
+                "KHInsider: альбом «{}», трек «{}»",
+                a.title, row.title
+            ));
+            match self.music_khinsider_page(&page, want, dir, name) {
+                Ok(g) => return Ok(g),
+                Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
+                Err(DlError::Failed(m)) => last = m,
+            }
+        }
+        fail(last)
+    }
+
+    /// Трек KHInsider по ключу списка (`khinsider:альбом:слаг`) — страница трека напрямую.
+    fn music_khinsider_key(
+        &mut self,
+        key: &str,
+        want: &Track,
+        dir: &Path,
+        name: Option<&str>,
+    ) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
+        let Some((album, slug)) = key.split_once(':') else {
+            return fail("не понял ключ трека KHInsider");
+        };
+        self.music_khinsider_page(
+            &crate::khinsider_dl::track_page_url(album, slug),
+            want,
+            dir,
+            name,
+        )
+    }
+
+    /// Скачать трек KHInsider с его страницы: выбрать файл по формату и проверить магию.
+    fn music_khinsider_page(
+        &mut self,
+        page_url: &str,
+        want: &Track,
+        dir: &Path,
+        name: Option<&str>,
+    ) -> R<Got> {
+        let html = crate::khinsider_dl::fetch(page_url).map_err(DlError::Failed)?;
+        let page = crate::khinsider_dl::parse_track_page(&html).map_err(DlError::Failed)?;
+        let lossless = crate::accounts::lossless(&self.s);
+        let (url, ext) =
+            crate::khinsider_dl::pick_file(&page.files, lossless).ok_or_else(|| {
+                DlError::Failed(if lossless {
+                    "на KHInsider нет FLAC (только MP3) — в lossless не годится".into()
+                } else {
+                    "на KHInsider нет MP3".into()
+                })
+            })?;
+        let dst = dir.join(format!("{}.{ext}", track_stem(want, name)));
+        self.p.message = format!("Скачиваю с KHInsider: {}", want.display());
+        self.emit();
+        crate::khinsider_dl::download(&url, &ext, &dst).map_err(DlError::Failed)?;
+        self.log(format!(
+            "«{}» — взял с KHInsider ({}).",
+            want.display(),
+            ext.to_uppercase()
+        ));
+        Ok(Got {
+            path: dst,
+            from: "KHInsider".into(),
+            url: page_url.to_string(),
+        })
+    }
+
+    /// Internet Archive для каскада: поиск FLAC-раздач → файл с совпадающими
+    /// названием, автором и длительностью → прямое скачивание.
+    fn music_ia_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
+        let artist = want.artist.split(',').next().unwrap_or("").trim();
+        let q = crate::ia_dl::build_query(artist, &want.title);
+        let cands = crate::ia_dl::search_items(&q, 4).map_err(DlError::Failed)?;
+        let dst = dir.join(format!("{}.flac", track_stem(want, name)));
+        let mut last = String::from("в Internet Archive похожего FLAC нет");
+        for cand in cands {
+            self.p.message = format!(
+                "Internet Archive: «{}» — проверяю раздачу…",
+                if cand.title.is_empty() {
+                    cand.id.clone()
+                } else {
+                    cand.title
+                }
+            );
+            self.emit();
+            let item = match crate::ia_dl::fetch_item(&cand.id) {
+                Ok(i) => i,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            let Some(f) = crate::ia_dl::find_file(&item, want) else {
+                continue;
+            };
+            let url = crate::ia_dl::download_url(&item.id, &f.name);
+            self.log(format!(
+                "Internet Archive: «{}» — файл «{}»",
+                item.title,
+                crate::ia_dl::file_title(f)
+            ));
+            self.p.message = format!("Скачиваю с Internet Archive: {}", want.display());
+            self.emit();
+            match crate::ia_dl::download(&url, &dst) {
+                Ok(()) => {
+                    self.log(format!(
+                        "«{}» — взял с Internet Archive («{}»).",
+                        want.display(),
+                        item.title
+                    ));
+                    return Ok(Got {
+                        path: dst,
+                        from: "Internet Archive".into(),
+                        url: crate::ia_dl::details_url(&item.id),
+                    });
+                }
+                Err(e) => last = e,
+            }
+        }
+        fail(last)
+    }
+
+    /// Файл Internet Archive по ключу списка (`ia:identifier:путь`) — напрямую.
+    fn music_ia_key(&mut self, key: &str, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
+        let Some((id, file)) = key.split_once(':') else {
+            return fail("не понял ключ трека Internet Archive");
+        };
+        // Только FLAC-файлы и только archive.org: ключ мог прийти из старого списка.
+        if !file.to_ascii_lowercase().ends_with(".flac") {
+            return fail("в ключе Internet Archive не FLAC-файл");
+        }
+        let dst = dir.join(format!("{}.flac", track_stem(want, name)));
+        self.p.message = format!("Скачиваю с Internet Archive: {}", want.display());
+        self.emit();
+        let url = crate::ia_dl::download_url(id, file);
+        crate::ia_dl::download(&url, &dst).map_err(DlError::Failed)?;
+        self.log(format!("«{}» — взял с Internet Archive.", want.display()));
+        Ok(Got {
+            path: dst,
+            from: "Internet Archive".into(),
+            url: crate::ia_dl::details_url(id),
+        })
     }
 
     /// Soulseek/трекеры: FLAC идёт через локальный Hyper Range в нативный FFmpeg.

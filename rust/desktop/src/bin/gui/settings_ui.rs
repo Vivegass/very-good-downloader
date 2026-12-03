@@ -887,7 +887,9 @@ impl App {
                                     .clickable()
                             } else if logged && requires_login {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "вход выполнен")
-                            } else if key == "hires" && !vgd::accounts::lossless(&self.s) {
+                            } else if matches!(key.as_str(), "hires" | "ia")
+                                && !vgd::accounts::lossless(&self.s)
+                            {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "только lossless")
                             } else {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готов")
