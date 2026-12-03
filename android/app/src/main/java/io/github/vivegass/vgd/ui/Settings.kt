@@ -75,6 +75,7 @@ import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -422,6 +423,13 @@ fun SettingsContent(
                         icon = Icons.Rounded.Key,
                         tint = Tint.PURPLE,
                     ) { sheet = "deezer_arl" }
+                    nav(
+                        "P2P через SOCKS",
+                        value = if (o.optString("p2p_socks").isNotBlank()) "Задан" else "Напрямую",
+                        subtitle = "Прокси для P2P: обходит резку peer-протокола провайдером",
+                        icon = Icons.Rounded.VpnKey,
+                        tint = Tint.GRAY,
+                    ) { sheet = "p2p_socks" }
                 }
             }
             if (shown("accounts")) item(key = "account-lists") {
@@ -561,6 +569,18 @@ fun SettingsContent(
             },
             onClear = {
                 save { it.put("deezer_arl", "") }
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
+        "p2p_socks" -> P2pSocksDialog(
+            initialSocks = obj.optString("p2p_socks"),
+            onSave = { value ->
+                save { it.put("p2p_socks", value.trim()) }
+                sheet = null
+            },
+            onClear = {
+                save { it.put("p2p_socks", "") }
                 sheet = null
             },
             onDismiss = { sheet = null },
@@ -885,6 +905,45 @@ private fun DeezerArlDialog(
             }
         },
         confirmButton = { KitButton("Сохранить", { onSave(arl) }, kind = Btn.TEXT) },
+        dismissButton = {
+            Row {
+                KitButton("Очистить", onClear, kind = Btn.TEXT)
+                KitButton("Отмена", onDismiss, kind = Btn.TEXT)
+            }
+        },
+    )
+}
+
+/** Диалог SOCKS-прокси для P2P-движка (Soulseek + BitTorrent). */
+@Composable
+private fun P2pSocksDialog(
+    initialSocks: String,
+    onSave: (String) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var socks by remember(initialSocks) { mutableStateOf(initialSocks) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("P2P через SOCKS") },
+        text = {
+            Column(
+                Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "Прокси для P2P-трафика (Soulseek + BitTorrent): прячет peer-рукопожатия от провайдера. Укажите адрес локального прокси вашего VPN-приложения — обычно 127.0.0.1:10808 (порт смотрите в настройках Happ/v2rayNG, SOCKS, не HTTP). Пустое поле — работает напрямую. Применяется после перезапуска приложения.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                KitTextField(socks, { socks = it }, "127.0.0.1:10808", singleLine = true)
+                Text(
+                    "Формат: host:port или socks5://логин:пароль@host:port. На ПК пустое поле ищет прокси автоматически.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = { KitButton("Сохранить", { onSave(socks) }, kind = Btn.TEXT) },
         dismissButton = {
             Row {
                 KitButton("Очистить", onClear, kind = Btn.TEXT)

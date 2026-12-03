@@ -74,7 +74,19 @@ impl TorrentProvider {
                 None
             } else {
                 Some(ListenerOptions {
+                    // На ПК — 0.0.0.0 + UPnP: входящие пиры работают, это даёт
+                    // скорость. На Android иначе: мобильный CGNAT всё равно не
+                    // пропускает входящие, UPnP бесполезен, а слушающий 0.0.0.0
+                    // в публичной Wi-Fi сети открывает приложение всей подсети
+                    // и провоцирует агрессивное убийство фонового процесса.
+                    // Возвращаем прежнее поведение: loopback, без UPnP.
+                    #[cfg(target_os = "android")]
+                    listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    #[cfg(target_os = "android")]
+                    enable_upnp_port_forwarding: false,
+                    #[cfg(not(target_os = "android"))]
                     listen_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                    #[cfg(not(target_os = "android"))]
                     enable_upnp_port_forwarding: true,
                     ..Default::default()
                 })
