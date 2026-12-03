@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -339,8 +339,8 @@ impl TorrentProvider {
             .collect())
     }
 
-    /// Скачать один маленький файл (CUE-лист) целиком: выбрать только его,
-    /// дождаться докачки и прочитать из кэша librqbit.
+    /// Скачать один маленький файл (CUE-лист) целиком: выбрать только его и
+    /// дочитать через поток librqbit.
     pub async fn small_file_bytes(
         &self,
         locator: &SourceLocator,
@@ -355,26 +355,15 @@ impl TorrentProvider {
             )));
         }
         self.choose_only(&handle, file.index, cancel).await?;
-        let deadline = std::time::Instant::now() + CUE_FILE_TIMEOUT;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(P2pError::Cancelled);
-            }
-            let available = tokio::fs::metadata(&file.absolute_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            if available >= file.size {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(P2pError::Timeout(format!(
-                    "CUE не скачался за {CUE_FILE_TIMEOUT:?}"
-                )));
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        Ok(tokio::fs::read(&file.absolute_path).await?)
+        // Готовность доказывает только read_exact всех байтов из потока:
+        // librqbit preallocate'ит sparse-файл полной длины, и метаданные
+        // кэша показали бы нули как «готовый CUE».
+        let input = handle
+            .clone()
+            .stream(file.index)
+            .await
+            .map_err(|e| P2pError::Unavailable(format!("librqbit: открыть поток: {e:#}")))?;
+        stream_read_exact(input, file.size, cancel).await
     }
 
     async fn choose_only(
@@ -571,12 +560,13 @@ impl AudioSourceProvider for TorrentProvider {
         // Для HTTP используется уже заполненный torrent-файл; stream.rs может
         // читать его на любом offset, а librqbit заполняет недостающие куски.
         // Файл в cache не трогаем: stream отдаёт handle-backed логический файл.
-        let server = serve_torrent_stream(handle, file.clone(), cancel).await?;
+        let mime = audio_mime(&file.path);
+        let server = serve_torrent_stream(handle, file.clone(), mime, cancel).await?;
         let url = server.url();
         Ok(AudioStream {
             url,
             size: file.size,
-            mime: "audio/flac",
+            mime,
             provider: ProviderKind::BitTorrent,
             title: file
                 .path
@@ -593,12 +583,27 @@ impl AudioSourceProvider for TorrentProvider {
     }
 }
 
+/// Content-Type по расширению образа: у WV/APE свой MIME, а не audio/flac.
+fn audio_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wv") => "audio/x-wavpack",
+        Some("ape") => "audio/x-ape",
+        _ => "audio/flac",
+    }
+}
+
 /// Поток в torrent-cache: фабрика librqbit FileStream на каждый HTTP-запрос
 /// (ffmpeg открывает начало и конец файла параллельно), с предварительным
 /// probe первого куска — sparse-данные и мёртвые сиды отсекаются до ffmpeg.
 async fn serve_torrent_stream(
     handle: ManagedTorrentHandle,
     file: TorrentFile,
+    mime: &'static str,
     cancel: CancellationToken,
 ) -> Result<Arc<super::StreamServer>, P2pError> {
     // Probe: librqbit реально выкачивает нулевой кусок выбранного файла
@@ -662,12 +667,39 @@ async fn serve_torrent_stream(
             }
         },
         file.size,
-        "audio/flac",
+        mime,
         file.path.to_string_lossy().into_owned(),
         ProviderKind::BitTorrent,
         cancel,
     )
     .await
+}
+
+/// Дочитать `size` байт из потока librqbit. Готовым файл считается только
+/// после успешного read_exact всех байтов: размер файла в кэше
+/// (`metadata.len()`) не доказывает докачку — librqbit preallocate'ит
+/// sparse-файл полной длины, и нули выглядели бы готовым CUE.
+async fn stream_read_exact(
+    mut input: impl tokio::io::AsyncRead + Unpin,
+    size: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, P2pError> {
+    let mut bytes = vec![0u8; size.min(super::cue::MAX_CUE_BYTES) as usize];
+    match tokio::time::timeout(
+        CUE_FILE_TIMEOUT,
+        cancellable(input.read_exact(&mut bytes), cancel),
+    )
+    .await
+    {
+        Ok(Ok(Ok(_))) => Ok(bytes),
+        Ok(Ok(Err(e))) => Err(P2pError::Network(format!(
+            "librqbit: поток отдал не все байты: {e}"
+        ))),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(P2pError::Timeout(format!(
+            "источник не отдал все {size} байт за {CUE_FILE_TIMEOUT:?}"
+        ))),
+    }
 }
 
 /// Синхронный HTTP ядра в блокирующем потоке: байты .torrent-файла.
@@ -708,5 +740,39 @@ mod tests {
         let root = PathBuf::from("cache");
         let file = Path::new("Album/01 track.flac");
         assert_eq!(root.join(file), PathBuf::from("cache/Album/01 track.flac"));
+    }
+
+    #[tokio::test]
+    async fn reads_exact_bytes_from_stream() {
+        let data = b"TITLE \"x\"\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n".to_vec();
+        let read = stream_read_exact(&data[..], data.len() as u64, &CancellationToken::new())
+            .await
+            .expect("все байты читаются");
+        assert_eq!(read, data);
+        // Источник отдал меньше байт, чем заявлено: НЕ готовый файл, ошибка
+        // вместо нулей «preallocated длины».
+        assert!(
+            stream_read_exact(&data[..10], data.len() as u64, &CancellationToken::new())
+                .await
+                .is_err()
+        );
+        // Отмена операции важнее чтения.
+        let token = CancellationToken::new();
+        token.cancel();
+        assert!(matches!(
+            stream_read_exact(&data[..], data.len() as u64, &token).await,
+            Err(P2pError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn audio_mime_matches_extension() {
+        let flac = Path::new("Album/Artist - Album.flac");
+        let wv = Path::new("Album/Artist - Album.wv");
+        let ape = Path::new("Album/Artist - Album.ape");
+        assert_eq!(audio_mime(flac), "audio/flac");
+        assert_eq!(audio_mime(wv), "audio/x-wavpack");
+        assert_eq!(audio_mime(ape), "audio/x-ape");
+        assert_eq!(audio_mime(Path::new("noext")), "audio/flac");
     }
 }
