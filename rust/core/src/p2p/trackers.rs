@@ -4,8 +4,9 @@
 //! - apibay (зеркала PirateBay, категория Music) — базовый;
 //! - Nyaa (`2_1` Audio-Lossless) — японская/J-music FLAC, нулевая настройка;
 //! - Torznab (Prowlarr/Jackett) — RuTracker и приватные трекеры, настройка
-//!   через `VGD_TORZNAB_URL` / `VGD_TORZNAB_KEY` (настройки приложения
-//!   подключит интеграционный шаг);
+//!   в настройках приложения (поля `torznab_url` / `torznab_api_key`,
+//!   несколько endpoint'ов через запятую/новую строку); переменные
+//!   `VGD_TORZNAB_URL` / `VGD_TORZNAB_KEY` полностью переопределяют их;
 //! - MusicBrainz — не индексатор, а расширение запроса: алиасы нативного
 //!   скрипта (Romaji «Aoi Eir» ↔ «藍井エイル», латиница ↔ кириллица), когда
 //!   результат слабый или запрос в CJK/кириллице.
@@ -27,6 +28,7 @@ use serde_json::Value;
 use tracing::debug;
 
 use super::{P2pError, SearchQuery, SourceLocator};
+use crate::settings::Settings;
 
 /// Каталог «Music» у apibay (PirateBay).
 const TPB_CATEGORY_MUSIC: u64 = 100;
@@ -55,7 +57,8 @@ const TORRENT_TRACKERS: [&str; 5] = [
 
 const APIBAY_TIMEOUT: Duration = Duration::from_secs(8);
 const TORZNAB_TIMEOUT: Duration = Duration::from_secs(6);
-/// Бюджет всего Torznab-поиска (оба варианта запроса: `t=music` и `t=search`).
+/// Бюджет одного Torznab-endpoint'а (оба варианта запроса: `t=music` и
+/// `t=search`); несколько endpoint'ов обходятся в рамках общего бюджета поиска.
 const TORZNAB_BUDGET: Duration = Duration::from_secs(12);
 
 /// «Короткий таймаут» MusicBrainz из задачи: один запрос.
@@ -145,7 +148,7 @@ impl From<TorrentCandidate> for TrackerHit {
 }
 
 /// Поиск FLAC по запросу «artist title» на всех настроенных индексаторах:
-/// Torznab (если задан `VGD_TORZNAB_URL`), Nyaa (Audio-Lossless) и apibay.
+/// Torznab (настройки или `VGD_TORZNAB_URL`), Nyaa (Audio-Lossless) и apibay.
 /// Offline-тесты не ходят в сеть; сетевые — под флагом `live` в тестах.
 ///
 /// `timeout` — общий бюджет на все источники, а не на один запрос: каждый
@@ -160,24 +163,29 @@ pub fn search_trackers(query: &str, timeout: Duration) -> Result<Vec<TrackerHit>
         return Ok(vec![]);
     }
     let deadline = Instant::now() + timeout;
-    let torznab = torznab_from_env();
-
     let mut hits = Vec::new();
     // 1. Torznab (Prowlarr/Jackett): RuTracker и приватные трекеры — там
     //    русские и японские релизы в FLAC, которых нет на публичных.
-    if let Some((endpoint, key)) = &torznab {
-        if let Some(budget) = remaining(deadline) {
-            hits.extend(
-                search_torznab_blocking(endpoint, key, &text, budget)
-                    .into_iter()
-                    .map(TrackerHit::from),
-            );
-        }
+    //    Все настроенные endpoint'ы обходятся в рамках общего бюджета.
+    for (endpoint, key) in torznab_sources() {
+        let Some(budget) = remaining(deadline).map(|left| left.min(TORZNAB_BUDGET)) else {
+            break; // бюджет исчерпан
+        };
+        hits.extend(
+            search_torznab_blocking(&endpoint, &key, &text, budget)
+                .into_iter()
+                .map(TrackerHit::from),
+        );
     }
     // 2. Nyaa, категория Audio-Lossless: японские релизы часто только тут.
     hits.extend(search_nyaa(&text, deadline, false));
     // 3. apibay (зеркала PirateBay), категория Music.
     hits.extend(search_apibay(&text, deadline));
+    // 4. Необязательный DHT-fallback (Bitsearch): включается флагом настроек,
+    //    любые ошибки (403, капча, таймаут) — тихо «пусто».
+    if dht_fallback_enabled() {
+        hits.extend(search_bitsearch(&text, deadline));
+    }
 
     let mut out = rank(dedupe(hits));
 
@@ -259,7 +267,9 @@ fn rank(hits: Vec<TrackerHit>) -> Vec<TrackerHit> {
 /// FLAC/Hi-Res/24bit/WAV в названии — признак lossless-раздачи.
 fn lossless_rank(name: &str) -> u8 {
     let name = name.to_ascii_lowercase();
-    let keywords = ["flac", "hires", "hi-res", "24bit", "24-bit", "wav", "lossless"];
+    let keywords = [
+        "flac", "hires", "hi-res", "24bit", "24-bit", "wav", "lossless",
+    ];
     u8::from(keywords.iter().any(|k| name.contains(k)))
 }
 
@@ -374,9 +384,7 @@ fn parse_nyaa_rss(xml: &str) -> Vec<TrackerHit> {
         // это метаданные мгновенно вместо таймаутов ut_metadata по magnet.
         let torrent_url = xml_tag_text(item, "link")
             .map(|s| xml_text_value(s))
-            .filter(|link| {
-                link.starts_with("https://") || link.starts_with("http://")
-            });
+            .filter(|link| link.starts_with("https://") || link.starts_with("http://"));
         let magnet = magnet_for(&hash, &title);
         out.push(TrackerHit {
             name: title,
@@ -481,12 +489,18 @@ fn musicbrainz_variants(query: &str, deadline: Instant) -> Vec<String> {
     let mut names = Vec::new();
 
     // Записи: «артист + название» в нативном скрипте + сами названия.
-    if let Some(found) = mb_get(&format!("recording?query={encoded}&fmt=json&limit=5"), deadline) {
+    if let Some(found) = mb_get(
+        &format!("recording?query={encoded}&fmt=json&limit=5"),
+        deadline,
+    ) {
         names.extend(mb_names_from_json(&found));
     }
 
     // Артист: алиасы (Romaji ↔ Kanji/Cyrillic) из детального lookup.
-    if let Some(found) = mb_get(&format!("artist?query={encoded}&fmt=json&limit=2"), deadline) {
+    if let Some(found) = mb_get(
+        &format!("artist?query={encoded}&fmt=json&limit=2"),
+        deadline,
+    ) {
         if let Some(id) = found["artists"][0]["id"].as_str() {
             if let Some(details) = mb_get(&format!("artist/{id}?inc=aliases&fmt=json"), deadline) {
                 names.extend(mb_names_from_json(&details));
@@ -589,6 +603,21 @@ pub fn torznab_from_env() -> Option<(String, String)> {
     Some((endpoint, key))
 }
 
+/// Все настроенные endpoint'ы Torznab (Prowlarr/Jackett): env
+/// (`VGD_TORZNAB_URL`, полный override, тоже допускает список через
+/// запятую/новую строку) → Settings (`torznab_url`/`torznab_api_key`).
+pub fn torznab_sources() -> Vec<(String, String)> {
+    if let Some((url, key)) = torznab_from_env() {
+        return crate::settings::split_torznab_urls(&url, &key);
+    }
+    Settings::load().torznab_endpoints()
+}
+
+/// Включён ли необязательный DHT-fallback (Bitsearch) из настроек.
+fn dht_fallback_enabled() -> bool {
+    Settings::load().dht_fallback_enabled
+}
+
 /// Поиск на Torznab-индексаторе (Prowlarr/Jackett): сначала `t=music`,
 /// при пустом ответе — фолбэк `t=search&cat=3000,3040` (3040 = Audio/Lossless).
 /// Блокирующая часть вынесена в поток, чтобы не стопорить async-воркера.
@@ -604,7 +633,12 @@ pub async fn search_torznab(
     let key = api_key.to_string();
     let query = query.to_string();
     tokio::task::spawn_blocking(move || {
-        Ok(search_torznab_blocking(&endpoint, &key, &query, TORZNAB_BUDGET))
+        Ok(search_torznab_blocking(
+            &endpoint,
+            &key,
+            &query,
+            TORZNAB_BUDGET,
+        ))
     })
     .await
     .map_err(|e| P2pError::Other(format!("Torznab: поток поиска: {e}")))?
@@ -679,10 +713,9 @@ fn parse_torznab_xml(xml: &str, fallback_indexer: &str) -> Vec<TorrentCandidate>
         let mut info_hash: Option<String> = None;
         let mut indexer: Option<String> = None;
         for tag in xml_tags(item, "attr") {
-            let (Some(name), Some(value)) = (
-                xml_attr_value(tag, "name"),
-                xml_attr_value(tag, "value"),
-            ) else {
+            let (Some(name), Some(value)) =
+                (xml_attr_value(tag, "name"), xml_attr_value(tag, "value"))
+            else {
                 continue;
             };
             match name.to_ascii_lowercase().as_str() {
@@ -727,8 +760,7 @@ fn parse_torznab_xml(xml: &str, fallback_indexer: &str) -> Vec<TorrentCandidate>
         };
         let size = size
             .or_else(|| {
-                xml_tag_text(item, "size")
-                    .and_then(|s| xml_text_value(s).trim().parse().ok())
+                xml_tag_text(item, "size").and_then(|s| xml_text_value(s).trim().parse().ok())
             })
             .or_else(|| {
                 xml_tags(item, "enclosure")
@@ -745,8 +777,7 @@ fn parse_torznab_xml(xml: &str, fallback_indexer: &str) -> Vec<TorrentCandidate>
             .filter(|link| link.starts_with("https://") || link.starts_with("http://"));
         let indexer = indexer
             .or_else(|| {
-                xml_tag_text(item, "jackettindexer")
-                    .map(|s| xml_text_value(s).trim().to_string())
+                xml_tag_text(item, "jackettindexer").map(|s| xml_text_value(s).trim().to_string())
             })
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| fallback_indexer.to_string());
@@ -762,6 +793,151 @@ fn parse_torznab_xml(xml: &str, fallback_indexer: &str) -> Vec<TorrentCandidate>
         });
     }
     out
+}
+
+// ===== DHT-fallback: Bitsearch =====
+
+/// DHT-индекс Bitsearch — необязательный fallback, когда настроенные
+/// индексаторы и Nyaa/apibay ничего не дали. Кап на запрос 4 секунды,
+/// любая ошибка (403, капча, разметка изменилась) — тихо «пусто».
+const BITSEARCH_URL: &str = "https://bitsearch.to";
+const BITSEARCH_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn search_bitsearch(query: &str, deadline: Instant) -> Vec<TrackerHit> {
+    let Some(timeout) = request_timeout(deadline, BITSEARCH_TIMEOUT) else {
+        return vec![];
+    };
+    let url = format!("{BITSEARCH_URL}/search?q={}", encode_query_component(query));
+    let Ok(response) = crate::http::get(&url)
+        .ua(USER_AGENT)
+        .connect_timeout(3)
+        .timeout(timeout.as_secs().max(1))
+        .send()
+    else {
+        debug!("bitsearch недоступен — fallback пропущен");
+        return vec![];
+    };
+    if response.status != 200 {
+        debug!(
+            status = response.status,
+            "bitsearch: не 200 — fallback пропущен"
+        );
+        return vec![];
+    }
+    parse_bitsearch_magnets(&response.text())
+}
+
+/// magnet-ссылки из HTML-страницы (или JSON) DHT-индекса: `magnet:?xt=…&dn=…`
+/// в атрибутах href. Сидов и размер индекс не отдаёт — 0; дедупликация,
+/// ранжирование и отсев мёртвых раздач общие (`search_trackers`).
+fn parse_bitsearch_magnets(html: &str) -> Vec<TrackerHit> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = html[from..].find("magnet:?") {
+        let start = from + rel;
+        let rest = &html[start..];
+        let end = rest
+            .find(|c: char| c == '"' || c == '\'' || c == '<' || c == '>' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        from = start + end;
+        let magnet = &rest[..end];
+        // Валидация общая: xt → info_hash, название из dn.
+        let Some(hash) = super::magnet_param(magnet, "xt")
+            .and_then(|xt| xt.rsplit(':').next().map(str::to_string))
+            .map(|h| h.to_ascii_lowercase())
+            .filter(|h| valid_info_hash(h))
+        else {
+            continue;
+        };
+        let name = super::magnet_param(magnet, "dn").unwrap_or_else(|| hash.clone());
+        if name.trim().is_empty() {
+            continue;
+        }
+        out.push(TrackerHit {
+            name: name.trim().to_string(),
+            magnet: magnet_for(&hash, &name.trim()),
+            torrent_url: None,
+            seeders: 0,
+            size: 0,
+        });
+    }
+    out
+}
+
+// ===== Проверка endpoint'а Torznab (кнопка «проверить» в настройках) =====
+
+/// Проверить endpoint'ы Torznab запросом `t=caps` (короткий таймаут).
+/// `url` — один адрес или список через запятую/новую строку; ок — краткое
+/// описание («название, категорий N») по каждому, иначе Err с короткой
+/// причиной без секретов. Долго — вызывать вне UI-нити.
+pub fn torznab_check_caps(endpoint_url: &str, api_key: &str) -> Result<String, P2pError> {
+    const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+    let endpoints = crate::settings::split_torznab_urls(endpoint_url, api_key);
+    if endpoints.is_empty() {
+        return Err(P2pError::InvalidInput("пустой адрес Torznab".into()));
+    }
+    let mut ok = Vec::new();
+    let mut bad = Vec::new();
+    for (endpoint, key) in endpoints {
+        match torznab_caps_once(&endpoint, &key, CHECK_TIMEOUT) {
+            Ok(text) => ok.push(text),
+            Err(text) => bad.push(text),
+        }
+    }
+    if ok.is_empty() {
+        return Err(P2pError::Other(bad.join("; ")));
+    }
+    let mut out = ok;
+    if !bad.is_empty() {
+        out.push(format!("не отвечает: {}", bad.join("; ")));
+    }
+    Ok(out.join("; "))
+}
+
+/// Один endpoint: `t=caps`, разбор `<server title=…>` и числа категорий.
+fn torznab_caps_once(endpoint: &str, api_key: &str, timeout: Duration) -> Result<String, String> {
+    let base = endpoint.trim().trim_end_matches('/');
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let key = if api_key.trim().is_empty() {
+        String::new()
+    } else {
+        format!("apikey={}&", encode_query_component(api_key.trim()))
+    };
+    let url = format!("{base}{separator}{key}t=caps");
+    let host = crate::http::host(endpoint).to_string();
+    let response = crate::http::get(&url)
+        .ua(USER_AGENT)
+        .connect_timeout(4)
+        .timeout(timeout.as_secs().max(1))
+        .send()
+        .map_err(|e| format!("{host}: нет ответа ({e})"))?;
+    if response.status != 200 {
+        return Err(format!("{host}: HTTP {}", response.status));
+    }
+    let body = response.text();
+    caps_summary(&body, &host).ok_or_else(|| format!("{host}: это не ответ Torznab (t=caps)"))
+}
+
+/// Краткое описание из XML `t=caps`: title/version у `<server …>` и число
+/// категорий. HTML-страница капчи или JSON-ошибки дают `None`.
+fn caps_summary(xml: &str, host: &str) -> Option<String> {
+    let tag = xml_tags(xml, "server").into_iter().next()?;
+    if !tag.starts_with("</") {
+        let title = xml_attr_value(&tag, "title").filter(|t| !t.trim().is_empty());
+        let version = xml_attr_value(&tag, "version").filter(|v| !v.trim().is_empty());
+        let categories = xml_tags(xml, "category")
+            .iter()
+            .filter(|t| !t.starts_with("</"))
+            .count();
+        let what = match (title, version) {
+            (Some(title), Some(version)) => format!("{title} {version}"),
+            (Some(title), None) => title,
+            (None, Some(version)) => version,
+            (None, None) => host.to_string(),
+        };
+        return Some(format!("{what}, категорий {categories}"));
+    }
+    None
 }
 
 // ===== Нормализация запросов (CJK / кириллица / полноширинные символы) =====
@@ -983,7 +1159,10 @@ fn decode_entity(entity: &str) -> Option<char> {
         return named;
     }
     let number = entity.strip_prefix("&#")?.strip_suffix(';')?;
-    let code = if let Some(hex) = number.strip_prefix('x').or_else(|| number.strip_prefix('X')) {
+    let code = if let Some(hex) = number
+        .strip_prefix('x')
+        .or_else(|| number.strip_prefix('X'))
+    {
         u32::from_str_radix(hex, 16).ok()?
     } else {
         number.parse::<u32>().ok()?
@@ -1227,7 +1406,10 @@ mod tests {
         // пробелы схлопываются
         assert_eq!(normalize_query("  a   b  "), "a b");
         assert_eq!(clean_outgoing_query("  a   b  "), "a b");
-        assert_eq!(clean_outgoing_query("Daft Punk - Discovery"), "Daft Punk - Discovery");
+        assert_eq!(
+            clean_outgoing_query("Daft Punk - Discovery"),
+            "Daft Punk - Discovery"
+        );
     }
 
     #[test]
@@ -1363,6 +1545,188 @@ mod tests {
         assert!(found.is_empty());
     }
 
+    // ---------- env и settings: сериализуем, чтобы тесты не гоняли env ----------
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn env_overrides_settings_for_torznab_sources() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Сохранить и восстановить переменные — в тестах они глобальные.
+        let saved_url = std::env::var("VGD_TORZNAB_URL").ok();
+        let saved_key = std::env::var("VGD_TORZNAB_KEY").ok();
+        std::env::set_var(
+            "VGD_TORZNAB_URL",
+            "http://env-a/api/v1/search, http://env-b/api\n",
+        );
+        std::env::set_var("VGD_TORZNAB_KEY", " ENVKEY ");
+        let sources = torznab_sources();
+        match (&saved_url, &saved_key) {
+            (Some(u), Some(k)) => {
+                std::env::set_var("VGD_TORZNAB_URL", u);
+                std::env::set_var("VGD_TORZNAB_KEY", k);
+            }
+            (Some(u), None) => {
+                std::env::set_var("VGD_TORZNAB_URL", u);
+                std::env::remove_var("VGD_TORZNAB_KEY");
+            }
+            (None, Some(k)) => {
+                std::env::remove_var("VGD_TORZNAB_URL");
+                std::env::set_var("VGD_TORZNAB_KEY", k);
+            }
+            (None, None) => {
+                std::env::remove_var("VGD_TORZNAB_URL");
+                std::env::remove_var("VGD_TORZNAB_KEY");
+            }
+        }
+        // env полностью переопределяет Settings и допускает multi endpoints.
+        assert_eq!(
+            sources,
+            vec![
+                ("http://env-a/api/v1/search".into(), "ENVKEY".into()),
+                ("http://env-b/api".into(), "ENVKEY".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_env_falls_back_to_settings_endpoints() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_url = std::env::var("VGD_TORZNAB_URL").ok();
+        std::env::remove_var("VGD_TORZNAB_URL");
+        // Пустое значение env — тоже «не задано»:.Settings остаются источником.
+        std::env::set_var("VGD_TORZNAB_URL", "   ");
+        let s = Settings {
+            torznab_url: "http://cfg/api".into(),
+            torznab_api_key: "CFG".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.torznab_endpoints(),
+            vec![("http://cfg/api".into(), "CFG".into())]
+        );
+        if let Some(u) = saved_url {
+            std::env::set_var("VGD_TORZNAB_URL", u);
+        } else {
+            std::env::remove_var("VGD_TORZNAB_URL");
+        }
+    }
+
+    #[test]
+    fn parses_bitsearch_magnets() {
+        let html = r#"<html><body>
+<div class="result"><a href="magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Artist%20-%20Album%20%5BFLAC%5D" class="magnet">magnet</a></div>
+<a href="magnet:?xt=urn:btih:89abcdef0123456789abcdef0123456789abcdef&dn=%D0%9C%D0%B5%D0%BB%D1%8C%D0%BD%D0%B8%D1%86%D0%B0">dl</a>
+<a href="magnet:?xt=urn:btih:notahash&dn=Broken">skip</a>
+<a href="https://bitsearch.to/torrent/1">page</a>
+</body></html>"#;
+        let hits = parse_bitsearch_magnets(html);
+        assert_eq!(hits.len(), 2, "битый info_hash пропущен: {hits:?}");
+        assert!(hits[0].name.contains("[FLAC]"), "{}", hits[0].name);
+        assert!(
+            hits[0]
+                .magnet
+                .starts_with("magnet:?xt=urn:btih:0123456789abcdef"),
+            "{}",
+            hits[0].magnet
+        );
+        assert!(hits[0].magnet.contains("&dn="), "{}", hits[0].magnet);
+        assert_eq!(hits[1].name, "Мельница", "{}", hits[1].name);
+        // Дубликаты внутри ответа — работа общего dedupe в `search_trackers`
+        // (по info_hash), сам парсер их не фильтрует.
+        let with_dup = format!("{html}{html}");
+        assert_eq!(parse_bitsearch_magnets(&with_dup).len(), 4);
+    }
+
+    #[test]
+    fn bitsearch_parser_silent_on_junk() {
+        // капча/HTML/JSON/пусто — всегда «пусто», не паника
+        assert!(parse_bitsearch_magnets("").is_empty());
+        assert!(parse_bitsearch_magnets("insert_captcha_token").is_empty());
+        assert!(parse_bitsearch_magnets(r#"{"error":"blocked"}"#).is_empty());
+        assert!(parse_bitsearch_magnets("magnet:?xt=urn:btih:short").is_empty());
+        // magnet без названия — хэш в качестве названия, не потеря
+        let hits = parse_bitsearch_magnets(
+            r#"<a href="magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567">"#,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "0123456789abcdef0123456789abcdef01234567");
+    }
+
+    /// Локальный HTTP-сервер, отвечающий готовым телом на `accepts` запросов.
+    fn serve_one(
+        body: &str,
+        status: &str,
+        accepts: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", l.local_addr().unwrap());
+        let body = body.to_string();
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let h = std::thread::spawn(move || {
+            for _ in 0..accepts {
+                let Ok((mut s, _)) = l.accept() else { break };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                // Тело у GET нет — не ждём EOF, отвечаем сразу (иначе клиент висит).
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body.as_bytes());
+            }
+        });
+        (addr, h)
+    }
+
+    const CAPS_XML: &str = r#"<?xml version="1.0"?>
+<caps>
+    <server version="2.0" title="Prowlarr"/>
+    <limits max="100" default="100"/>
+    <categories>
+        <category id="3000" name="Audio"><subcat id="3040" name="Audio/Lossless"/></category>
+        <category id="5000" name="TV"/>
+    </categories>
+</caps>"#;
+
+    #[test]
+    fn torznab_check_caps_reports_server_and_categories() {
+        let (addr, h) = serve_one(CAPS_XML, "200 OK", 3);
+        let result = torznab_check_caps(&addr, "KEY");
+        let text = result.expect("валидный caps XML");
+        assert!(text.contains("Prowlarr"), "{text}");
+        assert!(text.contains("категорий 2"), "{text}");
+        // два подключённых endpoint'а — два сообщения через «; »
+        let list = format!("{addr}\n{addr}");
+        let text = torznab_check_caps(&list, "KEY").expect("оба endpoint'а живы");
+        assert_eq!(text.matches("Prowlarr").count(), 2, "{text}");
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn torznab_check_caps_errors_are_brief() {
+        // HTML-страница капчи — не Torznab XML
+        let (addr, h) = serve_one("<html><body>captcha</body></html>", "200 OK", 1);
+        let err = torznab_check_caps(&addr, "KEY")
+            .expect_err("капча не caps")
+            .to_string();
+        h.join().unwrap();
+        assert!(err.contains("не ответ Torznab"), "{err}");
+        // пустой адрес
+        assert!(torznab_check_caps("   ", "k").is_err());
+        // недоступный endpoint
+        let err = torznab_check_caps("http://127.0.0.1:1/api", "k")
+            .expect_err("нет ответа")
+            .to_string();
+        assert!(err.contains("нет ответа") || err.contains("HTTP"), "{err}");
+    }
+
     #[tokio::test]
     #[ignore = "живой запрос к apibay"]
     async fn live_apibay_daft_punk() {
@@ -1378,8 +1742,8 @@ mod tests {
     fn live_nyaa_flac_japanese() {
         // Японский запрос в нативном скрипте: без расширения через MusicBrainz
         // apibay такой запрос не нашёл бы.
-        let hits =
-            search_trackers("藍井エイル MEMORIA", Duration::from_secs(20)).expect("поиск не падает");
+        let hits = search_trackers("藍井エイル MEMORIA", Duration::from_secs(20))
+            .expect("поиск не падает");
         assert!(!hits.is_empty(), "nyaa должен найти lossless-раздачу");
         assert!(hits[0].seeders > 0);
         assert!(hits[0].magnet.starts_with("magnet:?xt=urn:btih:"));

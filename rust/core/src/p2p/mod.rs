@@ -32,7 +32,8 @@ pub use stream::{
 };
 pub use torrent::{TorrentFile, TorrentProvider};
 pub use trackers::{
-    pick_track_file, search_torznab, search_trackers, TorrentCandidate, TrackerHit,
+    pick_track_file, search_torznab, search_trackers, torznab_check_caps, torznab_sources,
+    TorrentCandidate, TrackerHit,
 };
 
 #[derive(Debug, thiserror::Error)]

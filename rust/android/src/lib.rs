@@ -141,6 +141,15 @@ pub fn save_settings_json(json: String) -> Result<(), VgdError> {
     Ok(())
 }
 
+/// Проверить Torznab (Prowlarr/Jackett): запрос `t=caps` с коротким таймаутом.
+/// `url` — один адрес или список через запятую/новую строку; ок — краткое
+/// описание («Prowlarr 2.0, категорий 300») по каждому живому endpoint'у,
+/// иначе ошибка с короткой причиной (без секретов). Долго — не из главной нити.
+#[uniffi::export]
+pub fn torznab_check(url: String, api_key: String) -> Result<String, VgdError> {
+    vgd_core::p2p::torznab_check_caps(&url, &api_key).map_err(|e| fail(e.to_string()))
+}
+
 // ---------- очередь ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

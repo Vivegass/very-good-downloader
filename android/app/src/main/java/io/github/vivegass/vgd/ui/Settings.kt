@@ -430,6 +430,20 @@ fun SettingsContent(
                         icon = Icons.Rounded.VpnKey,
                         tint = Tint.GRAY,
                     ) { sheet = "p2p_socks" }
+                    nav(
+                        "Torznab (Prowlarr/Jackett)",
+                        value = if (o.optString("torznab_url").isNotBlank()) "Задан" else "Не задан",
+                        subtitle = "Поиск FLAC на приватных трекерах через Prowlarr или Jackett",
+                        icon = Icons.Rounded.Cloud,
+                        tint = Tint.TEAL,
+                    ) { sheet = "torznab" }
+                    toggle(
+                        "Искать в DHT (Bitsearch)",
+                        o.optBoolean("dht_fallback_enabled"),
+                        "Тихий fallback после трекеров: медленнее, ошибки — пусто",
+                        icon = Icons.Rounded.Search,
+                        tint = Tint.GRAY,
+                    ) { v -> save { it.put("dht_fallback_enabled", v) } }
                 }
             }
             if (shown("accounts")) item(key = "account-lists") {
@@ -581,6 +595,25 @@ fun SettingsContent(
             },
             onClear = {
                 save { it.put("p2p_socks", "") }
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
+        "torznab" -> TorznabDialog(
+            initialUrl = obj.optString("torznab_url"),
+            initialKey = obj.optString("torznab_api_key"),
+            onSave = { url, key ->
+                save {
+                    it.put("torznab_url", url.trim())
+                    it.put("torznab_api_key", key.trim())
+                }
+                sheet = null
+            },
+            onClear = {
+                save {
+                    it.put("torznab_url", "")
+                    it.put("torznab_api_key", "")
+                }
                 sheet = null
             },
             onDismiss = { sheet = null },
@@ -944,6 +977,79 @@ private fun P2pSocksDialog(
             }
         },
         confirmButton = { KitButton("Сохранить", { onSave(socks) }, kind = Btn.TEXT) },
+        dismissButton = {
+            Row {
+                KitButton("Очистить", onClear, kind = Btn.TEXT)
+                KitButton("Отмена", onDismiss, kind = Btn.TEXT)
+            }
+        },
+    )
+}
+
+/** Диалог Torznab (Prowlarr/Jackett): адреса API и общий ключ, кнопка проверки t=caps. */
+@Composable
+private fun TorznabDialog(
+    initialUrl: String,
+    initialKey: String,
+    onSave: (String, String) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var url by remember(initialUrl) { mutableStateOf(initialUrl) }
+    var key by remember(initialKey) { mutableStateOf(initialKey) }
+    var checking by remember { mutableStateOf(false) }
+    var checkResult by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    fun check() {
+        val u = url.trim()
+        if (u.isEmpty() || checking) return
+        checking = true
+        checkResult = null
+        scope.launch(Dispatchers.IO) {
+            val result = try {
+                "Проверено: " + io.github.vivegass.vgd.core.torznabCheck(u, key.trim())
+            } catch (e: Throwable) {
+                e.text()
+            }
+            checkResult = result
+            checking = false
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Torznab (Prowlarr/Jackett)") },
+        text = {
+            Column(
+                Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "Адреса API индексаторов: Prowlarr (/api/v1/search) или Jackett (/api). Несколько — через запятую или с новой строку. Ключ — общий apikey; пусто, если ключ уже внутри адреса.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                KitTextField(url, { url = it }, "Адрес Torznab", singleLine = true)
+                androidx.compose.material3.OutlinedTextField(
+                    value = key,
+                    onValueChange = { key = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Ключ (apikey)") },
+                    singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    KitButton(if (checking) "Проверяю…" else "Проверить", { check() }, kind = Btn.TEXT, enabled = !checking && url.isNotBlank())
+                    checkResult?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { KitButton("Сохранить", { onSave(url, key) }, kind = Btn.TEXT) },
         dismissButton = {
             Row {
                 KitButton("Очистить", onClear, kind = Btn.TEXT)
