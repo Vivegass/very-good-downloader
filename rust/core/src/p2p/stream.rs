@@ -123,8 +123,7 @@ pub async fn serve_stream(
     _provider: ProviderKind,
     cancel: CancellationToken,
 ) -> Result<Arc<StreamServer>, P2pError> {
-    let (server, _ctl) =
-        serve_prefix_stream(path, len, _mime, _title, _provider, cancel).await?;
+    let (server, _ctl) = serve_prefix_stream(path, len, _mime, _title, _provider, cancel).await?;
     Ok(server)
 }
 

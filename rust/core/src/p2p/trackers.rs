@@ -259,7 +259,9 @@ fn rank(hits: Vec<TrackerHit>) -> Vec<TrackerHit> {
 /// FLAC/Hi-Res/24bit/WAV в названии — признак lossless-раздачи.
 fn lossless_rank(name: &str) -> u8 {
     let name = name.to_ascii_lowercase();
-    let keywords = ["flac", "hires", "hi-res", "24bit", "24-bit", "wav", "lossless"];
+    let keywords = [
+        "flac", "hires", "hi-res", "24bit", "24-bit", "wav", "lossless",
+    ];
     u8::from(keywords.iter().any(|k| name.contains(k)))
 }
 
@@ -374,9 +376,7 @@ fn parse_nyaa_rss(xml: &str) -> Vec<TrackerHit> {
         // это метаданные мгновенно вместо таймаутов ut_metadata по magnet.
         let torrent_url = xml_tag_text(item, "link")
             .map(|s| xml_text_value(s))
-            .filter(|link| {
-                link.starts_with("https://") || link.starts_with("http://")
-            });
+            .filter(|link| link.starts_with("https://") || link.starts_with("http://"));
         let magnet = magnet_for(&hash, &title);
         out.push(TrackerHit {
             name: title,
@@ -481,12 +481,18 @@ fn musicbrainz_variants(query: &str, deadline: Instant) -> Vec<String> {
     let mut names = Vec::new();
 
     // Записи: «артист + название» в нативном скрипте + сами названия.
-    if let Some(found) = mb_get(&format!("recording?query={encoded}&fmt=json&limit=5"), deadline) {
+    if let Some(found) = mb_get(
+        &format!("recording?query={encoded}&fmt=json&limit=5"),
+        deadline,
+    ) {
         names.extend(mb_names_from_json(&found));
     }
 
     // Артист: алиасы (Romaji ↔ Kanji/Cyrillic) из детального lookup.
-    if let Some(found) = mb_get(&format!("artist?query={encoded}&fmt=json&limit=2"), deadline) {
+    if let Some(found) = mb_get(
+        &format!("artist?query={encoded}&fmt=json&limit=2"),
+        deadline,
+    ) {
         if let Some(id) = found["artists"][0]["id"].as_str() {
             if let Some(details) = mb_get(&format!("artist/{id}?inc=aliases&fmt=json"), deadline) {
                 names.extend(mb_names_from_json(&details));
@@ -604,7 +610,12 @@ pub async fn search_torznab(
     let key = api_key.to_string();
     let query = query.to_string();
     tokio::task::spawn_blocking(move || {
-        Ok(search_torznab_blocking(&endpoint, &key, &query, TORZNAB_BUDGET))
+        Ok(search_torznab_blocking(
+            &endpoint,
+            &key,
+            &query,
+            TORZNAB_BUDGET,
+        ))
     })
     .await
     .map_err(|e| P2pError::Other(format!("Torznab: поток поиска: {e}")))?
@@ -679,10 +690,9 @@ fn parse_torznab_xml(xml: &str, fallback_indexer: &str) -> Vec<TorrentCandidate>
         let mut info_hash: Option<String> = None;
         let mut indexer: Option<String> = None;
         for tag in xml_tags(item, "attr") {
-            let (Some(name), Some(value)) = (
-                xml_attr_value(tag, "name"),
-                xml_attr_value(tag, "value"),
-            ) else {
+            let (Some(name), Some(value)) =
+                (xml_attr_value(tag, "name"), xml_attr_value(tag, "value"))
+            else {
                 continue;
             };
             match name.to_ascii_lowercase().as_str() {
@@ -727,8 +737,7 @@ fn parse_torznab_xml(xml: &str, fallback_indexer: &str) -> Vec<TorrentCandidate>
         };
         let size = size
             .or_else(|| {
-                xml_tag_text(item, "size")
-                    .and_then(|s| xml_text_value(s).trim().parse().ok())
+                xml_tag_text(item, "size").and_then(|s| xml_text_value(s).trim().parse().ok())
             })
             .or_else(|| {
                 xml_tags(item, "enclosure")
@@ -745,8 +754,7 @@ fn parse_torznab_xml(xml: &str, fallback_indexer: &str) -> Vec<TorrentCandidate>
             .filter(|link| link.starts_with("https://") || link.starts_with("http://"));
         let indexer = indexer
             .or_else(|| {
-                xml_tag_text(item, "jackettindexer")
-                    .map(|s| xml_text_value(s).trim().to_string())
+                xml_tag_text(item, "jackettindexer").map(|s| xml_text_value(s).trim().to_string())
             })
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| fallback_indexer.to_string());
@@ -983,7 +991,10 @@ fn decode_entity(entity: &str) -> Option<char> {
         return named;
     }
     let number = entity.strip_prefix("&#")?.strip_suffix(';')?;
-    let code = if let Some(hex) = number.strip_prefix('x').or_else(|| number.strip_prefix('X')) {
+    let code = if let Some(hex) = number
+        .strip_prefix('x')
+        .or_else(|| number.strip_prefix('X'))
+    {
         u32::from_str_radix(hex, 16).ok()?
     } else {
         number.parse::<u32>().ok()?
@@ -1227,7 +1238,10 @@ mod tests {
         // пробелы схлопываются
         assert_eq!(normalize_query("  a   b  "), "a b");
         assert_eq!(clean_outgoing_query("  a   b  "), "a b");
-        assert_eq!(clean_outgoing_query("Daft Punk - Discovery"), "Daft Punk - Discovery");
+        assert_eq!(
+            clean_outgoing_query("Daft Punk - Discovery"),
+            "Daft Punk - Discovery"
+        );
     }
 
     #[test]
@@ -1378,8 +1392,8 @@ mod tests {
     fn live_nyaa_flac_japanese() {
         // Японский запрос в нативном скрипте: без расширения через MusicBrainz
         // apibay такой запрос не нашёл бы.
-        let hits =
-            search_trackers("藍井エイル MEMORIA", Duration::from_secs(20)).expect("поиск не падает");
+        let hits = search_trackers("藍井エイル MEMORIA", Duration::from_secs(20))
+            .expect("поиск не падает");
         assert!(!hits.is_empty(), "nyaa должен найти lossless-раздачу");
         assert!(hits[0].seeders > 0);
         assert!(hits[0].magnet.starts_with("magnet:?xt=urn:btih:"));

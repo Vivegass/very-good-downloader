@@ -9,8 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use librqbit::ManagedTorrent;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerOptions,
-    Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerOptions, Session,
+    SessionOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -31,6 +31,8 @@ const TORRENT_URL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Потолок ожидания первого куска файла при стриминге: мёртвый сид не
 /// должен вешать ffmpeg на открывающемся Range-запросе.
 const STREAM_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Потолок докачки крошечного CUE-листа.
+const CUE_FILE_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub struct TorrentProvider {
     session: Arc<Session>,
@@ -245,10 +247,13 @@ impl TorrentProvider {
         }
     }
 
-    pub async fn select_flac(
+    /// Файл раздачи по индексу среди файлов с любым из расширений.
+    /// Раздача добавляется на паузе: метаданные без скачивания.
+    pub async fn select_file(
         &self,
         locator: &SourceLocator,
         cancel: &CancellationToken,
+        extensions: &[&str],
     ) -> Result<(ManagedTorrentHandle, TorrentFile), P2pError> {
         let SourceLocator::Torrent {
             magnet,
@@ -258,9 +263,19 @@ impl TorrentProvider {
         else {
             return Err(P2pError::InvalidInput("не BitTorrent-источник".into()));
         };
-        // На паузе: метаданные без скачивания, файл выберется до старта.
-        let handle = self.add(magnet, torrent_url.as_deref(), cancel, true).await?;
-        let files = Self::flac_files(&handle)?;
+        let handle = self
+            .add(magnet, torrent_url.as_deref(), cancel, true)
+            .await?;
+        let files: Vec<TorrentFile> = Self::files(&handle)?
+            .into_iter()
+            .filter(|f| {
+                f.size > 0
+                    && f.path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
+            })
+            .collect();
         let file = files
             .iter()
             .find(|f| f.index == *file_index)
@@ -272,10 +287,20 @@ impl TorrentProvider {
                     .collect::<Vec<_>>()
                     .join(", ");
                 P2pError::NotFound(format!(
-                    "файл {file_index} не FLAC или не существует; FLAC-индексы: {available}"
+                    "файл {file_index} не {} или не существует; индексы: {available}",
+                    extensions.join("/")
                 ))
             })?;
         Ok((handle, file))
+    }
+
+    /// Только .flac — прежнее поведение для скачивания/стрима целого файла.
+    pub async fn select_flac(
+        &self,
+        locator: &SourceLocator,
+        cancel: &CancellationToken,
+    ) -> Result<(ManagedTorrentHandle, TorrentFile), P2pError> {
+        self.select_file(locator, cancel, &["flac"]).await
     }
 
     /// Все FLAC-файлы раздачи (пусто — если FLAC там нет). Порядок как в метаданных.
@@ -297,6 +322,59 @@ impl TorrentProvider {
                     && f.size > 0
             })
             .collect())
+    }
+
+    /// Все файлы раздачи, включая CUE-листы и образы WV/APE (порядок как в
+    /// метаданных). Раздача добавляется на паузе: метаданные без скачивания.
+    pub async fn all_files(
+        &self,
+        magnet: &str,
+        torrent_url: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<TorrentFile>, P2pError> {
+        let handle = self.add(magnet, torrent_url, cancel, true).await?;
+        Ok(Self::files(&handle)?
+            .into_iter()
+            .filter(|f| f.size > 0)
+            .collect())
+    }
+
+    /// Скачать один маленький файл (CUE-лист) целиком: выбрать только его,
+    /// дождаться докачки и прочитать из кэша librqbit.
+    pub async fn small_file_bytes(
+        &self,
+        locator: &SourceLocator,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, P2pError> {
+        let (handle, file) = self.select_file(locator, cancel, &["cue"]).await?;
+        if file.size > super::cue::MAX_CUE_BYTES {
+            return Err(P2pError::InvalidInput(format!(
+                "файл {} слишком велик для CUE-листа ({} байт)",
+                file.path.display(),
+                file.size
+            )));
+        }
+        self.choose_only(&handle, file.index, cancel).await?;
+        let deadline = std::time::Instant::now() + CUE_FILE_TIMEOUT;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(P2pError::Cancelled);
+            }
+            let available = tokio::fs::metadata(&file.absolute_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if available >= file.size {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(P2pError::Timeout(format!(
+                    "CUE не скачался за {CUE_FILE_TIMEOUT:?}"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok(tokio::fs::read(&file.absolute_path).await?)
     }
 
     async fn choose_only(
@@ -485,7 +563,10 @@ impl AudioSourceProvider for TorrentProvider {
         locator: &SourceLocator,
         cancel: CancellationToken,
     ) -> Result<AudioStream, P2pError> {
-        let (handle, file) = self.select_flac(locator, &cancel).await?;
+        // Образы CUE-раздач бывают и WV/APE: только FLAC недостаточно.
+        let (handle, file) = self
+            .select_file(locator, &cancel, &["flac", "wv", "ape"])
+            .await?;
         self.choose_only(&handle, file.index, &cancel).await?;
         // Для HTTP используется уже заполненный torrent-файл; stream.rs может
         // читать его на любом offset, а librqbit заполняет недостающие куски.
@@ -520,9 +601,10 @@ async fn serve_torrent_stream(
     file: TorrentFile,
     cancel: CancellationToken,
 ) -> Result<Arc<super::StreamServer>, P2pError> {
-    // Probe: librqbit реально выкачивает нулевой кусок выбранного FLAC
+    // Probe: librqbit реально выкачивает нулевой кусок выбранного файла
     // до запуска ffmpeg. Ни Soulseek, ни BitTorrent больше не стартуют
-    // ffmpeg вслепую на мёртвом пире.
+    // ffmpeg вслепую на мёртвом пире. Сигнатура — по расширению: у WV/APE
+    // магии fLaC нет и быть не должно.
     let mut probe = handle
         .clone()
         .stream(file.index)
@@ -534,12 +616,24 @@ async fn serve_torrent_stream(
         cancellable(probe.read_exact(&mut signature), &cancel),
     )
     .await;
+    let expected: &[u8; 4] = match file
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wv") => b"wvpk",  // WavPack
+        Some("ape") => b"MAC ", // Monkey's Audio
+        _ => b"fLaC",
+    };
     match probe_result {
-        Ok(Ok(Ok(_))) if &signature == b"fLaC" => {}
+        Ok(Ok(Ok(_))) if &signature == expected => {}
         Ok(Ok(Ok(_))) => {
-            return Err(P2pError::Unavailable(
-                "librqbit: выбранный файл не имеет сигнатуры fLaC".into(),
-            ));
+            return Err(P2pError::Unavailable(format!(
+                "librqbit: выбранный файл не имеет сигнатуры {}",
+                String::from_utf8_lossy(expected)
+            )));
         }
         Ok(Ok(Err(e))) => {
             return Err(P2pError::Network(format!(
