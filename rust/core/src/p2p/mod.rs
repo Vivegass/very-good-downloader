@@ -432,9 +432,9 @@ pub async fn stream_soulseek(
 ) -> Result<StreamedAudio, P2pError> {
     let engine = engine().await?;
     let mut last_error = P2pError::NotFound(format!("FLAC «{}» не найден", query.text()));
-    if let Some(soulseek) = engine.soulseek() {
-        match soulseek.search(query, cancel.clone()).await {
-            Ok(candidates) if !candidates.is_empty() => {
+    if let Some(soulseek) = engine.soulseek.clone() {
+        match soulseek.search_with_stats(query, cancel.clone()).await {
+            Ok((candidates, _stats)) if !candidates.is_empty() => {
                 // Ступенчатая гонка: кандидат #1 стартует сразу, #2 — через
                 // [`HEDGE_DELAY`], #3 — ещё через [`HEDGE_DELAY`] (максимум
                 // [`MAX_PARALLEL_HEDGES`] попыток в полёте). Первый Ok
@@ -543,12 +543,20 @@ pub async fn stream_soulseek(
                     }
                 }
             }
-            // Пустой список кандидатов — обычная «не найдено», но с причиной
-            // для журнала: пиры молчали всё окно поиска (волны сети), либо
-            // ответы были, но совпадений по имени/длительности не нашлось.
-            Ok(_) => {
+            // Пустой список кандидатов — обычная «не найдено», но с цифрами
+            // для журнала GUI: пользователь должен понимать, что искать
+            // снова — нормально, поиск Soulseek идёт волнами.
+            Ok((_, stats)) => {
+                let reason = if stats.responses == 0 {
+                    "пиры не ответили за окно поиска".to_string()
+                } else {
+                    format!(
+                        "ответили пиры: {}, подходящих FLAC: {}",
+                        stats.responses, stats.found
+                    )
+                };
                 last_error = P2pError::NotFound(format!(
-                    "FLAC «{}» не найден: Soulseek не отдал подходящих файлов за окно поиска",
+                    "FLAC «{}» не найден: Soulseek: {reason} (поиск идёт волнами — попробуйте перекачать позже)",
                     query.text()
                 ));
             }
