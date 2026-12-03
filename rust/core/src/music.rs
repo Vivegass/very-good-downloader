@@ -104,6 +104,9 @@ pub fn is_music_url(url: &str) -> bool {
         || u.contains("tidal.com/")
         || u.contains("splice.com/")
         || other_service(&u).is_some()
+        // KHInsider: страницы альбомов и треков; Internet Archive: страницы раздач.
+        || (u.contains("downloads.khinsider.com/") && u.contains("/album/"))
+        || (u.contains("archive.org/") && u.contains("/details/"))
         || ((u.contains("vk.com/") || u.contains("vk.ru/"))
             && (u.contains("/music") || u.contains("/audio")))
 }
@@ -185,6 +188,15 @@ pub fn resolve(url: &str, s: &Settings, log: &dyn Fn(String)) -> Option<Result<M
     }
     if u.contains("splice.com/") {
         return Some(Err(splice(url)));
+    }
+    // KHInsider: страница альбома — весь альбом (треки, длительности, обложка),
+    // страница трека — один трек с прямой ссылкой на файл.
+    if u.contains("downloads.khinsider.com/") {
+        return Some(khinsider(url));
+    }
+    // Internet Archive: страница раздачи — все FLAC-файлы раздачи.
+    if u.contains("archive.org/") && u.contains("/details/") {
+        return Some(ia(url));
     }
     if let Some(service) = other_service(&u) {
         return Some(other_music(service));
@@ -1573,7 +1585,7 @@ fn deezer(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     Err("не понял ссылку Deezer".into())
 }
 
-fn percent_decode_str(s: &str) -> String {
+pub(crate) fn percent_decode_str(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -2032,6 +2044,99 @@ fn tidal(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     }
 }
 
+// ---------- KHInsider и Internet Archive ----------
+
+/// KHInsider: страница альбома — весь альбом (треки, длительности, обложка);
+/// страница трека — один трек, звук качается напрямую с его страницы (music_dl.rs).
+fn khinsider(url: &str) -> Result<MusicList, String> {
+    let Some((album, track)) = crate::khinsider_dl::album_ref(url) else {
+        return Err(
+            "не понял ссылку KHInsider — нужна ссылка на альбом или трек \
+                    (downloads.khinsider.com/game-soundtracks/album/…)"
+                .into(),
+        );
+    };
+    match track {
+        None => {
+            let html = crate::khinsider_dl::fetch(&crate::khinsider_dl::album_url(&album))?;
+            khinsider_album_list(&album, &html)
+        }
+        Some(slug) => {
+            let html =
+                crate::khinsider_dl::fetch(&crate::khinsider_dl::track_page_url(&album, &slug))?;
+            khinsider_track_list(&album, &slug, &html)
+        }
+    }
+}
+
+/// Весь альбом KHInsider из HTML страницы (чистая функция — для offline-тестов).
+fn khinsider_album_list(album: &str, html: &str) -> Result<MusicList, String> {
+    let a = crate::khinsider_dl::parse_album(html)?;
+    if a.tracks.is_empty() {
+        return Err("на странице альбома KHInsider нет треков".into());
+    }
+    let cover = a.cover.clone();
+    let tracks = a
+        .tracks
+        .into_iter()
+        .map(|t| Track {
+            // У альбомов KHInsider нет автора в таблице — игра/композитор указаны на странице.
+            artist: String::new(),
+            title: t.title,
+            album: a.title.clone(),
+            duration: t.duration,
+            cover: cover.clone(),
+            source: None,
+            key: format!("khinsider:{album}:{}", t.slug),
+            ..Default::default()
+        })
+        .collect();
+    Ok(MusicList {
+        name: a.title,
+        service: "KHInsider".into(),
+        tracks,
+        note: None,
+        by_album: false,
+        single: false,
+    })
+}
+
+/// Один трек KHInsider из HTML его страницы (чистая функция — для offline-тестов).
+fn khinsider_track_list(album: &str, slug: &str, html: &str) -> Result<MusicList, String> {
+    let page = crate::khinsider_dl::parse_track_page(html)?;
+    let title = page
+        .song
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::khinsider_dl::percent_decode(slug));
+    let t = Track {
+        artist: String::new(),
+        title,
+        album: page.album.unwrap_or_default(),
+        duration: None,
+        cover: None,
+        source: None,
+        key: format!("khinsider:{album}:{slug}"),
+        ..Default::default()
+    };
+    Ok(MusicList {
+        name: t.display(),
+        service: "KHInsider".into(),
+        tracks: vec![t],
+        note: None,
+        by_album: false,
+        single: true,
+    })
+}
+
+/// Internet Archive: страница раздачи — FLAC-файлы раздачи, каждый как трек.
+fn ia(url: &str) -> Result<MusicList, String> {
+    let id = crate::ia_dl::item_id(url).ok_or(
+        "не понял ссылку Internet Archive — нужна страница раздачи (archive.org/details/…)",
+    )?;
+    let item = crate::ia_dl::fetch_item(&id)?;
+    crate::ia_dl::item_list(&item)
+}
+
 /// Amazon Music, Qobuz, Звук, Beatport и другие: до появления собственного способа
 /// получения метаданных предлагаем вставить название или передать список расширением.
 fn other_music(service: &str) -> Result<MusicList, String> {
@@ -2382,9 +2487,17 @@ mod sites_tests {
             "https://music.amazon.com/tracks/B00BWPRX50",
             "https://www.qobuz.com/us-en/album/x/123",
             "https://zvuk.com/track/3925452",
+            "https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021",
+            "https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/01.%20Jdun.mp3",
+            "https://archive.org/details/lp_journey-thru-an-electric-tube_mike-mainieri",
         ] {
             assert!(is_music_url(u), "{u}");
         }
+        // Чужой домен и форум KHInsider — не музыка (страницы раздач archive.org
+        // проверяет resolver: у не-аудио раздач он скажет, что FLAC там нет).
+        assert!(!is_music_url(
+            "https://downloads.khinsider.com/forums/index.php"
+        ));
         assert_eq!(iso_duration("PT3M22S"), Some(202.0));
         assert_eq!(iso_duration("PT1H0M5S"), Some(3605.0));
         assert!(splice_key("Cmin") && splice_key("F#maj") && splice_key("Am") && splice_key("Bb"));
@@ -2398,6 +2511,74 @@ mod sites_tests {
         assert!(e.contains("исполнитель — название"), "{e}");
     }
 
+    #[test]
+    fn khinsider_album_from_page() {
+        // Реалистичный фрагмент страницы альбома — тот же, что в тестах khinsider_dl.
+        let html = r#"<div id="pageContent">
+<h2>Álfheim (2021)</h2>
+<table><tr><td><div class="albumImage">
+<a href="https://vgmsite.com/soundtracks/alfheim-2021/folder.jpg" target="_blank"><img src="https://vgmsite.com/soundtracks/alfheim-2021/thumbs/folder.jpg"></a>
+</div></td></tr></table>
+<table id="songlist">
+<tr id="songlist_header"><th></th><th><b>#</b></th><th><b>Song Name</b></th><th><b>MP3</b></th><th><b>FLAC</b></th><th></th><th></th></tr>
+<tr><td class="clickable-row"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/01.%20Jdun.mp3">Jdun</a></td>
+<td class="clickable-row" align="right"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/01.%20Jdun.mp3">2:54</a></td></tr>
+<tr><td class="clickable-row"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/02.%20Baka%20Weeb%20Pantsu.mp3">Baka Weeb Pantsu</a></td>
+<td class="clickable-row" align="right"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/02.%20Baka%20Weeb%20Pantsu.mp3">1:33</a></td></tr>
+</table></div>"#;
+        let l = khinsider_album_list("alfheim-2021", html).unwrap();
+        assert_eq!(l.service, "KHInsider");
+        assert_eq!(l.name, "Álfheim (2021)");
+        assert!(!l.single);
+        assert_eq!(l.tracks.len(), 2);
+        let t = &l.tracks[0];
+        assert_eq!(t.title, "Jdun");
+        assert_eq!(t.album, "Álfheim (2021)");
+        assert_eq!(t.duration, Some(174.0));
+        assert_eq!(
+            t.cover.as_deref(),
+            Some("https://vgmsite.com/soundtracks/alfheim-2021/folder.jpg")
+        );
+        assert_eq!(t.key, "khinsider:alfheim-2021:01.%20Jdun.mp3");
+        // Номера треков не дублируются в названии.
+        let legacy = html
+            .replace(">Jdun<", ">001 - Jdun<")
+            .replace(">Baka Weeb Pantsu<", ">02. Baka Weeb Pantsu<");
+        let l = khinsider_album_list("alfheim-2021", &legacy).unwrap();
+        assert_eq!(l.tracks[0].title, "Jdun");
+        assert_eq!(l.tracks[1].title, "Baka Weeb Pantsu");
+        // Альбом без треков — ошибка, а не пустой список.
+        assert!(khinsider_album_list(
+            "x",
+            "<div><h2>Пусто</h2><table id=\"songlist\"></table></div>"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn khinsider_track_from_page() {
+        let html = r#"<div id="pageContent">
+<p align="left">
+    Album name: <b>Álfheim (2021)</b><br>
+    Song name: <b>Jdun</b></p>
+<p><a href="https://lambda.vgmtreasurechest.com/soundtracks/alfheim-2021/uqwlqubw/01.%20Jdun.mp3"><span class="songDownloadLink">Click here to download as MP3</span></a></p>
+<p><a href="https://lambda.vgmtreasurechest.com/soundtracks/alfheim-2021/uqwlqubw/01.%20Jdun.flac"><span class="songDownloadLink">Click here to download as FLAC</span></a></p>
+</div>"#;
+        let l = khinsider_track_list("alfheim-2021", "01.%20Jdun.mp3", html).unwrap();
+        assert!(l.single);
+        assert_eq!(l.tracks.len(), 1);
+        let t = &l.tracks[0];
+        assert_eq!(t.title, "Jdun");
+        assert_eq!(t.album, "Álfheim (2021)");
+        assert_eq!(t.key, "khinsider:alfheim-2021:01.%20Jdun.mp3");
+        // Прямая ссылка на звук не кладётся в source — файл качает khinsider_dl.
+        assert_eq!(t.source, None);
+        // Без «Song name» на странице название берётся из слага.
+        let no_name = html.replace("Song name: <b>Jdun</b>", "");
+        let l = khinsider_track_list("alfheim-2021", "01.%20Jdun.mp3", &no_name).unwrap();
+        assert_eq!(l.tracks[0].title, "01. Jdun.mp3");
+    }
+
     /// `cargo test -p vgd-core sites_live -- --ignored --nocapture` (нужна сеть)
     #[test]
     #[ignore]
@@ -2407,6 +2588,9 @@ mod sites_tests {
             "https://tidal.com/browse/track/255207223",
             "https://tidal.com/album/midnights/255207222",
             "https://tidal.com/browse/playlist/36ea71a8-445e-41a4-82ab-6628c581535d",
+            "https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021",
+            "https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/01.%20Jdun.mp3",
+            "https://archive.org/details/lp_journey-thru-an-electric-tube_mike-mainieri",
         ] {
             match resolve(u, &Settings::default(), &log).unwrap() {
                 Ok(l) => println!(

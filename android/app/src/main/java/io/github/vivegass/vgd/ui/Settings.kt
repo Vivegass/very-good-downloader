@@ -198,6 +198,8 @@ private val SOURCES = listOf(
     "trackers" to "Трекеры",
     "deezer" to "Deezer",
     "hires" to "Hi-Res (Tidal/Qobuz)",
+    "khinsider" to "KHInsider",
+    "ia" to "Internet Archive",
 )
 
 /** Сервисы, у которых программа берёт только список треков (звук защищён): название, что даёт, сайт. */
@@ -723,6 +725,10 @@ private fun SourcePriorityCard(
         "deezer" to true,
         // Hi-Res шлюз отдаёт настоящий FLAC, но в mp3-формате пропускается — работает только в lossless.
         "hires" to lossless,
+        // KHInsider качает напрямую (FLAC в lossless, MP3 в lossy) — вход не нужен.
+        "khinsider" to true,
+        // Internet Archive отдаёт только FLAC — работает только в lossless.
+        "ia" to lossless,
     )
 
     fun commitToCore(order: List<String> = workingOrder, enabled: Set<String> = enabledSet) {
@@ -767,6 +773,7 @@ private fun SourcePriorityCard(
                             key == "soulseek" && !soulseek -> "Без логина пропускается"
                             p2p && !lossless -> "Только «Как есть» и FLAC"
                             key == "hires" && !lossless -> "Только lossless"
+                            key == "ia" && !lossless -> "Только lossless"
                             active[key] == true -> "Доступен"
                             key == "vk" || key == "yandex" -> "Без входа пропускается"
                             else -> null
