@@ -19,7 +19,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crate::downloader::{CancelHandle, DlError, Downloader, Progress};
+use crate::downloader::{CancelHandle, CascadeAttempt, DlError, Downloader, Progress};
 use crate::settings::{JobOpts, Settings};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,6 +63,8 @@ pub struct Job {
     pub sub_url: Option<String>,
     /// превью / обложка (ссылка), если загрузчик её узнал
     pub thumb: String,
+    /// попытки источников каскада (музыка): «soulseek: спектр фейк → trackers: OK»
+    pub cascade: Vec<CascadeAttempt>,
 }
 
 /// Что сообщают рабочие нити.
@@ -212,6 +214,7 @@ impl Queue {
             opts,
             sub_url,
             thumb: String::new(),
+            cascade: Vec::new(),
         });
         self.sync();
         id
@@ -416,6 +419,7 @@ impl Queue {
             j.message.clear();
             j.percent = 0.0;
             j.files.clear();
+            j.cascade.clear(); // у нового захода своя цепочка попыток
         }
         self.sync();
         self.start();
@@ -468,6 +472,11 @@ impl Queue {
                     }
                     if !p.thumb.is_empty() {
                         j.thumb = p.thumb.clone();
+                    }
+                    // Цепочка попыток трека: у плейлиста остаётся последний трек (честно и не смешано);
+                    // пустой каскад (видео, финальное «готово») карточку не затирает.
+                    if !p.cascade.is_empty() {
+                        j.cascade = p.cascade.clone();
                     }
                 }
                 Outcome::Progress(id)
@@ -776,6 +785,61 @@ mod tests {
         q.stop_all();
         assert_eq!(q.job(b).unwrap().state, State::Queued);
         assert!(queued_urls(&q).is_empty(), "stop_all чистит очередь нитей");
+    }
+
+    /// Каскад попыток: приходит с прогрессом, у плейлиста не смешивается между треками,
+    /// «повторить» начинает цепочку заново.
+    #[test]
+    fn cascade_propagates_and_retry_clears() {
+        let mut q = quiet();
+        let a = q.add(
+            "vgdlist:x.json".into(),
+            JobOpts::default(),
+            None,
+            Some("Плейлист".into()),
+        );
+        let chain = |k: &str, st: &str, rs: &str| CascadeAttempt {
+            source: k.into(),
+            status: st.into(),
+            reason: rs.into(),
+        };
+        // трек 1: не нашёлся
+        q.handle(Event::Progress(
+            a,
+            Progress {
+                cascade: vec![
+                    chain("soulseek", "failed", "не нашёлся"),
+                    chain("trackers", "failed", "ничего похожего не нашлось"),
+                ],
+                ..Default::default()
+            },
+        ));
+        assert_eq!(q.job(a).unwrap().cascade.len(), 2);
+        // трек 2: другой каскад — карточка показывает его, а не смесь
+        q.handle(Event::Progress(
+            a,
+            Progress {
+                cascade: vec![chain("ytmusic", "ok", "взял с YouTube Music")],
+                ..Default::default()
+            },
+        ));
+        let j = q.job(a).unwrap();
+        assert_eq!(j.cascade.len(), 1);
+        assert_eq!(j.cascade[0].source, "ytmusic");
+        // финальное «готово» (пустой каскад) последнюю цепочку не затирает
+        q.handle(Event::Progress(a, Progress::default()));
+        assert_eq!(q.job(a).unwrap().cascade.len(), 1);
+        q.handle(Event::Finish(
+            a,
+            State::Error,
+            vec![],
+            Some("ничего похожего не нашлось".into()),
+        ));
+        q.retry(a);
+        assert!(
+            q.job(a).unwrap().cascade.is_empty(),
+            "у повторной загрузки каскад начинается заново"
+        );
     }
 
     /// Взятая нитью ссылка не ставится в очередь второй раз, пока карточка ещё «в очереди».

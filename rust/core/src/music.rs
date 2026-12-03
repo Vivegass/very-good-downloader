@@ -25,6 +25,9 @@ pub struct Track {
     /// секунды
     pub duration: Option<f64>,
     pub isrc: Option<String>,
+    /// 30-секундный отрывок (mp3) от самого сервиса — эталон для проверки по звуку.
+    /// Скачивание трека Spotify этим не является: сервис сам отдаёт короткий preview.
+    pub preview_url: Option<String>,
     pub cover: Option<String>,
     /// прямая ссылка на звук (SoundCloud, YouTube Music, поток VK от расширения)
     pub source: Option<String>,
@@ -733,6 +736,11 @@ fn spotify_track(
             .unwrap_or_else(|| s(&t["album"], "name")),
         duration: t["duration_ms"].as_f64().map(|ms| ms / 1000.0),
         isrc: t["external_ids"]["isrc"].as_str().map(String::from),
+        // 30-секундный отрывок: Spotify отдаёт его там, где он у записи есть.
+        preview_url: t["preview_url"]
+            .as_str()
+            .filter(|u| u.starts_with("http"))
+            .map(String::from),
         cover,
         source: None,
         key: format!("spotify:{id}"),
@@ -807,6 +815,11 @@ fn apple_lookup_track(t: &Value) -> Option<Track> {
         album: s(t, "collectionName"),
         duration: t["trackTimeMillis"].as_f64().map(|ms| ms / 1000.0),
         isrc: None,
+        // Apple/iTunes сами отдают 30-секундный отрывок каждой записи.
+        preview_url: t["previewUrl"]
+            .as_str()
+            .filter(|u| u.starts_with("http"))
+            .map(String::from),
         cover: apple_art(&s(t, "artworkUrl100")),
         source: None,
         key: format!("apple:{id}"),
@@ -952,6 +965,7 @@ fn apple_playlist(url: &str) -> Result<MusicList, String> {
                     .unwrap_or_default(),
                 duration: it["duration"].as_f64().map(|ms| ms / 1000.0),
                 isrc: None,
+                preview_url: None,
                 cover: apple_art(&s(&it["artwork"]["dictionary"], "url")),
                 source: None,
                 key: format!("apple:{}", if id.is_empty() { s(it, "title") } else { id }),
@@ -1011,6 +1025,7 @@ fn yandex_track(t: &Value) -> Option<Track> {
             .unwrap_or_default(),
         duration: t["durationMs"].as_f64().map(|ms| ms / 1000.0),
         isrc: None,
+        preview_url: None,
         cover,
         source: None,
         key: format!("yandex:{id}"),
@@ -1179,6 +1194,10 @@ fn read_list(path: &Path) -> Result<MusicList, String> {
                 album: s(t, "album"),
                 duration: t["duration"].as_f64(),
                 isrc: None,
+                preview_url: t["preview"]
+                    .as_str()
+                    .filter(|u| u.starts_with("http"))
+                    .map(String::from),
                 cover: t["cover"]
                     .as_str()
                     .filter(|c| c.starts_with("http"))
@@ -1299,6 +1318,59 @@ pub fn deezer_preview(t: &Track) -> Option<String> {
             )
         })
         .and_then(pick)
+}
+
+/// Подходит ли запись iTunes: исполнитель, название, длительность (то же правило, что и везде) и preview.
+pub(crate) fn itunes_pick<'a>(v: &'a Value, want: &Track) -> Option<&'a Value> {
+    v["results"].as_array()?.iter().find(|r| {
+        let preview = r["previewUrl"].as_str();
+        s(r, "wrapperType") == "track"
+            && preview.is_some_and(|u| u.starts_with("http"))
+            && matches(
+                want,
+                &s(r, "trackName"),
+                &s(r, "artistName"),
+                r["trackTimeMillis"].as_f64().map(|ms| ms / 1000.0),
+            )
+    })
+}
+
+/// 30-секундный отрывок трека с Apple Music (iTunes Search API, без ключа): по ISRC или поиском
+/// «исполнитель — название» с проверкой по длительности. Резерв, когда у Deezer его нет.
+pub fn itunes_preview(t: &Track) -> Option<String> {
+    let artist = t.artist.split(',').next().unwrap_or("").trim();
+    if artist.is_empty() || t.title.is_empty() {
+        return None;
+    }
+    // ISRC точнее (если iTunes вообще находит запись по нему); иначе — слова и длительность.
+    let mut queries: Vec<String> = Vec::new();
+    if let Some(isrc) = t.isrc.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+        queries.push(isrc.to_string());
+    }
+    queries.push(format!("{artist} {}", t.title));
+    for q in queries {
+        let Ok(v) = get_json(
+            &format!(
+                "https://itunes.apple.com/search?term={}&entity=song&limit=25",
+                qenc(&q)
+            ),
+            &[],
+        ) else {
+            continue;
+        };
+        if let Some(r) = itunes_pick(&v, t) {
+            return r["previewUrl"].as_str().map(String::from);
+        }
+    }
+    None
+}
+
+/// Эталон для проверки по звуку: Deezer → Apple/iTunes → отрывок исходного сервиса
+/// (тот, что у трека уже записан в `preview_url`, например у Spotify или Apple).
+pub fn preview_url_for(t: &Track) -> Option<String> {
+    deezer_preview(t)
+        .or_else(|| itunes_preview(t))
+        .or_else(|| t.preview_url.clone().filter(|u| u.starts_with("http")))
 }
 
 /// Скачать файл по ссылке.
@@ -1541,6 +1613,11 @@ fn deezer_track(t: &Value, album: Option<&str>, cover: Option<&String>) -> Optio
         isrc: t["isrc"]
             .as_str()
             .filter(|x| !x.is_empty())
+            .map(String::from),
+        // В выдаче поиска и в карточке трека Deezer preview уже есть — бесплатно.
+        preview_url: t["preview"]
+            .as_str()
+            .filter(|u| u.starts_with("http"))
             .map(String::from),
         cover: cover
             .cloned()
@@ -1918,6 +1995,7 @@ fn tidal(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
                 album: s(&ld["inAlbum"], "name"),
                 duration: ld["duration"].as_str().and_then(iso_duration),
                 isrc: ld["isrcCode"].as_str().filter(|x| !x.is_empty()).map(String::from),
+                preview_url: None,
                 cover: ld["image"].as_str().map(String::from),
                 source: None,
                 key: format!("tidal:{id}"),
@@ -2118,6 +2196,64 @@ mod tests {
             spotify_ref("https://open.spotify.com/intl-ru/album/abc"),
             Some(("album".into(), "abc".into()))
         );
+    }
+
+    /// iTunes Search: тот же трек по названию/длительности, чужие и без preview — мимо.
+    #[test]
+    fn itunes_preview_pick() {
+        let v: Value = serde_json::from_str(
+            r#"{"results":[
+                {"wrapperType":"track","trackName":"Dark Red (Instrumental)","artistName":"Steve Lacy","trackTimeMillis":172000,"previewUrl":""},
+                {"wrapperType":"song","trackName":"Dark Red","artistName":"Steve Lacy","trackTimeMillis":173000},
+                {"wrapperType":"track","trackName":"Dark Red","artistName":"Steve Lacy","trackTimeMillis":173000,"previewUrl":"https://audio.is.mzstatic.com/1.m4a"}]}"#,
+        )
+        .unwrap();
+        let want = Track {
+            artist: "Steve Lacy".into(),
+            title: "Dark Red".into(),
+            duration: Some(173.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            itunes_pick(&v, &want).map(|r| r["previewUrl"].as_str()),
+            Some(Some("https://audio.is.mzstatic.com/1.m4a"))
+        );
+        // названия совпадают, но длительность не та (90 с ≠ 173 с) — не тот трек
+        let remix = Track {
+            artist: "Steve Lacy".into(),
+            title: "Dark Red".into(),
+            duration: Some(90.0),
+            ..Default::default()
+        };
+        assert!(itunes_pick(&v, &remix).is_none());
+        // без слова названия — тоже мимо
+        let other = Track {
+            artist: "Steve Lacy".into(),
+            title: "Some Other Song".into(),
+            duration: Some(173.0),
+            ..Default::default()
+        };
+        assert!(itunes_pick(&v, &other).is_none());
+    }
+
+    /// Отрывок, записанный у трека самим сервисом (Apple/Spotify), — честный резерв после Deezer и iTunes.
+    #[test]
+    fn preview_url_fills_from_sources() {
+        // Deezer в поиске и карточке отдаёт preview сразу
+        let d = deezer_track(
+            &serde_json::json!({"id": 5, "title": "Dark Red", "preview": "https://p.deezer/5.mp3"}),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(d.preview_url.as_deref(), Some("https://p.deezer/5.mp3"));
+        // Apple Music lookup отдаёт previewUrl
+        let a: Value = serde_json::from_str(
+            r#"{"wrapperType":"track","trackId":9,"trackName":"X","artistName":"Y","previewUrl":"https://p.apple/9.m4a"}"#,
+        )
+        .unwrap();
+        let t = apple_lookup_track(&a).unwrap();
+        assert_eq!(t.preview_url.as_deref(), Some("https://p.apple/9.m4a"));
     }
 
     #[test]
