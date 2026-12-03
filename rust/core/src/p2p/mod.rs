@@ -11,11 +11,14 @@ mod trackers;
 
 #[cfg(target_os = "android")]
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -393,6 +396,14 @@ pub fn locator_url(locator: &SourceLocator) -> String {
 /// мёртвый торрент не должен стопорить очередь загрузки.
 const TRACKER_META_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Задержка перед стартом следующего кандидата в ступенчатой гонке
+/// [`stream_soulseek`]: топовые пиры часто висят в очереди или за CGNAT,
+/// и последовательный перебор слишком долго держит старт трека.
+const HEDGE_DELAY: Duration = Duration::from_millis(3500);
+
+/// Максимум одновременных попыток в ступенчатой гонке [`stream_soulseek`].
+const MAX_PARALLEL_HEDGES: usize = 3;
+
 /// FLAC, открытый для сохранения через локальный HTTP Range и FFmpeg.
 #[derive(Clone)]
 pub struct StreamedAudio {
@@ -423,38 +434,148 @@ pub async fn stream_soulseek(
     let mut last_error = P2pError::NotFound(format!("FLAC «{}» не найден", query.text()));
     if let Some(soulseek) = engine.soulseek() {
         match soulseek.search(query, cancel.clone()).await {
-            Ok(candidates) => {
-                for candidate in candidates {
-                    if cancel.is_cancelled() {
-                        return Err(P2pError::Cancelled);
-                    }
-                    cache::register(owner, &candidate.locator);
-                    // Свой токен на попытку: отмена мёртвого пира гарантированно
-                    // закрывает его файл на Windows до cleanup_locator.
-                    let attempt_cancel = cancel.child_token();
-                    match engine
-                        .stream(&candidate.locator, attempt_cancel.clone())
-                        .await
-                    {
-                        Ok(stream) => {
-                            return Ok(StreamedAudio::new(stream, candidate.locator));
+            Ok(candidates) if !candidates.is_empty() => {
+                // Ступенчатая гонка: кандидат #1 стартует сразу, #2 — через
+                // [`HEDGE_DELAY`], #3 — ещё через [`HEDGE_DELAY`] (максимум
+                // [`MAX_PARALLEL_HEDGES`] попыток в полёте). Первый Ok
+                // побеждает, остальные попытки отменяются.
+                let mut iter = candidates.iter().enumerate();
+                let mut in_flight: FuturesUnordered<
+                    Pin<
+                        Box<
+                            dyn Future<Output = (usize, Result<AudioStream, P2pError>)>
+                                + Send,
+                        >,
+                    >,
+                > = FuturesUnordered::new();
+                // Токен каждой запущенной попытки: у проигравших отменяем,
+                // токен победителя не трогаем — он нужен для фоновой докачки.
+                let mut tokens: Vec<Option<CancellationToken>> = Vec::new();
+
+                // Старт флагмана — сразу, без ожидания таймера.
+                if let Some((idx, candidate)) = iter.next() {
+                    let (token, future) = start_soulseek_attempt(
+                        engine.clone(),
+                        idx,
+                        candidate.locator.clone(),
+                        &cancel,
+                        owner,
+                    );
+                    tokens.push(Some(token));
+                    in_flight.push(future);
+                }
+                let hedge_sleep = tokio::time::sleep(HEDGE_DELAY);
+                tokio::pin!(hedge_sleep);
+                loop {
+                    tokio::select! {
+                        biased;
+
+                        _ = cancel.cancelled() => {
+                            for token in tokens.iter().flatten() {
+                                token.cancel();
+                            }
+                            return Err(P2pError::Cancelled);
                         }
-                        Err(P2pError::Cancelled) if cancel.is_cancelled() => {
-                            return Err(P2pError::Cancelled)
+                        Some((idx, result)) = in_flight.next(), if !in_flight.is_empty() => {
+                            match result {
+                                Ok(stream) => {
+                                    // Победитель: отменяем все попытки, кроме его.
+                                    for (i, token) in tokens.iter().enumerate() {
+                                        if i != idx {
+                                            if let Some(token) = token {
+                                                token.cancel();
+                                            }
+                                        }
+                                    }
+                                    return Ok(StreamedAudio::new(
+                                        stream,
+                                        candidates[idx].locator.clone(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    if let Some(token) = tokens[idx].take() {
+                                        token.cancel();
+                                    }
+                                    warn!(candidate = %candidates[idx].remote_path, error = %e, "Soulseek candidate failed");
+                                    cleanup_locator(&candidates[idx].locator).await;
+                                    last_error = e;
+                                    if in_flight.is_empty() {
+                                        // Все попытки в полёте упали: следующий
+                                        // кандидат стартует немедленно, без таймера.
+                                        match iter.next() {
+                                            Some((idx, candidate)) => {
+                                                let (token, future) = start_soulseek_attempt(
+                                                    engine.clone(),
+                                                    idx,
+                                                    candidate.locator.clone(),
+                                                    &cancel,
+                                                    owner,
+                                                );
+                                                tokens.push(Some(token));
+                                                in_flight.push(future);
+                                                hedge_sleep.as_mut().reset(
+                                                    tokio::time::Instant::now() + HEDGE_DELAY,
+                                                );
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        Err(e) => {
-                            attempt_cancel.cancel();
-                            warn!(candidate = %candidate.remote_path, error = %e, "Soulseek candidate failed");
-                            cleanup_locator(&candidate.locator).await;
-                            last_error = e;
+                        _ = &mut hedge_sleep, if in_flight.len() < MAX_PARALLEL_HEDGES => {
+                            // Очередной «хедж»: следующий кандидат в параллель.
+                            if let Some((idx, candidate)) = iter.next() {
+                                let (token, future) = start_soulseek_attempt(
+                                    engine.clone(),
+                                    idx,
+                                    candidate.locator.clone(),
+                                    &cancel,
+                                    owner,
+                                );
+                                tokens.push(Some(token));
+                                in_flight.push(future);
+                            }
+                            hedge_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + HEDGE_DELAY);
                         }
                     }
                 }
             }
+            // Пустой список кандидатов — обычная «не найдено».
+            Ok(_) => {}
             Err(e) => warn!(error = %e, "Soulseek search failed"),
         }
     }
     Err(last_error)
+}
+
+/// Запуск одной попытки ступенчатой гонки [`stream_soulseek`]: кэш
+/// регистрируется при старте, у каждой попытки свой дочерний токен —
+/// отмена мёртвого пира гарантированно закрывает его файл на Windows
+/// до cleanup_locator. Возвращает токен вместе с future, отдающей индекс
+/// кандидата и результат.
+fn start_soulseek_attempt(
+    engine: Arc<HybridEngine>,
+    idx: usize,
+    locator: SourceLocator,
+    cancel: &CancellationToken,
+    owner: &str,
+) -> (
+    CancellationToken,
+    Pin<Box<dyn Future<Output = (usize, Result<AudioStream, P2pError>)> + Send>>,
+) {
+    cache::register(owner, &locator);
+    let token = cancel.child_token();
+    let future = {
+        let token = token.clone();
+        Box::pin(async move {
+            let result = engine.stream(&locator, token).await;
+            (idx, result)
+        })
+    };
+    (token, future)
 }
 
 /// Для музыкального загрузчика: торрент-трекеры (apibay) — раздачи
