@@ -888,7 +888,10 @@ impl App {
                             } else if logged && requires_login {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "вход выполнен")
                             } else if key == "hires" && !vgd::accounts::lossless(&self.s) {
-                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "только lossless")
+                                ui_kit::StatusBadge::new(
+                                    ui_kit::StatusKind::Neutral,
+                                    "только lossless",
+                                )
                             } else {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готов")
                             };
@@ -1095,6 +1098,10 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             self.ui_p2p_socks_row(ui);
             ui_kit::SettingCard::divider(ui);
+            self.ui_torznab_row(ui);
+            ui_kit::SettingCard::divider(ui);
+            self.ui_dht_fallback_row(ui);
+            ui_kit::SettingCard::divider(ui);
             self.ui_deezer_arl_row(ui);
             ui_kit::SettingCard::divider(ui);
             indexed_row(ui, "куки для 18+ и закрытых", "берутся только при необходимости; firefox или cookies.txt обычно удобнее зашифрованных кук chrome", None, |ui| {
@@ -1116,7 +1123,8 @@ impl App {
         self.ui_list_accounts(ui, extension);
     }
 
-    fn ui_soulseek_row(&mut self, ui: &mut egui::Ui) {        let filled = !self.s.slsk_username.is_empty() && !self.s.slsk_password.is_empty();
+    fn ui_soulseek_row(&mut self, ui: &mut egui::Ui) {
+        let filled = !self.s.slsk_username.is_empty() && !self.s.slsk_password.is_empty();
         let editing = !filled || self.settings_ui.slsk_edit;
         indexed_row(ui, "soulseek", "логин и пароль для поиска отдельных flac-треков; после смены данных перезапустите программу", Some(ui_kit::StatusBadge::new(if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if filled { "данные заданы" } else { "нет входа" })), |ui| {
             if editing {
@@ -1155,6 +1163,84 @@ impl App {
                         .hint_text("127.0.0.1:10808")
                         .desired_width(160.0),
                 );
+            },
+        );
+    }
+
+    /// Torznab (Prowlarr/Jackett): адреса API и общий ключ, кнопка проверки
+    /// `t=caps`. Сеть — в отдельной нити, результат приходит через `Event::Status`.
+    fn ui_torznab_row(&mut self, ui: &mut egui::Ui) {
+        let env_override = std::env::var("VGD_TORZNAB_URL")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let filled = !self.s.torznab_url.trim().is_empty() || env_override;
+        indexed_row(
+            ui,
+            "torznab (prowlarr / jackett)",
+            "адреса api индексаторов для поиска flac на приватных трекерах, несколько — через запятую или с новой строки. ключ — общий apikey, пусто — если ключ уже внутри адреса. переменные окружения vgd_torznab_url / vgd_torznab_key переопределяют эти поля",
+            Some(ui_kit::StatusBadge::new(
+                if env_override {
+                    ui_kit::StatusKind::Ok
+                } else if filled {
+                    ui_kit::StatusKind::Ok
+                } else {
+                    ui_kit::StatusKind::Neutral
+                },
+                if env_override {
+                    "задан в env"
+                } else if filled {
+                    "задан"
+                } else {
+                    "не задан"
+                },
+            )),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.s.torznab_url)
+                        .hint_text("http://127.0.0.1:9117/api/v1/search")
+                        .desired_width(190.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.s.torznab_api_key)
+                        .password(true)
+                        .hint_text("apikey")
+                        .desired_width(90.0),
+                );
+                if small_button("проверить")
+                    .enabled(!self.side_task)
+                    .show(ui)
+                    .clicked()
+                {
+                    let (url, key) = (self.s.torznab_url.clone(), self.s.torznab_api_key.clone());
+                    if url.trim().is_empty() {
+                        self.status = "torznab: адрес не задан".into();
+                    } else {
+                        self.side_task = true;
+                        self.status = "torznab: проверяю…".into();
+                        let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Event::Status(match vgd::p2p::torznab_check_caps(&url, &key)
+                            {
+                                Ok(text) => format!("torznab: {text}"),
+                                Err(e) => format!("torznab: {e}"),
+                            }));
+                            ctx.request_repaint();
+                        });
+                    }
+                }
+            },
+        );
+    }
+
+    /// Необязательный dht-fallback (bitsearch) — тихий поиск, если трекеры пусты.
+    fn ui_dht_fallback_row(&mut self, ui: &mut egui::Ui) {
+        indexed_row(
+            ui,
+            "dht-fallback (bitsearch)",
+            "если трекеры и p2p-индексаторы ничего не нашли — тихий поиск по dht-индексу bitsearch (4 секунды на запрос, любая ошибка — пусто). медленнее и ненадёжнее, по умолчанию выключен",
+            None,
+            |ui| {
+                ui_kit::Switch::show(ui, &mut self.s.dht_fallback_enabled);
             },
         );
     }

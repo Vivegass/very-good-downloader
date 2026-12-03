@@ -153,10 +153,22 @@ pub struct Settings {
     pub p2p_socks: String,
     /// Устарело: P2P всегда включено в сборках с feature `p2p`. Поле сохранено для совместимости JSON.
     pub p2p_enabled: bool,
+    /// Torznab (Prowlarr `/api/v1/search` или Jackett `/api`): один или несколько
+    /// endpoint'ов через запятую или с новой строки. Пусто — выключено.
+    /// Переменные `VGD_TORZNAB_URL` / `VGD_TORZNAB_KEY` полностью переопределяют поле.
+    #[serde(default)]
+    pub torznab_url: String,
+    /// Общий ключ (apikey) для настроенных endpoint'ов; пусто — если ключ уже внутри адреса.
+    #[serde(default)]
+    pub torznab_api_key: String,
+    /// Необязательный DHT-fallback (Bitsearch) после трекеров: медленнее и ненадёжнее,
+    /// любая ошибка считается «пусто». По умолчанию выключен.
+    #[serde(default)]
+    pub dht_fallback_enabled: bool,
 }
 
 /// Что можно поменять пресетом или у отдельной ссылки (имена полей Settings).
-pub const PRESET_KEYS: [&str; 15] = [
+pub const PRESET_KEYS: [&str; 18] = [
     "out_dir",
     "max_height",
     "max_fps",
@@ -172,6 +184,10 @@ pub const PRESET_KEYS: [&str; 15] = [
     "lyrics",
     "custom_source_priority",
     "music_order",
+    // Torznab/DHT: индексаторы раздач — одинаковые для всего пресета или одной ссылки
+    "torznab_url",
+    "torznab_api_key",
+    "dht_fallback_enabled",
 ];
 
 /// Пресет: название и значения полей из PRESET_KEYS.
@@ -298,6 +314,9 @@ impl Default for Settings {
             slsk_listen_port: 0,
             p2p_socks: String::new(),
             p2p_enabled: true,
+            torznab_url: String::new(),
+            torznab_api_key: String::new(),
+            dht_fallback_enabled: false,
             theme: String::new(),
         }
     }
@@ -398,6 +417,24 @@ impl Settings {
             v
         }
     }
+
+    /// Настроенные endpoint'ы Torznab (Prowlarr/Jackett): адрес из `torznab_url`
+    /// (несколько — через запятую или с новой строки) и общий ключ
+    /// `torznab_api_key`. Пустой ключ допустим, если он уже внутри адреса.
+    pub fn torznab_endpoints(&self) -> Vec<(String, String)> {
+        split_torznab_urls(&self.torznab_url, &self.torznab_api_key)
+    }
+}
+
+/// Адреса Torznab из одного поля: разделители — запятая и новая строка,
+/// у каждого endpoint'а срезается `/`, сам ключ добавляет поисковый клиент.
+pub fn split_torznab_urls(urls: &str, api_key: &str) -> Vec<(String, String)> {
+    let key = api_key.trim().to_string();
+    urls.split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|endpoint| !endpoint.is_empty())
+        .map(|endpoint| (endpoint.trim_end_matches('/').to_string(), key.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -458,5 +495,82 @@ mod tests {
         // Выключенное пользователем сохраняется.
         let s: Settings = serde_json::from_str(r#"{"music_anti_fake_flac":false}"#).unwrap();
         assert!(!s.music_anti_fake_flac);
+    }
+
+    #[test]
+    fn torznab_fields_default_and_survive_old_settings() {
+        let d = Settings::default();
+        assert!(d.torznab_url.is_empty());
+        assert!(d.torznab_api_key.is_empty());
+        assert!(!d.dht_fallback_enabled);
+        // settings.json старой версии без этих полей читается
+        let s: Settings = serde_json::from_str(r#"{"out_dir":"X"}"#).unwrap();
+        assert_eq!(s.out_dir, "X");
+        assert_eq!(s.torznab_endpoints(), Vec::<(String, String)>::new());
+        // сохранённые значения читаются
+        let s: Settings = serde_json::from_str(
+            r#"{"torznab_url":"http://a/api","torznab_api_key":"k","dht_fallback_enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.torznab_endpoints(),
+            vec![("http://a/api".into(), "k".into())]
+        );
+        assert!(s.dht_fallback_enabled);
+    }
+
+    #[test]
+    fn torznab_multi_endpoints_comma_newline() {
+        let s = Settings {
+            torznab_url: " http://a/api/v1/search ,http://b/api?apikey=x\nhttp://c/api\r\n \n"
+                .into(),
+            torznab_api_key: "KEY".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.torznab_endpoints(),
+            vec![
+                ("http://a/api/v1/search".into(), "KEY".into()),
+                ("http://b/api?apikey=x".into(), "KEY".into()),
+                ("http://c/api".into(), "KEY".into()),
+            ]
+        );
+        // завершающий слэш срезается, ключ не вдавливается в адрес с ключом
+        let s = Settings {
+            torznab_url: "http://jackett/api/v2.0/indexers/all/results/torznab/".into(),
+            torznab_api_key: "".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.torznab_endpoints(),
+            vec![(
+                "http://jackett/api/v2.0/indexers/all/results/torznab".into(),
+                "".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn torznab_fields_work_in_presets_and_overrides() {
+        let mut values = Map::new();
+        values.insert("torznab_url".into(), Value::String("http://p/api".into()));
+        values.insert("dht_fallback_enabled".into(), Value::Bool(true));
+        let s = Settings {
+            presets: vec![Preset {
+                name: "p2p".into(),
+                values,
+            }],
+            ..Settings::default()
+        };
+        let applied = s.for_job(&JobOpts {
+            preset: "p2p".into(),
+            ..Default::default()
+        });
+        assert_eq!(applied.torznab_url, "http://p/api");
+        assert!(applied.dht_fallback_enabled);
+        // поле входит в PRESET_KEYS (попадает в пресеты автоматически)
+        assert!(PRESET_KEYS.contains(&"torznab_url"));
+        assert!(PRESET_KEYS.contains(&"torznab_api_key"));
+        assert!(PRESET_KEYS.contains(&"dht_fallback_enabled"));
     }
 }
