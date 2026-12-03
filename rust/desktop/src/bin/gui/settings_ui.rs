@@ -775,21 +775,6 @@ impl App {
             }
         });
         self.ui_source_priority(ui);
-        section(ui, SettingsTab::Music, "источники без входа");
-        ui_kit::SettingCard::show(ui, |ui| {
-            indexed_row(
-                ui,
-                "deezer и hi-res шлюз",
-                "без аккаунтов: deezer отдаёт flac или mp3 320 через пул публичных токенов, hi-res шлюз (tidal/qobuz) — только настоящий lossless и в mp3-режиме пропускается; порядок задаётся списком выше",
-                None,
-                |_| {},
-            );
-        });
-        section(ui, SettingsTab::Music, "сеть p2p");
-        ui_kit::SettingCard::show(ui, |ui| {
-            let available = vgd::accounts::p2p_available();
-            indexed_row(ui, "soulseek и трекеры", "p2p включено в поддерживающих сборках; порядок и участие источников задаются списком выше", Some(ui_kit::StatusBadge::new(if available { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if available { "включено" } else { "недоступно" })), |_| {});
-        });
     }
 
     fn ui_source_priority(&mut self, ui: &mut egui::Ui) {
