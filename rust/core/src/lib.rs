@@ -8,6 +8,8 @@ pub mod deezer_dl;
 pub mod downloader;
 pub mod fingerprint;
 pub mod http;
+pub mod ia_dl;
+pub mod khinsider_dl;
 pub mod lossless_gw;
 pub mod media;
 pub mod music;

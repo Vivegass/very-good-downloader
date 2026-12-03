@@ -190,6 +190,8 @@ pub enum MusicSource {
     Trackers,
     Deezer,
     Hires,
+    Khinsider,
+    Ia,
 }
 
 impl MusicSource {
@@ -205,25 +207,28 @@ impl MusicSource {
             Self::Trackers => "trackers",
             Self::Deezer => "deezer",
             Self::Hires => "hires",
+            Self::Khinsider => "khinsider",
+            Self::Ia => "ia",
         }
     }
 
+    /// Явное сопоставление по ключу: порядок в SOURCES не должен ломать разбор.
     pub fn parse(key: &str) -> Option<Self> {
-        SOURCES
-            .iter()
-            .position(|(k, _)| *k == key)
-            .map(|i| match i {
-                0 => Self::Vk,
-                1 => Self::Yandex,
-                2 => Self::Ytmusic,
-                3 => Self::Soundcloud,
-                4 => Self::Audius,
-                5 => Self::Youtube,
-                6 => Self::Soulseek,
-                7 => Self::Trackers,
-                8 => Self::Deezer,
-                _ => Self::Hires,
-            })
+        Some(match key {
+            "vk" => Self::Vk,
+            "yandex" => Self::Yandex,
+            "ytmusic" => Self::Ytmusic,
+            "soundcloud" => Self::Soundcloud,
+            "audius" => Self::Audius,
+            "youtube" => Self::Youtube,
+            "soulseek" => Self::Soulseek,
+            "trackers" => Self::Trackers,
+            "deezer" => Self::Deezer,
+            "hires" => Self::Hires,
+            "khinsider" => Self::Khinsider,
+            "ia" => Self::Ia,
+            _ => return None,
+        })
     }
 }
 
@@ -232,8 +237,9 @@ impl MusicSource {
 /// режиме при lossless-формате поднимаются наверх (см. `source_order`).
 /// `deezer` — прямое скачивание с Deezer через пул публичных ARL (без входа);
 /// `hires` — Hi-Res шлюз (Tidal/Qobuz), отдаёт только настоящий lossless,
-/// в mp3-формате пропускается.
-pub const SOURCES: [(&str, &str); 10] = [
+/// в mp3-формате пропускается; `khinsider` — осты игр с KHInsider (FLAC в lossless,
+/// MP3 в lossy); `ia` — оригинальные FLAC-раздачи Internet Archive (только lossless).
+pub const SOURCES: [(&str, &str); 12] = [
     ("vk", "VK"),
     ("yandex", "Яндекс Музыка"),
     ("ytmusic", "YouTube Music"),
@@ -244,6 +250,8 @@ pub const SOURCES: [(&str, &str); 10] = [
     ("trackers", "Трекеры"),
     ("deezer", "Deezer"),
     ("hires", "Hi-Res (Tidal/Qobuz)"),
+    ("khinsider", "KHInsider"),
+    ("ia", "Internet Archive"),
 ];
 
 /// P2P-источники доступны в сборках ПК и Android с фичей `p2p`.
@@ -411,7 +419,9 @@ mod tests {
                 "soulseek",
                 "trackers",
                 "deezer",
-                "hires"
+                "hires",
+                "khinsider",
+                "ia"
             ]
         );
     }
@@ -421,8 +431,33 @@ mod tests {
         // Deezer и Hi-Res шлюз участвуют в порядке источников наравне с остальными.
         assert_eq!(MusicSource::parse("deezer"), Some(MusicSource::Deezer));
         assert_eq!(MusicSource::parse("hires"), Some(MusicSource::Hires));
-        assert_eq!(MusicSource::parse("deezer").map(MusicSource::key), Some("deezer"));
-        assert_eq!(MusicSource::parse("hires").map(MusicSource::key), Some("hires"));
+        assert_eq!(
+            MusicSource::parse("deezer").map(MusicSource::key),
+            Some("deezer")
+        );
+        assert_eq!(
+            MusicSource::parse("hires").map(MusicSource::key),
+            Some("hires")
+        );
+        // KHInsider и Internet Archive — в конце списка, после hires.
+        assert_eq!(
+            MusicSource::parse("khinsider"),
+            Some(MusicSource::Khinsider)
+        );
+        assert_eq!(MusicSource::parse("ia"), Some(MusicSource::Ia));
+        assert_eq!(
+            MusicSource::parse("khinsider").map(MusicSource::key),
+            Some("khinsider")
+        );
+        assert_eq!(MusicSource::parse("ia").map(MusicSource::key), Some("ia"));
+        // Разбор не зависит от порядка в SOURCES: явный match по ключу.
+        assert_eq!(MusicSource::parse("vk"), Some(MusicSource::Vk));
+        assert_eq!(MusicSource::parse("hires"), Some(MusicSource::Hires));
+        assert_eq!(MusicSource::parse("неизвестный"), None);
+        // Новые ключи — в конце SOURCES, после hires (контракт W6).
+        let keys: Vec<&str> = SOURCES.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys.last(), Some(&"ia"));
+        assert_eq!(&keys[keys.len() - 3..], &["hires", "khinsider", "ia"]);
     }
 
     #[cfg(feature = "p2p")]
@@ -502,6 +537,26 @@ mod tests {
             source_order(&s),
             vec!["ytmusic", "soulseek", "youtube", "trackers"]
         );
+    }
+
+    #[test]
+    fn strict_custom_order_is_not_extended_with_new_sources() {
+        // В строгом режиме старый список пользователя не дополняется новыми источниками.
+        let s = Settings {
+            custom_source_priority: true,
+            music_order: vec!["youtube".into(), "deezer".into()],
+            music_format: "flac".into(),
+            ..Settings::default()
+        };
+        assert_eq!(source_order(&s), vec!["youtube", "deezer"]);
+        // В обычном режиме недостающее (включая khinsider и ia) добавляется в конец.
+        let s = Settings {
+            music_order: vec!["youtube".into(), "deezer".into()],
+            music_format: "flac".into(),
+            ..Settings::default()
+        };
+        let order = source_order(&s);
+        assert_eq!(&order[order.len() - 2..], &["khinsider", "ia"]);
     }
 
     #[test]
