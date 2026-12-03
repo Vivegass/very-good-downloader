@@ -1432,6 +1432,21 @@ impl Downloader {
         }
     }
 
+    /// Обложка трека во временный файл для вшивания в секцию из CUE+образа.
+    /// `None` — ссылки нет или скачать не удалось: обложка необязательна.
+    #[cfg(feature = "p2p")]
+    fn p2p_cover_file(&mut self, want: &Track) -> Option<PathBuf> {
+        let url = want.cover.as_deref()?.trim();
+        if url.is_empty() {
+            return None;
+        }
+        let dir = crate::music::music_root(&self.s).join(".parts");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("cover-{}.jpg", rand_u64()));
+        crate::music::download_to(url, &path).ok()?;
+        Some(path)
+    }
+
     /// Soulseek/трекеры: FLAC идёт через локальный Hyper Range в нативный FFmpeg.
     #[cfg(feature = "p2p")]
     fn music_p2p_track(
@@ -1480,30 +1495,84 @@ impl Downloader {
             stream,
             source_description,
             locator,
+            section,
         } = streamed;
         self.log(format!(
             "P2P → FFmpeg ({}): {}",
             stream.provider, stream.url
         ));
         let total = stream.size;
-        let args = vec![
+        // Длительность секции для прогресса: out_time против INDEX-границ трека.
+        let section_total = section.and_then(|s| s.end_sec.map(|end| (end - s.start_sec).max(0.0)));
+        // Обложка для вшивания — только у секции (целый FLAC сохраняется как есть).
+        let cover = if section.is_some() {
+            self.p2p_cover_file(want)
+        } else {
+            None
+        };
+        let mut args: Vec<String> = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
             "warning".into(),
             "-y".into(),
-            "-i".into(),
-            stream.url.clone(),
-            "-map".into(),
-            "0:a:0".into(),
-            "-c:a".into(),
-            "copy".into(),
-            "-f".into(),
-            "flac".into(),
+        ];
+        match section {
+            // Целый FLAC — побайтовая копия, как раньше.
+            None => args.extend([
+                "-i".into(),
+                stream.url.clone(),
+                "-map".into(),
+                "0:a:0".into(),
+                "-c:a".into(),
+                "copy".into(),
+                "-f".into(),
+                "flac".into(),
+            ]),
+            // Трек из CUE+образа: секция вырезается декодированием и
+            // перекодируется в FLAC — слепой copy отрезал бы произвольные
+            // байты, а не аудио. FLAC encoder сохраняет входные sample rate
+            // и bits_per_raw_sample сам; спектра в живом потоке нет.
+            Some(sec) => {
+                args.extend([
+                    "-ss".into(),
+                    format!("{:.3}", sec.start_sec),
+                    "-i".into(),
+                    stream.url.clone(),
+                ]);
+                args.extend(["-map".into(), "0:a:0".into()]);
+                if let Some(dur) = section_total {
+                    args.extend(["-t".into(), format!("{dur:.3}")]);
+                }
+                args.extend(["-c:a".into(), "flac".into(), "-f".into(), "flac".into()]);
+                // Штатные теги: исполнитель/название/альбом запроса.
+                for (key, value) in [
+                    ("artist", want.artist.trim()),
+                    ("title", want.title.trim()),
+                    ("album", want.album.trim()),
+                ] {
+                    if !value.is_empty() {
+                        args.extend(["-metadata".into(), format!("{key}={value}")]);
+                    }
+                }
+                if let Some(cover) = &cover {
+                    args.extend(["-i".into(), cover.to_string_lossy().into_owned()]);
+                    args.extend([
+                        "-map".into(),
+                        "1:v:0".into(),
+                        "-c:v:0".into(),
+                        "copy".into(),
+                        "-disposition:v:0".into(),
+                        "attached_pic".into(),
+                    ]);
+                }
+            }
+        }
+        args.extend([
             "-progress".into(),
             "pipe:1".into(),
             "-nostats".into(),
             destination.to_string_lossy().into_owned(),
-        ];
+        ]);
         let mut last_ffmpeg_error = String::new();
         let ffmpeg = self.spawn_lines(
             crate::appinfo::tool("ffmpeg"),
@@ -1522,6 +1591,18 @@ impl Downloader {
                     };
                     me.p.message = format!("P2P → FFmpeg: {}", want.display());
                     me.emit();
+                } else if let Some((done, span)) = line
+                    .strip_prefix("out_time_us=")
+                    .or_else(|| line.strip_prefix("out_time_ms="))
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .zip(section_total.filter(|d| *d > 0.0))
+                {
+                    // Секция: прогресс по времени воспроизведения, размер
+                    // вывода заранее неизвестен.
+                    me.p.stage = "audio".into();
+                    me.p.percent = ((done / 1e6) as f32 / span as f32 * 100.0).min(100.0);
+                    me.p.message = format!("P2P → FFmpeg: {}", want.display());
+                    me.emit();
                 } else if is_err && !line.trim().is_empty() {
                     last_ffmpeg_error = line.to_string();
                 }
@@ -1534,10 +1615,16 @@ impl Downloader {
         let (ok, code) = match ffmpeg {
             Ok(done) => done,
             Err(e) => {
+                if let Some(cover) = &cover {
+                    let _ = std::fs::remove_file(cover);
+                }
                 let _ = std::fs::remove_file(&destination);
                 return Err(e);
             }
         };
+        if let Some(cover) = &cover {
+            let _ = std::fs::remove_file(cover);
+        }
         if !ok {
             let _ = std::fs::remove_file(&destination);
             crate::p2p::block_on(crate::p2p::cleanup_locator(&locator));
