@@ -3652,6 +3652,9 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // Цепочка попыток источников (музыка): щелчок по статусу показывает её.
+            let cascade_id = egui::Id::unique(("cascade", j.id));
+            let mut cascade_open = ui.data(|d| d.get_temp::<bool>(cascade_id).unwrap_or(false));
             ui.horizontal(|ui| {
                 let (status, color) = match j.state {
                     State::Done => (stage_name("done").to_string(), pal().ok),
@@ -3679,8 +3682,14 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                     State::Running => 2.0,
                     _ => 3.0,
                 };
-                let right_w =
-                    20.0 + 26.0 * buttons + text_size(ui, &status, &FontId::monospace(12.0)).x;
+                let status_label = if j.cascade.is_empty() {
+                    status.clone()
+                } else {
+                    format!("{} {}", if cascade_open { "▾" } else { "▸" }, status)
+                };
+                let right_w = 20.0
+                    + 26.0 * buttons
+                    + text_size(ui, &status_label, &FontId::monospace(12.0)).x;
                 let title_w = (ui.available_width() - right_w).max(80.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(title_w, 20.0),
@@ -3786,7 +3795,24 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                             }
                         }
                     }
-                    ui.label(RichText::new(status).size(12.0).color(color));
+                    if j.cascade.is_empty() {
+                        ui.label(RichText::new(&status).size(12.0).color(color));
+                    } else {
+                        // Компактный disclosure: по щелчку на статус — цепочка источников под строкой.
+                        let r = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&status_label).size(12.0).color(color),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("попытки источников — показать/скрыть");
+                        if r.clicked() {
+                            cascade_open = !cascade_open;
+                            ui.data_mut(|d| d.insert_temp(cascade_id, cascade_open));
+                        }
+                    }
                 });
             });
             if j.state == State::Running {
@@ -3844,6 +3870,35 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                 ui.add(
                     egui::Label::new(RichText::new(&j.notice).size(11.5).color(pal().warn)).wrap(),
                 );
+            }
+            if cascade_open && !j.cascade.is_empty() {
+                // Цепочка «источник: причина» — строки внутри карточки, без вложенной карточки.
+                ui.add_space(4.0);
+                for a in &j.cascade {
+                    let (mark, c) = match a.status.as_str() {
+                        "ok" => ("✓", pal().ok),
+                        "failed" => ("✕", pal().err),
+                        _ => ("—", pal().muted),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("{mark} {}", a.source))
+                                .size(11.0)
+                                .monospace()
+                                .color(c),
+                        );
+                        if !a.reason.is_empty() {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&a.reason).size(11.0).color(pal().muted),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                }
             }
         });
     let _ = resp;
