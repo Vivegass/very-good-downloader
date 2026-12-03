@@ -17,17 +17,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::{
-    cancellable, serve_stream, AudioCandidate, AudioSourceProvider, AudioStream, DownloadRequest,
-    DownloadedAudio, P2pError, ProviderKind, SearchQuery, SourceLocator,
+    cancellable, serve_prefix_stream, AudioCandidate, AudioSourceProvider, AudioStream,
+    DownloadRequest, DownloadedAudio, P2pError, ProviderKind, SearchQuery, SourceLocator,
 };
 use crate::settings::Settings;
 
 /// Сколько ждать новых ответов поиска, прежде чем решить, что их больше не будет.
-/// Ответы с MP3 от других пиров продолжают приходить и продлевают idle-таймер —
-/// поэтому он короткий: три секунды тишины уже означают «больше ничего полезного».
-const SEARCH_IDLE: Duration = Duration::from_secs(3);
+/// Многие пиры отвечают волнами (CGNAT, делюксы, распределённое дерево) —
+/// короткое окно теряло хвост кандидатов, поэтому 8 секунд тишины.
+const SEARCH_IDLE: Duration = Duration::from_secs(8);
 /// Потолок всего поиска: даже если пиры отвечают, дольше не ждём.
-const SEARCH_MAX: Duration = Duration::from_secs(8);
+const SEARCH_MAX: Duration = Duration::from_secs(12);
 /// Сколько добирать кандидатов после того, как уже набралось достаточно хороших:
 /// за это время могут прийти более быстрые пиры.
 const SEARCH_GRACE: Duration = Duration::from_secs(2);
@@ -41,6 +41,12 @@ const WATCHDOG_GRACE: Duration = Duration::from_secs(6);
 const WATCHDOG_TICK: Duration = Duration::from_millis(500);
 const STALLED_SPEED: f64 = 50.0 * 1024.0;
 const STREAM_CACHE: &str = "stream-cache";
+/// Столько байт FLAC должно лежать в stream-cache до передачи URL в ffmpeg:
+/// заголовок и метаданные (VORBIS_COMMENT, SEEKTABLE) уезжают целиком.
+const STREAM_PREFETCH_BYTES: u64 = 64 * 1024;
+/// Потолок ожидания префикса. Пир в очереди может молчать дольше — тогда
+/// попытка считается неудачной и движок переходит к следующему кандидату.
+const PREFETCH_WAIT: Duration = Duration::from_secs(30);
 
 pub struct SoulseekProvider {
     client: Client,
@@ -92,16 +98,35 @@ impl SoulseekProvider {
                 "укажите логин и пароль Soulseek в настройках музыки".into(),
             ));
         }
-        let config = Config::builder()
+        let socks = super::resolve_p2p_socks(settings).await?;
+        let mut config = Config::builder()
             .listen_port(settings.slsk_listen_port)
-            .transfer_connection(|c| c.inactivity_timeout(Duration::from_secs(10)))
+            .transfer_connection(|c| c.inactivity_timeout(Duration::from_secs(10)));
+        if let Some(socks) = socks {
+            // Через прокси идут все TCP-роли: иначе часть трафика (peer/distributed)
+            // остаётся прямым и попадает под DPI. Проброс порта при этом бессмыслен —
+            // входящие соединения всё равно не пройдут мимо локальной сети.
+            let proxy = soulseek_client::config::Proxy::new(socks.host.clone(), socks.port);
+            let proxy = match (socks.username.clone(), socks.password.clone()) {
+                (Some(u), Some(p)) => proxy.credentials(u, p),
+                _ => proxy,
+            };
+            config = config
+                .server_connection(|c| c.proxy(proxy.clone()))
+                .peer_connection(|c| c.proxy(proxy.clone()))
+                .transfer_connection(|c| c.proxy(proxy.clone()))
+                .distributed_connection(|c| c.proxy(proxy));
+            info!(host = %socks.host, port = socks.port, "Soulseek: пирские соединения через SOCKS5");
+        } else {
+            // Проброс порта на роутере: без него NAT ломает «прямые» передачи, и часть
+            // пиров не может отдать файл. Тихий фоллбэк — работаем как раньше.
+            forward_port_upnp(settings.slsk_listen_port);
+        }
+        let config = config
             .build()
             .map_err(|e| P2pError::Configuration(format!("Soulseek: {e}")))?;
         tokio::fs::create_dir_all(cache_dir.join(STREAM_CACHE)).await?;
         let client = Client::new(config);
-        // Проброс порта на роутере: без него NAT ломает «прямые» передачи, и часть
-        // пиров не может отдать файл. Тихий фоллбэк — работаем как раньше.
-        forward_port_upnp(settings.slsk_listen_port);
         Ok(Self {
             client,
             username,
@@ -197,7 +222,9 @@ impl SoulseekProvider {
             watch_for_cb.observe(t);
             if let Some(cb) = &progress {
                 cb(super::TransferProgress {
-                    downloaded: t.bytes_transferred,
+                    // soulseek-client считает bytes_transferred с начала этой
+                    // сессии; resume-попытки стартуют с offset — прибавляем.
+                    downloaded: (offset + t.bytes_transferred).min(t.size),
                     total: t.size,
                     bytes_per_second: Some(t.current_speed.max(0.0) as u64),
                     message: format!("Soulseek: {}", t.state),
@@ -266,7 +293,7 @@ impl SoulseekProvider {
         if actual > size {
             tokio::fs::remove_file(&path).await?;
         }
-        let server = serve_stream(
+        let (server, controller) = serve_prefix_stream(
             path.clone(),
             size,
             "audio/flac",
@@ -290,27 +317,37 @@ impl SoulseekProvider {
             .unwrap_or(0)
             < size
         {
+            // Новые байты будят HTTP-обработчик сразу: ffmpeg не ждёт опросом.
+            let progress: super::ProgressCallback = {
+                let ctl = controller.clone();
+                Arc::new(move |_p| ctl.notify_progress())
+            };
             let request = DownloadRequest {
                 locator: locator.clone(),
-                destination: path,
-                progress: None,
+                destination: path.clone(),
+                progress: Some(progress),
                 cancel: cancel.clone(),
             };
             // Не ждём весь файл: HTTP handler читает имеющийся префикс. Если
             // передача упала, конец диапазона сообщит об этом вместо нулевых байт.
             let this = self.clone_arc();
+            let writer_ctl = controller.clone();
             tokio::spawn(async move {
                 let _guard = guard;
                 if let Err(e) = this
                     .download_file(&username, &remote_filename, size, &request, true)
                     .await
                 {
+                    // Windows держит файл открытым, пока жив writer: сбой
+                    // помечаем, чтобы HTTP-обработчик не ждал вечность.
+                    writer_ctl.mark_failed();
                     if !e.is_cancelled() {
                         warn!(error = %e, "Soulseek stream download stopped");
                     }
                 }
             });
         }
+        wait_for_prefix(&path, size, &controller, &cancel).await?;
         Ok(AudioStream {
             url,
             size,
@@ -334,10 +371,71 @@ impl SoulseekProvider {
     }
 }
 
+fn controller_failed(controller: &super::PrefixController) -> bool {
+    controller.is_failed()
+}
+
+async fn read_signature(path: &PathBuf) -> Option<[u8; 4]> {
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let mut signature = [0u8; 4];
+    tokio::io::AsyncReadExt::read_exact(&mut file, &mut signature)
+        .await
+        .ok()?;
+    Some(signature)
+}
+
+/// Прогреть префикс FLAC и проверить сигнатуру ДО возврата URL в ffmpeg:
+/// иначе ffmpeg стартует на пустом файле и падает «Error opening input files».
+async fn wait_for_prefix(
+    path: &PathBuf,
+    size: u64,
+    controller: &super::PrefixController,
+    cancel: &CancellationToken,
+) -> Result<(), P2pError> {
+    let target = size.min(STREAM_PREFETCH_BYTES);
+    let deadline = Instant::now() + PREFETCH_WAIT;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(P2pError::Cancelled);
+        }
+        if controller_failed(controller) {
+            return Err(P2pError::Unavailable(
+                "Soulseek: загрузка префикса не удалась".into(),
+            ));
+        }
+        let available = tokio::fs::metadata(path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if available >= target {
+            break;
+        }
+        // Сигнатуру проверяем, как только есть 4 байта: апконверт в .flac
+        // отсекается сразу, а не после минуты осциллограмм.
+        if available >= 4 {
+            if let Some(signature) = read_signature(path).await {
+                if &signature != b"fLaC" {
+                    let _ = tokio::fs::remove_file(path).await;
+                    return Err(P2pError::Unavailable(
+                        "Soulseek: файл имеет расширение .flac, но не FLAC-сигнатуру".into(),
+                    ));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(P2pError::Cancelled),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Фоновая проверка скорости: после `WATCHDOG_GRACE` активного скачивания —
 /// средняя скорость ниже `STALLED_SPEED` или байты не растут столько же — сигнал.
-async fn watchdog_task(watch: Arc<WatchState>, stall: tokio::sync::oneshot::Sender<()>) {
-    loop {
+async fn watchdog_task(watch: Arc<WatchState>, stall: tokio::sync::oneshot::Sender<()>) {    loop {
         tokio::time::sleep(WATCHDOG_TICK).await;
         let started = *watch.started.lock().unwrap();
         let Some(started) = started else { continue };
@@ -466,9 +564,34 @@ impl AudioSourceProvider for SoulseekProvider {
             }
         }
         candidates.sort_by(|a, b| compare_candidates(a, b, query));
-        candidates.truncate(limit);
-        info!(query = %query.text(), found = candidates.len(), peers = good_peers.len(), "Soulseek FLAC search finished");
-        Ok(candidates)
+        // Один закрытый за CGNAT пир с пятью версиями трека не должен занять весь
+        // топ: сначала лучший файл от каждого уникального пира, потом дубликаты.
+        let mut seen_users = std::collections::HashSet::new();
+        let mut primary = Vec::with_capacity(candidates.len());
+        let mut secondary = Vec::new();
+        for candidate in candidates {
+            let user = match &candidate.locator {
+                SourceLocator::Soulseek { username, .. } => username.clone(),
+                _ => String::new(),
+            };
+            if seen_users.insert(user) {
+                primary.push(candidate);
+            } else {
+                secondary.push(candidate);
+            }
+        }
+        primary.extend(secondary);
+        // Для устойчивости к NAT/CGNAT держим запас кандидатов для перебора,
+        // а не только «limit для UI».
+        let keep = limit.max(12);
+        primary.truncate(keep);
+        info!(
+            query = %query.text(),
+            found = primary.len(),
+            peers = good_peers.len(),
+            "Soulseek FLAC search finished"
+        );
+        Ok(primary)
     }
 
     async fn resolve(

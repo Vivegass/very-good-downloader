@@ -1093,6 +1093,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             self.ui_soulseek_row(ui);
             ui_kit::SettingCard::divider(ui);
+            self.ui_p2p_socks_row(ui);
+            ui_kit::SettingCard::divider(ui);
             self.ui_deezer_arl_row(ui);
             ui_kit::SettingCard::divider(ui);
             indexed_row(ui, "куки для 18+ и закрытых", "берутся только при необходимости; firefox или cookies.txt обычно удобнее зашифрованных кук chrome", None, |ui| {
@@ -1135,6 +1137,26 @@ impl App {
                 }
             }
         });
+    }
+
+    fn ui_p2p_socks_row(&mut self, ui: &mut egui::Ui) {
+        let filled = !self.s.p2p_socks.trim().is_empty();
+        indexed_row(
+            ui,
+            "p2p через socks5",
+            "прокси для P2P-трафика (Soulseek + BitTorrent): обходит резку peer-протокола провайдером. Пусто — найти локальный прокси автоматически (v2rayN, Clash, Nekoray…); можно задать свой адрес вида 127.0.0.1:10808. Применяется после перезапуска",
+            Some(ui_kit::StatusBadge::new(
+                if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
+                if filled { "задан" } else { "напрямую" },
+            )),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.s.p2p_socks)
+                        .hint_text("127.0.0.1:10808")
+                        .desired_width(160.0),
+                );
+            },
+        );
     }
 
     fn ui_deezer_arl_row(&mut self, ui: &mut egui::Ui) {

@@ -3,10 +3,11 @@
 //! Два backend-режима: resumable prefix (Soulseek) и AsyncRead+AsyncSeek (librqbit).
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -57,10 +58,17 @@ impl Drop for StreamServer {
     }
 }
 
+/// Независимый читатель на каждый HTTP-запрос. ffmpeg открывает два Range
+/// одновременно (начало + seektable в конце файла): фабрика даёт каждому
+/// свой курсор, никакого общего состояния и гонок `Option::take()`.
+type ReaderFuture =
+    Pin<Box<dyn Future<Output = std::io::Result<Box<dyn AsyncReadSeek + Send + Unpin>>> + Send>>;
+type ReaderFactory = Arc<dyn Fn() -> ReaderFuture + Send + Sync>;
+
 #[derive(Clone)]
 enum Backend {
     Prefix(PrefixState),
-    Seekable(Arc<StdMutex<Option<Box<dyn AsyncReadSeek + Send + Unpin>>>>),
+    SeekableFactory(ReaderFactory),
 }
 
 trait AsyncReadSeek: AsyncRead + AsyncSeek {}
@@ -71,6 +79,33 @@ struct PrefixState {
     path: PathBuf,
     failed: Arc<AtomicBool>,
     notify: Arc<Notify>,
+}
+
+/// Мост между загрузкой Soulseek и HTTP-обработчиком префикса: загрузка
+/// будит ждущий handler новыми байтами и сообщает о своей смерти заранее —
+/// вместо «I/O error» в ffmpeg после 50-мс ок неудачного `File::open`.
+#[derive(Clone)]
+pub struct PrefixController {
+    failed: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl PrefixController {
+    /// Новые байты доступны — будить ждущий HTTP-обработчик.
+    pub fn notify_progress(&self) {
+        self.notify.notify_waiters();
+    }
+
+    /// Загрузка умерла: обработчик сразу вернёт EOF вместо таймаута.
+    pub fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Префикс уже не появится: живой writer сообщил о сбое.
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone)]
@@ -88,21 +123,40 @@ pub async fn serve_stream(
     _provider: ProviderKind,
     cancel: CancellationToken,
 ) -> Result<Arc<StreamServer>, P2pError> {
+    let (server, _ctl) =
+        serve_prefix_stream(path, len, _mime, _title, _provider, cancel).await?;
+    Ok(server)
+}
+
+pub async fn serve_prefix_stream(
+    path: PathBuf,
+    len: u64,
+    _mime: &'static str,
+    _title: String,
+    _provider: ProviderKind,
+    cancel: CancellationToken,
+) -> Result<(Arc<StreamServer>, PrefixController), P2pError> {
     let failed = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let controller = PrefixController {
+        failed: failed.clone(),
+        notify: notify.clone(),
+    };
     let state = AppState {
         backend: Backend::Prefix(PrefixState {
             path,
             failed,
-            notify: Arc::new(Notify::new()),
+            notify,
         }),
         len,
         cancel: cancel.child_token(),
     };
-    bind(state).await
+    let server = bind(state).await?;
+    Ok((server, controller))
 }
 
-pub async fn serve_async_stream<R>(
-    reader: R,
+pub async fn serve_seekable_factory<F, Fut, R>(
+    factory: F,
     len: u64,
     _mime: &'static str,
     _title: String,
@@ -110,10 +164,19 @@ pub async fn serve_async_stream<R>(
     cancel: CancellationToken,
 ) -> Result<Arc<StreamServer>, P2pError>
 where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = std::io::Result<R>> + Send + 'static,
     R: AsyncRead + AsyncSeek + Send + Unpin + 'static,
 {
+    let wrapped: ReaderFactory = Arc::new(move || {
+        let fut = factory();
+        Box::pin(async move {
+            let r = fut.await?;
+            Ok(Box::new(r) as Box<dyn AsyncReadSeek + Send + Unpin>)
+        })
+    });
     let state = AppState {
-        backend: Backend::Seekable(Arc::new(StdMutex::new(Some(Box::new(reader))))),
+        backend: Backend::SeekableFactory(wrapped),
         len,
         cancel: cancel.child_token(),
     };
@@ -224,8 +287,8 @@ fn body_stream(state: AppState, range: ByteRange, head: bool) -> BoxStream {
         }
         let result = match state.backend {
             Backend::Prefix(prefix) => send_prefix(prefix, range, tx.clone(), state.cancel).await,
-            Backend::Seekable(reader) => {
-                send_seekable(reader, range, tx.clone(), state.cancel).await
+            Backend::SeekableFactory(factory) => {
+                send_seekable(factory, range, tx.clone(), state.cancel).await
             }
         };
         if let Err(e) = result {
@@ -248,13 +311,30 @@ async fn send_prefix(
 ) -> std::io::Result<()> {
     let mut position = range.start;
     let end = range.end;
-    let mut file = match tokio::fs::File::open(&state.path).await {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            tokio::fs::File::open(&state.path).await?
+    // Файл создаёт живой писатель (фоновая загрузка Soulseek): он может не
+    // успеть к первому Range-запросу ffmpeg. Ждём creation через notify/sleep
+    // пока живы писатель и запрос, вместо одного ретрая через 50 мс.
+    let mut file = loop {
+        if cancel.is_cancelled() {
+            return Ok(());
         }
-        Err(e) => return Err(e),
+        if state.failed.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Soulseek download failed before file creation",
+            ));
+        }
+        match tokio::fs::File::open(&state.path).await {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = state.notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+            Err(e) => return Err(e),
+        }
     };
     file.seek(std::io::SeekFrom::Start(range.start)).await?;
     let mut buffer = vec![0u8; CHUNK];
@@ -262,14 +342,14 @@ async fn send_prefix(
         if cancel.is_cancelled() {
             return Ok(());
         }
-        if state.failed.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "Soulseek download failed",
-            ));
-        }
         let available = file.metadata().await?.len();
         if position >= available {
+            if state.failed.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Soulseek download failed",
+                ));
+            }
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
                 _ = state.notify.notified() => {}
@@ -282,7 +362,11 @@ async fn send_prefix(
             .min((available - position) as usize);
         let read = file.read(&mut buffer[..wanted]).await?;
         if read == 0 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = state.notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
             continue;
         }
         if tx
@@ -298,72 +382,45 @@ async fn send_prefix(
 }
 
 async fn send_seekable(
-    shared: Arc<StdMutex<Option<Box<dyn AsyncReadSeek + Send + Unpin>>>>,
+    factory: ReaderFactory,
     range: ByteRange,
     tx: tokio::sync::mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>,
     cancel: CancellationToken,
 ) -> std::io::Result<()> {
-    // Tokio mutex нужен, чтобы второй HTTP Range ждал первого, а не получал «busy».
-    let reader = tokio::task::spawn_blocking({
-        let shared = shared.clone();
-        move || {
-            let taken = shared.lock().map(|mut guard| guard.take());
-            match taken {
-                Ok(reader) => Ok(reader),
-                Err(_) => Err(std::io::Error::other("torrent stream lock poisoned")),
-            }
-        }
-    })
-    .await
-    .map_err(|e| std::io::Error::other(e.to_string()))??;
-    let Some(mut reader) = reader else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotConnected,
-            "torrent stream is unavailable",
-        ));
+    // Своё соединение с сидами на каждый HTTP-запрос: параллельные Range от
+    // ffmpeg (начало + конец файла) не мешают друг другу.
+    let mut reader = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        res = (factory)() => res?,
     };
-    let result = async {
-        reader.seek(std::io::SeekFrom::Start(range.start)).await?;
-        let mut left = range.len;
-        let mut buffer = vec![0u8; CHUNK];
-        while left > 0 {
-            if cancel.is_cancelled() {
-                return Ok(());
-            }
-            let wanted = left.min(CHUNK as u64) as usize;
-            let read = tokio::select! {
-                _ = cancel.cancelled() => return Ok(()),
-                result = reader.read(&mut buffer[..wanted]) => result?,
-            };
-            if read == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "torrent stream ended early",
-                ));
-            }
-            if tx
-                .send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read]))))
-                .await
-                .is_err()
-            {
-                return Ok(());
-            }
-            left -= read as u64;
+    reader.seek(std::io::SeekFrom::Start(range.start)).await?;
+    let mut left = range.len;
+    let mut buffer = vec![0u8; CHUNK];
+    while left > 0 {
+        if cancel.is_cancelled() {
+            return Ok(());
         }
-        Ok(())
+        let wanted = left.min(CHUNK as u64) as usize;
+        let read = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            result = reader.read(&mut buffer[..wanted]) => result?,
+        };
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "torrent stream ended early",
+            ));
+        }
+        if tx
+            .send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read]))))
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        left -= read as u64;
     }
-    .await;
-    tokio::task::spawn_blocking({
-        let shared = shared.clone();
-        move || {
-            if let Ok(mut guard) = shared.lock() {
-                *guard = Some(reader);
-            }
-        }
-    })
-    .await
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
-    result
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

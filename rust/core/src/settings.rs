@@ -148,6 +148,9 @@ pub struct Settings {
     pub slsk_password: String,
     /// 0 — свободный входящий порт
     pub slsk_listen_port: u16,
+    /// SOCKS5-прокси для P2P-трафика (Soulseek + BitTorrent), например
+    /// `127.0.0.1:10808` или `socks5://user:pass@host:port`. Пусто — напрямую.
+    pub p2p_socks: String,
     /// Устарело: P2P всегда включено в сборках с feature `p2p`. Поле сохранено для совместимости JSON.
     pub p2p_enabled: bool,
 }
@@ -293,6 +296,7 @@ impl Default for Settings {
             slsk_username: String::new(),
             slsk_password: String::new(),
             slsk_listen_port: 0,
+            p2p_socks: String::new(),
             p2p_enabled: true,
             theme: String::new(),
         }

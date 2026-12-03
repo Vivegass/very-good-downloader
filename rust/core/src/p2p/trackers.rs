@@ -85,6 +85,9 @@ struct ApibayHit {
 pub struct TrackerHit {
     pub name: String,
     pub magnet: String,
+    /// Прямая HTTPS-ссылка на .torrent (Nyaa `<link>`, Torznab `<link>`):
+    /// метаданные приходят мгновенно, без BEP-9 по magnet.
+    pub torrent_url: Option<String>,
     pub seeders: i64,
     pub size: u64,
 }
@@ -96,6 +99,7 @@ impl TrackerHit {
         SourceLocator::Torrent {
             magnet: self.magnet.clone(),
             file_index: 0,
+            torrent_url: self.torrent_url.clone(),
         }
     }
 }
@@ -106,6 +110,9 @@ impl TrackerHit {
 pub struct TorrentCandidate {
     pub name: String,
     pub magnet: String,
+    /// Прямая HTTP(S)-ссылка на .torrent (индексатор сам отдаёт байты
+    /// со своими куками — для приватных трекеров это единственный путь).
+    pub torrent_url: Option<String>,
     pub seeders: i64,
     pub size: u64,
     /// Индексатор-источник («Rutracker», host endpoint'а) — для логов.
@@ -120,6 +127,7 @@ impl TorrentCandidate {
         SourceLocator::Torrent {
             magnet: self.magnet.clone(),
             file_index: 0,
+            torrent_url: self.torrent_url.clone(),
         }
     }
 }
@@ -129,6 +137,7 @@ impl From<TorrentCandidate> for TrackerHit {
         TrackerHit {
             name: candidate.name,
             magnet: candidate.magnet,
+            torrent_url: candidate.torrent_url,
             seeders: candidate.seeders,
             size: candidate.size,
         }
@@ -288,6 +297,7 @@ fn search_apibay(query: &str, deadline: Instant) -> Vec<TrackerHit> {
         .filter(|h| h.seeders.parse::<i64>().unwrap_or(0) > 0 && h.info_hash.len() >= 40)
         .map(|h| TrackerHit {
             magnet: format!("magnet:?xt=urn:btih:{}", &h.info_hash[..40]),
+            torrent_url: None,
             seeders: h.seeders.parse().unwrap_or(0),
             size: h.size.parse().unwrap_or(0),
             name: h.name,
@@ -360,10 +370,18 @@ fn parse_nyaa_rss(xml: &str) -> Vec<TrackerHit> {
         let size = xml_tag_text(item, "size")
             .map(|s| parse_size_text(&xml_text_value(s)))
             .unwrap_or(0);
+        // <link> — готовый .torrent по HTTPS (https://nyaa.si/download/N.torrent):
+        // это метаданные мгновенно вместо таймаутов ut_metadata по magnet.
+        let torrent_url = xml_tag_text(item, "link")
+            .map(|s| xml_text_value(s))
+            .filter(|link| {
+                link.starts_with("https://") || link.starts_with("http://")
+            });
         let magnet = magnet_for(&hash, &title);
         out.push(TrackerHit {
             name: title,
             magnet,
+            torrent_url,
             seeders,
             size,
         });
@@ -720,6 +738,11 @@ fn parse_torznab_xml(xml: &str, fallback_indexer: &str) -> Vec<TorrentCandidate>
                     .and_then(|length| length.parse().ok())
             })
             .unwrap_or(0);
+        // <link> не-magnet — прямая .torrent-ссылка (Prowlarr/Jackett отдаст
+        // байты приватного трекера со своими куками).
+        let torrent_url = xml_tag_text(item, "link")
+            .map(|s| xml_text_value(s))
+            .filter(|link| link.starts_with("https://") || link.starts_with("http://"));
         let indexer = indexer
             .or_else(|| {
                 xml_tag_text(item, "jackettindexer")
@@ -731,6 +754,7 @@ fn parse_torznab_xml(xml: &str, fallback_indexer: &str) -> Vec<TorrentCandidate>
         out.push(TorrentCandidate {
             name: title,
             magnet,
+            torrent_url,
             seeders,
             size,
             indexer,
@@ -1264,6 +1288,7 @@ mod tests {
         let hit = TrackerHit {
             name: "Daft Punk - Discovery".into(),
             magnet: "magnet:?xt=urn:btih:495A6CA4060815F2E8C7A5FEFFE4557FA4962787".into(),
+            torrent_url: None,
             seeders: 12,
             size: 300_000_000,
         };
