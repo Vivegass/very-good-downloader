@@ -24,7 +24,9 @@ use tracing::{info, warn};
 use crate::settings::Settings;
 
 pub use soulseek::SoulseekProvider;
-pub use stream::{serve_async_stream, serve_stream, StreamServer};
+pub use stream::{
+    serve_prefix_stream, serve_seekable_factory, serve_stream, PrefixController, StreamServer,
+};
 pub use torrent::{TorrentFile, TorrentProvider};
 pub use trackers::{
     pick_track_file, search_torznab, search_trackers, TorrentCandidate, TrackerHit,
@@ -90,6 +92,10 @@ pub enum SourceLocator {
     Torrent {
         magnet: String,
         file_index: usize,
+        /// Прямая ссылка на .torrent (Nyaa/Torznab): метаданные приходят по HTTPS
+        /// мгновенно, вместо таймаутов BEP-9 по magnet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        torrent_url: Option<String>,
     },
 }
 
@@ -221,7 +227,7 @@ impl HybridEngine {
             }
             Err(e) => return Err(e),
         };
-        let torrent = Arc::new(TorrentProvider::new(cache.join("torrent")).await?);
+        let torrent = Arc::new(TorrentProvider::new(settings, cache.join("torrent")).await?);
         Ok(Self { soulseek, torrent })
     }
 
@@ -296,9 +302,10 @@ impl HybridEngine {
     pub async fn torrent_files(
         &self,
         magnet: &str,
+        torrent_url: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<Vec<TorrentFile>, P2pError> {
-        self.torrent.flac_list(magnet, &cancel).await
+        self.torrent.flac_list(magnet, torrent_url, &cancel).await
     }
 
     pub async fn shutdown(&self) {
@@ -352,7 +359,14 @@ pub fn torrent_locator(input: &str) -> Result<SourceLocator, P2pError> {
     let file_index = index
         .or_else(|| magnet_param(&magnet, "so").and_then(|v| v.parse().ok()))
         .unwrap_or(0);
-    Ok(SourceLocator::Torrent { magnet, file_index })
+    // `xs` — прямая .torrent-ссылка в magnet: качаем метаданные по HTTPS.
+    let torrent_url = magnet_param(&magnet, "xs")
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    Ok(SourceLocator::Torrent {
+        magnet,
+        file_index,
+        torrent_url,
+    })
 }
 
 pub fn locator_url(locator: &SourceLocator) -> String {
@@ -369,7 +383,7 @@ pub fn locator_url(locator: &SourceLocator) -> String {
                 size
             )
         }
-        SourceLocator::Torrent { magnet, file_index } => {
+        SourceLocator::Torrent { magnet, file_index, .. } => {
             format!("torrent:{}#file={file_index}", percent_encode(magnet))
         }
     }
@@ -411,13 +425,25 @@ pub async fn stream_soulseek(
         match soulseek.search(query, cancel.clone()).await {
             Ok(candidates) => {
                 for candidate in candidates {
+                    if cancel.is_cancelled() {
+                        return Err(P2pError::Cancelled);
+                    }
                     cache::register(owner, &candidate.locator);
-                    match engine.stream(&candidate.locator, cancel.clone()).await {
+                    // Свой токен на попытку: отмена мёртвого пира гарантированно
+                    // закрывает его файл на Windows до cleanup_locator.
+                    let attempt_cancel = cancel.child_token();
+                    match engine
+                        .stream(&candidate.locator, attempt_cancel.clone())
+                        .await
+                    {
                         Ok(stream) => {
                             return Ok(StreamedAudio::new(stream, candidate.locator));
                         }
-                        Err(P2pError::Cancelled) => return Err(P2pError::Cancelled),
+                        Err(P2pError::Cancelled) if cancel.is_cancelled() => {
+                            return Err(P2pError::Cancelled)
+                        }
                         Err(e) => {
+                            attempt_cancel.cancel();
                             warn!(candidate = %candidate.remote_path, error = %e, "Soulseek candidate failed");
                             cleanup_locator(&candidate.locator).await;
                             last_error = e;
@@ -468,12 +494,13 @@ pub async fn stream_tracker_track(
         let candidate_locator = SourceLocator::Torrent {
             magnet: hit.magnet.clone(),
             file_index: 0,
+            torrent_url: hit.torrent_url.clone(),
         };
         cache::register(owner, &candidate_locator);
         // Метаданные с таймаутом: мёртвая раздача пропускается, очередь не ждёт.
         let meta = tokio::time::timeout(
             TRACKER_META_TIMEOUT,
-            engine.torrent_files(&hit.magnet, cancel.clone()),
+            engine.torrent_files(&hit.magnet, hit.torrent_url.as_deref(), cancel.clone()),
         );
         let files = match meta.await {
             Ok(Ok(f)) => f,
@@ -496,6 +523,7 @@ pub async fn stream_tracker_track(
         let locator = SourceLocator::Torrent {
             magnet: hit.magnet.clone(),
             file_index: index,
+            torrent_url: hit.torrent_url.clone(),
         };
         cache::register(owner, &locator);
         match engine.stream(&locator, cancel.clone()).await {
@@ -724,6 +752,203 @@ pub fn register_cache(owner: &str, locator: &SourceLocator) {
     cache::register(owner, locator);
 }
 
+/// Адрес локального SOCKS5-прокси из настроек: `127.0.0.1:10808`,
+/// `socks5://127.0.0.1:10808` или `socks5://user:pass@host:port`.
+/// Один и тот же прокси обслуживает Soulseek и BitTorrent.
+#[derive(Clone, Debug)]
+pub(crate) struct SocksEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+/// Хитрый момент: приложение ставят несколько человек, и не у всех прокси
+/// на одном порту. Авто-детект находит локальный SOCKS5 сам: проверяет
+/// известные порты и LISTENING-порты локальных прокси-процессов настоящим
+/// SOCKS5-рукопожатием + тестовым CONNECT наружу. Явная настройка приоритетна.
+static DETECTED_SOCKS: tokio::sync::Mutex<Option<Option<SocksEndpoint>>> =
+    tokio::sync::Mutex::const_new(None);
+
+/// Разрешить адрес прокси для P2P: явная настройка либо авто-детект.
+pub(crate) async fn resolve_p2p_socks(
+    settings: &Settings,
+) -> Result<Option<SocksEndpoint>, P2pError> {
+    if !settings.p2p_socks.trim().is_empty() {
+        return SocksEndpoint::parse_setting(&settings.p2p_socks);
+    }
+    // Авто: один поиск на процесс.
+    let mut slot = DETECTED_SOCKS.lock().await;
+    if slot.is_none() {
+        *slot = Some(detect_local_socks().await);
+    }
+    let detected = slot.as_ref().unwrap().clone();
+    if let Some(socks) = &detected {
+        info!(host = %socks.host, port = socks.port, "P2P: найден локальный SOCKS5-прокси (авто)");
+    }
+    Ok(detected)
+}
+
+/// Порты, на которых обычно сидят локальные SOCKS5 прокси (порядок = приоритет).
+const SOCKS_PROBE_PORTS: [u16; 10] = [10808, 2080, 7890, 1080, 20170, 10801, 10805, 10806, 10807, 10809];
+
+/// Найти работающий локальный SOCKS5. Только loopback: наружу пробрасывать
+/// чужие прокси нельзя. Сбоям и отсутствию прокси соответствует `None` —
+/// P2P тогда работает напрямую, как раньше.
+async fn detect_local_socks() -> Option<SocksEndpoint> {
+    if cfg!(not(target_os = "windows")) {
+        // На Android поиск портов чужих приложений не работает — только ручная настройка.
+        return None;
+    }
+    let mut ports: Vec<u16> = SOCKS_PROBE_PORTS.to_vec();
+    ports.extend(listening_loopback_ports().await);
+    ports.sort_unstable();
+    ports.dedup();
+    for port in ports {
+        if let Some(endpoint) = verify_socks_endpoint("127.0.0.1", port).await {
+            return Some(endpoint);
+        }
+    }
+    None
+}
+
+/// Все TCP-порты, слушаемые на loopback (`netstat -ano`), — кандидаты на прокси.
+async fn listening_loopback_ports() -> Vec<u16> {
+    // tokio-process не включён в фичи ядра: netstat живёт в блокирующем потоке.
+    let Ok(joined) = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("netstat")
+            .args(["-ano", "-p", "tcp"])
+            .output()
+    })
+    .await
+    else {
+        return vec![];
+    };
+    let Ok(output) = joined else { return vec![] };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut ports = Vec::new();
+    for line in text.lines() {
+        // "  TCP    127.0.0.1:10808    0.0.0.0:0    LISTENING    1234"
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 && parts[3].eq_ignore_ascii_case("LISTENING") {
+            if let Some(local) = parts[1].strip_prefix("127.0.0.1:") {
+                if let Ok(port) = local.parse::<u16>() {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    ports
+}
+
+/// Настоящее SOCKS5-рукопожатие + тестовый CONNECT наружу.
+async fn verify_socks_endpoint(host: &str, port: u16) -> Option<SocksEndpoint> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(1500),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    // Greeting: версия 5, один метод, без авторизации.
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .ok()?;
+    let mut greeting = [0u8; 2];
+    tokio::time::timeout(Duration::from_millis(1500), stream.read_exact(&mut greeting))
+        .await
+        .ok()?
+        .ok()?;
+    if greeting != [0x05, 0x00] {
+        return None;
+    }
+    // CONNECT 1.1.1.1:443 — проверяем, что прокси реально ходит наружу.
+    stream
+        .write_all(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xBB])
+        .await
+        .ok()?;
+    let mut reply = [0u8; 4];
+    tokio::time::timeout(Duration::from_millis(3000), stream.read_exact(&mut reply))
+        .await
+        .ok()?
+        .ok()?;
+    if reply[0] != 0x05 || reply[1] != 0x00 {
+        return None;
+    }
+    // Прочитать остаток ответа (bound address), чтобы соединение корректно закрыть.
+    let bound_len = match reply[3] {
+        0x01 => 4 + 2,
+        0x03 => return None, // доменные имена нам не нужны
+        0x04 => 16 + 2,
+        _ => 0,
+    };
+    if bound_len > 0 {
+        let mut bound = vec![0u8; bound_len];
+        tokio::time::timeout(Duration::from_millis(1500), stream.read_exact(&mut bound))
+            .await
+            .ok()?
+            .ok()?;
+    }
+    Some(SocksEndpoint {
+        host: host.to_string(),
+        port,
+        username: None,
+        password: None,
+    })
+}
+
+impl SocksEndpoint {
+    pub fn parse_setting(raw: &str) -> Result<Option<Self>, P2pError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let normalized = if trimmed.contains("://") {
+            trimmed.replacen("socks5h://", "socks5://", 1)
+        } else {
+            format!("socks5://{trimmed}")
+        };
+        let parsed = url::Url::parse(&normalized).map_err(|e| {
+            P2pError::Configuration(format!("некорректный адрес SOCKS5 прокси «{trimmed}»: {e}"))
+        })?;
+        if parsed.scheme() != "socks5" {
+            return Err(P2pError::Configuration(format!(
+                "поддерживается только схема socks5:// (получено «{}»)",
+                parsed.scheme()
+            )));
+        }
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| P2pError::Configuration("не указан хост SOCKS5 прокси".into()))?
+            .to_string();
+        let port = parsed
+            .port()
+            .ok_or_else(|| P2pError::Configuration("не указан порт SOCKS5 прокси".into()))?;
+        let username = (!parsed.username().is_empty()).then(|| parsed.username().to_string());
+        let password = parsed.password().map(str::to_string);
+        Ok(Some(Self {
+            host,
+            port,
+            username,
+            password,
+        }))
+    }
+
+    /// Для librqbit `ConnectionOptions::proxy_url`.
+    pub fn to_socks5_url(&self) -> String {
+        match (&self.username, &self.password) {
+            (Some(u), Some(p)) => {
+                format!("socks5://{}:{}@{}:{}", percent_encode(u), percent_encode(p), self.host, self.port)
+            }
+            (Some(u), None) => format!("socks5://{}@{}:{}", percent_encode(u), self.host, self.port),
+            _ => format!("socks5://{}:{}", self.host, self.port),
+        }
+    }
+}
+
 fn percent_encode(value: &str) -> String {
     // НЕ form-urlencoded: '+' в пути/фрагменте не декодируется обратно, поэтому
     // только %XX для всех небуквенно-цифровых символов (включая '#', '\\', ':').
@@ -753,6 +978,23 @@ mod tests {
         assert!(matches!(l, SourceLocator::Torrent { file_index: 2, .. }));
         assert!(matches!(provider_of(&l), ProviderKind::BitTorrent));
         assert!(torrent_locator("https://example.com/a").is_err());
+    }
+
+    #[test]
+    fn parses_socks_settings() {
+        assert!(SocksEndpoint::parse_setting("").unwrap().is_none());
+        assert!(SocksEndpoint::parse_setting("   ").unwrap().is_none());
+        let e = SocksEndpoint::parse_setting("127.0.0.1:10808").unwrap().unwrap();
+        assert_eq!(e.host, "127.0.0.1");
+        assert_eq!(e.port, 10808);
+        assert_eq!(e.to_socks5_url(), "socks5://127.0.0.1:10808");
+        let e = SocksEndpoint::parse_setting("socks5://u:p@host:1080")
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.username.as_deref(), Some("u"));
+        assert_eq!(e.password.as_deref(), Some("p"));
+        assert!(SocksEndpoint::parse_setting("http://x:1").is_err());
+        assert!(SocksEndpoint::parse_setting("no-port-here").is_err());
     }
 
     #[test]

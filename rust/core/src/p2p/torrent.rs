@@ -9,19 +9,28 @@ use std::time::Duration;
 use async_trait::async_trait;
 use librqbit::ManagedTorrent;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerOptions,
+    Session, SessionOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{
     cancellable, AudioCandidate, AudioSourceProvider, AudioStream, DownloadRequest,
     DownloadedAudio, P2pError, ProviderKind, SearchQuery, SourceLocator,
 };
+use crate::settings::Settings;
 
 type ManagedTorrentHandle = Arc<ManagedTorrent>;
+
+/// Таймаут скачивания .torrent-файла по HTTPS (Nyaa/Torznab): обычно
+/// 15–80 КБ, хватает нескольких секунд даже на медленном зеркале.
+const TORRENT_URL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Потолок ожидания первого куска файла при стриминге: мёртвый сид не
+/// должен вешать ffmpeg на открывающемся Range-запросе.
+const STREAM_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct TorrentProvider {
     session: Arc<Session>,
@@ -39,8 +48,9 @@ pub struct TorrentFile {
 }
 
 impl TorrentProvider {
-    pub async fn new(output: PathBuf) -> Result<Self, P2pError> {
+    pub async fn new(settings: &Settings, output: PathBuf) -> Result<Self, P2pError> {
         tokio::fs::create_dir_all(&output).await?;
+        let socks = super::resolve_p2p_socks(settings).await?;
         let opts = SessionOptions {
             // На Android directories не может определить project-dir для persistent DHT.
             // Оставляем DHT включённым, но храним его состояние только в памяти процесса.
@@ -51,11 +61,24 @@ impl TorrentProvider {
             }),
             // P2P-движок приложения только скачивает: не раздаёт внешнюю музыку.
             disable_upload: true,
-            listen: Some(ListenerOptions {
-                listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                enable_upnp_port_forwarding: false,
-                ..Default::default()
+            // Через SOCKS5 пирский TCP уходит из-под DPI (рукопожатие
+            // \x13BitTorrent protocol больше не режется ТСПУ). uTP и входящий
+            // порт при этом гасятся: uTP-пакеты с plaintext-сигнатурой мимо
+            // прокси слать нельзя.
+            connect: socks.as_ref().map(|socks| ConnectionOptions {
+                proxy_url: Some(socks.to_socks5_url()),
+                enable_tcp: true,
+                peer_opts: None,
             }),
+            listen: if socks.is_some() {
+                None
+            } else {
+                Some(ListenerOptions {
+                    listen_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                    enable_upnp_port_forwarding: true,
+                    ..Default::default()
+                })
+            },
             disable_local_service_discovery: true,
             client_name_and_version: Some(format!(
                 "Very Good Downloader/{}",
@@ -63,6 +86,9 @@ impl TorrentProvider {
             )),
             ..Default::default()
         };
+        if let Some(socks) = &socks {
+            info!(host = %socks.host, port = socks.port, "BitTorrent: пирские соединения через SOCKS5");
+        }
         let session = Session::new_with_opts(output.clone(), opts)
             .await
             .map_err(|e| {
@@ -83,6 +109,7 @@ impl TorrentProvider {
     async fn add(
         &self,
         magnet: &str,
+        torrent_url: Option<&str>,
         cancel: &CancellationToken,
         paused: bool,
     ) -> Result<ManagedTorrentHandle, P2pError> {
@@ -98,9 +125,22 @@ impl TorrentProvider {
             paused,
             ..Default::default()
         };
-        let response = self
-            .session
-            .add_torrent(AddTorrent::from_url(magnet.to_string()), Some(options));
+        // Прямая .torrent-ссылка (Nyaa/Torznab): метаданные по HTTPS за 0.1–0.3 с
+        // вместо 20-секундного BEP-9. Фоллбэк — magnet как раньше.
+        let source = match torrent_url {
+            Some(url) => match fetch_torrent_bytes(url, cancel).await {
+                Ok(bytes) => {
+                    debug!(url = %url, bytes = bytes.len(), ".torrent скачан по HTTPS");
+                    AddTorrent::from_bytes(bytes)
+                }
+                Err(e) => {
+                    warn!(url = %url, error = %e, "не удалось скачать .torrent, фоллбэк на magnet");
+                    AddTorrent::from_url(magnet.to_string())
+                }
+            },
+            None => AddTorrent::from_url(magnet.to_string()),
+        };
+        let response = self.session.add_torrent(source, Some(options));
         let response = match cancellable(response, cancel).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
@@ -121,6 +161,11 @@ impl TorrentProvider {
         let initialized = handle.wait_until_initialized();
         match cancellable(initialized, cancel).await {
             Ok(Ok(())) => {
+                debug!(
+                    hash = ?handle.info_hash(),
+                    files = handle.metadata.load().as_ref().map(|m| m.file_infos.len()).unwrap_or(0),
+                    "раздача добавлена, метаданные готовы"
+                );
                 self.handles.lock().await.insert(key, handle.clone());
                 Ok(handle)
             }
@@ -193,11 +238,16 @@ impl TorrentProvider {
         locator: &SourceLocator,
         cancel: &CancellationToken,
     ) -> Result<(ManagedTorrentHandle, TorrentFile), P2pError> {
-        let SourceLocator::Torrent { magnet, file_index } = locator else {
+        let SourceLocator::Torrent {
+            magnet,
+            file_index,
+            torrent_url,
+        } = locator
+        else {
             return Err(P2pError::InvalidInput("не BitTorrent-источник".into()));
         };
         // На паузе: метаданные без скачивания, файл выберется до старта.
-        let handle = self.add(magnet, cancel, true).await?;
+        let handle = self.add(magnet, torrent_url.as_deref(), cancel, true).await?;
         let files = Self::flac_files(&handle)?;
         let file = files
             .iter()
@@ -221,9 +271,10 @@ impl TorrentProvider {
     pub async fn flac_list(
         &self,
         magnet: &str,
+        torrent_url: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Vec<TorrentFile>, P2pError> {
-        let handle = self.add(magnet, cancel, true).await?;
+        let handle = self.add(magnet, torrent_url, cancel, true).await?;
         Ok(Self::files(&handle)?
             .into_iter()
             .filter(|f| {
@@ -449,20 +500,61 @@ impl AudioSourceProvider for TorrentProvider {
     }
 }
 
-/// Поток в torrent-cache. Здесь файл открывается синхронно по смещению только
-/// после получения куска от librqbit FileStream, поэтому sparse-данные не отдаются.
+/// Поток в torrent-cache: фабрика librqbit FileStream на каждый HTTP-запрос
+/// (ffmpeg открывает начало и конец файла параллельно), с предварительным
+/// probe первого куска — sparse-данные и мёртвые сиды отсекаются до ffmpeg.
 async fn serve_torrent_stream(
     handle: ManagedTorrentHandle,
     file: TorrentFile,
     cancel: CancellationToken,
 ) -> Result<Arc<super::StreamServer>, P2pError> {
-    let reader = handle
+    // Probe: librqbit реально выкачивает нулевой кусок выбранного FLAC
+    // до запуска ffmpeg. Ни Soulseek, ни BitTorrent больше не стартуют
+    // ffmpeg вслепую на мёртвом пире.
+    let mut probe = handle
         .clone()
         .stream(file.index)
         .await
         .map_err(|e| P2pError::Unavailable(format!("librqbit: поток файла: {e:#}")))?;
-    super::serve_async_stream(
-        reader,
+    let mut signature = [0u8; 4];
+    let probe_result = tokio::time::timeout(
+        STREAM_PROBE_TIMEOUT,
+        cancellable(probe.read_exact(&mut signature), &cancel),
+    )
+    .await;
+    match probe_result {
+        Ok(Ok(Ok(_))) if &signature == b"fLaC" => {}
+        Ok(Ok(Ok(_))) => {
+            return Err(P2pError::Unavailable(
+                "librqbit: выбранный файл не имеет сигнатуры fLaC".into(),
+            ));
+        }
+        Ok(Ok(Err(e))) => {
+            return Err(P2pError::Network(format!(
+                "librqbit: ошибка чтения первого куска: {e:#}"
+            )));
+        }
+        Ok(Err(cancel_err)) => return Err(cancel_err),
+        Err(_) => {
+            return Err(P2pError::Timeout(
+                "librqbit: сиды не отдали первый кусок файла за 20 с".into(),
+            ));
+        }
+    }
+    drop(probe);
+
+    let index = file.index;
+    let factory_handle = handle.clone();
+    super::serve_seekable_factory(
+        move || {
+            let handle = factory_handle.clone();
+            async move {
+                handle
+                    .stream(index)
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("{e:#}")))
+            }
+        },
         file.size,
         "audio/flac",
         file.path.to_string_lossy().into_owned(),
@@ -470,6 +562,34 @@ async fn serve_torrent_stream(
         cancel,
     )
     .await
+}
+
+/// Синхронный HTTP ядра в блокирующем потоке: байты .torrent-файла.
+async fn fetch_torrent_bytes(
+    url: &str,
+    cancel: &CancellationToken,
+) -> Result<bytes::Bytes, P2pError> {
+    let url = url.to_string();
+    let fetch_url = url.clone();
+    let fetch = tokio::task::spawn_blocking(move || {
+        crate::http::get(&fetch_url)
+            .timeout(TORRENT_URL_TIMEOUT.as_secs().max(1))
+            .send()
+    });
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(P2pError::Cancelled),
+        result = fetch => result
+            .map_err(|e| P2pError::Other(format!(".torrent: поток: {e}")))?
+            .map_err(|e| P2pError::Network(format!(".torrent: {e}")))?,
+    };
+    if response.status != 200 {
+        return Err(P2pError::Unavailable(format!(
+            ".torrent: HTTP {} от {url}",
+            response.status
+        )));
+    }
+    Ok(bytes::Bytes::from(response.body))
 }
 
 #[cfg(test)]

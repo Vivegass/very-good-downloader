@@ -1118,8 +1118,12 @@ impl Downloader {
         use tokio_util::sync::CancellationToken;
         let locator =
             crate::p2p::torrent_locator(url).map_err(|e| DlError::Failed(e.to_string()))?;
-        let magnet = match &locator {
-            crate::p2p::SourceLocator::Torrent { magnet, .. } => magnet.clone(),
+        let (magnet, torrent_url) = match &locator {
+            crate::p2p::SourceLocator::Torrent {
+                magnet,
+                torrent_url,
+                ..
+            } => (magnet.clone(), torrent_url.clone()),
             _ => unreachable!("torrent_locator возвращает Torrent"),
         };
         crate::p2p::register_cache(&self.asked, &locator);
@@ -1146,7 +1150,9 @@ impl Downloader {
         });
         let result = crate::p2p::block_on(async {
             let engine = crate::p2p::engine().await?;
-            let files = engine.torrent_files(&magnet, token.clone()).await?;
+            let files = engine
+                .torrent_files(&magnet, torrent_url.as_deref(), token.clone())
+                .await?;
             if files.is_empty() {
                 return Err(crate::p2p::P2pError::NotFound(
                     "в раздаче нет FLAC-файлов".into(),
@@ -1178,6 +1184,7 @@ impl Downloader {
                     locator: crate::p2p::SourceLocator::Torrent {
                         magnet: magnet.clone(),
                         file_index: file.index,
+                        torrent_url: torrent_url.clone(),
                     },
                     destination,
                     progress: None,

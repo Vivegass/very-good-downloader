@@ -214,6 +214,7 @@ mod tests {
         SourceLocator::Torrent {
             magnet: "magnet:?xt=urn:btih:0123456789012345678901234567890123456789".into(),
             file_index,
+            torrent_url: None,
         }
     }
 
@@ -235,6 +236,7 @@ mod tests {
         let deleted = SourceLocator::Torrent {
             magnet: "magnet:?xt=urn:btih:abcdefabcdefabcdefabcdefabcdefabcdefabcd".into(),
             file_index: 1,
+            torrent_url: None,
         };
         register_at(&root, "active", &locator(0));
         register_at(&root, "deleted", &deleted);
