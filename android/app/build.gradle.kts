@@ -165,6 +165,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     // подписки по расписанию
     implementation("androidx.work:work-runtime-ktx:2.10.5")
+    // тесты scheduling (WorkManagerTestInitHelper)
+    testImplementation("androidx.work:work-testing:2.10.5")
 
     // yt-dlp + Python, ffmpeg, QuickJS — официальные сборки youtubedl-android (Maven Central)
     val ytdl = "0.18.1"

@@ -7,6 +7,8 @@
     <!-- фоновая служба загрузок -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Android 14+ (API 34): DownloadService на specialUse (см. property у службы ниже) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -143,10 +145,17 @@
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
 
+        <!-- Служба загрузок: API 26…33 — dataSync, API 34+ — specialUse (сама служба выбирает тип по SDK).
+             `dataSync` оставляем в типе, чтобы служба работала и на старых версиях; на 34+ данные
+             long-running media/p2p-трансферов выходят из рамок dataSync, поэтому specialUse. -->
         <service
             android:name=".DownloadService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="long_running_user_initiated_media_and_p2p_transfers" />
+        </service>
 
         <!-- плитка в шторке: скачать ссылку из буфера обмена -->
         <service
