@@ -198,6 +198,8 @@ pub struct JobInfo {
     pub opts_json: String,
     /// превью видео / обложка (ссылка; пусто — ещё не известно)
     pub thumb: String,
+    /// попытки источников каскада (музыка) — JSON-массив [{source, status, reason}]
+    pub cascade_json: String,
 }
 
 impl From<&Job> for JobInfo {
@@ -220,6 +222,7 @@ impl From<&Job> for JobInfo {
             sub_url: j.sub_url.clone(),
             opts_json: serde_json::to_string(&j.opts).unwrap_or_default(),
             thumb: j.thumb.clone(),
+            cascade_json: serde_json::to_string(&j.cascade).unwrap_or_default(),
         }
     }
 }
@@ -1417,6 +1420,38 @@ mod tests {
         let sunset: serde_json::Value =
             serde_json::from_str(&theme_scheme_json("sunset".into(), true)).unwrap();
         assert!(sunset["onSurfaceVariant"].is_string());
+    }
+
+    #[test]
+    fn job_info_carries_cascade_json() {
+        use vgd_core::downloader::CascadeAttempt;
+        // карточка через очередь — там каскад по умолчанию пустой
+        let mut q = vgd_core::queue::Queue::new(Settings::default(), Arc::new(|_| {}));
+        let id = q.add("https://a".into(), JobOpts::default(), None, None);
+        let mut j = q.job(id).unwrap().clone();
+        let v: serde_json::Value = serde_json::from_str(&JobInfo::from(&j).cascade_json).unwrap();
+        assert!(
+            v.as_array().unwrap().is_empty(),
+            "пустой каскад — честный «[]»"
+        );
+        j.cascade = vec![
+            CascadeAttempt {
+                source: "hires".into(),
+                status: "skipped".into(),
+                reason: "участвует только в flac/«как есть»".into(),
+            },
+            CascadeAttempt {
+                source: "trackers".into(),
+                status: "ok".into(),
+                reason: "взял на трекерах".into(),
+            },
+        ];
+        let info = JobInfo::from(&j);
+        let v: serde_json::Value = serde_json::from_str(&info.cascade_json).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2);
+        assert_eq!(v[0]["source"], "hires");
+        assert_eq!(v[0]["status"], "skipped");
+        assert_eq!(v[1]["reason"], "взял на трекерах");
     }
 
     #[test]
