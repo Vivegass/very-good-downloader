@@ -108,9 +108,52 @@ fn find_in(dirs: &[PathBuf], exe: &str) -> Option<PathBuf> {
 }
 
 fn which(exe: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(exe))
+    if let Some(found) = std::env::var_os("PATH").and_then(|path| which_in(&path, exe)) {
+        return Some(found);
+    }
+    // Процесс мог получить урезанное окружение (служба, сторонний лаунчер, тест):
+    // PATH пользователя и системы из реестра Windows решает это без правок у людей.
+    registry_path().and_then(|path| which_in(&path, exe))
+}
+
+/// PATH из реестра Windows: пользовательский и системный. `None` вне Windows.
+#[cfg(windows)]
+fn registry_path() -> Option<std::ffi::OsString> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let mut parts: Vec<String> = Vec::new();
+    for (root, key) in [
+        (HKEY_CURRENT_USER, r"Environment"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ] {
+        if let Ok(k) = winreg::RegKey::predef(root).open_subkey(key) {
+            if let Ok(v) = k.get_value::<String, _>("Path") {
+                if !v.trim().is_empty() {
+                    parts.push(v);
+                }
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| std::ffi::OsString::from(parts.join(";")))
+}
+
+#[cfg(not(windows))]
+fn registry_path() -> Option<std::ffi::OsString> {
+    None
+}
+
+/// Поиск `exe` в списке папок PATH. Windows часто пишет элементы в кавычках
+/// (`"C:\Program Files\...\bin"`), иногда с хвостовым слэшем: кавычки и пробелы
+/// срезаются у каждого сегмента до `join`. `exe` уже с `.exe` на Windows.
+fn which_in(path: &std::ffi::OsStr, exe: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter_map(|dir| {
+            let dir = dir.as_os_str().to_string_lossy();
+            let dir = dir.trim().trim_matches('"');
+            (!dir.is_empty()).then(|| Path::new(dir).join(exe))
+        })
         .find(|p| p.is_file())
 }
 
@@ -137,12 +180,24 @@ pub fn tool(name: &str) -> PathBuf {
 }
 
 /// PATH для дочерних процессов: yt-dlp ищет там ffmpeg и deno.
+/// Сегменты чистятся от кавычек (Windows часто пишет `"C:\…\bin"`), а если
+/// join всё же не удался (битый PATH), отдаём исходный PATH, а не пустой.
 pub fn child_path() -> std::ffi::OsString {
     let mut parts: Vec<PathBuf> = tool_dirs();
-    if let Some(p) = std::env::var_os("PATH") {
-        parts.extend(std::env::split_paths(&p));
+    let raw = std::env::var_os("PATH");
+    if let Some(p) = &raw {
+        parts.extend(
+            std::env::split_paths(p)
+                .map(|d| {
+                    let d = d.as_os_str().to_string_lossy();
+                    PathBuf::from(d.trim().trim_matches('"'))
+                })
+                .filter(|d| !d.as_os_str().is_empty()),
+        );
     }
-    std::env::join_paths(parts).unwrap_or_default()
+    std::env::join_paths(parts)
+        .or_else(|_| raw.ok_or(()))
+        .unwrap_or_default()
 }
 
 /// Команда без окна консоли и с UTF-8 выводом у Python (yt-dlp).
@@ -301,5 +356,36 @@ mod tests {
     fn versions_compare_as_numbers() {
         assert!(vtuple("2026.08.19") == vtuple("2026.8.19"));
         assert!(vtuple("2026.10.1") > vtuple("2026.9.30"));
+    }
+
+    /// Windows PATH нередко содержит элементы в кавычках (и с хвостовым слэшем):
+    /// поиск инструмента обязан их находить.
+    #[cfg(windows)]
+    #[test]
+    fn which_in_handles_quoted_path_segments() {
+        let dir = std::env::temp_dir().join(format!("vgd-which-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("vgd-probe.exe");
+        std::fs::write(&exe, b"probe").unwrap();
+
+        let quoted = format!(
+            r#""{}";C:\нет-такой-папки;"C:\Program Files\GitHub CLI\""#,
+            dir.display()
+        );
+        let path = std::ffi::OsString::from(quoted);
+        assert_eq!(
+            which_in(&path, "vgd-probe.exe").as_deref(),
+            Some(exe.as_path())
+        );
+
+        // Без кавычек работает как раньше; пустые сегменты пропускаются.
+        let plain = std::ffi::OsString::from(format!(";;{}", dir.display()));
+        assert_eq!(
+            which_in(&plain, "vgd-probe.exe").as_deref(),
+            Some(exe.as_path())
+        );
+        assert_eq!(which_in(&plain, "vgd-nope.exe"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -44,7 +44,9 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ColorLens
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DragHandle
@@ -61,11 +63,13 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lyrics
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Science
@@ -181,6 +185,11 @@ interface SettingsHandler {
     fun topics() {}
     fun checkUpdate() {}
     fun updatePrefs(auto: Boolean, beta: Boolean) {}
+    /** мост с пк: спариться по QR/руками, отцепить, забрать куки аккаунтов с пк */
+    fun lanPair(base: String, code: String) {}
+    fun lanScan() {}
+    fun lanUnpair() {}
+    fun lanSync() {}
 }
 
 private val HEIGHTS = listOf(0 to "Максимальное", 2160 to "2160p (4K)", 1440 to "1440p", 1080 to "1080p", 720 to "720p", 480 to "480p")
@@ -198,6 +207,10 @@ private val SOURCES = listOf(
     "trackers" to "Трекеры",
     "deezer" to "Deezer",
     "hires" to "Hi-Res (Tidal/Qobuz)",
+    "khinsider" to "KHInsider",
+    "ia" to "Internet Archive",
+    "netease" to "NetEase",
+    "zvuk" to "Звук",
 )
 
 /** Сервисы, у которых программа берёт только список треков (звук защищён): название, что даёт, сайт. */
@@ -206,7 +219,7 @@ private val LIST_ONLY = listOf(
     Triple("Deezer", "Плейлисты и альбомы — ссылкой «Поделиться»", "https://www.deezer.com/"),
     Triple("Tidal", "Треки и альбомы — ссылкой «Поделиться»", "https://tidal.com/"),
     Triple("Qobuz", "Введите «исполнитель — название» или передайте список расширением", "https://www.qobuz.com/"),
-    Triple("Звук", "Введите «исполнитель — название» или передайте список расширением", "https://zvuk.com/"),
+    Triple("Звук", "Свой токен (Настройки → Аккаунты) — FLAC и плейлисты по ссылке", "https://zvuk.com/"),
     Triple("Splice", "Название, BPM и тональность сэмпла; сами сэмплы — только в приложении Splice", "https://splice.com/sounds"),
 )
 
@@ -350,7 +363,7 @@ fun SettingsContent(
                 }
                 Group("Музыка и источники", footer = footer) {
                     nav("Формат", value = MUSIC.firstOrNull { it.first == o.optString("music_format", "best") }?.second ?: "Как есть", icon = Icons.Rounded.MusicNote, tint = Tint.PINK) { sheet = "music" }
-                    custom("Свой порядок источников порядок источник отключение deezer arl токен flac " + SOURCES.joinToString(" ") { "${it.first} ${it.second}" }) {
+                    custom("Свой порядок источников порядок источник отключение deezer arl токен flac netease music_u звук zvuk " + SOURCES.joinToString(" ") { "${it.first} ${it.second}" }) {
                         SourcePriorityCard(o, env, ::save)
                     }
                     toggle("Номер трека в имени файла", o.optBoolean("music_numbers", true), icon = Icons.Rounded.FormatListNumbered, tint = Tint.BLUE) { v -> save { it.put("music_numbers", v) } }
@@ -424,12 +437,51 @@ fun SettingsContent(
                         tint = Tint.PURPLE,
                     ) { sheet = "deezer_arl" }
                     nav(
+                        "NetEase (MUSIC_U)",
+                        value = if (o.optString("netease_music_u").isNotBlank()) "Задана" else "Не задана",
+                        subtitle = "Необязательная VIP-cookie: резерв после пула публичных шлюзов",
+                        icon = Icons.Rounded.Key,
+                        tint = Tint.RED,
+                    ) { sheet = "netease_music_u" }
+                    nav(
+                        "Звук (токен)",
+                        value = if (o.optString("zvuk_token").isNotBlank()) "Задан" else "Не задан",
+                        subtitle = "x-auth-token своего аккаунта: прямой FLAC без DRM",
+                        icon = Icons.Rounded.Key,
+                        tint = Tint.BLUE,
+                    ) { sheet = "zvuk_token" }
+                    nav(
                         "P2P через SOCKS",
                         value = if (o.optString("p2p_socks").isNotBlank()) "Задан" else "Напрямую",
                         subtitle = "Прокси для P2P: обходит резку peer-протокола провайдером",
                         icon = Icons.Rounded.VpnKey,
                         tint = Tint.GRAY,
                     ) { sheet = "p2p_socks" }
+                    nav(
+                        "Torznab (Prowlarr/Jackett)",
+                        value = if (o.optString("torznab_url").isNotBlank()) "Задан" else "Не задан",
+                        subtitle = "Поиск FLAC на приватных трекерах через Prowlarr или Jackett",
+                        icon = Icons.Rounded.Cloud,
+                        tint = Tint.TEAL,
+                    ) { sheet = "torznab" }
+                    toggle(
+                        "Искать в DHT (Bitsearch)",
+                        o.optBoolean("dht_fallback_enabled"),
+                        "Тихий fallback после трекеров: медленнее, ошибки — пусто",
+                        icon = Icons.Rounded.Search,
+                        tint = Tint.GRAY,
+                    ) { v -> save { it.put("dht_fallback_enabled", v) } }
+                    nav(
+                        "Компьютер по сети",
+                        value = when {
+                            o.optString("lan_pc_url").isNotBlank() && o.optString("lan_paired_token").isNotEmpty() ->
+                                o.optString("lan_device_name").ifBlank { "пк" }
+                            else -> "Подключить"
+                        },
+                        subtitle = "«Скачать на пк» из «Поделиться» и куки аккаунтов пк — по Wi-Fi, после QR",
+                        icon = Icons.Rounded.Computer,
+                        tint = Tint.BLUE,
+                    ) { sheet = "lan" }
                 }
             }
             if (shown("accounts")) item(key = "account-lists") {
@@ -573,6 +625,34 @@ fun SettingsContent(
             },
             onDismiss = { sheet = null },
         )
+        "netease_music_u" -> TokenDialog(
+            title = "NetEase (MUSIC_U)",
+            hint = "необязательная VIP-cookie NetEase Cloud Music: резерв после пула публичных шлюзов — с ней NetEase отдаёт FLAC, который шлюзы недодали",
+            initial = obj.optString("netease_music_u"),
+            onSave = { value ->
+                save { it.put("netease_music_u", value.trim()) }
+                sheet = null
+            },
+            onClear = {
+                save { it.put("netease_music_u", "") }
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
+        "zvuk_token" -> TokenDialog(
+            title = "Звук (токен)",
+            hint = "x-auth-token своего аккаунта: без него источник «Звук» пропускается, с ним — прямой FLAC без DRM и свои плейлисты по ссылке. Взять: zvuk.com → войти → F12 → Network → любой запрос → заголовок x-auth-token",
+            initial = obj.optString("zvuk_token"),
+            onSave = { value ->
+                save { it.put("zvuk_token", value.trim()) }
+                sheet = null
+            },
+            onClear = {
+                save { it.put("zvuk_token", "") }
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
         "p2p_socks" -> P2pSocksDialog(
             initialSocks = obj.optString("p2p_socks"),
             onSave = { value ->
@@ -583,6 +663,33 @@ fun SettingsContent(
                 save { it.put("p2p_socks", "") }
                 sheet = null
             },
+            onDismiss = { sheet = null },
+        )
+        "torznab" -> TorznabDialog(
+            initialUrl = obj.optString("torznab_url"),
+            initialKey = obj.optString("torznab_api_key"),
+            onSave = { url, key ->
+                save {
+                    it.put("torznab_url", url.trim())
+                    it.put("torznab_api_key", key.trim())
+                }
+                sheet = null
+            },
+            onClear = {
+                save {
+                    it.put("torznab_url", "")
+                    it.put("torznab_api_key", "")
+                }
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
+        "lan" -> LanSheet(
+            o = obj,
+            onScan = { sheet = null; h.lanScan() },
+            onManual = { base, code -> sheet = null; h.lanPair(base, code) },
+            onSync = { sheet = null; h.lanSync() },
+            onUnpair = { sheet = null; h.lanUnpair() },
             onDismiss = { sheet = null },
         )
         "style" -> ChoiceSheet(
@@ -679,6 +786,7 @@ private fun SourcePriorityCard(
 
     val lossless = o.optString("music_format", "best") in listOf("best", "flac")
     val soulseek = o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()
+    val zvukToken = o.optString("zvuk_token").isNotBlank()
     val active = mapOf(
         "vk" to env.vkLogged,
         "yandex" to (o.optBoolean("yandex_acc") && env.yaLogged),
@@ -690,6 +798,14 @@ private fun SourcePriorityCard(
         "deezer" to true,
         // Hi-Res шлюз отдаёт настоящий FLAC, но в mp3-формате пропускается — работает только в lossless.
         "hires" to lossless,
+        // KHInsider качает напрямую (FLAC в lossless, MP3 в lossy) — вход не нужен.
+        "khinsider" to true,
+        // Internet Archive отдаёт только FLAC — работает только в lossless.
+        "ia" to lossless,
+        // NetEase — пул публичных шлюзов, тоже только настоящий FLAC.
+        "netease" to lossless,
+        // Звук качает FLAC напрямую только по своему токену (x-auth-token).
+        "zvuk" to (zvukToken && lossless),
     )
 
     fun commitToCore(order: List<String> = workingOrder, enabled: Set<String> = enabledSet) {
@@ -733,7 +849,9 @@ private fun SourcePriorityCard(
                             !sourceEnabled -> "Отключён"
                             key == "soulseek" && !soulseek -> "Без логина пропускается"
                             p2p && !lossless -> "Только «Как есть» и FLAC"
-                            key == "hires" && !lossless -> "Только lossless"
+                            (key == "hires" || key == "ia" || key == "netease") && !lossless -> "Только lossless"
+                            key == "zvuk" && !lossless -> "Только lossless"
+                            key == "zvuk" && !zvukToken -> "Нужен токен"
                             active[key] == true -> "Доступен"
                             key == "vk" || key == "yandex" -> "Без входа пропускается"
                             else -> null
@@ -914,6 +1032,39 @@ private fun DeezerArlDialog(
     )
 }
 
+/** Диалог общего токена (NetEase MUSIC_U, токен «Звука»): secret одной строкой, с очисткой. */
+@Composable
+private fun TokenDialog(
+    title: String,
+    hint: String,
+    initial: String,
+    onSave: (String) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var token by remember(initial) { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(
+                Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(hint, style = MaterialTheme.typography.bodySmall)
+                KitTextField(token, { token = it }, "токен", singleLine = true)
+            }
+        },
+        confirmButton = { KitButton("Сохранить", { onSave(token) }, kind = Btn.TEXT) },
+        dismissButton = {
+            Row {
+                KitButton("Очистить", onClear, kind = Btn.TEXT)
+                KitButton("Отмена", onDismiss, kind = Btn.TEXT)
+            }
+        },
+    )
+}
+
 /** Диалог SOCKS-прокси для P2P-движка (Soulseek + BitTorrent). */
 @Composable
 private fun P2pSocksDialog(
@@ -950,6 +1101,134 @@ private fun P2pSocksDialog(
                 KitButton("Отмена", onDismiss, kind = Btn.TEXT)
             }
         },
+    )
+}
+
+/** Диалог Torznab (Prowlarr/Jackett): адреса API и общий ключ, кнопка проверки t=caps. */
+@Composable
+private fun TorznabDialog(
+    initialUrl: String,
+    initialKey: String,
+    onSave: (String, String) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var url by remember(initialUrl) { mutableStateOf(initialUrl) }
+    var key by remember(initialKey) { mutableStateOf(initialKey) }
+    var checking by remember { mutableStateOf(false) }
+    var checkResult by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    fun check() {
+        val u = url.trim()
+        if (u.isEmpty() || checking) return
+        checking = true
+        checkResult = null
+        scope.launch(Dispatchers.IO) {
+            val result = try {
+                "Проверено: " + io.github.vivegass.vgd.core.torznabCheck(u, key.trim())
+            } catch (e: Throwable) {
+                e.text()
+            }
+            checkResult = result
+            checking = false
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Torznab (Prowlarr/Jackett)") },
+        text = {
+            Column(
+                Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "Адреса API индексаторов: Prowlarr (/api/v1/search) или Jackett (/api). Несколько — через запятую или с новой строки. Ключ — общий apikey; пусто, если ключ уже внутри адреса.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                KitTextField(url, { url = it }, "Адрес Torznab", singleLine = true)
+                androidx.compose.material3.OutlinedTextField(
+                    value = key,
+                    onValueChange = { key = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Ключ (apikey)") },
+                    singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    KitButton(if (checking) "Проверяю…" else "Проверить", { check() }, kind = Btn.TEXT, enabled = !checking && url.isNotBlank())
+                    checkResult?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { KitButton("Сохранить", { onSave(url, key) }, kind = Btn.TEXT) },
+        dismissButton = {
+            Row {
+                KitButton("Очистить", onClear, kind = Btn.TEXT)
+                KitButton("Отмена", onDismiss, kind = Btn.TEXT)
+            }
+        },
+    )
+}
+
+/** Диалог моста с пк: QR с камеры, ручной ввод адреса и кода, синхронизация и отключение. */
+@Composable
+private fun LanSheet(
+    o: JSONObject,
+    onScan: () -> Unit,
+    onManual: (base: String, code: String) -> Unit,
+    onSync: () -> Unit,
+    onUnpair: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val paired = io.github.vivegass.vgd.Lan.paired(o)
+    var manual by remember { mutableStateOf(false) }
+    var base by remember { mutableStateOf(o.optString("lan_pc_url").removeSuffix("/").ifBlank { "" }) }
+    var code by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (paired) "Компьютер: ${o.optString("lan_device_name").ifBlank { "пк" }}" else "Компьютер по сети") },
+        text = {
+            Column(
+                Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (paired && !manual) {
+                    Text(
+                        "Пк: ${io.github.vivegass.vgd.Lan.base(o)}\nКуки аккаунтов и секретные настройки пк можно забрать на телефон, телефон может отправлять ему ссылки из «Поделиться».",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    KitRow("Забрать аккаунты с пк", subtitle = "YouTube, SoundCloud, Яндекс, ARL, Soulseek, прокси", icon = Icons.Rounded.CloudDownload, tint = Tint.BLUE, nav = true, onClick = onSync)
+                    KitRow("Подключить другой пк", icon = Icons.Rounded.QrCodeScanner, tint = Tint.GRAY, nav = true, onClick = { manual = true })
+                    KitRow("Отключить", icon = Icons.Rounded.LinkOff, tint = Tint.RED, nav = true, onClick = onUnpair)
+                } else {
+                    Text(
+                        "На пк откройте «Настройки → аккаунты и доступ → мост с телефоном», включите «приём с телефона» и покажите QR.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    KitRow("Сканировать QR", icon = Icons.Rounded.QrCodeScanner, tint = Tint.BLUE, nav = true, onClick = onScan)
+                    KitTextField(base, { base = it }, "Адрес пк (192.168.1.5:38517)", singleLine = true)
+                    KitTextField(code, { code = it }, "Одноразовый код с пк", singleLine = true)
+                    Text(
+                        "Ручной ввод — вместо камеры: адрес и код те же, что в QR.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (manual) {
+                KitButton("Спариться", { onManual(base.trim(), code.trim()) }, kind = Btn.TEXT, enabled = base.isNotBlank() && code.isNotBlank())
+            }
+        },
+        dismissButton = { KitButton("Закрыть", onDismiss, kind = Btn.TEXT) },
     )
 }
 
@@ -1044,6 +1323,33 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
             Vgd.addLog("YouTube: cookies.txt загружен" + if (env.ytLogged) " — вход для музыки тоже" else "")
         } catch (e: Exception) {
             Vgd.addLog("Ошибка: cookies.txt: ${e.text()}")
+        }
+    }
+    // QR с пк: камера вернула строку → спариться и запомнить адрес пк и токен.
+    fun lanPairNow(base: String, code: String) {
+        if (base.isBlank() || code.isBlank()) return
+        scope.launch(Dispatchers.IO) {
+            io.github.vivegass.vgd.Lan.pair(base, code)
+                .onSuccess { token ->
+                    saveNow {
+                        it.put("lan_pc_url", base.trim())
+                        it.put("lan_paired_token", token)
+                    }
+                    Vgd.addLog("Мост с пк: спарено (${base.trim()}) — «Забрать аккаунты с пк» перенесёт куки и секреты")
+                }
+                .onFailure { Vgd.addLog("Ошибка: мост с пк: ${it.text()}") }
+        }
+    }
+    val lanScan = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val text = r.data?.getStringExtra(io.github.vivegass.vgd.ScanActivity.RESULT_QR) ?: return@rememberLauncherForActivityResult
+        val qr = io.github.vivegass.vgd.Lan.parseQr(text)
+        if (qr != null) {
+            lanPairNow(qr.baseUrl, qr.oneTimeCode)
+        } else {
+            // Ручной ввод из окна камеры: {"manual_base":…,"manual_code":…}
+            runCatching { JSONObject(text) }.getOrNull()?.let { m ->
+                lanPairNow(m.optString("manual_base"), m.optString("manual_code"))
+            }
         }
     }
     val handler = object : SettingsHandler {
@@ -1173,6 +1479,31 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
             env = env.copy(updAuto = auto, updBeta = beta)
             scope.launch(Dispatchers.IO) { io.github.vivegass.vgd.core.setUpdatePrefs(auto, beta) }
             io.github.vivegass.vgd.Updater.schedule(ctx, auto)
+        }
+
+        override fun lanPair(base: String, code: String) = lanPairNow(base, code)
+
+        override fun lanScan() = lanScan.launch(Intent(ctx, io.github.vivegass.vgd.ScanActivity::class.java))
+
+        override fun lanUnpair() = saveNow {
+            it.put("lan_pc_url", "")
+            it.put("lan_paired_token", "")
+        }
+
+        override fun lanSync() {
+            val o = json
+            scope.launch(Dispatchers.IO) {
+                if (!io.github.vivegass.vgd.Lan.paired(o)) {
+                    Vgd.addLog("Мост с пк: не настроен")
+                    return@launch
+                }
+                io.github.vivegass.vgd.Lan.syncBundle(io.github.vivegass.vgd.Lan.base(o), o!!.optString("lan_paired_token"))
+                    .onSuccess { payload ->
+                        val files = io.github.vivegass.vgd.Lan.applyBundle(ctx, payload)
+                        Vgd.addLog("Мост с пк: аккаунты и секреты перенесены (файлов: $files) — перезапуск не нужен")
+                    }
+                    .onFailure { Vgd.addLog("Ошибка: мост с пк: ${it.text()}") }
+            }
         }
     }
     SettingsContent(json, env, handler, style, colors, onStyle, onColors, nav)

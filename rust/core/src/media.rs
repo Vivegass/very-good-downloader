@@ -198,7 +198,11 @@ enum AfVerdict {
 pub fn is_authentic_lossless(ffmpeg_path: &Path, audio_path: &Path) -> Result<bool, String> {
     let (rate, dur) = ffmpeg_audio_info(ffmpeg_path, audio_path);
     if rate == 0 || dur < 1.0 {
-        return Err("не удалось прочитать сведения о файле".into());
+        return Err(format!(
+            "не удалось прочитать сведения о файле (ffmpeg: {}, существует: {})",
+            ffmpeg_path.display(),
+            ffmpeg_path.is_file()
+        ));
     }
     let win = 4.0_f64.min(dur);
     let starts: Vec<f64> = if dur < win + 2.0 {

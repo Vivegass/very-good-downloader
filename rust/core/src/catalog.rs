@@ -158,6 +158,10 @@ pub fn search(q: &str) -> Result<Catalog, String> {
             })
             .filter(|h| h.id > 0 && !h.title.is_empty())
             .collect();
+        // Кавер-варианты («music box», «lullaby», «karaoke»…) — вниз выдачи, если
+        // пользователь сам их не просил; внутри группы порядок Deezer сохраняется.
+        out.tracks
+            .sort_by_key(|h| crate::music::variant_penalty(&format!("{} {}", h.title, h.sub), q));
     }
     Ok(out)
 }

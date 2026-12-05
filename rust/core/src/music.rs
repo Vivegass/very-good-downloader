@@ -25,6 +25,9 @@ pub struct Track {
     /// секунды
     pub duration: Option<f64>,
     pub isrc: Option<String>,
+    /// 30-секундный отрывок (mp3) от самого сервиса — эталон для проверки по звуку.
+    /// Скачивание трека Spotify этим не является: сервис сам отдаёт короткий preview.
+    pub preview_url: Option<String>,
     pub cover: Option<String>,
     /// прямая ссылка на звук (SoundCloud, YouTube Music, поток VK от расширения)
     pub source: Option<String>,
@@ -101,6 +104,9 @@ pub fn is_music_url(url: &str) -> bool {
         || u.contains("tidal.com/")
         || u.contains("splice.com/")
         || other_service(&u).is_some()
+        // KHInsider: страницы альбомов и треков; Internet Archive: страницы раздач.
+        || (u.contains("downloads.khinsider.com/") && u.contains("/album/"))
+        || (u.contains("archive.org/") && u.contains("/details/"))
         || ((u.contains("vk.com/") || u.contains("vk.ru/"))
             && (u.contains("/music") || u.contains("/audio")))
 }
@@ -180,8 +186,20 @@ pub fn resolve(url: &str, s: &Settings, log: &dyn Fn(String)) -> Option<Result<M
     if u.contains("tidal.com/") {
         return Some(tidal(url, log));
     }
+    if u.contains("zvuk.com") {
+        return Some(zvuk(url, s, log));
+    }
     if u.contains("splice.com/") {
         return Some(Err(splice(url)));
+    }
+    // KHInsider: страница альбома — весь альбом (треки, длительности, обложка),
+    // страница трека — один трек с прямой ссылкой на файл.
+    if u.contains("downloads.khinsider.com/") {
+        return Some(khinsider(url));
+    }
+    // Internet Archive: страница раздачи — все FLAC-файлы раздачи.
+    if u.contains("archive.org/") && u.contains("/details/") {
+        return Some(ia(url));
     }
     if let Some(service) = other_service(&u) {
         return Some(other_music(service));
@@ -264,14 +282,33 @@ fn search_track(q: &str, log: &dyn Fn(String)) -> MusicList {
     .and_then(|v| {
         let data = v["data"].as_array()?.clone();
         let top = data.first()?;
-        let same = |d: &Value| {
-            normalize(&s(d, "title")) == normalize(&s(top, "title"))
-                && s(&d["artist"], "name") == s(&top["artist"], "name")
-        };
+        // Название из запроса («Artist - Title» → «Title»): если слова запроса есть
+        // в названии кандидата, это нужная запись, а не перепевка с тем же словом.
+        let hint = q
+            .rsplit_once(" - ")
+            .map(|(_, t)| t.trim())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(q);
         let best = data
             .iter()
-            .filter(|d| same(d))
-            .max_by_key(|d| d["rank"].as_i64().unwrap_or(0))
+            .min_by_key(|d| {
+                (
+                    // Метки бывают и в названии, и в альбоме/имени артиста
+                    // («YORUSHIKA Music Box Collection», «Relaxing Time Music»).
+                    variant_penalty(
+                        &format!(
+                            "{} {} {}",
+                            s(d, "title"),
+                            s(&d["album"], "title"),
+                            s(&d["artist"], "name")
+                        ),
+                        q,
+                    ),
+                    // Слова названия запроса не найдены в названии кандидата.
+                    u8::from(!title_words_hit(&s(d, "title"), hint)),
+                    std::cmp::Reverse(d["rank"].as_i64().unwrap_or(0)),
+                )
+            })
             .unwrap_or(top);
         deezer_track(best, None, None)
     });
@@ -348,7 +385,7 @@ fn meta_content(html: &str, prop: &str) -> Option<String> {
     Some(tag[c..c + tag[c..].find('"')?].to_string())
 }
 
-fn html_unescape(s: &str) -> String {
+pub(crate) fn html_unescape(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
@@ -733,6 +770,11 @@ fn spotify_track(
             .unwrap_or_else(|| s(&t["album"], "name")),
         duration: t["duration_ms"].as_f64().map(|ms| ms / 1000.0),
         isrc: t["external_ids"]["isrc"].as_str().map(String::from),
+        // 30-секундный отрывок: Spotify отдаёт его там, где он у записи есть.
+        preview_url: t["preview_url"]
+            .as_str()
+            .filter(|u| u.starts_with("http"))
+            .map(String::from),
         cover,
         source: None,
         key: format!("spotify:{id}"),
@@ -807,6 +849,11 @@ fn apple_lookup_track(t: &Value) -> Option<Track> {
         album: s(t, "collectionName"),
         duration: t["trackTimeMillis"].as_f64().map(|ms| ms / 1000.0),
         isrc: None,
+        // Apple/iTunes сами отдают 30-секундный отрывок каждой записи.
+        preview_url: t["previewUrl"]
+            .as_str()
+            .filter(|u| u.starts_with("http"))
+            .map(String::from),
         cover: apple_art(&s(t, "artworkUrl100")),
         source: None,
         key: format!("apple:{id}"),
@@ -952,6 +999,7 @@ fn apple_playlist(url: &str) -> Result<MusicList, String> {
                     .unwrap_or_default(),
                 duration: it["duration"].as_f64().map(|ms| ms / 1000.0),
                 isrc: None,
+                preview_url: None,
                 cover: apple_art(&s(&it["artwork"]["dictionary"], "url")),
                 source: None,
                 key: format!("apple:{}", if id.is_empty() { s(it, "title") } else { id }),
@@ -1011,6 +1059,7 @@ fn yandex_track(t: &Value) -> Option<Track> {
             .unwrap_or_default(),
         duration: t["durationMs"].as_f64().map(|ms| ms / 1000.0),
         isrc: None,
+        preview_url: None,
         cover,
         source: None,
         key: format!("yandex:{id}"),
@@ -1179,6 +1228,10 @@ fn read_list(path: &Path) -> Result<MusicList, String> {
                 album: s(t, "album"),
                 duration: t["duration"].as_f64(),
                 isrc: None,
+                preview_url: t["preview"]
+                    .as_str()
+                    .filter(|u| u.starts_with("http"))
+                    .map(String::from),
                 cover: t["cover"]
                     .as_str()
                     .filter(|c| c.starts_with("http"))
@@ -1299,6 +1352,59 @@ pub fn deezer_preview(t: &Track) -> Option<String> {
             )
         })
         .and_then(pick)
+}
+
+/// Подходит ли запись iTunes: исполнитель, название, длительность (то же правило, что и везде) и preview.
+pub(crate) fn itunes_pick<'a>(v: &'a Value, want: &Track) -> Option<&'a Value> {
+    v["results"].as_array()?.iter().find(|r| {
+        let preview = r["previewUrl"].as_str();
+        s(r, "wrapperType") == "track"
+            && preview.is_some_and(|u| u.starts_with("http"))
+            && matches(
+                want,
+                &s(r, "trackName"),
+                &s(r, "artistName"),
+                r["trackTimeMillis"].as_f64().map(|ms| ms / 1000.0),
+            )
+    })
+}
+
+/// 30-секундный отрывок трека с Apple Music (iTunes Search API, без ключа): по ISRC или поиском
+/// «исполнитель — название» с проверкой по длительности. Резерв, когда у Deezer его нет.
+pub fn itunes_preview(t: &Track) -> Option<String> {
+    let artist = t.artist.split(',').next().unwrap_or("").trim();
+    if artist.is_empty() || t.title.is_empty() {
+        return None;
+    }
+    // ISRC точнее (если iTunes вообще находит запись по нему); иначе — слова и длительность.
+    let mut queries: Vec<String> = Vec::new();
+    if let Some(isrc) = t.isrc.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+        queries.push(isrc.to_string());
+    }
+    queries.push(format!("{artist} {}", t.title));
+    for q in queries {
+        let Ok(v) = get_json(
+            &format!(
+                "https://itunes.apple.com/search?term={}&entity=song&limit=25",
+                qenc(&q)
+            ),
+            &[],
+        ) else {
+            continue;
+        };
+        if let Some(r) = itunes_pick(&v, t) {
+            return r["previewUrl"].as_str().map(String::from);
+        }
+    }
+    None
+}
+
+/// Эталон для проверки по звуку: Deezer → Apple/iTunes → отрывок исходного сервиса
+/// (тот, что у трека уже записан в `preview_url`, например у Spotify или Apple).
+pub fn preview_url_for(t: &Track) -> Option<String> {
+    deezer_preview(t)
+        .or_else(|| itunes_preview(t))
+        .or_else(|| t.preview_url.clone().filter(|u| u.starts_with("http")))
 }
 
 /// Скачать файл по ссылке.
@@ -1501,7 +1607,7 @@ fn deezer(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     Err("не понял ссылку Deezer".into())
 }
 
-fn percent_decode_str(s: &str) -> String {
+pub(crate) fn percent_decode_str(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1541,6 +1647,11 @@ fn deezer_track(t: &Value, album: Option<&str>, cover: Option<&String>) -> Optio
         isrc: t["isrc"]
             .as_str()
             .filter(|x| !x.is_empty())
+            .map(String::from),
+        // В выдаче поиска и в карточке трека Deezer preview уже есть — бесплатно.
+        preview_url: t["preview"]
+            .as_str()
+            .filter(|u| u.starts_with("http"))
             .map(String::from),
         cover: cover
             .cloned()
@@ -1754,6 +1865,44 @@ pub fn normalize(s: &str) -> String {
     words.join(" ")
 }
 
+/// Метки «это не оригинал, а перепевка/обработка» в названии кандидата.
+const COVER_MARKS: &[&str] = &[
+    "music box",
+    "lullaby",
+    "karaoke",
+    "relaxing",
+    "8-bit",
+    "8 bit",
+    "cover",
+];
+
+/// Штраф за кавер-вариант: по 1 за каждую метку в названии кандидата, которой не было
+/// в запросе пользователя. Меньше — лучше; 0 у оригинала.
+pub(crate) fn variant_penalty(cand: &str, want: &str) -> usize {
+    let c = cand.to_lowercase();
+    let w = want.to_lowercase();
+    COVER_MARKS
+        .iter()
+        .filter(|m| c.contains(**m) && !w.contains(**m))
+        .count()
+}
+
+/// Название кандидата содержит хотя бы 2/3 слов названия из запроса
+/// (та же мягкость, что у `matches`): «花に亡霊» против «Hana ni bourei» — нет.
+fn title_words_hit(cand_title: &str, hint: &str) -> bool {
+    let norm = normalize(hint);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    let hay = normalize(cand_title);
+    let hit = words
+        .iter()
+        .filter(|w| hay.split_whitespace().any(|h| h == **w))
+        .count();
+    hit * 3 >= words.len() * 2
+}
+
 /// Подходит ли найденное: длительность (если известна) и слова названия.
 pub fn matches(
     want: &Track,
@@ -1863,7 +2012,7 @@ fn json_ld(html: &str, typ: &str) -> Option<Value> {
 }
 
 /// «PT3M22S» → 202 с.
-fn iso_duration(d: &str) -> Option<f64> {
+pub(crate) fn iso_duration(d: &str) -> Option<f64> {
     let t = d.strip_prefix("PT")?;
     let (mut total, mut num) = (0.0, String::new());
     for c in t.chars() {
@@ -1918,6 +2067,7 @@ fn tidal(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
                 album: s(&ld["inAlbum"], "name"),
                 duration: ld["duration"].as_str().and_then(iso_duration),
                 isrc: ld["isrcCode"].as_str().filter(|x| !x.is_empty()).map(String::from),
+                preview_url: None,
                 cover: ld["image"].as_str().map(String::from),
                 source: None,
                 key: format!("tidal:{id}"),
@@ -1954,6 +2104,99 @@ fn tidal(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     }
 }
 
+// ---------- KHInsider и Internet Archive ----------
+
+/// KHInsider: страница альбома — весь альбом (треки, длительности, обложка);
+/// страница трека — один трек, звук качается напрямую с его страницы (music_dl.rs).
+fn khinsider(url: &str) -> Result<MusicList, String> {
+    let Some((album, track)) = crate::khinsider_dl::album_ref(url) else {
+        return Err(
+            "не понял ссылку KHInsider — нужна ссылка на альбом или трек \
+                    (downloads.khinsider.com/game-soundtracks/album/…)"
+                .into(),
+        );
+    };
+    match track {
+        None => {
+            let html = crate::khinsider_dl::fetch(&crate::khinsider_dl::album_url(&album))?;
+            khinsider_album_list(&album, &html)
+        }
+        Some(slug) => {
+            let html =
+                crate::khinsider_dl::fetch(&crate::khinsider_dl::track_page_url(&album, &slug))?;
+            khinsider_track_list(&album, &slug, &html)
+        }
+    }
+}
+
+/// Весь альбом KHInsider из HTML страницы (чистая функция — для offline-тестов).
+fn khinsider_album_list(album: &str, html: &str) -> Result<MusicList, String> {
+    let a = crate::khinsider_dl::parse_album(html)?;
+    if a.tracks.is_empty() {
+        return Err("на странице альбома KHInsider нет треков".into());
+    }
+    let cover = a.cover.clone();
+    let tracks = a
+        .tracks
+        .into_iter()
+        .map(|t| Track {
+            // У альбомов KHInsider нет автора в таблице — игра/композитор указаны на странице.
+            artist: String::new(),
+            title: t.title,
+            album: a.title.clone(),
+            duration: t.duration,
+            cover: cover.clone(),
+            source: None,
+            key: format!("khinsider:{album}:{}", t.slug),
+            ..Default::default()
+        })
+        .collect();
+    Ok(MusicList {
+        name: a.title,
+        service: "KHInsider".into(),
+        tracks,
+        note: None,
+        by_album: false,
+        single: false,
+    })
+}
+
+/// Один трек KHInsider из HTML его страницы (чистая функция — для offline-тестов).
+fn khinsider_track_list(album: &str, slug: &str, html: &str) -> Result<MusicList, String> {
+    let page = crate::khinsider_dl::parse_track_page(html)?;
+    let title = page
+        .song
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::khinsider_dl::percent_decode(slug));
+    let t = Track {
+        artist: String::new(),
+        title,
+        album: page.album.unwrap_or_default(),
+        duration: None,
+        cover: None,
+        source: None,
+        key: format!("khinsider:{album}:{slug}"),
+        ..Default::default()
+    };
+    Ok(MusicList {
+        name: t.display(),
+        service: "KHInsider".into(),
+        tracks: vec![t],
+        note: None,
+        by_album: false,
+        single: true,
+    })
+}
+
+/// Internet Archive: страница раздачи — FLAC-файлы раздачи, каждый как трек.
+fn ia(url: &str) -> Result<MusicList, String> {
+    let id = crate::ia_dl::item_id(url).ok_or(
+        "не понял ссылку Internet Archive — нужна страница раздачи (archive.org/details/…)",
+    )?;
+    let item = crate::ia_dl::fetch_item(&id)?;
+    crate::ia_dl::item_list(&item)
+}
+
 /// Amazon Music, Qobuz, Звук, Beatport и другие: до появления собственного способа
 /// получения метаданных предлагаем вставить название или передать список расширением.
 fn other_music(service: &str) -> Result<MusicList, String> {
@@ -1961,6 +2204,23 @@ fn other_music(service: &str) -> Result<MusicList, String> {
         "{service}: по ссылке программа пока не может узнать название трека. Вставьте вместо ссылки «исполнитель — название» \
          (можно несколько, по одной в строке) или передайте список через расширение браузера — программа найдёт трек сама."
     ))
+}
+
+/// Звук: трек, релиз или плейлист по ссылке. Каталог и звук — по своему токену
+/// (`zvuk_token`): без токена списки через API недоступны, программа предлагает
+/// вставить названия или взять список расширением (как раньше).
+fn zvuk(url: &str, s: &Settings, log: &dyn Fn(String)) -> Result<MusicList, String> {
+    let Some((kind, id)) = crate::zvuk_dl::parse_url_id(url) else {
+        return Err("Звук: не понял ссылку — нужна ссылка на трек, релиз или плейлист".into());
+    };
+    let Some(token) = crate::zvuk_dl::token_of(s).map(str::to_string) else {
+        return Err(
+            "Звук: каталог и звук отдаёт свой токен («Настройки → Аккаунты → Звук»). Пока его нет — вставьте вместо ссылки \
+             «исполнитель — название» (можно несколько, по одной в строке) или передайте список через расширение браузера."
+                .into(),
+        );
+    };
+    crate::zvuk_dl::list(&token, kind, &id, log)
 }
 
 /// Splice: сэмплы продаются по подписке и скачиваются только в приложении Splice. Программа показывает,
@@ -2120,6 +2380,64 @@ mod tests {
         );
     }
 
+    /// iTunes Search: тот же трек по названию/длительности, чужие и без preview — мимо.
+    #[test]
+    fn itunes_preview_pick() {
+        let v: Value = serde_json::from_str(
+            r#"{"results":[
+                {"wrapperType":"track","trackName":"Dark Red (Instrumental)","artistName":"Steve Lacy","trackTimeMillis":172000,"previewUrl":""},
+                {"wrapperType":"song","trackName":"Dark Red","artistName":"Steve Lacy","trackTimeMillis":173000},
+                {"wrapperType":"track","trackName":"Dark Red","artistName":"Steve Lacy","trackTimeMillis":173000,"previewUrl":"https://audio.is.mzstatic.com/1.m4a"}]}"#,
+        )
+        .unwrap();
+        let want = Track {
+            artist: "Steve Lacy".into(),
+            title: "Dark Red".into(),
+            duration: Some(173.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            itunes_pick(&v, &want).map(|r| r["previewUrl"].as_str()),
+            Some(Some("https://audio.is.mzstatic.com/1.m4a"))
+        );
+        // названия совпадают, но длительность не та (90 с ≠ 173 с) — не тот трек
+        let remix = Track {
+            artist: "Steve Lacy".into(),
+            title: "Dark Red".into(),
+            duration: Some(90.0),
+            ..Default::default()
+        };
+        assert!(itunes_pick(&v, &remix).is_none());
+        // без слова названия — тоже мимо
+        let other = Track {
+            artist: "Steve Lacy".into(),
+            title: "Some Other Song".into(),
+            duration: Some(173.0),
+            ..Default::default()
+        };
+        assert!(itunes_pick(&v, &other).is_none());
+    }
+
+    /// Отрывок, записанный у трека самим сервисом (Apple/Spotify), — честный резерв после Deezer и iTunes.
+    #[test]
+    fn preview_url_fills_from_sources() {
+        // Deezer в поиске и карточке отдаёт preview сразу
+        let d = deezer_track(
+            &serde_json::json!({"id": 5, "title": "Dark Red", "preview": "https://p.deezer/5.mp3"}),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(d.preview_url.as_deref(), Some("https://p.deezer/5.mp3"));
+        // Apple Music lookup отдаёт previewUrl
+        let a: Value = serde_json::from_str(
+            r#"{"wrapperType":"track","trackId":9,"trackName":"X","artistName":"Y","previewUrl":"https://p.apple/9.m4a"}"#,
+        )
+        .unwrap();
+        let t = apple_lookup_track(&a).unwrap();
+        assert_eq!(t.preview_url.as_deref(), Some("https://p.apple/9.m4a"));
+    }
+
     #[test]
     fn music_links() {
         assert!(is_music_url("https://vk.ru/music/playlist/429566295_18"));
@@ -2156,6 +2474,40 @@ mod tests {
         ] {
             assert!(!is_search(l), "{l}");
         }
+    }
+
+    /// Совпадение по названию: «Hana ni bourei» не выдаёт себя за «花に亡霊».
+    #[test]
+    fn title_words_prefer_the_asked_song() {
+        assert!(title_words_hit("花に亡霊", "花に亡霊"));
+        assert!(!title_words_hit("Hana ni bourei", "花に亡霊"));
+        assert!(title_words_hit("Hana ni Bourei", "Hana ni Bourei"));
+        assert!(title_words_hit(
+            "Hana ni Bourei (Music Box)",
+            "Hana ni Bourei"
+        ));
+        assert!(title_words_hit("что угодно", ""));
+    }
+
+    /// Кавер-метки штрафуются, только если пользователь их сам не просил.
+    #[test]
+    fn cover_variants_are_penalized() {
+        assert_eq!(variant_penalty("Hana ni Bourei", "Hana ni Bourei"), 0);
+        assert_eq!(
+            variant_penalty("Hana ni Bourei (Music Box)", "Hana ni Bourei"),
+            1
+        );
+        assert_eq!(
+            variant_penalty("Relaxing Music Box Lullaby", "Hana ni Bourei"),
+            3
+        );
+        assert_eq!(variant_penalty("8-bit Hana", "Hana ni Bourei"), 1);
+        // Пользователь сам попросил karaoke/cover — это не кавер-подмена.
+        assert_eq!(
+            variant_penalty("Hana ni Bourei (Karaoke)", "Hana ni Bourei karaoke"),
+            0
+        );
+        assert_eq!(variant_penalty("Hana ni Bourei Cover", "Hana cover"), 0);
     }
 
     #[test]
@@ -2246,9 +2598,17 @@ mod sites_tests {
             "https://music.amazon.com/tracks/B00BWPRX50",
             "https://www.qobuz.com/us-en/album/x/123",
             "https://zvuk.com/track/3925452",
+            "https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021",
+            "https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/01.%20Jdun.mp3",
+            "https://archive.org/details/lp_journey-thru-an-electric-tube_mike-mainieri",
         ] {
             assert!(is_music_url(u), "{u}");
         }
+        // Чужой домен и форум KHInsider — не музыка (страницы раздач archive.org
+        // проверяет resolver: у не-аудио раздач он скажет, что FLAC там нет).
+        assert!(!is_music_url(
+            "https://downloads.khinsider.com/forums/index.php"
+        ));
         assert_eq!(iso_duration("PT3M22S"), Some(202.0));
         assert_eq!(iso_duration("PT1H0M5S"), Some(3605.0));
         assert!(splice_key("Cmin") && splice_key("F#maj") && splice_key("Am") && splice_key("Bb"));
@@ -2262,6 +2622,74 @@ mod sites_tests {
         assert!(e.contains("исполнитель — название"), "{e}");
     }
 
+    #[test]
+    fn khinsider_album_from_page() {
+        // Реалистичный фрагмент страницы альбома — тот же, что в тестах khinsider_dl.
+        let html = r#"<div id="pageContent">
+<h2>Álfheim (2021)</h2>
+<table><tr><td><div class="albumImage">
+<a href="https://vgmsite.com/soundtracks/alfheim-2021/folder.jpg" target="_blank"><img src="https://vgmsite.com/soundtracks/alfheim-2021/thumbs/folder.jpg"></a>
+</div></td></tr></table>
+<table id="songlist">
+<tr id="songlist_header"><th></th><th><b>#</b></th><th><b>Song Name</b></th><th><b>MP3</b></th><th><b>FLAC</b></th><th></th><th></th></tr>
+<tr><td class="clickable-row"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/01.%20Jdun.mp3">Jdun</a></td>
+<td class="clickable-row" align="right"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/01.%20Jdun.mp3">2:54</a></td></tr>
+<tr><td class="clickable-row"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/02.%20Baka%20Weeb%20Pantsu.mp3">Baka Weeb Pantsu</a></td>
+<td class="clickable-row" align="right"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/02.%20Baka%20Weeb%20Pantsu.mp3">1:33</a></td></tr>
+</table></div>"#;
+        let l = khinsider_album_list("alfheim-2021", html).unwrap();
+        assert_eq!(l.service, "KHInsider");
+        assert_eq!(l.name, "Álfheim (2021)");
+        assert!(!l.single);
+        assert_eq!(l.tracks.len(), 2);
+        let t = &l.tracks[0];
+        assert_eq!(t.title, "Jdun");
+        assert_eq!(t.album, "Álfheim (2021)");
+        assert_eq!(t.duration, Some(174.0));
+        assert_eq!(
+            t.cover.as_deref(),
+            Some("https://vgmsite.com/soundtracks/alfheim-2021/folder.jpg")
+        );
+        assert_eq!(t.key, "khinsider:alfheim-2021:01.%20Jdun.mp3");
+        // Номера треков не дублируются в названии.
+        let legacy = html
+            .replace(">Jdun<", ">001 - Jdun<")
+            .replace(">Baka Weeb Pantsu<", ">02. Baka Weeb Pantsu<");
+        let l = khinsider_album_list("alfheim-2021", &legacy).unwrap();
+        assert_eq!(l.tracks[0].title, "Jdun");
+        assert_eq!(l.tracks[1].title, "Baka Weeb Pantsu");
+        // Альбом без треков — ошибка, а не пустой список.
+        assert!(khinsider_album_list(
+            "x",
+            "<div><h2>Пусто</h2><table id=\"songlist\"></table></div>"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn khinsider_track_from_page() {
+        let html = r#"<div id="pageContent">
+<p align="left">
+    Album name: <b>Álfheim (2021)</b><br>
+    Song name: <b>Jdun</b></p>
+<p><a href="https://lambda.vgmtreasurechest.com/soundtracks/alfheim-2021/uqwlqubw/01.%20Jdun.mp3"><span class="songDownloadLink">Click here to download as MP3</span></a></p>
+<p><a href="https://lambda.vgmtreasurechest.com/soundtracks/alfheim-2021/uqwlqubw/01.%20Jdun.flac"><span class="songDownloadLink">Click here to download as FLAC</span></a></p>
+</div>"#;
+        let l = khinsider_track_list("alfheim-2021", "01.%20Jdun.mp3", html).unwrap();
+        assert!(l.single);
+        assert_eq!(l.tracks.len(), 1);
+        let t = &l.tracks[0];
+        assert_eq!(t.title, "Jdun");
+        assert_eq!(t.album, "Álfheim (2021)");
+        assert_eq!(t.key, "khinsider:alfheim-2021:01.%20Jdun.mp3");
+        // Прямая ссылка на звук не кладётся в source — файл качает khinsider_dl.
+        assert_eq!(t.source, None);
+        // Без «Song name» на странице название берётся из слага.
+        let no_name = html.replace("Song name: <b>Jdun</b>", "");
+        let l = khinsider_track_list("alfheim-2021", "01.%20Jdun.mp3", &no_name).unwrap();
+        assert_eq!(l.tracks[0].title, "01. Jdun.mp3");
+    }
+
     /// `cargo test -p vgd-core sites_live -- --ignored --nocapture` (нужна сеть)
     #[test]
     #[ignore]
@@ -2271,6 +2699,9 @@ mod sites_tests {
             "https://tidal.com/browse/track/255207223",
             "https://tidal.com/album/midnights/255207222",
             "https://tidal.com/browse/playlist/36ea71a8-445e-41a4-82ab-6628c581535d",
+            "https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021",
+            "https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/01.%20Jdun.mp3",
+            "https://archive.org/details/lp_journey-thru-an-electric-tube_mike-mainieri",
         ] {
             match resolve(u, &Settings::default(), &log).unwrap() {
                 Ok(l) => println!(

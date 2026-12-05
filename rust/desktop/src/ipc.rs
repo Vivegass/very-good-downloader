@@ -1,4 +1,4 @@
-//! Связь с браузером и вторым запуском программы.
+//! Связь с браузером и вторым запуском программы, а также LAN bridge с телефоном.
 //!
 //! * Окно слушает `127.0.0.1:38517`. Расширение браузера шлёт туда `POST /add` со ссылкой —
 //!   загрузка начинается сразу, без лишних окон.
@@ -10,13 +10,17 @@
 //!   Ссылки, пришедшие до появления окна, ждут в канале (`Incoming`).
 //! * `POST /add` отвечает номером заявки (`ticket`); по `GET /status?t=N` расширение и Spotify
 //!   узнают, что с ней: `queued` → `running` → `done` / `error`.
+//! * LAN bridge (opt-in, `lan_bridge_enabled`): listener на всех интерфейсах. С чужих адресов
+//!   любой запрос (включая legacy и `/lan/*`) требует `Authorization: Bearer <lan_paired_token>`,
+//!   иначе 403. Парование телефона: `POST /pair` с одноразовым кодом из QR (`lan.rs`).
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
 use crate::appinfo::APP_VERSION;
+use crate::lan;
 
 pub const PORT: u16 = 38517;
 
@@ -25,6 +29,96 @@ static EXTENSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None)
 
 pub fn extension_version() -> Option<String> {
     EXTENSION.lock().ok().and_then(|v| v.clone())
+}
+
+// ---------- LAN bridge (телефон ↔ ПК, см. `lan.rs`) ----------
+
+/// paired token в памяти: читается по каждому запросу, обновляется при удачной паре.
+static LAN_TOKEN: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Одноразовые коды пары, которые показывает QR (окно настроек).
+static PAIR_CODES: std::sync::Mutex<lan::PairCodes> = std::sync::Mutex::new(Vec::new());
+
+/// Текущий paired token (для UI). Пустой — bridge ещё не парился.
+pub fn lan_token() -> String {
+    LAN_TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_lan_token(token: String) {
+    *LAN_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = token;
+}
+
+/// Unix-секунды (для TTL одноразовых кодов).
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// paired token готов (генерируется, если включён bridge, а токена ещё нет —
+/// слушать сеть без токена небезопасно). Возвращает текущий токен.
+pub fn ensure_lan_token() -> String {
+    let mut s = crate::settings::Settings::load();
+    if s.lan_paired_token.trim().is_empty() {
+        s.lan_paired_token = lan::new_token();
+        s.save();
+    }
+    let t = s.lan_paired_token;
+    set_lan_token(t.clone());
+    t
+}
+
+/// Свежий одноразовый код для QR (старые просроченные сгорают).
+pub fn new_pair_code() -> String {
+    let code = lan::new_pair_code(
+        &mut PAIR_CODES.lock().unwrap_or_else(|e| e.into_inner()),
+        now(),
+    );
+    code
+}
+
+/// Сохранить paired token в settings.json (одна точка — тесты подменяют на «никуда»).
+static PAIR_SAVE: std::sync::Mutex<fn(&str)> = std::sync::Mutex::new(save_lan_token);
+
+fn save_lan_token(token: &str) {
+    let mut s = crate::settings::Settings::load();
+    s.lan_paired_token = token.to_string();
+    s.save();
+}
+
+/// Телефон прислал код из QR: проверить, сжечь, выдать новый paired token (одноразовый код
+/// больше нельзя использовать). `device_name` — имя телефона для журнала.
+pub fn pair_with_code(one_time_code: &str, device_name: &str) -> Result<String, &'static str> {
+    let ok = lan::take_pair_code(
+        &mut PAIR_CODES.lock().unwrap_or_else(|e| e.into_inner()),
+        one_time_code,
+        now(),
+    );
+    if !ok {
+        return Err("код не найден, просрочен или уже использован");
+    }
+    let token = lan::new_token();
+    PAIR_SAVE.lock().unwrap_or_else(|e| e.into_inner())(&token);
+    set_lan_token(token.clone());
+    let _ = lan::short_device(device_name); // имя телефона попадает в журнал у вызывающего
+    Ok(token)
+}
+
+/// Авторизация запроса с чужого адреса: `Authorization: Bearer <token>` и постоянное сравнение.
+/// `peer` — адрес клиента; loopback пропускается без токена (legacy-расширения и Spotify).
+fn authorized(peer: IpAddr, req: &Request, token: &str) -> bool {
+    peer.is_loopback()
+        || bearer_token(req).is_some_and(|t| lan::ct_eq(t, token) && !token.is_empty())
+}
+
+/// `Authorization: Bearer …` → содержимое после схемы (регистр схемы не важен).
+fn bearer_token(req: &Request) -> Option<&str> {
+    let h = req.header("authorization")?.trim();
+    if h.len() < 6 || !h[..6].eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let t = h[6..].trim();
+    (!t.is_empty()).then_some(t)
 }
 
 /// Что пришло извне: ссылки (с номером заявки, если пришли по сети) или «покажи окно».
@@ -196,20 +290,68 @@ pub fn forward(urls: &[String], show: bool) -> bool {
 }
 
 /// Запустить приём ссылок. `false` — порт занят (например, окно уже открыто).
+/// Слушатель перестраивается на ходу: loopback (как всегда) или все интерфейсы при
+/// `lan_bridge_enabled` — переключается из настроек без перезапуска программы.
+/// Без сохранённого токена он генерируется: открытый bind без Bearer-авторизации недопустим.
 pub fn serve(on_urls: impl Fn(Incoming) + Send + Sync + 'static) -> bool {
-    let Ok(listener) = TcpListener::bind(addr()) else {
-        return false;
-    };
+    let saved = crate::settings::Settings::load();
+    LAN_ON.store(
+        saved.lan_bridge_enabled,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    set_lan_token(saved.lan_paired_token.clone());
+    if saved.lan_bridge_enabled {
+        ensure_lan_token();
+    }
     let on_urls = std::sync::Arc::new(on_urls);
+    let cb = on_urls.clone();
     std::thread::spawn(move || {
-        for conn in listener.incoming().flatten() {
-            let cb = on_urls.clone();
-            std::thread::spawn(move || {
-                let _ = handle(conn, &*cb);
-            });
+        let mut current: Option<(SocketAddr, TcpListener)> = None;
+        loop {
+            let want = if LAN_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                SocketAddr::from(([0, 0, 0, 0], PORT))
+            } else {
+                addr()
+            };
+            if current.as_ref().map(|(a, _)| *a != want).unwrap_or(true) {
+                current = TcpListener::bind(want).ok().map(|l| {
+                    let _ = l.set_nonblocking(true); // accept не блокирует — настройку опрашиваем сами
+                    (want, l)
+                });
+            }
+            match current.as_mut() {
+                Some((_, l)) => match l.accept() {
+                    Ok((conn, peer)) => {
+                        let cb = cb.clone();
+                        std::thread::spawn(move || {
+                            let _ = handle(conn, peer.ip(), &*cb);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(_) => {
+                        current = None;
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                },
+                None => std::thread::sleep(Duration::from_millis(500)),
+            }
         }
     });
     true
+}
+
+/// Текущее состояние LAN listener'а (его знает поток `serve`).
+static LAN_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Включить/выключить LAN listener без перезапуска (окно настроек после смены настройки).
+/// Токен при включении создаётся, если его ещё нет.
+pub fn set_lan_enabled(on: bool) {
+    LAN_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    if on {
+        ensure_lan_token();
+    }
 }
 
 struct Request {
@@ -310,16 +452,53 @@ fn allowed(req: &Request) -> bool {
     }
 }
 
-fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
+/// Разбор тела `POST /add` (и `POST /lan/add` — то же самое): url/urls (только http(s)) и
+/// список треков со страницы (VK) в файл `vgdlist:`.
+fn urls_from_body(body: &[u8]) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let mut urls: Vec<String> = Vec::new();
+    if let Some(u) = v.get("url").and_then(|u| u.as_str()) {
+        urls.push(u.to_string());
+    }
+    if let Some(a) = v.get("urls").and_then(|a| a.as_array()) {
+        urls.extend(a.iter().filter_map(|u| u.as_str()).map(String::from));
+    }
+    let mut urls: Vec<String> = urls
+        .into_iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| is_web_url(u))
+        .collect();
+    if let Some(tracks) = v
+        .get("tracks")
+        .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("VK");
+        let service = v.get("service").and_then(|n| n.as_str()).unwrap_or("VK");
+        if let Some(u) = crate::music::save_list(name, service, tracks, v.get("diag")) {
+            urls.push(u);
+        }
+    }
+    urls
+}
+
+/// Обработать один запрос. `peer` — адрес клиента: с loopback работают расширения и Spotify
+/// (как раньше), с чужих адресов — только с `Bearer <paired token>` (403 без него).
+fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Option<()> {
     let req = read_request(&mut conn)?;
     let path = req.path.split('?').next().unwrap_or("");
     let cors = (req.header("origin") == Some(SPOTIFY_ORIGIN)).then_some(SPOTIFY_ORIGIN);
+    let loopback = peer.is_loopback();
+    let token = lan_token();
+    // Чужой адрес: проверка Bearer (пустой токен никого не пускает).
+    let bearer_ok = !loopback && authorized(peer, &req, &token);
+    // Расширения и второй запуск работают с loopback без токена, как раньше (CORS не трогаем).
+    let legacy_ok = loopback && allowed(&req);
     match (req.method.as_str(), path) {
         // Предварительный запрос CORS из приложения Spotify (заголовок X-VGD — «непростой»).
         ("OPTIONS", _) if cors.is_some() => {
             respond_to(&mut conn, cors, "204 No Content", "");
         }
-        ("GET", "/ping") if allowed(&req) => {
+        ("GET", "/ping") if legacy_ok || bearer_ok => {
             respond_to(
                 &mut conn,
                 cors,
@@ -327,7 +506,7 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
                 &format!("{{\"app\":\"vgd\",\"version\":\"{APP_VERSION}\"}}"),
             );
         }
-        ("GET", "/status") if allowed(&req) => {
+        ("GET", "/status") if legacy_ok || bearer_ok => {
             let t: u64 = req
                 .path
                 .split_once("t=")
@@ -341,11 +520,11 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
             };
             respond_to(&mut conn, cors, "200 OK", &body);
         }
-        ("POST", "/show") if allowed(&req) => {
+        ("POST", "/show") if legacy_ok || bearer_ok => {
             on_urls(Incoming::Show);
             respond_to(&mut conn, cors, "200 OK", "{\"ok\":true}");
         }
-        ("POST", "/hello") if allowed(&req) => {
+        ("POST", "/hello") if legacy_ok || bearer_ok => {
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
             if let (Ok(mut e), Some(ver)) =
                 (EXTENSION.lock(), v.get("version").and_then(|x| x.as_str()))
@@ -354,11 +533,35 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
             }
             respond_to(&mut conn, cors, "200 OK", "{\"ok\":true}");
         }
-        // Вход в YouTube / SoundCloud: расширение присылает куки вошедшего браузера (только если в программе
-        // включено «брать звук от аккаунта»). Только от расширения — не от второго запуска и не от Spotify.
-        // Сначала расширение спрашивает, нужен ли вход (GET /cookies?service=…): если нет — куки не присылает.
+        // Парование телефона: одноразовый код из QR (без X-VGD — это телефон, не расширение).
+        // Другой адрес тоже допустим: правильный код = авторизация.
+        ("POST", "/pair") => match pair_request(&req.body) {
+            Ok((token, device)) => {
+                let name = lan::device_name();
+                respond_to(
+                    &mut conn,
+                    None,
+                    "200 OK",
+                    &serde_json::json!({
+                        "ok": true,
+                        "paired_token": token,
+                        "device_name": name,
+                    })
+                    .to_string(),
+                );
+                let _ = device;
+            }
+            Err(reason) => respond_to(
+                &mut conn,
+                None,
+                "403 Forbidden",
+                &serde_json::json!({ "ok": false, "error": reason }).to_string(),
+            ),
+        },
+        // Куки аккаунтов: расширение на loopback — как раньше; с чужого адреса — paired token.
         ("GET", "/cookies")
-            if allowed(&req) && req.header("origin").is_some_and(|o| o != SPOTIFY_ORIGIN) =>
+            if (legacy_ok && req.header("origin").is_some_and(|o| o != SPOTIFY_ORIGIN))
+                || bearer_ok =>
         {
             let service = req
                 .path
@@ -378,7 +581,8 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
             );
         }
         ("POST", "/cookies")
-            if allowed(&req) && req.header("origin").is_some_and(|o| o != SPOTIFY_ORIGIN) =>
+            if (legacy_ok && req.header("origin").is_some_and(|o| o != SPOTIFY_ORIGIN))
+                || bearer_ok =>
         {
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
             let service = v.get("service").and_then(|s| s.as_str()).unwrap_or("");
@@ -398,31 +602,9 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
             };
             respond_to(&mut conn, cors, "200 OK", &body.to_string());
         }
-        ("POST", "/add") if allowed(&req) => {
-            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            let mut urls: Vec<String> = Vec::new();
-            if let Some(u) = v.get("url").and_then(|u| u.as_str()) {
-                urls.push(u.to_string());
-            }
-            if let Some(a) = v.get("urls").and_then(|a| a.as_array()) {
-                urls.extend(a.iter().filter_map(|u| u.as_str()).map(String::from));
-            }
-            let mut urls: Vec<String> = urls
-                .into_iter()
-                .map(|u| u.trim().to_string())
-                .filter(|u| is_web_url(u))
-                .collect();
-            // Список треков со страницы (VK): сохраняем в файл и ставим в очередь ссылкой vgdlist:.
-            if let Some(tracks) = v
-                .get("tracks")
-                .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
-            {
-                let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("VK");
-                let service = v.get("service").and_then(|n| n.as_str()).unwrap_or("VK");
-                if let Some(u) = crate::music::save_list(name, service, tracks, v.get("diag")) {
-                    urls.push(u);
-                }
-            }
+        // Вход ссылок с чужого адреса — только paired token.
+        ("POST", "/add") | ("POST", "/lan/add") if legacy_ok || bearer_ok => {
+            let urls = urls_from_body(&req.body);
             let n = urls.len();
             if n == 0 {
                 respond_to(&mut conn, cors, "200 OK", "{\"ok\":true,\"added\":0}");
@@ -440,9 +622,35 @@ fn handle(mut conn: TcpStream, on_urls: &dyn Fn(Incoming)) -> Option<()> {
                 );
             }
         }
+        // Куки и секреты аккаунтов → телефон: тоже только paired token (loopback — для тестов и локальных клиентов).
+        ("GET", "/lan/sync-bundle") if legacy_ok || bearer_ok => {
+            let body = crate::lan::seal(
+                &token,
+                &serde_json::to_vec(&crate::lan::bundle_plaintext(&crate::appinfo::data_dir()))
+                    .unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
+            respond_to(&mut conn, None, "200 OK", &body);
+        }
         _ => respond_to(&mut conn, cors, "403 Forbidden", "{\"ok\":false}"),
     }
     Some(())
+}
+
+/// Тело `POST /pair` → (новый paired token, имя телефона). Код сгорает после первого успеха.
+fn pair_request(body: &[u8]) -> Result<(String, String), &'static str> {
+    if body.len() > 16 * 1024 {
+        return Err("слишком большое тело");
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "нет json {\"one_time_code\":…}")?;
+    let code = v["one_time_code"].as_str().unwrap_or("");
+    let device = v["device_name"].as_str().unwrap_or("");
+    if code.is_empty() {
+        return Err("нет одноразового кода");
+    }
+    let token = pair_with_code(code, device)?;
+    Ok((token, lan::short_device(device)))
 }
 
 fn protocol_command(exe: &Path) -> String {
@@ -525,7 +733,7 @@ mod tests {
             let a = l.local_addr().unwrap();
             let t = std::thread::spawn(move || {
                 let (c, _) = l.accept().unwrap();
-                let _ = handle(c, &|_| {});
+                let _ = handle(c, IpAddr::from([127, 0, 0, 1]), &|_| {});
             });
             let mut s = TcpStream::connect(a).unwrap();
             s.write_all(req.as_bytes()).unwrap();
@@ -562,7 +770,9 @@ mod tests {
             let t = std::thread::spawn(move || {
                 let (c, _) = l.accept().unwrap();
                 let got = std::sync::Mutex::new(Vec::new());
-                let _ = handle(c, &|m| got.lock().unwrap().push(m));
+                let _ = handle(c, IpAddr::from([127, 0, 0, 1]), &|m| {
+                    got.lock().unwrap().push(m)
+                });
                 got.into_inner().unwrap()
             });
             let mut s = TcpStream::connect(a).unwrap();
@@ -596,5 +806,212 @@ mod tests {
         // Без заголовка X-VGD (обычная страница) — отказ.
         let (out, got) = ask("POST /show HTTP/1.1\r\nContent-Length: 0\r\n\r\n".into());
         assert!(out.starts_with("HTTP/1.1 403") && got.is_empty());
+    }
+
+    // ---------- LAN bridge ----------
+
+    /// Тесты пары идут по очереди: `pair_with_code` меняет общий `LAN_TOKEN` и коды.
+    static PAIR_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Тесты не пишут settings.json пользователя (pair только вращает токен в памяти).
+    fn pair_saves_nothing() {
+        *PAIR_SAVE.lock().unwrap_or_else(|e| e.into_inner()) = |_: &str| {};
+    }
+
+    /// Запрос с чужого адреса: без Bearer или с неверным токеном — 403 на legacy и /lan/*;
+    /// с правильным токеном — проходит. Loopback работает как раньше (без токена).
+    #[test]
+    fn lan_requires_bearer_from_non_loopback() {
+        let peer = IpAddr::from([192, 168, 1, 7]); // «телефон»
+        let token = "tok".repeat(16);
+        let req = |method: &str, path: &str, auth: Option<&str>| Request {
+            method: method.into(),
+            path: path.into(),
+            headers: match auth {
+                Some(t) => vec![("authorization".into(), format!("Bearer {t}"))],
+                None => vec![],
+            },
+            body: b"{}".to_vec(),
+        };
+        for path in [
+            "/add",
+            "/cookies",
+            "/status?t=1",
+            "/ping",
+            "/show",
+            "/hello",
+            "/lan/add",
+            "/lan/sync-bundle",
+        ] {
+            let m = if path.starts_with("/lan/add") {
+                "POST"
+            } else {
+                "GET"
+            };
+            // Без токена — отказ.
+            assert!(
+                !authorized(peer, &req(m, path, None), &token),
+                "{path}: без токена должно быть 403"
+            );
+            // Неверный токен (включая префикс настоящего) — отказ.
+            assert!(
+                !authorized(peer, &req(m, path, Some("wrong")), &token),
+                "{path}: неверный токен должно быть 403"
+            );
+            assert!(
+                !authorized(peer, &req(m, path, Some(&token[..token.len() / 2])), &token),
+                "{path}: половина токена должно быть 403"
+            );
+            // Правильный токен — пропустить.
+            assert!(
+                authorized(peer, &req(m, path, Some(&token)), &token),
+                "{path}: с правильным токеном должно пускать"
+            );
+        }
+        // Loopback — как раньше: без токена тоже разрешено (проверку делают allowed() и маршрут).
+        assert!(authorized(
+            IpAddr::from([127, 0, 0, 1]),
+            &req("GET", "/ping", None),
+            &token
+        ));
+        // Пустой сохранённый токен никого с сети не пускает, даже с совпадающим пустым Bearer.
+        assert!(!authorized(peer, &req("GET", "/ping", Some("")), ""));
+        assert!(!authorized(peer, &req("GET", "/ping", None), ""));
+        // Вариации заголовка.
+        let odd = Request {
+            method: "GET".into(),
+            path: "/ping".into(),
+            headers: vec![("Authorization".into(), "bearer   tok-tok  ".into())],
+            body: vec![],
+        };
+        assert!(authorized(peer, &odd, "tok-tok"));
+        let wrong_scheme = Request {
+            method: "GET".into(),
+            path: "/ping".into(),
+            headers: vec![("Authorization".into(), "Basic dG9r".into())],
+            body: vec![],
+        };
+        assert!(!authorized(peer, &wrong_scheme, "dG9r"));
+    }
+
+    /// `POST /pair`: живой код — выдаёт новый токен (и сгорает), мёртвый/повторный — отказ.
+    /// Проверка через чистые функции кодов (`lan.rs`) + настоящий `pair_with_code`.
+    #[test]
+    fn pair_one_time_code_flow() {
+        let _g = PAIR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        pair_saves_nothing();
+        // Настоящий поток с кодом из статического хранилища.
+        let code = new_pair_code();
+        let token = pair_with_code(&code, "телефон").expect("живой код принимается");
+        assert_eq!(token.len(), 64);
+        assert!(!lan_token().is_empty(), "токен в памяти задан");
+        assert!(
+            pair_with_code(&code, "телефон").is_err(),
+            "код сгорает после первого успеха"
+        );
+        assert!(pair_with_code("", "телефон").is_err());
+        assert!(pair_with_code(&token, "телефон").is_err(), "код ≠ токен");
+        // TTL через чистые функции: срок 120 с (см. тесты lan.rs для границ).
+        let mut codes = lan::PairCodes::new();
+        let c = lan::new_pair_code(&mut codes, 1000);
+        assert!(lan::take_pair_code(
+            &mut codes,
+            &c,
+            1000 + lan::PAIR_TTL_SECS - 1
+        ));
+        assert!(!lan::take_pair_code(&mut codes, &c, 1111));
+    }
+
+    /// Тело `POST /pair` имеет границу размера и требует код.
+    #[test]
+    fn pair_request_bounds() {
+        assert!(pair_request(b"{}").is_err());
+        assert!(pair_request(br#"{"device_name":"x"}"#).is_err());
+        assert!(pair_request(b"{bad json").is_err());
+        let big = format!("{{\"one_time_code\":\"{}\"}}", "a".repeat(17 * 1024));
+        assert!(pair_request(big.as_bytes()).is_err(), "тело больше 16 КиБ");
+        // Валидный json с несуществующим кодом — «не найден» (а не ошибка разбора).
+        assert!(pair_request(br#"{"one_time_code":"no-such-code"}"#).is_err());
+    }
+
+    /// Валидация ссылок LAN-клиентов: тот же фильтр, что у расширения.
+    #[test]
+    fn lan_add_url_validation() {
+        let body = |j: &str| urls_from_body(j.as_bytes());
+        assert_eq!(
+            body(r#"{"url":"https://ok.example/a"}"#),
+            vec!["https://ok.example/a".to_string()]
+        );
+        assert_eq!(
+            body(
+                r#"{"urls":["http://ok.example","javascript:alert(1)","  https://spaced.example  ","magnet:?xt=urn:btih:0123456789012345678901234567890123456789"]}"#
+            ),
+            vec![
+                "http://ok.example".to_string(),
+                "https://spaced.example".to_string()
+            ]
+        );
+        // Пустой список и не-ссылки — ничего.
+        assert!(body(r#"{}"#).is_empty());
+        assert!(body(r#"{"url":"file://C:/x"}"#).is_empty());
+        assert!(body(r#"{"url":""}"#).is_empty());
+    }
+
+    /// HTTP-поток пары: с loopback можно спариться и попасть на /lan/sync-bundle без токена,
+    /// как реальный телефон делает через токен (проверяется через `authorized`).
+    #[test]
+    fn pair_and_sync_bundle_over_http() {
+        let _g = PAIR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        pair_saves_nothing();
+        let ask = |req: String| -> String {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            let t = std::thread::spawn(move || {
+                let (c, _) = l.accept().unwrap();
+                let _ = handle(c, IpAddr::from([127, 0, 0, 1]), &|_| {});
+            });
+            let mut s = TcpStream::connect(a).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            t.join().unwrap();
+            out
+        };
+        let code = new_pair_code();
+        let body = format!(r#"{{"one_time_code":"{code}","device_name":"pixel"}}"#);
+        let out = ask(format!(
+            "POST /pair HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        let v: serde_json::Value =
+            serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(v["ok"], true);
+        let token = v["paired_token"].as_str().unwrap().to_string();
+        assert_eq!(v["device_name"].as_str().unwrap(), lan::device_name());
+        // Повтор того же кода — отказ.
+        let out = ask(format!(
+            "POST /pair HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(out.starts_with("HTTP/1.1 403"), "{out}");
+        // С выданным токеном телефон получает sync bundle (конверт) и /lan/add принимает ссылку.
+        // С loopback legacy-правила прежние: X-VGD обязателен (расширения и второй запуск).
+        let bundle = ask(format!(
+            "GET /lan/sync-bundle HTTP/1.1\r\nHost: pc\r\nX-VGD: 1\r\nAuthorization: Bearer {token}\r\n\r\n"
+        ));
+        assert!(bundle.starts_with("HTTP/1.1 200"), "{bundle}");
+        let env = bundle.split("\r\n\r\n").nth(1).unwrap();
+        let v: serde_json::Value = serde_json::from_str(env).unwrap();
+        assert_eq!(v["v"], 1);
+        assert!(
+            crate::lan::open(&token, env).is_ok(),
+            "телефон расшифрует конверт"
+        );
+        let add = ask(format!(
+            "POST /lan/add HTTP/1.1\r\nX-VGD: 1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{{\"url\":\"https://vimeo.com/2\"}}",
+            r#"{"url":"https://vimeo.com/2"}"#.len()
+        ));
+        assert!(add.contains("\"added\":1"), "{add}");
     }
 }
