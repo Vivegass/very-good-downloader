@@ -88,8 +88,9 @@ class ScreensTest(private val style: String, private val dark: Boolean) {
     private fun job(
         id: Int, url: String, title: String, state: JobState, stage: String, percent: Float = 0f, item: String = "",
         speed: String = "", eta: String = "", message: String = "", error: String = "", audio: Boolean = false, thumb: String = "",
+        cascade: String = "[]",
     ) = JobInfo(
-        id.toULong(), url, title, stage, item, percent, speed, eta, message, emptyList(), state, error, "", audio, null, "{}", thumb,
+        id.toULong(), url, title, stage, item, percent, speed, eta, message, emptyList(), state, error, "", audio, null, "{}", thumb, cascade,
     )
 
     private val jobs = listOf(
@@ -100,7 +101,8 @@ class ScreensTest(private val style: String, private val dark: Boolean) {
         job(3, "https://soundcloud.com/artist/sets/summer-2026", "Summer Set 2026", JobState.QUEUED, "queued", audio = true),
         job(4, "https://www.youtube.com/watch?v=jNQXAC9IVRw", "Me at the zoo", JobState.DONE, "done", 100f, message = "файлов: 1"),
         job(5, "https://vk.com/audio-2001949618_118949618", "Steve Lacy — Dark Red", JobState.ERROR, "error", audio = true,
-            error = "VK не показывает трек без входа — нашёл на YouTube Music, но запись не совпала"),
+            error = "VK не показывает трек без входа — нашёл на YouTube Music, но запись не совпала",
+            cascade = """[{"source":"vk","status":"failed","reason":"нужен вход VK"},{"source":"ytmusic","status":"failed","reason":"звук не совпал с оригиналом"}]"""),
     )
 
     private val settings = JSONObject(

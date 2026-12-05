@@ -153,10 +153,40 @@ pub struct Settings {
     pub p2p_socks: String,
     /// Устарело: P2P всегда включено в сборках с feature `p2p`. Поле сохранено для совместимости JSON.
     pub p2p_enabled: bool,
+    /// Torznab (Prowlarr `/api/v1/search` или Jackett `/api`): один или несколько
+    /// endpoint'ов через запятую или с новой строки. Пусто — выключено.
+    /// Переменные `VGD_TORZNAB_URL` / `VGD_TORZNAB_KEY` полностью переопределяют поле.
+    #[serde(default)]
+    pub torznab_url: String,
+    /// Общий ключ (apikey) для настроенных endpoint'ов; пусто — если ключ уже внутри адреса.
+    #[serde(default)]
+    pub torznab_api_key: String,
+    /// Необязательный DHT-fallback (Bitsearch) после трекеров: медленнее и ненадёжнее,
+    /// любая ошибка считается «пусто». По умолчанию выключен.
+    #[serde(default)]
+    pub dht_fallback_enabled: bool,
+    /// Опциональная VIP-cookie «MUSIC_U» NetEase Cloud Music: резерв после пула публичных шлюзов.
+    #[serde(default)]
+    pub netease_music_u: String,
+    /// Токен «Звука» (x-auth-token): источник zvuk активен только при непустом значении.
+    #[serde(default)]
+    pub zvuk_token: String,
+    /// LAN bridge: слушать на всех интерфейсах, а не только 127.0.0.1 (пара с телефоном по QR)
+    #[serde(default)]
+    pub lan_bridge_enabled: bool,
+    /// Долгоживущий secret моста (ПК и телефон); выдаётся заново при каждой удачной /pair. Не входит в sync bundle.
+    #[serde(default)]
+    pub lan_paired_token: String,
+    /// Имя ПК для QR и интерфейса ("" — имя компьютера)
+    #[serde(default)]
+    pub lan_device_name: String,
+    /// На Android: выбранный ПК (`http://IP:38517`); на ПК поле не используется
+    #[serde(default)]
+    pub lan_pc_url: String,
 }
 
 /// Что можно поменять пресетом или у отдельной ссылки (имена полей Settings).
-pub const PRESET_KEYS: [&str; 15] = [
+pub const PRESET_KEYS: [&str; 18] = [
     "out_dir",
     "max_height",
     "max_fps",
@@ -172,6 +202,10 @@ pub const PRESET_KEYS: [&str; 15] = [
     "lyrics",
     "custom_source_priority",
     "music_order",
+    // Torznab/DHT: индексаторы раздач — одинаковые для всего пресета или одной ссылки
+    "torznab_url",
+    "torznab_api_key",
+    "dht_fallback_enabled",
 ];
 
 /// Пресет: название и значения полей из PRESET_KEYS.
@@ -298,6 +332,15 @@ impl Default for Settings {
             slsk_listen_port: 0,
             p2p_socks: String::new(),
             p2p_enabled: true,
+            torznab_url: String::new(),
+            torznab_api_key: String::new(),
+            dht_fallback_enabled: false,
+            netease_music_u: String::new(),
+            zvuk_token: String::new(),
+            lan_bridge_enabled: false,
+            lan_paired_token: String::new(),
+            lan_device_name: String::new(),
+            lan_pc_url: String::new(),
             theme: String::new(),
         }
     }
@@ -309,11 +352,20 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let mut s: Self = std::fs::read_to_string(Self::file())
+        // Блокнот и PowerShell 5 пишут UTF-8 с BOM — serde_json его не принимает.
+        let saved: Option<Self> = std::fs::read_to_string(Self::file())
             .ok()
-            // Блокнот и PowerShell 5 пишут UTF-8 с BOM — serde_json его не принимает.
-            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default();
+            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok());
+        let mut s = match saved {
+            Some(mut s) => {
+                // Старый music_order не знает новых источников: дописать их в конец.
+                if s.migrate_music_order() {
+                    s.save();
+                }
+                s
+            }
+            None => Self::default(),
+        };
         // 1.4: папка по умолчанию «Видео\YouTube» → «Видео\Very Good Downloader» (переезжает вместе с содержимым).
         if s.out_dir.eq_ignore_ascii_case(&old_default_out()) {
             let new = default_out();
@@ -336,6 +388,25 @@ impl Settings {
         if let Ok(t) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(f, t);
         }
+    }
+
+    /// Дописать в сохранённый music_order источники, которых там нет (новые версии
+    /// добавили khinsider/ia/netease/zvuk). Строгий `custom_source_priority` не
+    /// выключается, порядок пользователя не меняется, новые ключи идут в конец.
+    /// Пустой список не трогается: в строгом режиме пусто значит «ничего».
+    /// true — список изменился (миграцию нужно сохранить).
+    pub fn migrate_music_order(&mut self) -> bool {
+        if self.music_order.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (key, _) in crate::accounts::SOURCES {
+            if !self.music_order.iter().any(|k| k == key) {
+                self.music_order.push(key.to_string());
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Запомнить папку в недавних (до 6, без повторов).
@@ -398,6 +469,24 @@ impl Settings {
             v
         }
     }
+
+    /// Настроенные endpoint'ы Torznab (Prowlarr/Jackett): адрес из `torznab_url`
+    /// (несколько — через запятую или с новой строки) и общий ключ
+    /// `torznab_api_key`. Пустой ключ допустим, если он уже внутри адреса.
+    pub fn torznab_endpoints(&self) -> Vec<(String, String)> {
+        split_torznab_urls(&self.torznab_url, &self.torznab_api_key)
+    }
+}
+
+/// Адреса Torznab из одного поля: разделители — запятая и новая строка,
+/// у каждого endpoint'а срезается `/`, сам ключ добавляет поисковый клиент.
+pub fn split_torznab_urls(urls: &str, api_key: &str) -> Vec<(String, String)> {
+    let key = api_key.trim().to_string();
+    urls.split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|endpoint| !endpoint.is_empty())
+        .map(|endpoint| (endpoint.trim_end_matches('/').to_string(), key.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -448,6 +537,38 @@ mod tests {
         assert!(!applied.custom_source_priority);
     }
 
+    /// Старый список источников получает новые ключи в конец; строгий режим остаётся,
+    /// порядок пользователя не меняется, пустой список не превращается во «всё».
+    #[test]
+    fn old_music_order_gets_new_sources_appended() {
+        let mut s = Settings {
+            custom_source_priority: true,
+            music_order: vec!["youtube".into(), "khinsider".into(), "bogus".into()],
+            ..Settings::default()
+        };
+        assert!(s.migrate_music_order());
+        assert!(s.custom_source_priority, "строгий режим не выключается");
+        assert_eq!(s.music_order[0], "youtube");
+        assert_eq!(s.music_order[1], "khinsider");
+        assert_eq!(s.music_order[2], "bogus", "неизвестное не удаляется");
+        for (key, _) in crate::accounts::SOURCES {
+            assert_eq!(
+                s.music_order.iter().filter(|k| k.as_str() == key).count(),
+                1,
+                "{key} ровно один раз"
+            );
+        }
+        // Идемпотентно: второй раз ничего не меняется.
+        assert!(!s.migrate_music_order());
+        // Пустой список (в т. ч. строгий) не трогается.
+        let mut empty = Settings {
+            custom_source_priority: true,
+            ..Settings::default()
+        };
+        assert!(!empty.migrate_music_order());
+        assert!(empty.music_order.is_empty());
+    }
+
     #[test]
     fn anti_fake_flac_defaults_to_enabled_and_keeps_saved_value() {
         // Старый settings.json без нового поля — проверка включена.
@@ -458,5 +579,115 @@ mod tests {
         // Выключенное пользователем сохраняется.
         let s: Settings = serde_json::from_str(r#"{"music_anti_fake_flac":false}"#).unwrap();
         assert!(!s.music_anti_fake_flac);
+    }
+
+    #[test]
+    fn torznab_fields_default_and_survive_old_settings() {
+        let d = Settings::default();
+        assert!(d.torznab_url.is_empty());
+        assert!(d.torznab_api_key.is_empty());
+        assert!(!d.dht_fallback_enabled);
+        // settings.json старой версии без этих полей читается
+        let s: Settings = serde_json::from_str(r#"{"out_dir":"X"}"#).unwrap();
+        assert_eq!(s.out_dir, "X");
+        assert_eq!(s.torznab_endpoints(), Vec::<(String, String)>::new());
+        // сохранённые значения читаются
+        let s: Settings = serde_json::from_str(
+            r#"{"torznab_url":"http://a/api","torznab_api_key":"k","dht_fallback_enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.torznab_endpoints(),
+            vec![("http://a/api".into(), "k".into())]
+        );
+        assert!(s.dht_fallback_enabled);
+    }
+
+    #[test]
+    fn torznab_multi_endpoints_comma_newline() {
+        let s = Settings {
+            torznab_url: " http://a/api/v1/search ,http://b/api?apikey=x\nhttp://c/api\r\n \n"
+                .into(),
+            torznab_api_key: "KEY".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.torznab_endpoints(),
+            vec![
+                ("http://a/api/v1/search".into(), "KEY".into()),
+                ("http://b/api?apikey=x".into(), "KEY".into()),
+                ("http://c/api".into(), "KEY".into()),
+            ]
+        );
+        // завершающий слэш срезается, ключ не вдавливается в адрес с ключом
+        let s = Settings {
+            torznab_url: "http://jackett/api/v2.0/indexers/all/results/torznab/".into(),
+            torznab_api_key: "".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.torznab_endpoints(),
+            vec![(
+                "http://jackett/api/v2.0/indexers/all/results/torznab".into(),
+                "".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn torznab_fields_work_in_presets_and_overrides() {
+        let mut values = Map::new();
+        values.insert("torznab_url".into(), Value::String("http://p/api".into()));
+        values.insert("dht_fallback_enabled".into(), Value::Bool(true));
+        let s = Settings {
+            presets: vec![Preset {
+                name: "p2p".into(),
+                values,
+            }],
+            ..Settings::default()
+        };
+        let applied = s.for_job(&JobOpts {
+            preset: "p2p".into(),
+            ..Default::default()
+        });
+        assert_eq!(applied.torznab_url, "http://p/api");
+        assert!(applied.dht_fallback_enabled);
+        // поле входит в PRESET_KEYS (попадает в пресеты автоматически)
+        assert!(PRESET_KEYS.contains(&"torznab_url"));
+        assert!(PRESET_KEYS.contains(&"torznab_api_key"));
+        assert!(PRESET_KEYS.contains(&"dht_fallback_enabled"));
+    }
+
+    #[test]
+    fn netease_and_zvuk_tokens_default_empty_and_load() {
+        // Старый settings.json без W7-полей — они пусты, источники не активны.
+        let s: Settings = serde_json::from_str(r#"{"deezer_arl":"old"}"#).unwrap();
+        assert!(s.netease_music_u.is_empty());
+        assert!(s.zvuk_token.is_empty());
+        assert!(Settings::default().netease_music_u.is_empty());
+        assert!(Settings::default().zvuk_token.is_empty());
+        // Сохранённые значения читаются как есть (тримминг — в месте использования).
+        let s: Settings = serde_json::from_str(
+            r#"{"netease_music_u":"MUSIC-U-COOKIE","zvuk_token":"zvuk-token-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.netease_music_u, "MUSIC-U-COOKIE");
+        assert_eq!(s.zvuk_token, "zvuk-token-1");
+    }
+
+    /// LAN-поля: у старого settings.json — безопасные значения по умолчанию; пресеты их не трогают.
+    #[test]
+    fn lan_fields_default_off_and_outside_presets() {
+        let s: Settings = serde_json::from_str(r#"{"theme":"sunset"}"#).unwrap();
+        assert!(!s.lan_bridge_enabled);
+        assert!(s.lan_paired_token.is_empty());
+        assert!(s.lan_device_name.is_empty());
+        assert!(s.lan_pc_url.is_empty());
+        // LAN-поля не входят в пресеты (не синхронизируются и не перезаписываются пресетом).
+        assert!(!PRESET_KEYS.contains(&"lan_paired_token"));
+        let mut values = Map::new();
+        values.insert("lan_bridge_enabled".into(), Value::Bool(true));
+        let base = Settings::default();
+        assert!(!base.with_values(&values).lan_bridge_enabled);
     }
 }

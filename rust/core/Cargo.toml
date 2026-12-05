@@ -14,6 +14,7 @@ p2p = [
     "dep:async-trait", "dep:futures", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
     "dep:librqbit", "dep:librqbit-upnp", "dep:soulseek-client", "dep:thiserror", "dep:tokio", "dep:tokio-util",
     "dep:tracing", "dep:tracing-subscriber", "dep:url", "dep:bytes", "dep:tokio-stream", "dep:percent-encoding",
+    "dep:encoding_rs",
 ]
 
 [dependencies]
@@ -45,6 +46,9 @@ tracing = { version = "0.1.44", optional = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"], optional = true }
 url = { version = "2", optional = true }
 percent-encoding = { version = "2", optional = true }
+# Windows-1251 / Shift-JIS CUE-листов; уже в дереве через librqbit — новых
+# скомпилированных крейтов не добавляет.
+encoding_rs = { version = "0.8", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # только системный прокси Windows (net.rs)

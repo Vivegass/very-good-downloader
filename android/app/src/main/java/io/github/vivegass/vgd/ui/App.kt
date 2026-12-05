@@ -15,6 +15,7 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Subscriptions
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
@@ -65,12 +67,14 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -94,6 +98,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -109,6 +114,7 @@ import io.github.vivegass.vgd.core.JobState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
 // ---------- каркас ----------
@@ -230,6 +236,14 @@ private fun DownloadScreen(nav: @Composable () -> Unit) {
         }.getOrDefault(emptyList())
     }
     val actions = remember { CoreActions(ctx.applicationContext) }
+    // мост с пком настроен — показать кнопку «на пк» (перечитывается при возврате на экран)
+    var lanPc by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        lanPc = runCatching {
+            io.github.vivegass.vgd.Lan.paired(JSONObject(io.github.vivegass.vgd.core.settingsJson()))
+        }.getOrDefault(false)
+        onPauseOrDispose { }
+    }
     val update by Updater.state.collectAsState()
     LaunchedEffect(Unit) { Updater.restore() }
     DownloadContent(
@@ -240,6 +254,22 @@ private fun DownloadScreen(nav: @Composable () -> Unit) {
         presets = presets,
         actions = actions,
         nav = nav,
+        lanPc = lanPc,
+        onToPc = { urls ->
+            Thread {
+                val o = runCatching { JSONObject(io.github.vivegass.vgd.core.settingsJson()) }.getOrNull()
+                if (!io.github.vivegass.vgd.Lan.paired(o)) {
+                    Vgd.addLog("Мост с пк: не настроен — подключите пк в настройках")
+                } else {
+                    val base = io.github.vivegass.vgd.Lan.base(o)
+                    val token = o!!.optString("lan_paired_token")
+                    for (u in urls) {
+                        val err = io.github.vivegass.vgd.Lan.addToPc(base, token, u)
+                        Vgd.addLog(if (err == null) "Мост с пк: ссылка отправлена на $base" else "Мост с пк: $err")
+                    }
+                }
+            }.start()
+        },
         onAllFiles = {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + ctx.packageName))
@@ -297,6 +327,9 @@ fun DownloadContent(
     initialText: String = "",
     initialAudio: Boolean = false,
     update: Updater.State = Updater.State.Idle,
+    /** мост с пком настроен: кнопка «на пк» отправляет ссылки туда (скачать на телефоне тоже можно) */
+    lanPc: Boolean = false,
+    onToPc: (List<String>) -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val st = LocalVgdStyle.current
@@ -359,6 +392,14 @@ fun DownloadContent(
         val urls = text.lines().map { it.trim() }.filter { it.isNotEmpty() }.mapNotNull { io.github.vivegass.vgd.core.extractUrlOrSearch(it) }
         actions.add(urls, opts())
         if (urls.isNotEmpty()) text = ""
+    }
+
+    /** Ссылки из поля (для «на пк») и очистка поля; null — там ничего годного нет. */
+    fun toPcUrls(): List<String>? {
+        val urls = text.lines().map { it.trim() }.filter { it.isNotEmpty() }.mapNotNull { io.github.vivegass.vgd.core.extractUrlOrSearch(it) }
+        if (urls.isEmpty()) return null
+        text = ""
+        return urls
     }
 
     /** Подписка на исполнителя: новые релизы будут качаться сами (как у подписок на каналы). */
@@ -453,6 +494,11 @@ fun DownloadContent(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             KitButton(if (showOpts) "Скрыть" else "Параметры", { showOpts = !showOpts }, kind = Btn.TEXT, icon = Icons.Rounded.Tune)
                             Spacer(Modifier.weight(1f))
+                            if (lanPc) {
+                                KitButton("На пк", {
+                                    toPcUrls()?.let(onToPc)
+                                }, kind = Btn.TEXT, icon = Icons.Rounded.Computer, enabled = text.isNotBlank())
+                            }
                             KitButton("Скачать", { start() }, icon = Icons.Rounded.Download, enabled = text.isNotBlank())
                         }
                     }
@@ -646,6 +692,65 @@ private fun cardTitle(j: JobInfo): String {
     return t.substringAfter("://").removePrefix("www.").removePrefix("m.").let { if (it.length > 48) it.take(47) + "…" else it }
 }
 
+/** Одна попытка источника в каскаде: «soulseek — не нашёлся», «trackers — OK». */
+data class Attempt(val source: String, val status: String, val reason: String)
+
+/** Цепочка попыток трека (музыка) из cascade_json: [{source, status, reason}]. */
+fun cascadeOf(j: JobInfo): List<Attempt> = try {
+    val arr = JSONArray(j.cascadeJson)
+    (0 until arr.length()).mapNotNull { i ->
+        val o = arr.optJSONObject(i) ?: return@mapNotNull null
+        Attempt(o.optString("source"), o.optString("status"), o.optString("reason"))
+    }
+} catch (_: Exception) {
+    emptyList()
+}
+
+/** Низ-лист с цепочкой попыток источников: что пробовали и почему перешли дальше. */
+@Composable
+private fun CascadeSheet(chain: List<Attempt>, onDismiss: () -> Unit) {
+    val c = MaterialTheme.colorScheme
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Text(
+            "Попытки источников",
+            style = MaterialTheme.typography.titleLarge,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 12.dp),
+        )
+        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 32.dp)) {
+            chain.forEachIndexed { i, a ->
+                if (i > 0) Spacer(Modifier.height(10.dp))
+                val (mark, color) = when (a.status) {
+                    "ok" -> "OK" to c.tertiary
+                    "failed" -> "не вышло" to c.error
+                    else -> "пропущен" to c.onSurfaceVariant
+                }
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            a.source,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(mark, style = MaterialTheme.typography.labelLarge, color = color)
+                    }
+                    if (a.reason.isNotEmpty()) {
+                        Text(
+                            a.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun JobCard(j: JobInfo, actions: QueueActions, lifted: Boolean, onRemove: () -> Unit, onMissing: () -> Unit = {}) {
     val st = LocalVgdStyle.current
@@ -654,6 +759,9 @@ fun JobCard(j: JobInfo, actions: QueueActions, lifted: Boolean, onRemove: () -> 
     val pf = platformOf(j.url, j.audioOnly)
     val square = pf.music || j.audioOnly
     var menu by remember { mutableStateOf(false) }
+    // Цепочка попыток источников (музыка): щелчок по строке статуса — лист снизу.
+    val chain = remember(j.id, j.cascadeJson) { cascadeOf(j) }
+    var chainOpen by remember { mutableStateOf(false) }
     // Готовая карточка: нажатие — открыть файл (у плейлиста — папку), «⋮» → «Перейти к папке».
     val openMain: (() -> Unit)? = if (j.state == JobState.DONE && j.files.isNotEmpty()) {
         {
@@ -680,7 +788,17 @@ fun JobCard(j: JobInfo, actions: QueueActions, lifted: Boolean, onRemove: () -> 
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(2.dp))
-                Text(statusLine(j), style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    statusLine(j),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.then(
+                        if (chain.isEmpty()) Modifier
+                        else Modifier.clickable { chainOpen = true },
+                    ),
+                )
                 if (j.state == JobState.RUNNING) {
                     Spacer(Modifier.height(8.dp))
                     KitProgress(if (j.percent > 0f) j.percent / 100f else null)
@@ -733,6 +851,9 @@ fun JobCard(j: JobInfo, actions: QueueActions, lifted: Boolean, onRemove: () -> 
                 }
             }
         }
+    }
+    if (chainOpen && chain.isNotEmpty()) {
+        CascadeSheet(chain, onDismiss = { chainOpen = false })
     }
 }
 

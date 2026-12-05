@@ -448,7 +448,8 @@ async fn wait_for_prefix(
 
 /// Фоновая проверка скорости: после `WATCHDOG_GRACE` активного скачивания —
 /// средняя скорость ниже `STALLED_SPEED` или байты не растут столько же — сигнал.
-async fn watchdog_task(watch: Arc<WatchState>, stall: tokio::sync::oneshot::Sender<()>) {    loop {
+async fn watchdog_task(watch: Arc<WatchState>, stall: tokio::sync::oneshot::Sender<()>) {
+    loop {
         tokio::time::sleep(WATCHDOG_TICK).await;
         let started = *watch.started.lock().unwrap();
         let Some(started) = started else { continue };
@@ -669,6 +670,12 @@ fn compare_candidates(a: &AudioCandidate, b: &AudioCandidate, query: &SearchQuer
         if c.upload_speed.unwrap_or(1) == 0 {
             score -= 50_000_000;
         }
+        // Целый альбом одним файлом (CUE+образ) — не то, что просили: его
+        // секцию префиксный стрим не вырежет, пришлось бы качать весь образ.
+        // Кандидат остаётся последним рубежом, но не конкурирует с точным треком.
+        if is_likely_cue_image(c, query) {
+            score -= 250_000_000;
+        }
         if let (Some(want), Some(got)) = (query.duration, c.duration) {
             score -= (want.as_secs_f64() - got.as_secs_f64()).abs() as i64 * 1000;
         }
@@ -677,6 +684,21 @@ fn compare_candidates(a: &AudioCandidate, b: &AudioCandidate, query: &SearchQuer
     score(b)
         .cmp(&score(a))
         .then_with(|| a.remote_path.cmp(&b.remote_path))
+}
+
+/// Похоже на «целый альбом одним файлом»: длительности файл не отдал
+/// (с отдающейся длительностью несовпадение отсекло бы matches_query),
+/// а размер сильно больше ожидаемого для трека запроса.
+fn is_likely_cue_image(c: &AudioCandidate, query: &SearchQuery) -> bool {
+    if c.duration.is_some() {
+        return false;
+    }
+    let Some(want) = query.duration else {
+        return false;
+    };
+    // Верхний предел lossless ~215 КБ/с (24/96); вчетверо больше ожидаемого —
+    // почти наверняка образ альбома, а не трек.
+    c.size as f64 > want.as_secs_f64() * 220_000.0 * 4.0
 }
 
 fn map_client_error(context: &str, error: soulseek_client::Error) -> P2pError {
@@ -798,6 +820,67 @@ mod tests {
         // Занятая очередь сильно штрафует даже быстрый пир.
         let queued = base(5_000_000, true, 30, 24);
         assert_eq!(compare_candidates(&queued, &fast, &q), Ordering::Greater);
+    }
+
+    #[test]
+    fn album_image_ranks_below_exact_track() {
+        let image = AudioCandidate {
+            id: "x".into(),
+            provider: ProviderKind::Soulseek,
+            title: "Artist - Album.flac".into(),
+            remote_path: "Artist\\Artist - Album.flac".into(),
+            // 400 МБ — размер образа альбома, длительность пиром не отдалась.
+            size: 400_000_000,
+            duration: None,
+            bit_rate: None,
+            sample_rate: None,
+            bit_depth: None,
+            free_slot: true,
+            queue_length: None,
+            upload_speed: Some(5_000_000),
+            locator: SourceLocator::Soulseek {
+                username: "u".into(),
+                remote_filename: "f".into(),
+                size: 400_000_000,
+            },
+        };
+        let track = AudioCandidate {
+            id: "y".into(),
+            provider: ProviderKind::Soulseek,
+            title: "Song.flac".into(),
+            remote_path: "Artist\\Song.flac".into(),
+            size: 30_000_000,
+            duration: None,
+            bit_rate: None,
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            free_slot: false,
+            queue_length: Some(3),
+            upload_speed: Some(1_000_000),
+            locator: SourceLocator::Soulseek {
+                username: "u".into(),
+                remote_filename: "f".into(),
+                size: 30_000_000,
+            },
+        };
+        let q = SearchQuery {
+            artist: "Artist".into(),
+            title: "Song".into(),
+            album: None,
+            // Трек ~3.5 минуты.
+            duration: Some(Duration::from_secs(210)),
+            limit: 4,
+        };
+        assert!(is_likely_cue_image(&image, &q));
+        assert!(!is_likely_cue_image(&track, &q));
+        // Образ уходит в конец даже при свободном слоте и большой скорости.
+        assert_eq!(compare_candidates(&track, &image, &q), Ordering::Less);
+        // Без знания длительности трека подозрение не строится.
+        let q_no_dur = SearchQuery {
+            duration: None,
+            ..q
+        };
+        assert!(!is_likely_cue_image(&image, &q_no_dur));
     }
 }
 impl SoulseekProvider {

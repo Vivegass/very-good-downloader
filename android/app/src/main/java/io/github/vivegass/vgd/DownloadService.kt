@@ -19,11 +19,19 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * Служба переднего плана (тип dataSync): пока что-то качается — уведомление с прогрессом,
+ * Служба переднего плана: пока что-то качается — уведомление с прогрессом,
  * WakeLock + WifiLock. Очередь опустела — служба уходит сама.
  *
- * Android 15: у dataSync лимит 6 ч в сутки; по `onTimeout` очередь встаёт на паузу
- * (докачается кнопкой «продолжить» — скачанное пропустится по архиву, `.part` yt-dlp продолжит).
+ * Тип FGS: API 26…33 — dataSync; API 34+ — specialUse (манифест: permission
+ * FOREGROUND_SERVICE_SPECIAL_USE + property PROPERTY_SPECIAL_USE_FGS_SUBTYPE =
+ * long_running_user_initiated_media_and_p2p_transfers): долгие скачивания и P2P-трансферы
+ * не вписываются в роль dataSync, а с Android 15 у dataSync суммарный лимит 6 ч в сутки.
+ *
+ * Android 15: лимит исчерпан — по `onTimeout` НЕ ставим всё на паузу: планирование загрузок
+ * продолжается в ядре, а через WorkManager ставится уникальный recovery-запрос
+ * ([DownloadRecovery]), который поднимет службу переднего плана заново (и докатает
+ * сохранённые paused-задачи, если процесс успел умереть). Request персистентен и
+ * с KEEP-политикой — повторные `onTimeout` не создают дубликаты и busy loop.
  */
 class DownloadService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -66,10 +74,13 @@ class DownloadService : Service() {
     private fun goForeground() {
         if (foreground) return
         val n = Notifications.progress(this, Vgd.jobs.value)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(Notifications.PROGRESS_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(Notifications.PROGRESS_ID, n)
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                // API 34+: specialUse (см. property в манифесте); dataSync на 34+ исчерпывает 6-часовой лимит.
+                startForeground(Notifications.PROGRESS_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                startForeground(Notifications.PROGRESS_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            else -> startForeground(Notifications.PROGRESS_ID, n)
         }
         foreground = true
     }
@@ -83,10 +94,16 @@ class DownloadService : Service() {
         }
     }
 
-    /** Android 15+: лимит фоновой работы dataSync исчерпан — всё на паузу и выйти. */
+    /** Лимит службы (dataSync 6 ч/сутки; specialUse — по решению системы): очередь не трогаем —
+     *  планирование живёт в ядре; восстановление FGS через персистентный WorkManager-запрос. */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Vgd.addLog("Android остановил фоновую загрузку (лимит 6 ч в сутки) — очередь на паузе.")
-        Thread { Vgd.coreOrNull()?.pauseAll() }.start()
+        Vgd.addLog("Android ограничил фоновую службу — восстановление загрузок поставлено в очередь WorkManager.")
+        try {
+            DownloadRecovery.schedule(this)
+        } catch (e: Throwable) {
+            // WorkManager недоступен/не готов — загрузки в ядре продолжатся, но без FGS; не роняем службу.
+            Vgd.addLog("Ошибка: восстановление после лимита: ${e.text()}")
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
