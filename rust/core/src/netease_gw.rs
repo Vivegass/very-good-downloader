@@ -3,11 +3,11 @@
 //! как источник `netease` (см. `downloader/music_dl.rs`).
 //!
 //! Как это работает:
-//! 1. `NeteaseGatewayPool` держит список адресов шлюзов: переменная окружения
+//! 1. Поиск song_id идёт через открытый JSON-поиск NetEase (`music.163.com/api/search/get`),
+//!    а поток и .lrc отдаёт `NeteaseGatewayPool`: переменная окружения
 //!    `VGD_NETEASE_GATEWAYS` через запятую (она — истина, списки не трогаем), иначе —
-//!    встроенный список публичных Meting-инстантов. Больной шлюз (403/429/5xx, страница
-//!    Cloudflare или таймаут) уходит на кулдаун с ростом при повторах, запрос мгновенно
-//!    идёт к следующему.
+//!    встроенный живой Meting-инстанс. Больной шлюз (403/429/5xx, сетевой сбой или
+//!    таймаут) уходит на кулдаун с ростом при повторах, запрос мгновенно идёт к следующему.
 //! 2. Поддержаны реальные диалекты обоих поколений, без выдуманных полей:
 //!    * NCMA: `search?keywords=…` / `cloudsearch?keywords=…` (ответ `{result:{songs:[…]}}`),
 //!      `song/url/v1?id=…&level=…` (ответ `{data:[{url,type,level,encodeType,…}]}`),
@@ -20,6 +20,7 @@
 //!    исполнителя («ヨルシカ / Yorushika», «LUKE (卢克)») — из строки исполнителя собираются
 //!    псевдонимы, и ими поиск повторяется. Кандидаты жёстко фильтруются по совпадению
 //!    имени/названия и длительности (±4 с), чтобы не взять ремикс, кавер или sped-up.
+//!    Поиск делает открытый JSON NetEase; без cookie тоже работает, cookie лишь расширяет доступ.
 //! 4. Поток запрашивается по убыванию качества: `jymaster` → `sky` → `hires` → `lossless`.
 //!    Говорящий «mp3/aac» ответ отбрасывается сразу (подмена lossless MP3 не принимается),
 //!    после скачивания до `Ok` проверяется магия `fLaC` — html-страница шлюза, mp4 или
@@ -46,6 +47,8 @@ pub const DUR_TOLERANCE: f64 = 4.0;
 /// Таймауты: соединение 5 с, чтение ответа 25 с.
 const CONNECT_SECS: u64 = 5;
 const READ_SECS: u64 = 25;
+/// Попытка потока: хватает на полный FLAC трека, но висящий диалект не держит шлюз вечно.
+const PLAYBACK_SECS: u64 = 60;
 /// Сколько секунд больной шлюз не трогаем (с каждой новой неудачей вдвое дольше, до 16-кратного).
 const COOLDOWN: Duration = Duration::from_secs(60);
 /// Максимальное число экземпляров в пуле.
@@ -59,14 +62,9 @@ const OFFICIAL: &str = "https://music.163.com";
 /// Метка кода FLAC в ответах Meting (bitrate 999000) и NCMA (`encodeType`/`type`).
 pub const FLAC_BR: f64 = 999_000.0;
 
-/// Встроенные Meting-инстанты сообщества (проверены 2026-12; инстанты мигрируют и
-/// умирают — отказы гасятся кулдаунами, свой список — `VGD_NETEASE_GATEWAYS`).
-const BUILTIN_GATEWAYS: &[&str] = &[
-    "https://api.injahow.cn/meting/",
-    "https://meting.qjqq.cn/api/",
-    "https://api.wuenci.com/meting/api/",
-    "https://api.i-meto.com/meting/api/",
-];
+/// Встроенный шлюз: поиск идёт через открытый JSON NetEase, а поток/LRC отдаёт
+/// этот живой Meting-инстанс (проверен 2026-12). Свой список — `VGD_NETEASE_GATEWAYS`.
+const BUILTIN_GATEWAYS: &[&str] = &["https://api.injahow.cn/meting/"];
 
 // ---------- шлюзы ----------
 
@@ -268,14 +266,21 @@ pub fn download_lossless(
     dst: &Path,
     music_u: Option<&str>,
 ) -> Result<bool, String> {
-    let pool = NeteaseGatewayPool::global();
-    let result = pool
-        .try_each(|base| attempt(base, q, dst))
-        .map(|f| f.is_some());
+    let cookie = music_u.map(str::trim).filter(|c| !c.is_empty());
+    // Поиск song_id — открытый JSON NetEase (163.com), без шлюзов.
+    let cands = resolve_candidates(q, cookie)?;
+    let mut result = Ok(false);
+    if !cands.is_empty() {
+        // Поток отдаёт живой шлюз (пул с кулдаунами).
+        let pool = NeteaseGatewayPool::global();
+        result = pool
+            .try_each(|base| attempt(base, &cands, dst))
+            .map(|f| f.is_some());
+    }
     // Резерв: VIP-cookie даёт прямой доступ к официальному API без шлюзов —
     // и когда пул ничего не нашёл, и когда все шлюзы упали/на кулдауне.
     if result != Ok(true) {
-        if let Some(cookie) = music_u.map(str::trim).filter(|c| !c.is_empty()) {
+        if let Some(cookie) = cookie {
             if attempt_music_u(cookie, q, dst)? == Some(dst.to_path_buf()) {
                 return Ok(true);
             }
@@ -284,31 +289,41 @@ pub fn download_lossless(
     result
 }
 
-/// Один шлюз: найти кандидатов и скачать первый подходящий поток.
+/// Один шлюз: скачать первый подходящий поток для уже найденных кандидатов.
 /// `Ok(None)` — здесь подходящего lossless нет, пробовать следующий шлюз.
-fn attempt(base: &str, q: &TrackQuery, dst: &Path) -> Result<Option<PathBuf>, TryError> {
-    let cands = resolve_candidates(base, q)?;
+fn attempt(base: &str, cands: &[Candidate], dst: &Path) -> Result<Option<PathBuf>, TryError> {
     for cand in cands.iter().take(6) {
         for level in LEVELS {
             let urls = playback_urls(base, &cand.id, level);
-            let v = match fetch_json_any(&urls) {
-                Ok(v) => v,
-                Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
-                Err(TryError::Skip(_)) => continue, // этой ступени/диалекта у шлюза нет
-            };
-            if response_is_lossy(&v) {
-                continue; // заявили mp3/aac — подмену не принимаем, пробуем ниже ступенью
-            }
-            let urls = match extract_stream_urls(&v) {
-                Ok(u) => u,
-                Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
-                Err(TryError::Skip(_)) => continue,
-            };
-            for u in urls.iter().take(2) {
-                match download_stream(u, dst) {
-                    Ok(()) => return Ok(Some(dst.to_path_buf())),
+            for u in urls {
+                match fetch_playback(&u, dst) {
+                    // Метинг v1 отдал сразу аудио настоящим FLAC.
+                    Ok(Fetched::Flac) => return Ok(Some(dst.to_path_buf())),
+                    Ok(Fetched::Json) => {
+                        let text = std::fs::read_to_string(dst).unwrap_or_default();
+                        let Ok(v) =
+                            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+                        else {
+                            continue;
+                        };
+                        if response_is_lossy(&v) {
+                            continue; // заявили mp3/aac — подмену не принимаем
+                        }
+                        let urls = match extract_stream_urls(&v) {
+                            Ok(u) => u,
+                            Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
+                            Err(TryError::Skip(_)) => continue,
+                        };
+                        for u in urls.iter().take(2) {
+                            match download_stream(u, dst) {
+                                Ok(()) => return Ok(Some(dst.to_path_buf())),
+                                Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
+                                Err(TryError::Skip(_)) => continue,
+                            }
+                        }
+                    }
                     Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
-                    Err(TryError::Skip(_)) => continue,
+                    Err(TryError::Skip(_)) => continue, // этой ступени/диалекта у шлюза нет
                 }
             }
         }
@@ -316,14 +331,59 @@ fn attempt(base: &str, q: &TrackQuery, dst: &Path) -> Result<Option<PathBuf>, Tr
     Ok(None)
 }
 
+/// Что скачал шлюз по адресу потока: готовый FLAC или JSON со ссылкой.
+enum Fetched {
+    Flac,
+    Json,
+}
+
+/// Скачать ответ шлюза в файл и определить его вид. Метинг v1 (`server=…&type=url`)
+/// отдаёт сразу аудио, NCMA/Meting v2 — JSON. MP3/HTML отбрасываются до `Ok`.
+fn fetch_playback(url: &str, dst: &Path) -> Result<Fetched, TryError> {
+    let code = http::get(url)
+        .ua(UA)
+        .header("Referer", "https://music.163.com/")
+        .timeout(PLAYBACK_SECS)
+        .connect_timeout(CONNECT_SECS)
+        .download(dst)
+        .map_err(|e| {
+            if is_network_error(&e) {
+                TryError::Cooldown(e)
+            } else {
+                TryError::Skip(e)
+            }
+        })?;
+    if !(200..300).contains(&code) {
+        let _ = std::fs::remove_file(dst);
+        return Err(classify_status(code));
+    }
+    let mut head = [0u8; 32];
+    let n = std::fs::File::open(dst)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .unwrap_or(0);
+    let head = &head[..n];
+    if head.starts_with(FLAC_MAGIC) {
+        return Ok(Fetched::Flac);
+    }
+    let trimmed = head
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &head[i..])
+        .unwrap_or(head);
+    if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+        return Ok(Fetched::Json);
+    }
+    let _ = std::fs::remove_file(dst);
+    Err(TryError::Skip(
+        "шлюз отдал не звук и не json (mp3 или страница)".into(),
+    ))
+}
+
 /// Резерв с пользовательской cookie: официальный API `music.163.com`.
 /// Неготовый ответ (не тот трек, нет FLAC-ссылки) — `Ok(None)` без ошибки.
 fn attempt_music_u(cookie: &str, q: &TrackQuery, dst: &Path) -> Result<Option<PathBuf>, String> {
     let search = |query: &str| -> Result<Vec<Candidate>, String> {
-        let url = format!(
-            "{OFFICIAL}/api/search/get/web?s={}&type=1&limit=16",
-            urlencode(query)
-        );
+        let url = official_search_url(query);
         let v = fetch_json_cookie(&url, cookie)?;
         Ok(collect_candidates(&v, q))
     };
@@ -357,33 +417,69 @@ fn attempt_music_u(cookie: &str, q: &TrackQuery, dst: &Path) -> Result<Option<Pa
     Ok(None)
 }
 
-/// Кандидаты трека: поиск «исполнитель + название», затем его псевдонимами.
-fn resolve_candidates(base: &str, q: &TrackQuery) -> Result<Vec<Candidate>, TryError> {
+/// Кандидаты трека: открытый JSON-поиск NetEase (163.com) по «исполнитель + название»,
+/// затем псевдонимами (CJK/ромадзи). Шлюзы в поиске не участвуют.
+fn resolve_candidates(q: &TrackQuery, cookie: Option<&str>) -> Result<Vec<Candidate>, String> {
     let mut out: Vec<Candidate> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut push = |list: Vec<Candidate>, out: &mut Vec<Candidate>| {
-        for c in list {
-            if seen.insert(c.id.clone()) {
-                out.push(c);
-            }
-        }
-    };
-    let queries = alias_queries(q.artist, q.title);
-    for (n, query) in queries.iter().enumerate().take(3) {
-        let urls = search_urls(base, query);
-        match fetch_json_any(&urls) {
+    let mut last_err = String::new();
+    for query in alias_queries(q.artist, q.title).iter().take(3) {
+        match official_search(query, cookie) {
             Ok(v) => {
-                let list = collect_candidates(&v, q);
-                push(list, &mut out);
+                for c in collect_candidates(&v, q) {
+                    if seen.insert(c.id.clone()) {
+                        out.push(c);
+                    }
+                }
             }
-            Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
-            Err(TryError::Skip(_)) => {} // у шлюза нет этого диалекта поиска
+            Err(e) => last_err = e,
         }
-        if !out.is_empty() || n + 1 >= queries.len() {
+        if !out.is_empty() {
             break;
         }
     }
+    if out.is_empty() && !last_err.is_empty() {
+        return Err(format!("поиск NetEase: {last_err}"));
+    }
     Ok(out)
+}
+
+/// Открытый JSON-поиск NetEase: `music.163.com/api/search/get` (без входа; с cookie
+/// MUSIC_U — тот же адрес от имени пользователя). `/web`-вариант отдаёт шифртекст
+/// и поэтому не используется.
+fn official_search(query: &str, cookie: Option<&str>) -> Result<Value, String> {
+    let url = official_search_url(query);
+    match cookie {
+        Some(c) => fetch_json_cookie(&url, c),
+        None => fetch_json_public(&url),
+    }
+}
+
+/// Адрес открытого поиска (чистая функция для тестов).
+fn official_search_url(query: &str) -> String {
+    format!(
+        "{OFFICIAL}/api/search/get?s={}&type=1&limit=16",
+        urlencode(query)
+    )
+}
+
+/// GET JSON без cookie: браузерный UA и Referer сайта.
+fn fetch_json_public(url: &str) -> Result<Value, String> {
+    let r = http::get(url)
+        .ua(UA)
+        .header("Referer", "https://music.163.com/")
+        .header("Accept", "application/json, text/plain, */*")
+        .timeout(READ_SECS)
+        .connect_timeout(CONNECT_SECS)
+        .send()?;
+    if !(200..300).contains(&r.status) {
+        return Err(format!("music.163.com ответил кодом {}", r.status));
+    }
+    let text = r.text();
+    if text.trim_start().starts_with('<') {
+        return Err("music.163.com отдал html вместо json".into());
+    }
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("не json: {e}"))
 }
 
 // ---------- разбор ответов ----------
@@ -812,8 +908,10 @@ fn fetch_json(url: &str) -> Result<Value, TryError> {
         200..=299 => {
             let text = r.text();
             if text.trim_start().starts_with('<') {
-                return Err(TryError::Cooldown(format!(
-                    "html вместо json — Cloudflare у {}",
+                // Посадочная страница шлюза или Cloudflare — это не болезнь сети:
+                // не кулдауним весь шлюз, просто пробуем следующий диалект/адрес.
+                return Err(TryError::Skip(format!(
+                    "html вместо json у {}",
                     http::host(url)
                 )));
             }
@@ -886,49 +984,22 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-/// Поиск: NCMA (`search?keywords=`, затем `cloudsearch?keywords=`) и Meting v2/v1
-/// (`types=`/`type=search&source=netease&name=…&artist=…`). Порядок запроса
-/// «исполнитель название» — как в остальном приложении.
-fn search_urls(base: &str, query: &str) -> Vec<String> {
-    let q = urlencode(query);
-    let (name, artist) = match query.rsplit_once(' ') {
-        Some((a, t)) if !a.is_empty() => (t, a),
-        _ => (query, ""),
-    };
-    vec![
-        api(base, &format!("search?keywords={q}&limit=16")),
-        api(base, &format!("cloudsearch?keywords={q}&limit=16")),
-        api(
-            base,
-            &format!(
-                "?types=search&source=netease&name={}&artist={}&limit=16",
-                urlencode(name),
-                urlencode(artist)
-            ),
-        ),
-        api(
-            base,
-            &format!(
-                "?type=search&source=netease&name={}&artist={}&limit=16",
-                urlencode(name),
-                urlencode(artist)
-            ),
-        ),
-    ]
-}
-
-/// Поток в ступени качества: NCMA `song/url/v1?level=`, затем Meting (только 999000
-/// — его метка FLAC; MP3 Meting не выдаёт сознательно: подмену lossless не берём).
+/// Поток в ступени качества. Метинг v1 (`server=…&type=url`) отдаёт аудио сразу и
+/// пробуется первым; затем JSON-диалекты Meting (только 999000 — его метка FLAC) и
+/// NCMA `song/url/v1?level=`. И аудио, и JSON проверяются на fLaC до `Ok`.
 fn playback_urls(base: &str, id: &str, level: &str) -> Vec<String> {
     let id = safe_id(id);
+    // Проверенный живой диалект (Метинг v1) первым: он отвечает быстро аудио.
+    // Остальные формы поддерживаются, но не у всех инстансов и могут висеть.
     vec![
-        api(base, &format!("song/url/v1?id={id}&level={level}")),
-        api(base, &format!("song/url?id={id}&br=999000")),
+        api(base, &format!("?server=netease&type=url&id={id}&br=999000")),
         api(
             base,
             &format!("?types=url&source=netease&id={id}&br=999000"),
         ),
         api(base, &format!("?type=url&source=netease&id={id}&br=999000")),
+        api(base, &format!("song/url/v1?id={id}&level={level}")),
+        api(base, &format!("song/url?id={id}&br=999000")),
     ]
 }
 
@@ -939,6 +1010,7 @@ fn lyric_urls(base: &str, id: &str) -> Vec<String> {
         api(base, &format!("lyric?id={id}")),
         api(base, &format!("?types=lyric&source=netease&id={id}")),
         api(base, &format!("?type=lyric&source=netease&id={id}")),
+        api(base, &format!("?server=netease&type=lyric&id={id}")),
     ]
 }
 
@@ -962,30 +1034,10 @@ pub fn lyrics_lrc(t: &crate::music::Track, music_u: Option<&str>) -> Option<Stri
         duration: t.duration,
         isrc: None,
     };
-    let pool = NeteaseGatewayPool::global();
-    let id = pool
-        .try_each(|base| {
-            let cands = resolve_candidates(base, &q)?;
-            match cands.first() {
-                Some(c) => Ok(Some(c.id.clone())),
-                None => Err(TryError::Skip("текст не нашёлся".into())),
-            }
-        })
-        .ok()
-        .flatten()
-        .or_else(|| lyrics_id_music_u(&q, music_u?))?;
+    let cookie = music_u.map(str::trim).filter(|c| !c.is_empty());
+    // song_id ищется тем же открытым JSON-поиском NetEase, текст отдаёт шлюз.
+    let id = resolve_candidates(&q, cookie).ok()?.first()?.id.clone();
     fetch_lyric(&id, music_u)
-}
-
-/// Поиск id через официальный API с cookie (резерв пулу).
-fn lyrics_id_music_u(q: &TrackQuery, cookie: &str) -> Option<String> {
-    let query = alias_queries(q.artist, q.title).first()?.clone();
-    let url = format!(
-        "{OFFICIAL}/api/search/get/web?s={}&type=1&limit=8",
-        urlencode(&query)
-    );
-    let v = fetch_json_cookie(&url, cookie).ok()?;
-    collect_candidates(&v, q).first().map(|c| c.id.clone())
 }
 
 /// Текст по id: сначала шлюзы, потом официальный API с cookie.
@@ -1138,13 +1190,20 @@ mod tests {
     #[test]
     fn ncma_stream_urls_and_levels() {
         let urls = playback_urls("https://gw.example", "976924", "hires");
-        assert_eq!(
-            urls[0],
-            "https://gw.example/song/url/v1?id=976924&level=hires"
-        );
-        assert!(urls[1].contains("song/url?id=976924&br=999000"));
-        assert!(urls[2].contains("types=url&source=netease&id=976924"));
-        assert!(urls[3].contains("type=url&source=netease&id=976924"));
+        // Проверенный живой диалект v1 первым, дальше JSON-формы и NCMA.
+        assert!(urls[0].contains("server=netease&type=url&id=976924"));
+        assert!(urls
+            .iter()
+            .any(|u| u.contains("types=url&source=netease&id=976924")));
+        assert!(urls
+            .iter()
+            .any(|u| u.contains("type=url&source=netease&id=976924")));
+        assert!(urls
+            .iter()
+            .any(|u| u == "https://gw.example/song/url/v1?id=976924&level=hires"));
+        assert!(urls
+            .iter()
+            .any(|u| u.contains("song/url?id=976924&br=999000")));
     }
 
     #[test]
@@ -1303,6 +1362,20 @@ mod tests {
         );
         // встроенный список непустой и нормализованный
         assert!(!NeteaseGatewayPool::from_env().bases().is_empty());
+        assert_eq!(BUILTIN_GATEWAYS, ["https://api.injahow.cn/meting/"]);
+    }
+
+    /// Поиск song_id идёт через открытый JSON NetEase (163.com), а не через шлюзы.
+    #[test]
+    fn official_search_url_is_open_json_api() {
+        let u = official_search_url("Yorushika 花に亡霊");
+        assert!(
+            u.starts_with("https://music.163.com/api/search/get?"),
+            "{u}"
+        );
+        assert!(u.contains("type=1") && u.contains("limit=16"), "{u}");
+        assert!(!u.contains("/web"), "шифрованный /web не используется: {u}");
+        assert!(u.contains("%E8%8A%B1"), "CJK кодируется: {u}");
     }
 
     // ---------- текст песни ----------

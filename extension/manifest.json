@@ -164,6 +164,20 @@
     },
     {
       "matches": [
+        "https://downloads.khinsider.com/*",
+        "https://khinsider.com/*"
+      ],
+      "js": [
+        "common.js",
+        "lists.js"
+      ],
+      "css": [
+        "youtube.css"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
         "https://www.tiktok.com/*"
       ],
       "js": [
