@@ -181,6 +181,8 @@ impl App {
             "yandex" => "яндекс музыка",
             "ytmusic" => "youtube и youtube music",
             "soundcloud" => "soundcloud",
+            "zvuk" => "звук (токен)",
+            "netease" => "netease (music_u)",
             _ => "soulseek",
         };
         self.settings_ui.active = Some(SettingsTab::Accounts);
@@ -874,12 +876,18 @@ impl App {
                                         && !self.s.slsk_password.is_empty()
                                 }
                                 "trackers" => vgd::accounts::p2p_available(),
+                                // Звук активен только со своим токеном; NetEase работает без входа.
+                                "zvuk" => !self.s.zvuk_token.trim().is_empty(),
+                                "netease" => true,
                                 _ => true,
                             };
                             let requires_login = matches!(
                                 key.as_str(),
                                 "vk" | "yandex" | "ytmusic" | "soundcloud" | "soulseek"
                             );
+                            let lossless_only = matches!(key.as_str(), "hires" | "ia" | "netease")
+                                && !vgd::accounts::lossless(&self.s);
+                            let inactive_token = key == "zvuk" && !logged;
                             let badge = if excluded {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "отключён")
                             } else if requires_login && !logged {
@@ -887,15 +895,19 @@ impl App {
                                     .clickable()
                             } else if logged && requires_login {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "вход выполнен")
-                            } else if matches!(key.as_str(), "hires" | "ia")
-                                && !vgd::accounts::lossless(&self.s)
-                            {
-                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "только lossless")
+                            } else if lossless_only {
+                                ui_kit::StatusBadge::new(
+                                    ui_kit::StatusKind::Neutral,
+                                    "только lossless",
+                                )
+                            } else if inactive_token {
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "нужен токен")
+                                    .clickable()
                             } else {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готов")
                             };
                             let badge_response = badge.show(ui);
-                            if !excluded && requires_login && !logged {
+                            if !excluded && (requires_login && !logged || inactive_token) {
                                 exclusions.push(badge_response.rect);
                                 if badge_response.clicked() {
                                     go_account = Some(key.clone());
@@ -1103,6 +1115,10 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             self.ui_deezer_arl_row(ui);
             ui_kit::SettingCard::divider(ui);
+            self.ui_netease_row(ui);
+            ui_kit::SettingCard::divider(ui);
+            self.ui_zvuk_row(ui);
+            ui_kit::SettingCard::divider(ui);
             indexed_row(ui, "куки для 18+ и закрытых", "берутся только при необходимости; firefox или cookies.txt обычно удобнее зашифрованных кук chrome", None, |ui| {
                 let previous = self.s.cookies.clone();
                 egui::ComboBox::from_id_salt("cookies").width(120.0).selected_text(browser_name(&self.s.cookies)).show_ui(ui, |ui| {
@@ -1259,6 +1275,48 @@ impl App {
                     egui::TextEdit::singleline(&mut self.s.deezer_arl)
                         .password(true)
                         .hint_text("arl")
+                        .desired_width(160.0),
+                );
+            },
+        );
+    }
+
+    fn ui_netease_row(&mut self, ui: &mut egui::Ui) {
+        let filled = !self.s.netease_music_u.trim().is_empty();
+        indexed_row(
+            ui,
+            "netease (music_u)",
+            "необязательная vip-cookie netease cloud music: резерв после пула публичных шлюзов — с ней netease отдаёт flac, который шлюзы недодали. Взять: music.163.com → войти → f12 → application → cookies → music_u",
+            Some(ui_kit::StatusBadge::new(
+                if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
+                if filled { "задана" } else { "не задана" },
+            )),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.s.netease_music_u)
+                        .password(true)
+                        .hint_text("music_u")
+                        .desired_width(160.0),
+                );
+            },
+        );
+    }
+
+    fn ui_zvuk_row(&mut self, ui: &mut egui::Ui) {
+        let filled = !self.s.zvuk_token.trim().is_empty();
+        indexed_row(
+            ui,
+            "звук (токен)",
+            "x-auth-token своего аккаунта: без него источник «звук» пропускается, с ним — прямой flac без drm и свои плейлисты по ссылке. Взять: zvuk.com → войти → f12 → network → любой запрос → заголовок x-auth-token",
+            Some(ui_kit::StatusBadge::new(
+                if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
+                if filled { "задан" } else { "не задан" },
+            )),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.s.zvuk_token)
+                        .password(true)
+                        .hint_text("x-auth-token")
                         .desired_width(160.0),
                 );
             },

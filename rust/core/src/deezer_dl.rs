@@ -70,7 +70,12 @@ mod crypto {
     }
 
     /// Сдвиги по раундам: [7,12,17,22], [5,9,14,20], [4,11,16,23], [6,10,15,21].
-    const R: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
+    const R: [[u32; 4]; 4] = [
+        [7, 12, 17, 22],
+        [5, 9, 14, 20],
+        [4, 11, 16, 23],
+        [6, 10, 15, 21],
+    ];
 
     /// MD5 целиком (младший порядок байтов везде, как в RFC 1321).
     pub fn md5(data: &[u8]) -> [u8; 16] {
@@ -303,7 +308,10 @@ mod crypto {
         /// Развёртывание ключа, как в описании алгоритма: P и S прогоняются через шифрование.
         pub fn new(key: &[u8]) -> Self {
             let key: &[u8] = if key.is_empty() { &[0] } else { key };
-            let mut bf = Blowfish { p: consts::P, s: consts::S };
+            let mut bf = Blowfish {
+                p: consts::P,
+                s: consts::S,
+            };
             let mut j = 0usize;
             for i in 0..18 {
                 let mut w = 0u32;
@@ -539,7 +547,9 @@ fn load(path: &Path) -> Vec<Entry> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    serde_json::from_str::<Cache>(&text).map(|c| c.arls).unwrap_or_default()
+    serde_json::from_str::<Cache>(&text)
+        .map(|c| c.arls)
+        .unwrap_or_default()
 }
 
 impl Credentials {
@@ -726,9 +736,10 @@ impl ArlPool {
         if let Some(dir) = self.cache.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(text) =
-            serde_json::to_string_pretty(&Cache { version: 1, arls: entries.to_vec() })
-        {
+        if let Ok(text) = serde_json::to_string_pretty(&Cache {
+            version: 1,
+            arls: entries.to_vec(),
+        }) {
             let _ = std::fs::write(&self.cache, text);
         }
     }
@@ -858,9 +869,14 @@ pub fn validate_arl(arl: &str) -> Result<Credentials, String> {
         return Err("в ответе нет license_token".into());
     }
     let opts = &res["USER"]["OPTIONS"];
-    let lossless = ["can_stream_lossless", "web_lossless", "mobile_lossless", "lossless"]
-        .iter()
-        .any(|k| opts.get(*k).and_then(Value::as_bool) == Some(true));
+    let lossless = [
+        "can_stream_lossless",
+        "web_lossless",
+        "mobile_lossless",
+        "lossless",
+    ]
+    .iter()
+    .any(|k| opts.get(*k).and_then(Value::as_bool) == Some(true));
     Ok(Credentials {
         arl,
         api_token: res["checkForm"].as_str().unwrap_or("").to_string(),
@@ -991,7 +1007,11 @@ fn resolve_id(q: &Query) -> Result<(i64, String, String), String> {
             if v.get("id").and_then(Value::as_i64).is_none() {
                 return Err(format!("Deezer: трек с ISRC {isrc} не найден"));
             }
-            Ok((v["id"].as_i64().unwrap(), s(&v["artist"], "name"), s(&v, "title")))
+            Ok((
+                v["id"].as_i64().unwrap(),
+                s(&v["artist"], "name"),
+                s(&v, "title"),
+            ))
         }
         Query::Search { artist, title } => {
             let q = format!("{artist} {title}");
@@ -1003,7 +1023,11 @@ fn resolve_id(q: &Query) -> Result<(i64, String, String), String> {
                 .as_array()
                 .and_then(|a| a.first())
                 .ok_or("Deezer: по поиску ничего не нашлось")?;
-            Ok((t["id"].as_i64().unwrap_or(0), s(&t["artist"], "name"), s(&t, "title")))
+            Ok((
+                t["id"].as_i64().unwrap_or(0),
+                s(&t["artist"], "name"),
+                s(&t, "title"),
+            ))
         }
     }
 }
@@ -1018,7 +1042,11 @@ enum MediaFail {
 }
 
 /// Ссылка на файл трека: (url, cipher, реальный формат).
-fn media_url(c: &Credentials, sng_id: i64, format: &str) -> Result<(String, String, String), MediaFail> {
+fn media_url(
+    c: &Credentials,
+    sng_id: i64,
+    format: &str,
+) -> Result<(String, String, String), MediaFail> {
     let body = json!({
         "license_token": c.license_token,
         "payload": { "sng_id": sng_id, "format": format },
@@ -1109,36 +1137,49 @@ pub fn download_with(
         display(&artist, &title),
         if lossless { "lossless" } else { "mp3" }
     ));
-    let formats: [&str; 2] = if lossless { ["FLAC", "MP3_320"] } else { ["MP3_320", "MP3_128"] };
+    let formats: [&str; 2] = if lossless {
+        ["FLAC", "MP3_320"]
+    } else {
+        ["MP3_320", "MP3_128"]
+    };
     let key = track_key(sng_id);
     let base = target_path(target, &artist, &title);
     let mut last: Option<String> = None;
     pool.try_each(lossless, |c| {
         for fmt in formats {
-            log(format!("Deezer: запрашиваю {fmt} ({})…", display(&artist, &title)));
+            log(format!(
+                "Deezer: запрашиваю {fmt} ({})…",
+                display(&artist, &title)
+            ));
             match media_url(c, sng_id, fmt) {
                 Err(MediaFail::Dead(e)) => return Failover::Dead(e),
                 Err(MediaFail::Try(e)) => {
                     last = Some(e);
                 }
-                Ok((url, cipher, actual)) => match fetch_decrypt(&url, &cipher, &actual, &base, &key) {
-                    Ok((path, size)) => {
-                        log(format!("Deezer: готово — {} ({actual})", display(&artist, &title)));
-                        return Failover::Ok(Downloaded {
-                            path,
-                            sng_id,
-                            format: actual,
-                            artist: artist.clone(),
-                            title: title.clone(),
-                            size,
-                        });
+                Ok((url, cipher, actual)) => {
+                    match fetch_decrypt(&url, &cipher, &actual, &base, &key) {
+                        Ok((path, size)) => {
+                            log(format!(
+                                "Deezer: готово — {} ({actual})",
+                                display(&artist, &title)
+                            ));
+                            return Failover::Ok(Downloaded {
+                                path,
+                                sng_id,
+                                format: actual,
+                                artist: artist.clone(),
+                                title: title.clone(),
+                                size,
+                            });
+                        }
+                        Err(e) => last = Some(e),
                     }
-                    Err(e) => last = Some(e),
-                },
+                }
             }
         }
         Failover::Transient(
-            last.clone().unwrap_or_else(|| "ни один формат не выдался".into()),
+            last.clone()
+                .unwrap_or_else(|| "ни один формат не выдался".into()),
         )
     })
 }
@@ -1195,7 +1236,11 @@ fn fetch_decrypt(
     base: &Path,
     key: &[u8; 16],
 ) -> Result<(PathBuf, u64), String> {
-    let ext = if format.eq_ignore_ascii_case("FLAC") { "flac" } else { "mp3" };
+    let ext = if format.eq_ignore_ascii_case("FLAC") {
+        "flac"
+    } else {
+        "mp3"
+    };
     let out = base.with_extension(ext);
     let part = PathBuf::from(format!("{}.part", out.display()));
     if let Some(dir) = out.parent() {
@@ -1299,7 +1344,10 @@ mod tests {
             ("a", "0cc175b9c0f1b6a831c399e269772661"),
             ("abc", "900150983cd24fb0d6963f7d28e17f72"),
             ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
-            ("abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"),
+            (
+                "abcdefghijklmnopqrstuvwxyz",
+                "c3fcd3d76192e4007dfb496cca67e13b",
+            ),
             (
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
                 "d174ab98d277d9f5a5611c2c9f419d9f",
@@ -1320,19 +1368,31 @@ mod tests {
         let cases: [(i64, [u8; 16]); 4] = [
             (
                 3135556,
-                [0x6c, 0x6c, 0x66, 0x6b, 0x39, 0x66, 0x2c, 0x37, 0x65, 0x25, 0x75, 0x60, 0x3c, 0x64, 0x34, 0x39],
+                [
+                    0x6c, 0x6c, 0x66, 0x6b, 0x39, 0x66, 0x2c, 0x37, 0x65, 0x25, 0x75, 0x60, 0x3c,
+                    0x64, 0x34, 0x39,
+                ],
             ),
             (
                 0,
-                [0x32, 0x64, 0x63, 0x3f, 0x63, 0x6e, 0x29, 0x6e, 0x6f, 0x76, 0x2a, 0x64, 0x39, 0x6f, 0x60, 0x36],
+                [
+                    0x32, 0x64, 0x63, 0x3f, 0x63, 0x6e, 0x29, 0x6e, 0x6f, 0x76, 0x2a, 0x64, 0x39,
+                    0x6f, 0x60, 0x36,
+                ],
             ),
             (
                 -100,
-                [0x3b, 0x6f, 0x3f, 0x68, 0x69, 0x6b, 0x77, 0x67, 0x65, 0x25, 0x27, 0x6a, 0x69, 0x3a, 0x35, 0x6e],
+                [
+                    0x3b, 0x6f, 0x3f, 0x68, 0x69, 0x6b, 0x77, 0x67, 0x65, 0x25, 0x27, 0x6a, 0x69,
+                    0x3a, 0x35, 0x6e,
+                ],
             ),
             (
                 777,
-                [0x60, 0x63, 0x35, 0x69, 0x30, 0x62, 0x27, 0x37, 0x6d, 0x26, 0x26, 0x61, 0x6e, 0x3d, 0x62, 0x30],
+                [
+                    0x60, 0x63, 0x35, 0x69, 0x30, 0x62, 0x27, 0x37, 0x6d, 0x26, 0x26, 0x61, 0x6e,
+                    0x3d, 0x62, 0x30,
+                ],
             ),
         ];
         for (id, want) in cases {
@@ -1444,7 +1504,10 @@ mod tests {
     #[test]
     fn arl_from_json_feed() {
         let a = "5".repeat(192);
-        let feed = format!("{{\"arls\":[{{\"arl\":\"{a}\"}},\"garbage\",{{\"x\":\"{}\"}}]}}", "c".repeat(64));
+        let feed = format!(
+            "{{\"arls\":[{{\"arl\":\"{a}\"}},\"garbage\",{{\"x\":\"{}\"}}]}}",
+            "c".repeat(64)
+        );
         assert_eq!(extract_arls(&feed), vec![a]);
     }
 
