@@ -31,6 +31,7 @@ pub struct Request {
     url: String,
     headers: Vec<(String, String)>,
     form: Option<Vec<(String, String)>>,
+    json_body: Option<String>,
     timeout: u64,
     connect_timeout: Option<u64>,
     retries: u32,
@@ -72,6 +73,7 @@ impl Request {
             url: url.to_string(),
             headers: Vec::new(),
             form: None,
+            json_body: None,
             timeout: 40,
             connect_timeout: None,
             retries: 0,
@@ -113,6 +115,12 @@ impl Request {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
         );
+        self
+    }
+
+    /// Тело `application/json` (GraphQL и другие JSON API).
+    pub fn json_body(mut self, value: &serde_json::Value) -> Self {
+        self.json_body = Some(value.to_string());
         self
     }
 
@@ -182,9 +190,12 @@ impl Request {
                 for (k, v) in &self.headers {
                     r = r.header(k, v);
                 }
-                match &self.form {
-                    Some(f) => r.send_form(f.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
-                    None => r.send_empty(),
+                match (&self.json_body, &self.form) {
+                    (Some(body), _) => r
+                        .header("Content-Type", "application/json")
+                        .send(body.as_str()),
+                    (None, Some(f)) => r.send_form(f.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+                    (None, None) => r.send_empty(),
                 }
             }
         };
@@ -394,6 +405,23 @@ mod tests {
                 || req.contains("q=%D0%B0%20%D0%B1"),
             "{req}"
         );
+    }
+
+    #[test]
+    fn post_json_body_and_content_type() {
+        let (addr, h) = serve(vec![ok("{\"data\":1}")]);
+        let v = post(&addr)
+            .json_body(&serde_json::json!({"query": "query { x }", "variables": {"ids": ["1"]}}))
+            .json()
+            .unwrap();
+        assert_eq!(v["data"], 1);
+        let req = h.join().unwrap().remove(0);
+        assert!(req.starts_with("POST "));
+        assert!(req
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"));
+        assert!(req.contains("\"query\":\"query { x }\""), "{req}");
+        assert!(req.contains("\"ids\":[\"1\"]"), "{req}");
     }
 
     #[test]

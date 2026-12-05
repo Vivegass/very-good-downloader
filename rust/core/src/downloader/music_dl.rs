@@ -92,6 +92,8 @@ fn source_label(kind: &str) -> &'static str {
         "trackers" => "трекерах",
         "deezer" => "Deezer",
         "hires" => "Hi-Res (Tidal/Qobuz)",
+        "netease" => "NetEase",
+        "zvuk" => "Звук",
         _ => "YouTube",
     }
 }
@@ -844,8 +846,18 @@ impl Downloader {
                 }
                 continue;
             }
-            // Hi-Res шлюз отдаёт только настоящий lossless — в mp3-формате пропускается.
+            // Hi-Res шлюз и NetEase отдают только настоящий lossless — в mp3-формате пропускаются.
             if kind == "hires" && !crate::accounts::lossless(&self.s) {
+                continue;
+            }
+            if kind == "netease" && !crate::accounts::lossless(&self.s) {
+                continue;
+            }
+            // Звук качает напрямую только по своему токену и только lossless (FLAC).
+            if kind == "zvuk"
+                && (!crate::accounts::lossless(&self.s)
+                    || !crate::zvuk_dl::token_of(&self.s).is_some())
+            {
                 continue;
             }
             match kind {
@@ -858,8 +870,10 @@ impl Downloader {
                 "soulseek" | "trackers" if !base.is_empty() => {
                     queries.push((kind, label, base.clone()))
                 }
-                // Deezer и Hi-Res шлюз качают напрямую через свои API — строка поиска не нужна.
-                "deezer" | "hires" => queries.push((kind, label, base.clone())),
+                // Deezer, Hi-Res шлюз, NetEase и Звук качают напрямую — строка поиска не нужна.
+                "deezer" | "hires" | "netease" | "zvuk" => {
+                    queries.push((kind, label, base.clone()))
+                }
                 _ => {
                     if let (Some(isrc), "ytmusic") = (&want.isrc, kind) {
                         queries.push(("ytmusic", label, format!("\"{isrc}\"")));
@@ -965,6 +979,54 @@ impl Downloader {
                                 break 'search Ok(g);
                             }
                             last_err = "нашёлся flac, но пережат из lossy".into();
+                        }
+                        Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m)) => {
+                            self.log(format!("{label}: {}", first_line(&m)));
+                            last_err = m;
+                        }
+                    }
+                    continue;
+                }
+                // NetEase: пул публичных шлюзов, только настоящий FLAC (jymaster → lossless).
+                if kind == "netease" {
+                    self.p.message = format!("Ищу на {label}: {}", want.display());
+                    self.emit();
+                    match self.music_netease_track(&want, dir, name) {
+                        Ok(g) => {
+                            if self.anti_fake_ok(&g.path, &want, label)
+                                && self
+                                    .sample_check(&mut sample, &want, &g.path, label)
+                                    .is_ok()
+                            {
+                                break 'search Ok(g);
+                            }
+                            last_err =
+                                "нашёлся flac, но пережат из lossy или звук не совпал".into();
+                        }
+                        Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m)) => {
+                            self.log(format!("{label}: {}", first_line(&m)));
+                            last_err = m;
+                        }
+                    }
+                    continue;
+                }
+                // Звук: прямой FLAC по своему токену (без токена источник пропущен выше).
+                if kind == "zvuk" {
+                    self.p.message = format!("Ищу на {label}: {}", want.display());
+                    self.emit();
+                    match self.music_zvuk_track(&want, dir, name) {
+                        Ok(g) => {
+                            if self.anti_fake_ok(&g.path, &want, label)
+                                && self
+                                    .sample_check(&mut sample, &want, &g.path, label)
+                                    .is_ok()
+                            {
+                                break 'search Ok(g);
+                            }
+                            last_err =
+                                "нашёлся flac, но пережат из lossy или звук не совпал".into();
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
@@ -1337,6 +1399,127 @@ impl Downloader {
             Ok(false) => fail("на Hi-Res шлюзах lossless не нашлось"),
             Err(e) => fail(e),
         }
+    }
+
+    /// NetEase: пул публичных шлюзов (Meting/NCMA) качает настоящий FLAC; после пула —
+    /// резерв с пользовательской cookie MUSIC_U. Непригодное (lossy/подмена) отбрасывается внутри.
+    fn music_netease_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
+        let dst = dir.join(format!("{}.flac", track_stem(want, name)));
+        let artist = want.artist.split(',').next().unwrap_or("").trim();
+        let q = crate::netease_gw::TrackQuery {
+            artist,
+            title: want.title.as_str(),
+            duration: want.duration,
+            isrc: want
+                .isrc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        };
+        let cookie = self.s.netease_music_u.trim();
+        let cookie = (!cookie.is_empty()).then_some(cookie);
+        match crate::netease_gw::download_lossless(&q, &dst, cookie) {
+            Ok(true) => {
+                self.log(format!(
+                    "«{}» — взял с NetEase ({}).",
+                    want.display(),
+                    if cookie.is_some() {
+                        "резерв MUSIC_U"
+                    } else {
+                        "шлюз"
+                    }
+                ));
+                Ok(Got {
+                    path: dst,
+                    from: "NetEase".into(),
+                    url: format!("netease:{}", want.display()),
+                })
+            }
+            Ok(false) => fail("на шлюзах NetEase lossless не нашёлся"),
+            Err(e) => fail(e),
+        }
+    }
+
+    /// Звук: прямой FLAC по своему токену (x-auth-token); id из каталога
+    /// «Звука» качается без поиска, остальное ищется по ISRC/исполнителю и названию.
+    fn music_zvuk_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
+        let dst = dir.join(format!("{}.flac", track_stem(want, name)));
+        let Some(token) = crate::zvuk_dl::token_of(&self.s).map(str::to_string) else {
+            return fail("нужен токен «Звука» (Настройки → Аккаунты → Звук)");
+        };
+        // Трек из каталога «Звука» — прямой id, замена не нужна.
+        let id = want
+            .key
+            .strip_prefix("zvuk:")
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string);
+        let artist = want.artist.split(',').next().unwrap_or("").trim();
+        let q = crate::zvuk_dl::Query {
+            artist,
+            title: want.title.as_str(),
+            duration: want.duration,
+            isrc: want.isrc.as_deref(),
+        };
+        match crate::zvuk_dl::download(&token, &q, id.as_deref(), &dst, &|m| self.log(m)) {
+            Ok(true) => {
+                self.log(format!("«{}» — взял со Звука (flac).", want.display()));
+                Ok(Got {
+                    path: dst,
+                    from: "Звук".into(),
+                    url: match id.as_deref() {
+                        Some(id) => format!("https://zvuk.com/track/{id}"),
+                        None => format!("zvuk:{}", want.display()),
+                    },
+                })
+            }
+            Ok(false) => fail("на «Звуке» FLAC недоступен (нет подписки или прав)"),
+            Err(e) => fail(e),
+        }
+    }
+
+    /// Образец оригинала (Deezer, ленивый — один на весь каскад кандидатов) и сверка
+    /// скачанного кандидата по звуку. `Ok(note)` — совпало (или сверять нечем);
+    /// `Err` — не совпал: кандидат удалён вместе с его .lrc.
+    fn sample_check(
+        &mut self,
+        sample: &mut Option<Option<PathBuf>>,
+        want: &Track,
+        p: &Path,
+        label: &str,
+    ) -> Result<String, String> {
+        if sample.is_none() {
+            self.p.message = format!("Беру образец звука: {}", want.display());
+            self.emit();
+            let path = music::music_root(&self.s)
+                .join(".parts")
+                .join(format!("sample-{}.mp3", rand_u64()));
+            *sample = Some(
+                music::deezer_preview(want)
+                    .and_then(|u| music::download_to(&u, &path).ok().map(|_| path)),
+            );
+        }
+        let mut note = String::new();
+        if let Some(Some(sp)) = sample {
+            self.p.message = format!("Сверяю по звуку: {}", want.display());
+            self.emit();
+            match crate::fingerprint::compare(sp, p) {
+                Some(sim) if sim < crate::fingerprint::SAME_MIN => {
+                    self.log(format!(
+                        "«{}»: на {label} нашёлся flac, но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
+                        want.display(),
+                        sim * 100.0
+                    ));
+                    let _ = std::fs::remove_file(p);
+                    let _ = std::fs::remove_file(p.with_extension("lrc"));
+                    return Err("нашлись похожие, но звук не совпал с оригиналом".into());
+                }
+                Some(sim) => note = format!(", звук совпал с оригиналом на {:.0}%", sim * 100.0),
+                None => {}
+            }
+        }
+        Ok(note)
     }
 
     /// Soulseek/трекеры: FLAC идёт через локальный Hyper Range в нативный FFmpeg.
@@ -1719,8 +1902,11 @@ impl Downloader {
         if self.s.lyrics {
             self.p.message = format!("Ищу текст: {}", t.display());
             self.emit();
-            if let Some((synced, plain)) = music::lrclib(t) {
-                let text = plain.unwrap_or_else(|| lrc_to_plain(synced.as_deref().unwrap_or("")));
+            let found = music::lrclib(t);
+            if let Some((synced, plain)) = &found {
+                let text = plain
+                    .clone()
+                    .unwrap_or_else(|| lrc_to_plain(synced.as_deref().unwrap_or("")));
                 if !text.trim().is_empty() {
                     info["meta_lyrics"] = json!(text);
                     self.log(format!(
@@ -1732,7 +1918,15 @@ impl Downloader {
                         }
                     ));
                 }
-                synced_lyrics = synced;
+                synced_lyrics = synced.clone();
+            }
+            // LRCLIB не нашёл — запасной текст с NetEase (метки времени в миллисекундах).
+            if found.is_none() {
+                if let Some(lrc) = crate::netease_gw::lyrics_lrc(t, Some(&self.s.netease_music_u)) {
+                    info["meta_lyrics"] = json!(lrc_to_plain(&lrc));
+                    self.log("Текст песни найден на NetEase (с таймингом — .lrc рядом)");
+                    synced_lyrics = Some(lrc);
+                }
             }
         }
         if let Some(c) = &t.cover {

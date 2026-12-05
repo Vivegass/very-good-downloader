@@ -153,6 +153,12 @@ pub struct Settings {
     pub p2p_socks: String,
     /// Устарело: P2P всегда включено в сборках с feature `p2p`. Поле сохранено для совместимости JSON.
     pub p2p_enabled: bool,
+    /// Опциональная VIP-cookie «MUSIC_U» NetEase Cloud Music: резерв после пула публичных шлюзов.
+    #[serde(default)]
+    pub netease_music_u: String,
+    /// Токен «Звука» (x-auth-token): источник zvuk активен только при непустом значении.
+    #[serde(default)]
+    pub zvuk_token: String,
 }
 
 /// Что можно поменять пресетом или у отдельной ссылки (имена полей Settings).
@@ -298,6 +304,8 @@ impl Default for Settings {
             slsk_listen_port: 0,
             p2p_socks: String::new(),
             p2p_enabled: true,
+            netease_music_u: String::new(),
+            zvuk_token: String::new(),
             theme: String::new(),
         }
     }
@@ -458,5 +466,22 @@ mod tests {
         // Выключенное пользователем сохраняется.
         let s: Settings = serde_json::from_str(r#"{"music_anti_fake_flac":false}"#).unwrap();
         assert!(!s.music_anti_fake_flac);
+    }
+
+    #[test]
+    fn netease_and_zvuk_tokens_default_empty_and_load() {
+        // Старый settings.json без W7-полей — они пусты, источники не активны.
+        let s: Settings = serde_json::from_str(r#"{"deezer_arl":"old"}"#).unwrap();
+        assert!(s.netease_music_u.is_empty());
+        assert!(s.zvuk_token.is_empty());
+        assert!(Settings::default().netease_music_u.is_empty());
+        assert!(Settings::default().zvuk_token.is_empty());
+        // Сохранённые значения читаются как есть (тримминг — в месте использования).
+        let s: Settings = serde_json::from_str(
+            r#"{"netease_music_u":"MUSIC-U-COOKIE","zvuk_token":"zvuk-token-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.netease_music_u, "MUSIC-U-COOKIE");
+        assert_eq!(s.zvuk_token, "zvuk-token-1");
     }
 }

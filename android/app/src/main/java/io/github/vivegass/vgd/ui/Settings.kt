@@ -198,6 +198,8 @@ private val SOURCES = listOf(
     "trackers" to "Трекеры",
     "deezer" to "Deezer",
     "hires" to "Hi-Res (Tidal/Qobuz)",
+    "netease" to "NetEase",
+    "zvuk" to "Звук",
 )
 
 /** Сервисы, у которых программа берёт только список треков (звук защищён): название, что даёт, сайт. */
@@ -206,7 +208,7 @@ private val LIST_ONLY = listOf(
     Triple("Deezer", "Плейлисты и альбомы — ссылкой «Поделиться»", "https://www.deezer.com/"),
     Triple("Tidal", "Треки и альбомы — ссылкой «Поделиться»", "https://tidal.com/"),
     Triple("Qobuz", "Введите «исполнитель — название» или передайте список расширением", "https://www.qobuz.com/"),
-    Triple("Звук", "Введите «исполнитель — название» или передайте список расширением", "https://zvuk.com/"),
+    Triple("Звук", "Свой токен (Настройки → Аккаунты) — FLAC и плейлисты по ссылке", "https://zvuk.com/"),
     Triple("Splice", "Название, BPM и тональность сэмпла; сами сэмплы — только в приложении Splice", "https://splice.com/sounds"),
 )
 
@@ -350,7 +352,7 @@ fun SettingsContent(
                 }
                 Group("Музыка и источники", footer = footer) {
                     nav("Формат", value = MUSIC.firstOrNull { it.first == o.optString("music_format", "best") }?.second ?: "Как есть", icon = Icons.Rounded.MusicNote, tint = Tint.PINK) { sheet = "music" }
-                    custom("Свой порядок источников порядок источник отключение deezer arl токен flac " + SOURCES.joinToString(" ") { "${it.first} ${it.second}" }) {
+                    custom("Свой порядок источников порядок источник отключение deezer arl токен flac netease music_u звук zvuk " + SOURCES.joinToString(" ") { "${it.first} ${it.second}" }) {
                         SourcePriorityCard(o, env, ::save)
                     }
                     toggle("Номер трека в имени файла", o.optBoolean("music_numbers", true), icon = Icons.Rounded.FormatListNumbered, tint = Tint.BLUE) { v -> save { it.put("music_numbers", v) } }
@@ -423,6 +425,20 @@ fun SettingsContent(
                         icon = Icons.Rounded.Key,
                         tint = Tint.PURPLE,
                     ) { sheet = "deezer_arl" }
+                    nav(
+                        "NetEase (MUSIC_U)",
+                        value = if (o.optString("netease_music_u").isNotBlank()) "Задана" else "Не задана",
+                        subtitle = "Необязательная VIP-cookie: резерв после пула публичных шлюзов",
+                        icon = Icons.Rounded.Key,
+                        tint = Tint.RED,
+                    ) { sheet = "netease_music_u" }
+                    nav(
+                        "Звук (токен)",
+                        value = if (o.optString("zvuk_token").isNotBlank()) "Задан" else "Не задан",
+                        subtitle = "x-auth-token своего аккаунта: прямой FLAC без DRM",
+                        icon = Icons.Rounded.Key,
+                        tint = Tint.BLUE,
+                    ) { sheet = "zvuk_token" }
                     nav(
                         "P2P через SOCKS",
                         value = if (o.optString("p2p_socks").isNotBlank()) "Задан" else "Напрямую",
@@ -573,6 +589,34 @@ fun SettingsContent(
             },
             onDismiss = { sheet = null },
         )
+        "netease_music_u" -> TokenDialog(
+            title = "NetEase (MUSIC_U)",
+            hint = "необязательная VIP-cookie NetEase Cloud Music: резерв после пула публичных шлюзов — с ней NetEase отдаёт FLAC, который шлюзы недодали",
+            initial = obj.optString("netease_music_u"),
+            onSave = { value ->
+                save { it.put("netease_music_u", value.trim()) }
+                sheet = null
+            },
+            onClear = {
+                save { it.put("netease_music_u", "") }
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
+        "zvuk_token" -> TokenDialog(
+            title = "Звук (токен)",
+            hint = "x-auth-token своего аккаунта: без него источник «Звук» пропускается, с ним — прямой FLAC без DRM и свои плейлисты по ссылке. Взять: zvuk.com → войти → F12 → Network → любой запрос → заголовок x-auth-token",
+            initial = obj.optString("zvuk_token"),
+            onSave = { value ->
+                save { it.put("zvuk_token", value.trim()) }
+                sheet = null
+            },
+            onClear = {
+                save { it.put("zvuk_token", "") }
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
         "p2p_socks" -> P2pSocksDialog(
             initialSocks = obj.optString("p2p_socks"),
             onSave = { value ->
@@ -679,6 +723,7 @@ private fun SourcePriorityCard(
 
     val lossless = o.optString("music_format", "best") in listOf("best", "flac")
     val soulseek = o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()
+    val zvukToken = o.optString("zvuk_token").isNotBlank()
     val active = mapOf(
         "vk" to env.vkLogged,
         "yandex" to (o.optBoolean("yandex_acc") && env.yaLogged),
@@ -690,6 +735,10 @@ private fun SourcePriorityCard(
         "deezer" to true,
         // Hi-Res шлюз отдаёт настоящий FLAC, но в mp3-формате пропускается — работает только в lossless.
         "hires" to lossless,
+        // NetEase — пул публичных шлюзов, тоже только настоящий FLAC.
+        "netease" to lossless,
+        // Звук качает FLAC напрямую только по своему токену (x-auth-token).
+        "zvuk" to zvukToken && lossless,
     )
 
     fun commitToCore(order: List<String> = workingOrder, enabled: Set<String> = enabledSet) {
@@ -733,7 +782,9 @@ private fun SourcePriorityCard(
                             !sourceEnabled -> "Отключён"
                             key == "soulseek" && !soulseek -> "Без логина пропускается"
                             p2p && !lossless -> "Только «Как есть» и FLAC"
-                            key == "hires" && !lossless -> "Только lossless"
+                            (key == "hires" || key == "netease") && !lossless -> "Только lossless"
+                            key == "zvuk" && !lossless -> "Только lossless"
+                            key == "zvuk" && !zvukToken -> "Нужен токен"
                             active[key] == true -> "Доступен"
                             key == "vk" || key == "yandex" -> "Без входа пропускается"
                             else -> null
@@ -905,6 +956,39 @@ private fun DeezerArlDialog(
             }
         },
         confirmButton = { KitButton("Сохранить", { onSave(arl) }, kind = Btn.TEXT) },
+        dismissButton = {
+            Row {
+                KitButton("Очистить", onClear, kind = Btn.TEXT)
+                KitButton("Отмена", onDismiss, kind = Btn.TEXT)
+            }
+        },
+    )
+}
+
+/** Диалог общего токена (NetEase MUSIC_U, токен «Звука»): secret одной строкой, с очисткой. */
+@Composable
+private fun TokenDialog(
+    title: String,
+    hint: String,
+    initial: String,
+    onSave: (String) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var token by remember(initial) { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(
+                Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(hint, style = MaterialTheme.typography.bodySmall)
+                KitTextField(token, { token = it }, "токен", singleLine = true)
+            }
+        },
+        confirmButton = { KitButton("Сохранить", { onSave(token) }, kind = Btn.TEXT) },
         dismissButton = {
             Row {
                 KitButton("Очистить", onClear, kind = Btn.TEXT)

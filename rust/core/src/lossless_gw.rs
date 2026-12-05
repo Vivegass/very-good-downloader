@@ -660,7 +660,12 @@ fn artist_of(v: &Value) -> String {
 }
 
 /// Строгий фильтр: совпадение исполнителя и названия плюс допуск по длительности.
-fn candidate_matches(q: &TrackQuery, title: &str, artist: &str, cand_dur: Option<f64>) -> bool {
+pub(crate) fn candidate_matches(
+    q: &TrackQuery,
+    title: &str,
+    artist: &str,
+    cand_dur: Option<f64>,
+) -> bool {
     if q.title.trim().is_empty() || title.trim().is_empty() {
         return false;
     }
