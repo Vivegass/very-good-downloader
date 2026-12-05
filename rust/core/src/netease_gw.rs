@@ -47,8 +47,9 @@ pub const DUR_TOLERANCE: f64 = 4.0;
 /// Таймауты: соединение 5 с, чтение ответа 25 с.
 const CONNECT_SECS: u64 = 5;
 const READ_SECS: u64 = 25;
-/// Попытка потока: хватает на полный FLAC трека, но висящий диалект не держит шлюз вечно.
-const PLAYBACK_SECS: u64 = 60;
+/// Публичные NetEase-шлюзы бывают мёртвыми/тормозными: 8 секунд на запрос,
+/// чтобы каскад не подвисал на китайских инстансах.
+const GATEWAY_SECS: u64 = 8;
 /// Сколько секунд больной шлюз не трогаем (с каждой новой неудачей вдвое дольше, до 16-кратного).
 const COOLDOWN: Duration = Duration::from_secs(60);
 /// Максимальное число экземпляров в пуле.
@@ -343,7 +344,7 @@ fn fetch_playback(url: &str, dst: &Path) -> Result<Fetched, TryError> {
     let code = http::get(url)
         .ua(UA)
         .header("Referer", "https://music.163.com/")
-        .timeout(PLAYBACK_SECS)
+        .timeout(GATEWAY_SECS)
         .connect_timeout(CONNECT_SECS)
         .download(dst)
         .map_err(|e| {
@@ -894,7 +895,7 @@ fn fetch_json(url: &str) -> Result<Value, TryError> {
     let r = http::get(url)
         .ua(UA)
         .header("Accept", "application/json, text/json, */*")
-        .timeout(READ_SECS)
+        .timeout(GATEWAY_SECS)
         .connect_timeout(CONNECT_SECS)
         .send()
         .map_err(|e| {
@@ -1347,6 +1348,12 @@ mod tests {
         });
         assert!(r.is_err());
         assert_eq!(calls, 0);
+    }
+
+    /// Запросы к публичным шлюзам ограничены 8 секундами (каскад не висит на мёртвых).
+    #[test]
+    fn gateway_timeout_is_short() {
+        assert_eq!(GATEWAY_SECS, 8);
     }
 
     #[test]
