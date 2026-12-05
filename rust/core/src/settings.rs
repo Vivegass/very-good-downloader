@@ -171,6 +171,18 @@ pub struct Settings {
     /// Токен «Звука» (x-auth-token): источник zvuk активен только при непустом значении.
     #[serde(default)]
     pub zvuk_token: String,
+    /// LAN bridge: слушать на всех интерфейсах, а не только 127.0.0.1 (пара с телефоном по QR)
+    #[serde(default)]
+    pub lan_bridge_enabled: bool,
+    /// Долгоживущий secret моста (ПК и телефон); выдаётся заново при каждой удачной /pair. Не входит в sync bundle.
+    #[serde(default)]
+    pub lan_paired_token: String,
+    /// Имя ПК для QR и интерфейса ("" — имя компьютера)
+    #[serde(default)]
+    pub lan_device_name: String,
+    /// На Android: выбранный ПК (`http://IP:38517`); на ПК поле не используется
+    #[serde(default)]
+    pub lan_pc_url: String,
 }
 
 /// Что можно поменять пресетом или у отдельной ссылки (имена полей Settings).
@@ -325,6 +337,10 @@ impl Default for Settings {
             dht_fallback_enabled: false,
             netease_music_u: String::new(),
             zvuk_token: String::new(),
+            lan_bridge_enabled: false,
+            lan_paired_token: String::new(),
+            lan_device_name: String::new(),
+            lan_pc_url: String::new(),
             theme: String::new(),
         }
     }
@@ -597,5 +613,21 @@ mod tests {
         .unwrap();
         assert_eq!(s.netease_music_u, "MUSIC-U-COOKIE");
         assert_eq!(s.zvuk_token, "zvuk-token-1");
+    }
+
+    /// LAN-поля: у старого settings.json — безопасные значения по умолчанию; пресеты их не трогают.
+    #[test]
+    fn lan_fields_default_off_and_outside_presets() {
+        let s: Settings = serde_json::from_str(r#"{"theme":"sunset"}"#).unwrap();
+        assert!(!s.lan_bridge_enabled);
+        assert!(s.lan_paired_token.is_empty());
+        assert!(s.lan_device_name.is_empty());
+        assert!(s.lan_pc_url.is_empty());
+        // LAN-поля не входят в пресеты (не синхронизируются и не перезаписываются пресетом).
+        assert!(!PRESET_KEYS.contains(&"lan_paired_token"));
+        let mut values = Map::new();
+        values.insert("lan_bridge_enabled".into(), Value::Bool(true));
+        let base = Settings::default();
+        assert!(!base.with_values(&values).lan_bridge_enabled);
     }
 }
