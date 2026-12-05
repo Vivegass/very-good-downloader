@@ -563,7 +563,12 @@ fn collect_candidates(v: &Value, q: &TrackQuery) -> Vec<Candidate> {
             id,
             bit_depth: f_of(
                 t,
-                &["maximumBitDepth", "maximum_bit_depth", "bitDepth", "bit_depth"],
+                &[
+                    "maximumBitDepth",
+                    "maximum_bit_depth",
+                    "bitDepth",
+                    "bit_depth",
+                ],
             )
             .unwrap_or(0.0),
             sample_rate: f_of(
@@ -660,7 +665,12 @@ fn artist_of(v: &Value) -> String {
 }
 
 /// Строгий фильтр: совпадение исполнителя и названия плюс допуск по длительности.
-fn candidate_matches(q: &TrackQuery, title: &str, artist: &str, cand_dur: Option<f64>) -> bool {
+pub(crate) fn candidate_matches(
+    q: &TrackQuery,
+    title: &str,
+    artist: &str,
+    cand_dur: Option<f64>,
+) -> bool {
     if q.title.trim().is_empty() || title.trim().is_empty() {
         return false;
     }
@@ -847,10 +857,7 @@ fn extract_stream_urls(v: &Value) -> Result<Vec<String>, TryError> {
             .unwrap_or("")
             .trim()
             .eq_ignore_ascii_case(MANIFEST_MIME);
-        return match decode_manifest(
-            if ok_mime { &mime } else { MANIFEST_MIME },
-            &man,
-        ) {
+        return match decode_manifest(if ok_mime { &mime } else { MANIFEST_MIME }, &man) {
             Ok(urls) if !urls.is_empty() => Ok(urls),
             Ok(_) => Err(TryError::Skip("в манифесте нет ссылок".into())),
             Err(m) => Err(TryError::Skip(m)),
@@ -1195,10 +1202,8 @@ mod tests {
         let b64 =
             base64::engine::general_purpose::STANDARD.encode(r#"{"urls":["https://cdn/m.flac"]}"#);
         // ответ завёрнут в объект data, манифест без заявленного mime
-        let v: Value = serde_json::from_str(&format!(
-            r#"{{"data":{{"manifest":"{b64}"}}}}"#
-        ))
-        .unwrap();
+        let v: Value =
+            serde_json::from_str(&format!(r#"{{"data":{{"manifest":"{b64}"}}}}"#)).unwrap();
         assert_eq!(extract_stream_urls(&v).unwrap(), ["https://cdn/m.flac"]);
         // data — массив записей: ссылка в одной из них
         let v: Value = serde_json::from_str(&format!(
@@ -1224,8 +1229,7 @@ mod tests {
         // поиск: новое поколение раньше прежнего hifi-api
         let urls = search_urls(ApiKind::Tidal, "https://gw.example", "Daft Punk");
         assert_eq!(
-            urls[0],
-            "https://gw.example/search/?s=Daft%20Punk&limit=16",
+            urls[0], "https://gw.example/search/?s=Daft%20Punk&limit=16",
             "поиск Monochrome первым"
         );
         assert!(urls.contains(&"https://gw.example/search/?q=Daft%20Punk".to_string()));
@@ -1282,16 +1286,22 @@ mod tests {
         assert!(!own.feeds_enabled);
         // новые инстанты добавляются, повторы и предел соблюдаются, вид API — по адресу
         default.add_missing(vec![
-            "https://fresh.example".into(),                  // новый
-            default_first_base().to_string(),                // повтор (нормализованное имя)
-            "qobuz:https://plain-qobuz.example".into(),      // помеченный qobuz
+            "https://fresh.example".into(),             // новый
+            default_first_base().to_string(),           // повтор (нормализованное имя)
+            "qobuz:https://plain-qobuz.example".into(), // помеченный qobuz
         ]);
         {
             let gateways = default.gateways.lock().unwrap();
             assert!(gateways.iter().any(|g| g.base == "https://fresh.example"));
-            assert!(gateways.iter().any(|g| g.base == "https://plain-qobuz.example" && g.kind == ApiKind::Qobuz));
+            assert!(gateways
+                .iter()
+                .any(|g| g.base == "https://plain-qobuz.example" && g.kind == ApiKind::Qobuz));
             assert!(
-                gateways.iter().filter(|g| g.base == default_first_base()).count() == 1,
+                gateways
+                    .iter()
+                    .filter(|g| g.base == default_first_base())
+                    .count()
+                    == 1,
                 "повтор не дублируется"
             );
         }

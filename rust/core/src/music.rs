@@ -186,6 +186,9 @@ pub fn resolve(url: &str, s: &Settings, log: &dyn Fn(String)) -> Option<Result<M
     if u.contains("tidal.com/") {
         return Some(tidal(url, log));
     }
+    if u.contains("zvuk.com") {
+        return Some(zvuk(url, s, log));
+    }
     if u.contains("splice.com/") {
         return Some(Err(splice(url)));
     }
@@ -363,7 +366,7 @@ fn meta_content(html: &str, prop: &str) -> Option<String> {
     Some(tag[c..c + tag[c..].find('"')?].to_string())
 }
 
-fn html_unescape(s: &str) -> String {
+pub(crate) fn html_unescape(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
@@ -1952,7 +1955,7 @@ fn json_ld(html: &str, typ: &str) -> Option<Value> {
 }
 
 /// «PT3M22S» → 202 с.
-fn iso_duration(d: &str) -> Option<f64> {
+pub(crate) fn iso_duration(d: &str) -> Option<f64> {
     let t = d.strip_prefix("PT")?;
     let (mut total, mut num) = (0.0, String::new());
     for c in t.chars() {
@@ -2144,6 +2147,23 @@ fn other_music(service: &str) -> Result<MusicList, String> {
         "{service}: по ссылке программа пока не может узнать название трека. Вставьте вместо ссылки «исполнитель — название» \
          (можно несколько, по одной в строке) или передайте список через расширение браузера — программа найдёт трек сама."
     ))
+}
+
+/// Звук: трек, релиз или плейлист по ссылке. Каталог и звук — по своему токену
+/// (`zvuk_token`): без токена списки через API недоступны, программа предлагает
+/// вставить названия или взять список расширением (как раньше).
+fn zvuk(url: &str, s: &Settings, log: &dyn Fn(String)) -> Result<MusicList, String> {
+    let Some((kind, id)) = crate::zvuk_dl::parse_url_id(url) else {
+        return Err("Звук: не понял ссылку — нужна ссылка на трек, релиз или плейлист".into());
+    };
+    let Some(token) = crate::zvuk_dl::token_of(s).map(str::to_string) else {
+        return Err(
+            "Звук: каталог и звук отдаёт свой токен («Настройки → Аккаунты → Звук»). Пока его нет — вставьте вместо ссылки \
+             «исполнитель — название» (можно несколько, по одной в строке) или передайте список через расширение браузера."
+                .into(),
+        );
+    };
+    crate::zvuk_dl::list(&token, kind, &id, log)
 }
 
 /// Splice: сэмплы продаются по подписке и скачиваются только в приложении Splice. Программа показывает,

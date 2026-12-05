@@ -14,6 +14,7 @@ pub mod lossless_gw;
 pub mod media;
 pub mod music;
 pub mod net;
+pub mod netease_gw;
 #[cfg(feature = "p2p")]
 pub mod p2p;
 pub mod queue;
@@ -23,3 +24,4 @@ pub mod theme;
 pub mod update;
 pub mod vk;
 pub mod yandex_acc;
+pub mod zvuk_dl;
