@@ -805,7 +805,7 @@ private fun SourcePriorityCard(
         // NetEase — пул публичных шлюзов, тоже только настоящий FLAC.
         "netease" to lossless,
         // Звук качает FLAC напрямую только по своему токену (x-auth-token).
-        "zvuk" to zvukToken && lossless,
+        "zvuk" to (zvukToken && lossless),
     )
 
     fun commitToCore(order: List<String> = workingOrder, enabled: Set<String> = enabledSet) {
