@@ -33,6 +33,15 @@ wry = "0.57.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tao = "0.37.2"
 
+# LAN bridge (телефон ↔ ПК): QR рисуется egui Painter'ом; bundle — AES-256-GCM.
+qrcode = "0.14"
+aes-gcm = { version = "0.10", features = ["aes", "alloc"] }
+rand = "0.9"
+hex = "0.4"
+# те же версии, что у ядра: один билд sha2/base64
+sha2 = "0.11.1"
+base64 = "0.23"
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 

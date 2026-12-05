@@ -44,7 +44,9 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ColorLens
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DragHandle
@@ -61,11 +63,13 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lyrics
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Science
@@ -181,6 +185,11 @@ interface SettingsHandler {
     fun topics() {}
     fun checkUpdate() {}
     fun updatePrefs(auto: Boolean, beta: Boolean) {}
+    /** мост с пк: спариться по QR/руками, отцепить, забрать куки аккаунтов с пк */
+    fun lanPair(base: String, code: String) {}
+    fun lanScan() {}
+    fun lanUnpair() {}
+    fun lanSync() {}
 }
 
 private val HEIGHTS = listOf(0 to "Максимальное", 2160 to "2160p (4K)", 1440 to "1440p", 1080 to "1080p", 720 to "720p", 480 to "480p")
@@ -430,6 +439,17 @@ fun SettingsContent(
                         icon = Icons.Rounded.VpnKey,
                         tint = Tint.GRAY,
                     ) { sheet = "p2p_socks" }
+                    nav(
+                        "Компьютер по сети",
+                        value = when {
+                            o.optString("lan_pc_url").isNotBlank() && o.optString("lan_paired_token").isNotEmpty() ->
+                                o.optString("lan_device_name").ifBlank { "пк" }
+                            else -> "Подключить"
+                        },
+                        subtitle = "«Скачать на пк» из «Поделиться» и куки аккаунтов пк — по Wi-Fi, после QR",
+                        icon = Icons.Rounded.Computer,
+                        tint = Tint.BLUE,
+                    ) { sheet = "lan" }
                 }
             }
             if (shown("accounts")) item(key = "account-lists") {
@@ -583,6 +603,14 @@ fun SettingsContent(
                 save { it.put("p2p_socks", "") }
                 sheet = null
             },
+            onDismiss = { sheet = null },
+        )
+        "lan" -> LanSheet(
+            o = obj,
+            onScan = { sheet = null; h.lanScan() },
+            onManual = { base, code -> sheet = null; h.lanPair(base, code) },
+            onSync = { sheet = null; h.lanSync() },
+            onUnpair = { sheet = null; h.lanUnpair() },
             onDismiss = { sheet = null },
         )
         "style" -> ChoiceSheet(
@@ -953,6 +981,61 @@ private fun P2pSocksDialog(
     )
 }
 
+/** Диалог моста с пк: QR с камеры, ручной ввод адреса и кода, синхронизация и отключение. */
+@Composable
+private fun LanSheet(
+    o: JSONObject,
+    onScan: () -> Unit,
+    onManual: (base: String, code: String) -> Unit,
+    onSync: () -> Unit,
+    onUnpair: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val paired = io.github.vivegass.vgd.Lan.paired(o)
+    var manual by remember { mutableStateOf(false) }
+    var base by remember { mutableStateOf(o.optString("lan_pc_url").removeSuffix("/").ifBlank { "" }) }
+    var code by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (paired) "Компьютер: ${o.optString("lan_device_name").ifBlank { "пк" }}" else "Компьютер по сети") },
+        text = {
+            Column(
+                Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (paired && !manual) {
+                    Text(
+                        "Пк: ${io.github.vivegass.vgd.Lan.base(o)}\nКуки аккаунтов и секретные настройки пк можно забрать на телефон, телефон может отправлять ему ссылки из «Поделиться».",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    KitRow("Забрать аккаунты с пк", subtitle = "YouTube, SoundCloud, Яндекс, ARL, Soulseek, прокси", icon = Icons.Rounded.CloudDownload, tint = Tint.BLUE, nav = true, onClick = onSync)
+                    KitRow("Подключить другой пк", icon = Icons.Rounded.QrCodeScanner, tint = Tint.GRAY, nav = true, onClick = { manual = true })
+                    KitRow("Отключить", icon = Icons.Rounded.LinkOff, tint = Tint.RED, nav = true, onClick = onUnpair)
+                } else {
+                    Text(
+                        "На пк откройте «Настройки → аккаунты и доступ → мост с телефоном», включите «приём с телефона» и покажите QR.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    KitRow("Сканировать QR", icon = Icons.Rounded.QrCodeScanner, tint = Tint.BLUE, nav = true, onClick = onScan)
+                    KitTextField(base, { base = it }, "Адрес пк (192.168.1.5:38517)", singleLine = true)
+                    KitTextField(code, { code = it }, "Одноразовый код с пк", singleLine = true)
+                    Text(
+                        "Ручной ввод — вместо камеры: адрес и код те же, что в QR.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (manual) {
+                KitButton("Спариться", { onManual(base.trim(), code.trim()) }, kind = Btn.TEXT, enabled = base.isNotBlank() && code.isNotBlank())
+            }
+        },
+        dismissButton = { KitButton("Закрыть", onDismiss, kind = Btn.TEXT) },
+    )
+}
+
 // ---------- на телефоне: данные и системные окна ----------
 
 @Composable
@@ -1044,6 +1127,33 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
             Vgd.addLog("YouTube: cookies.txt загружен" + if (env.ytLogged) " — вход для музыки тоже" else "")
         } catch (e: Exception) {
             Vgd.addLog("Ошибка: cookies.txt: ${e.text()}")
+        }
+    }
+    // QR с пк: камера вернула строку → спариться и запомнить адрес пк и токен.
+    fun lanPairNow(base: String, code: String) {
+        if (base.isBlank() || code.isBlank()) return
+        scope.launch(Dispatchers.IO) {
+            io.github.vivegass.vgd.Lan.pair(base, code)
+                .onSuccess { token ->
+                    saveNow {
+                        it.put("lan_pc_url", base.trim())
+                        it.put("lan_paired_token", token)
+                    }
+                    Vgd.addLog("Мост с пк: спарено (${base.trim()}) — «Забрать аккаунты с пк» перенесёт куки и секреты")
+                }
+                .onFailure { Vgd.addLog("Ошибка: мост с пк: ${it.text()}") }
+        }
+    }
+    val lanScan = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val text = r.data?.getStringExtra(io.github.vivegass.vgd.ScanActivity.RESULT_QR) ?: return@rememberLauncherForActivityResult
+        val qr = io.github.vivegass.vgd.Lan.parseQr(text)
+        if (qr != null) {
+            lanPairNow(qr.baseUrl, qr.oneTimeCode)
+        } else {
+            // Ручной ввод из окна камеры: {"manual_base":…,"manual_code":…}
+            runCatching { JSONObject(text) }.getOrNull()?.let { m ->
+                lanPairNow(m.optString("manual_base"), m.optString("manual_code"))
+            }
         }
     }
     val handler = object : SettingsHandler {
@@ -1173,6 +1283,31 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
             env = env.copy(updAuto = auto, updBeta = beta)
             scope.launch(Dispatchers.IO) { io.github.vivegass.vgd.core.setUpdatePrefs(auto, beta) }
             io.github.vivegass.vgd.Updater.schedule(ctx, auto)
+        }
+
+        override fun lanPair(base: String, code: String) = lanPairNow(base, code)
+
+        override fun lanScan() = lanScan.launch(Intent(ctx, io.github.vivegass.vgd.ScanActivity::class.java))
+
+        override fun lanUnpair() = saveNow {
+            it.put("lan_pc_url", "")
+            it.put("lan_paired_token", "")
+        }
+
+        override fun lanSync() {
+            val o = json
+            scope.launch(Dispatchers.IO) {
+                if (!io.github.vivegass.vgd.Lan.paired(o)) {
+                    Vgd.addLog("Мост с пк: не настроен")
+                    return@launch
+                }
+                io.github.vivegass.vgd.Lan.syncBundle(io.github.vivegass.vgd.Lan.base(o), o!!.optString("lan_paired_token"))
+                    .onSuccess { payload ->
+                        val files = io.github.vivegass.vgd.Lan.applyBundle(ctx, payload)
+                        Vgd.addLog("Мост с пк: аккаунты и секреты перенесены (файлов: $files) — перезапуск не нужен")
+                    }
+                    .onFailure { Vgd.addLog("Ошибка: мост с пк: ${it.text()}") }
+            }
         }
     }
     SettingsContent(json, env, handler, style, colors, onStyle, onColors, nav)
