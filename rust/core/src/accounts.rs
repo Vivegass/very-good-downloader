@@ -284,8 +284,24 @@ pub fn active(s: &Settings, kind: &str) -> bool {
         "trackers" => cfg!(feature = "p2p"),
         // Звук качает напрямую только по своему токену.
         "zvuk" => !s.zvuk_token.trim().is_empty(),
+        // NetEase без VIP-cookie/своих шлюзов отдаёт только MP3-превью.
+        "netease" => netease_ready(s),
         _ => false,
     }
+}
+
+/// NetEase имеет смысл только когда доступен настоящий FLAC: VIP-cookie
+/// `netease_music_u` или свои шлюзы (`VGD_NETEASE_GATEWAYS`). Явный выбор
+/// источника в строгом списке тоже считается включением.
+pub fn netease_ready(s: &Settings) -> bool {
+    netease_ready_with(s, std::env::var("VGD_NETEASE_GATEWAYS").ok().as_deref())
+}
+
+/// Чистая часть [`netease_ready`] для тестов: `gateways` — значение переменной.
+pub fn netease_ready_with(s: &Settings, gateways: Option<&str>) -> bool {
+    !s.netease_music_u.trim().is_empty()
+        || gateways.is_some_and(|g| !g.trim().is_empty())
+        || (s.custom_source_priority && s.music_order.iter().any(|k| k == "netease"))
 }
 
 /// Lossless-формат («как есть» / flac): в обычном режиме P2P-источники автоматически
@@ -500,6 +516,39 @@ mod tests {
             },
             "zvuk"
         ));
+    }
+
+    /// NetEase активен только с MUSIC_U, своими шлюзами или явным выбором в строгом списке.
+    #[test]
+    fn netease_needs_cookie_gateways_or_explicit_choice() {
+        let s = Settings::default();
+        assert!(
+            !netease_ready_with(&s, None),
+            "по умолчанию — не тратит время"
+        );
+        assert!(!netease_ready_with(&s, Some("  ")));
+        assert!(netease_ready_with(&s, Some("https://gw.example")));
+        let with_cookie = Settings {
+            netease_music_u: " MUSIC_U ".into(),
+            ..Settings::default()
+        };
+        assert!(netease_ready_with(&with_cookie, None));
+        // Явный выбор источника в строгом режиме = включение.
+        let strict = Settings {
+            custom_source_priority: true,
+            music_order: vec!["netease".into()],
+            ..Settings::default()
+        };
+        assert!(netease_ready_with(&strict, None));
+        // В обычном режиме наличие в music_order ничего не «включает».
+        let normal = Settings {
+            music_order: vec!["netease".into()],
+            ..Settings::default()
+        };
+        assert!(!netease_ready_with(&normal, None));
+        // active() согласован с чистой частью.
+        assert!(!active(&s, "netease"));
+        assert!(active(&with_cookie, "netease"));
     }
 
     #[cfg(feature = "p2p")]
