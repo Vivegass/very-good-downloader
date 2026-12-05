@@ -12,6 +12,8 @@
     <string name="share_no_link">Нет ссылки для скачивания</string>
     <string name="clip_no_link">В буфере обмена нет ссылки</string>
     <string name="tile_label">Скачать из буфера</string>
+    <string name="lan_sent_to_pc">Отправлено на пк</string>
+    <string name="lan_pc_unreachable">Пк не отвечает — качаю на телефоне</string>
     <string name="ch_progress">Загрузки</string>
     <string name="ch_done">Готово</string>
     <string name="tab_download">Скачать</string>

@@ -45,6 +45,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Subscriptions
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
@@ -235,6 +236,14 @@ private fun DownloadScreen(nav: @Composable () -> Unit) {
         }.getOrDefault(emptyList())
     }
     val actions = remember { CoreActions(ctx.applicationContext) }
+    // мост с пком настроен — показать кнопку «на пк» (перечитывается при возврате на экран)
+    var lanPc by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        lanPc = runCatching {
+            io.github.vivegass.vgd.Lan.paired(JSONObject(io.github.vivegass.vgd.core.settingsJson()))
+        }.getOrDefault(false)
+        onPauseOrDispose { }
+    }
     val update by Updater.state.collectAsState()
     LaunchedEffect(Unit) { Updater.restore() }
     DownloadContent(
@@ -245,6 +254,22 @@ private fun DownloadScreen(nav: @Composable () -> Unit) {
         presets = presets,
         actions = actions,
         nav = nav,
+        lanPc = lanPc,
+        onToPc = { urls ->
+            Thread {
+                val o = runCatching { JSONObject(io.github.vivegass.vgd.core.settingsJson()) }.getOrNull()
+                if (!io.github.vivegass.vgd.Lan.paired(o)) {
+                    Vgd.addLog("Мост с пк: не настроен — подключите пк в настройках")
+                } else {
+                    val base = io.github.vivegass.vgd.Lan.base(o)
+                    val token = o!!.optString("lan_paired_token")
+                    for (u in urls) {
+                        val err = io.github.vivegass.vgd.Lan.addToPc(base, token, u)
+                        Vgd.addLog(if (err == null) "Мост с пк: ссылка отправлена на $base" else "Мост с пк: $err")
+                    }
+                }
+            }.start()
+        },
         onAllFiles = {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + ctx.packageName))
@@ -302,6 +327,9 @@ fun DownloadContent(
     initialText: String = "",
     initialAudio: Boolean = false,
     update: Updater.State = Updater.State.Idle,
+    /** мост с пком настроен: кнопка «на пк» отправляет ссылки туда (скачать на телефоне тоже можно) */
+    lanPc: Boolean = false,
+    onToPc: (List<String>) -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val st = LocalVgdStyle.current
@@ -364,6 +392,14 @@ fun DownloadContent(
         val urls = text.lines().map { it.trim() }.filter { it.isNotEmpty() }.mapNotNull { io.github.vivegass.vgd.core.extractUrlOrSearch(it) }
         actions.add(urls, opts())
         if (urls.isNotEmpty()) text = ""
+    }
+
+    /** Ссылки из поля (для «на пк») и очистка поля; null — там ничего годного нет. */
+    fun toPcUrls(): List<String>? {
+        val urls = text.lines().map { it.trim() }.filter { it.isNotEmpty() }.mapNotNull { io.github.vivegass.vgd.core.extractUrlOrSearch(it) }
+        if (urls.isEmpty()) return null
+        text = ""
+        return urls
     }
 
     /** Подписка на исполнителя: новые релизы будут качаться сами (как у подписок на каналы). */
@@ -458,6 +494,11 @@ fun DownloadContent(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             KitButton(if (showOpts) "Скрыть" else "Параметры", { showOpts = !showOpts }, kind = Btn.TEXT, icon = Icons.Rounded.Tune)
                             Spacer(Modifier.weight(1f))
+                            if (lanPc) {
+                                KitButton("На пк", {
+                                    toPcUrls()?.let(onToPc)
+                                }, kind = Btn.TEXT, icon = Icons.Rounded.Computer, enabled = text.isNotBlank())
+                            }
                             KitButton("Скачать", { start() }, icon = Icons.Rounded.Download, enabled = text.isNotBlank())
                         }
                     }
