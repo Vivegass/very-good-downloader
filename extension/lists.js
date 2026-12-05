@@ -14,8 +14,12 @@
     [/(^|\.)zvuk\.com$/, "Звук"],
     [/(^|\.)beatport\.com$/, "Beatport"],
     [/(^|\.)music\.amazon\./, "Amazon Music"],
+    // KHInsider защищён Cloudflare для прямых запросов программы, но не для браузера:
+    // список альбома забирается здесь, где проверка уже пройдена.
+    [/(^|\.)khinsider\.com$/, "KHInsider"],
   ];
   const service = (SERVICES.find(([re]) => re.test(location.hostname)) || [, "Музыка"])[1];
+  const isKhi = /(^|\.)khinsider\.com$/.test(location.hostname);
   const DUR = /^\d{1,2}:\d{2}(:\d{2})?$/;
   const TITLE_SEL = [
     '[data-test="table-cell-title"]',
@@ -43,6 +47,12 @@
 
   /** Строка трека: ближайший предок длительности, где есть ссылка на трек или исполнителя, но нет второй длительности. */
   function rows() {
+    if (isKhi) {
+      // Таблица альбома KHInsider: строки songlist, у каждой ссылка на страницу трека.
+      return [...document.querySelectorAll("#songlist tr")].filter((tr) =>
+        [...tr.querySelectorAll("a")].some((a) => /\d+:\d{2}/.test(a.textContent) || a.textContent.trim())
+      );
+    }
     const durs = durations();
     const found = new Set();
     for (const d of durs) {
@@ -71,6 +81,30 @@
   }
 
   function rowTrack(r, fallbackArtist, i) {
+    if (isKhi) {
+      // Ячейки: номер, название (ссылка на страницу трека), длительность «2:54».
+      const links = [...r.querySelectorAll("a")];
+      const dur = links.map((a) => text(a)).find((x) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(x)) || "";
+      const titleLink = links.find((a) => {
+        const t = text(a);
+        return t && !/^\d{1,2}:\d{2}(:\d{2})?$/.test(t) && !/^\d+(\.\d+)?\s*(MB|KB|GB|B)$/i.test(t);
+      });
+      const title = text(titleLink).replace(/^\d+\.\s*/, "");
+      if (!title) return null;
+      // Ядро ждёт ключ khinsider:{альбом}:{слаг}: его собирают из ссылки страницы трека.
+      const href = titleLink ? titleLink.getAttribute("href") || "" : "";
+      const m = href.match(/\/album\/([^/]+)\/(.+)$/);
+      return {
+        idx: i,
+        numbered: false,
+        id: m ? `${m[1]}:${m[2]}` : href,
+        title,
+        artist: fallbackArtist,
+        album: (document.querySelector("h2") && text(document.querySelector("h2"))) || "",
+        duration: VGD.toSeconds(dur),
+        cover: (document.querySelector(".albumImage img") || {}).src || undefined,
+      };
+    }
     const t = r.querySelector(TITLE_SEL);
     const title = text(t).replace(/^\d+\.\s*/, "");
     if (!title) return null;
@@ -114,6 +148,11 @@
 
   async function collectAll() {
     const seen = new Map();
+    if (isKhi) {
+      // Страница альбома статична: один проход без прокрутки.
+      grab(seen);
+      return [...seen.values()];
+    }
     const start = window.scrollY;
     let last = -1;
     let stable = 0;
@@ -136,7 +175,7 @@
 
   function listName() {
     // У Deezer нет h1, а заголовок вкладки — играющий трек; тогда og:title.
-    const h = document.querySelector("main h1, h1");
+    const h = document.querySelector(isKhi ? "h2" : "main h1, h1");
     const og = document.querySelector('meta[property="og:title"]');
     return text(h) || (og && og.content.trim()) || document.title.replace(/\s*[-|—].*$/, "").trim() || service;
   }

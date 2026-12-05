@@ -282,14 +282,33 @@ fn search_track(q: &str, log: &dyn Fn(String)) -> MusicList {
     .and_then(|v| {
         let data = v["data"].as_array()?.clone();
         let top = data.first()?;
-        let same = |d: &Value| {
-            normalize(&s(d, "title")) == normalize(&s(top, "title"))
-                && s(&d["artist"], "name") == s(&top["artist"], "name")
-        };
+        // Название из запроса («Artist - Title» → «Title»): если слова запроса есть
+        // в названии кандидата, это нужная запись, а не перепевка с тем же словом.
+        let hint = q
+            .rsplit_once(" - ")
+            .map(|(_, t)| t.trim())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(q);
         let best = data
             .iter()
-            .filter(|d| same(d))
-            .max_by_key(|d| d["rank"].as_i64().unwrap_or(0))
+            .min_by_key(|d| {
+                (
+                    // Метки бывают и в названии, и в альбоме/имени артиста
+                    // («YORUSHIKA Music Box Collection», «Relaxing Time Music»).
+                    variant_penalty(
+                        &format!(
+                            "{} {} {}",
+                            s(d, "title"),
+                            s(&d["album"], "title"),
+                            s(&d["artist"], "name")
+                        ),
+                        q,
+                    ),
+                    // Слова названия запроса не найдены в названии кандидата.
+                    u8::from(!title_words_hit(&s(d, "title"), hint)),
+                    std::cmp::Reverse(d["rank"].as_i64().unwrap_or(0)),
+                )
+            })
             .unwrap_or(top);
         deezer_track(best, None, None)
     });
@@ -1846,6 +1865,44 @@ pub fn normalize(s: &str) -> String {
     words.join(" ")
 }
 
+/// Метки «это не оригинал, а перепевка/обработка» в названии кандидата.
+const COVER_MARKS: &[&str] = &[
+    "music box",
+    "lullaby",
+    "karaoke",
+    "relaxing",
+    "8-bit",
+    "8 bit",
+    "cover",
+];
+
+/// Штраф за кавер-вариант: по 1 за каждую метку в названии кандидата, которой не было
+/// в запросе пользователя. Меньше — лучше; 0 у оригинала.
+pub(crate) fn variant_penalty(cand: &str, want: &str) -> usize {
+    let c = cand.to_lowercase();
+    let w = want.to_lowercase();
+    COVER_MARKS
+        .iter()
+        .filter(|m| c.contains(**m) && !w.contains(**m))
+        .count()
+}
+
+/// Название кандидата содержит хотя бы 2/3 слов названия из запроса
+/// (та же мягкость, что у `matches`): «花に亡霊» против «Hana ni bourei» — нет.
+fn title_words_hit(cand_title: &str, hint: &str) -> bool {
+    let norm = normalize(hint);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    let hay = normalize(cand_title);
+    let hit = words
+        .iter()
+        .filter(|w| hay.split_whitespace().any(|h| h == **w))
+        .count();
+    hit * 3 >= words.len() * 2
+}
+
 /// Подходит ли найденное: длительность (если известна) и слова названия.
 pub fn matches(
     want: &Track,
@@ -2417,6 +2474,40 @@ mod tests {
         ] {
             assert!(!is_search(l), "{l}");
         }
+    }
+
+    /// Совпадение по названию: «Hana ni bourei» не выдаёт себя за «花に亡霊».
+    #[test]
+    fn title_words_prefer_the_asked_song() {
+        assert!(title_words_hit("花に亡霊", "花に亡霊"));
+        assert!(!title_words_hit("Hana ni bourei", "花に亡霊"));
+        assert!(title_words_hit("Hana ni Bourei", "Hana ni Bourei"));
+        assert!(title_words_hit(
+            "Hana ni Bourei (Music Box)",
+            "Hana ni Bourei"
+        ));
+        assert!(title_words_hit("что угодно", ""));
+    }
+
+    /// Кавер-метки штрафуются, только если пользователь их сам не просил.
+    #[test]
+    fn cover_variants_are_penalized() {
+        assert_eq!(variant_penalty("Hana ni Bourei", "Hana ni Bourei"), 0);
+        assert_eq!(
+            variant_penalty("Hana ni Bourei (Music Box)", "Hana ni Bourei"),
+            1
+        );
+        assert_eq!(
+            variant_penalty("Relaxing Music Box Lullaby", "Hana ni Bourei"),
+            3
+        );
+        assert_eq!(variant_penalty("8-bit Hana", "Hana ni Bourei"), 1);
+        // Пользователь сам попросил karaoke/cover — это не кавер-подмена.
+        assert_eq!(
+            variant_penalty("Hana ni Bourei (Karaoke)", "Hana ni Bourei karaoke"),
+            0
+        );
+        assert_eq!(variant_penalty("Hana ni Bourei Cover", "Hana cover"), 0);
     }
 
     #[test]

@@ -352,11 +352,20 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let mut s: Self = std::fs::read_to_string(Self::file())
+        // Блокнот и PowerShell 5 пишут UTF-8 с BOM — serde_json его не принимает.
+        let saved: Option<Self> = std::fs::read_to_string(Self::file())
             .ok()
-            // Блокнот и PowerShell 5 пишут UTF-8 с BOM — serde_json его не принимает.
-            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default();
+            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok());
+        let mut s = match saved {
+            Some(mut s) => {
+                // Старый music_order не знает новых источников: дописать их в конец.
+                if s.migrate_music_order() {
+                    s.save();
+                }
+                s
+            }
+            None => Self::default(),
+        };
         // 1.4: папка по умолчанию «Видео\YouTube» → «Видео\Very Good Downloader» (переезжает вместе с содержимым).
         if s.out_dir.eq_ignore_ascii_case(&old_default_out()) {
             let new = default_out();
@@ -379,6 +388,25 @@ impl Settings {
         if let Ok(t) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(f, t);
         }
+    }
+
+    /// Дописать в сохранённый music_order источники, которых там нет (новые версии
+    /// добавили khinsider/ia/netease/zvuk). Строгий `custom_source_priority` не
+    /// выключается, порядок пользователя не меняется, новые ключи идут в конец.
+    /// Пустой список не трогается: в строгом режиме пусто значит «ничего».
+    /// true — список изменился (миграцию нужно сохранить).
+    pub fn migrate_music_order(&mut self) -> bool {
+        if self.music_order.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (key, _) in crate::accounts::SOURCES {
+            if !self.music_order.iter().any(|k| k == key) {
+                self.music_order.push(key.to_string());
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Запомнить папку в недавних (до 6, без повторов).
@@ -507,6 +535,38 @@ mod tests {
             ..Default::default()
         });
         assert!(!applied.custom_source_priority);
+    }
+
+    /// Старый список источников получает новые ключи в конец; строгий режим остаётся,
+    /// порядок пользователя не меняется, пустой список не превращается во «всё».
+    #[test]
+    fn old_music_order_gets_new_sources_appended() {
+        let mut s = Settings {
+            custom_source_priority: true,
+            music_order: vec!["youtube".into(), "khinsider".into(), "bogus".into()],
+            ..Settings::default()
+        };
+        assert!(s.migrate_music_order());
+        assert!(s.custom_source_priority, "строгий режим не выключается");
+        assert_eq!(s.music_order[0], "youtube");
+        assert_eq!(s.music_order[1], "khinsider");
+        assert_eq!(s.music_order[2], "bogus", "неизвестное не удаляется");
+        for (key, _) in crate::accounts::SOURCES {
+            assert_eq!(
+                s.music_order.iter().filter(|k| k.as_str() == key).count(),
+                1,
+                "{key} ровно один раз"
+            );
+        }
+        // Идемпотентно: второй раз ничего не меняется.
+        assert!(!s.migrate_music_order());
+        // Пустой список (в т. ч. строгий) не трогается.
+        let mut empty = Settings {
+            custom_source_priority: true,
+            ..Settings::default()
+        };
+        assert!(!empty.migrate_music_order());
+        assert!(empty.music_order.is_empty());
     }
 
     #[test]

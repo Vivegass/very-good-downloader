@@ -28,8 +28,27 @@ fn req(url: &str) -> crate::http::Request {
 }
 
 /// HTML страницы (альбома, трека или поиска).
+/// Cloudflare вместо страницы — явная ошибка с подсказкой про расширение VGD,
+/// а не «страница не похожа на альбом».
 pub fn fetch(url: &str) -> Result<String, String> {
-    req(url).text()
+    let r = req(url).send()?;
+    let body = r.text();
+    if let Some(reason) = cloudflare_block(r.status, &body) {
+        return Err(reason.to_string());
+    }
+    Ok(body)
+}
+
+/// Признаки защиты Cloudflare: код 403/503, страница «Just a moment…», заголовок
+/// `cf-mitigated` (его ставит сам Cloudflare). Браузер пользователя эту проверку
+/// уже прошёл — оттуда список забирает расширение VGD.
+pub fn cloudflare_block(status: u16, body: &str) -> Option<&'static str> {
+    let lower = body.to_ascii_lowercase();
+    let blocked = matches!(status, 403 | 503)
+        || lower.contains("just a moment")
+        || lower.contains("cf-mitigated")
+        || lower.contains("cf-chl");
+    blocked.then_some("Cloudflare блокирует прямой запрос — используйте расширение VGD в браузере")
 }
 
 // ---------- ссылки ----------
@@ -832,6 +851,30 @@ mod tests {
         );
         assert_eq!(safe_file_url("https://host.com/download/track.flac"), None);
         assert_eq!(safe_file_url("https://host.com/"), None);
+    }
+
+    #[test]
+    fn cloudflare_pages_give_explicit_hint() {
+        let hint = "Cloudflare блокирует прямой запрос — используйте расширение VGD в браузере";
+        assert_eq!(cloudflare_block(403, "<html>Forbidden</html>"), Some(hint));
+        assert_eq!(cloudflare_block(503, ""), Some(hint));
+        assert_eq!(
+            cloudflare_block(200, "<title>Just a moment...</title>"),
+            Some(hint)
+        );
+        assert_eq!(
+            cloudflare_block(200, "<html>... cf-mitigated: challenge ...</html>"),
+            Some(hint)
+        );
+        assert_eq!(
+            cloudflare_block(200, "<html>cf-chl-widget</html>"),
+            Some(hint)
+        );
+        // Обычная страница альбома не считается блокировкой.
+        assert_eq!(
+            cloudflare_block(200, "<h2>Album</h2><table id=\"songlist\">"),
+            None
+        );
     }
 
     #[test]
