@@ -174,6 +174,13 @@ dependencies {
     // UniFFI-обёртка вызывает libvgd.so через JNA
     implementation("net.java.dev.jna:jna:5.18.1@aar")
 
+    // мост с пк: камера сканирует QR пары (модель mlkit вшита — работает без Play-сервисов)
+    val camera = "1.4.2"
+    implementation("androidx.camera:camera-camera2:$camera")
+    implementation("androidx.camera:camera-lifecycle:$camera")
+    implementation("androidx.camera:camera-view:$camera")
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
+
     testImplementation("junit:junit:4.13.2")
     testImplementation("net.java.dev.jna:jna:5.18.1")
     testImplementation("org.json:json:20250517")

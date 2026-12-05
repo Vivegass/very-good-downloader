@@ -44,6 +44,8 @@ pub(crate) struct SettingsUi {
     lists_open: bool,
     slsk_edit: bool,
     extension_jump_pending: bool,
+    /// QR пары с телефоном: (json для QR, когда создан — ctx.time)
+    lan_qr: Option<(String, f64)>,
 }
 
 impl SettingsUi {
@@ -888,7 +890,10 @@ impl App {
                             } else if logged && requires_login {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "вход выполнен")
                             } else if key == "hires" && !vgd::accounts::lossless(&self.s) {
-                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "только lossless")
+                                ui_kit::StatusBadge::new(
+                                    ui_kit::StatusKind::Neutral,
+                                    "только lossless",
+                                )
                             } else {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готов")
                             };
@@ -1113,10 +1118,155 @@ impl App {
             });
         });
         self.ui_integrations(ui);
+        self.ui_lan(ui);
         self.ui_list_accounts(ui, extension);
     }
 
-    fn ui_soulseek_row(&mut self, ui: &mut egui::Ui) {        let filled = !self.s.slsk_username.is_empty() && !self.s.slsk_password.is_empty();
+    /// Мост с телефоном (W5): включение LAN listener, QR пары и токен.
+    fn ui_lan(&mut self, ui: &mut egui::Ui) {
+        section(ui, SettingsTab::Accounts, "мост с телефоном");
+        let paired = !self.s.lan_paired_token.trim().is_empty();
+        ui_kit::SettingCard::show(ui, |ui| {
+            indexed_row(
+                ui,
+                "приём с телефона",
+                "телефон отправляет ссылки на этот пк по wi-fi. С чужих адресов работает только токен пары: без него (и расширениям с других машин) всё отклоняется. Переключение действует сразу, без перезапуска",
+                Some(ui_kit::StatusBadge::new(
+                    if paired { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
+                    if paired { "телефон спарен" } else { "выключено" },
+                )),
+                |ui| {
+                    if ui_kit::Switch::show(ui, &mut self.s.lan_bridge_enabled) {
+                        ipc::set_lan_enabled(self.s.lan_bridge_enabled);
+                        if self.s.lan_bridge_enabled {
+                            self.settings_ui.lan_qr = None; // новый QR с новым кодом
+                        }
+                    }
+                },
+            );
+            if self.s.lan_bridge_enabled {
+                ui_kit::SettingCard::divider(ui);
+                self.ui_lan_qr(ui);
+                ui_kit::SettingCard::divider(ui);
+                indexed_row(
+                    ui,
+                    "токен пары",
+                    "его знает только телефон, спаренный по qr. Сменится при следующем удачном паровании; в sync bundle не входит",
+                    Some(ui_kit::StatusBadge::new(
+                        if paired { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Warn },
+                        if paired { "выдан" } else { "будет создан сам" },
+                    )),
+                    |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.s.lan_paired_token)
+                                .password(true)
+                                .hint_text("создаётся автоматически")
+                                .desired_width(160.0),
+                        );
+                    },
+                );
+                ui_kit::SettingCard::divider(ui);
+                indexed_row(
+                    ui,
+                    "имя пк в qr",
+                    "как телефон подписывает этот компьютер",
+                    None,
+                    |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.s.lan_device_name)
+                                .hint_text(vgd::lan::device_name())
+                                .desired_width(160.0),
+                        );
+                        if small_button("по умолчанию").show(ui).clicked()
+                            && !self.s.lan_device_name.is_empty()
+                        {
+                            self.s.lan_device_name.clear();
+                            self.settings_ui.lan_qr = None;
+                        }
+                    },
+                );
+            }
+        });
+    }
+
+    /// QR пары: свежий одноразовый код, матрица egui Painter'ом (тихая зона, палитра), без PNG.
+    fn ui_lan_qr(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
+        let ttl = vgd::lan::PAIR_TTL_SECS as f64;
+        // Код протух — новый (и с ним же пересчитываются адреса).
+        if self
+            .settings_ui
+            .lan_qr
+            .as_ref()
+            .is_none_or(|(_, at)| now - *at >= ttl - 5.0)
+        {
+            let ips = vgd::lan::lan_ips();
+            let code = ipc::new_pair_code();
+            let json = vgd::lan::qr_json(&ips, &code);
+            self.settings_ui.lan_qr = Some((json, now));
+        }
+        let (json, at) = self
+            .settings_ui
+            .lan_qr
+            .as_ref()
+            .map(|(j, at)| (j.clone(), *at))
+            .unwrap_or_default();
+        let left = (ttl - (now - at)).max(0.0);
+        indexed_row(
+            ui,
+            "qr для телефона",
+            "настройки телефона → «подключить пк» → навести камеру. Код живёт 2 минуты и сгорает после первой удачной пары",
+            Some(ui_kit::StatusBadge::new(
+                ui_kit::StatusKind::Neutral,
+                "одноразовый",
+            )),
+            |ui| {
+                ui.label(ui_kit::caption(
+                    format!("код ещё {} с — потом сам сменится", left as u64),
+                    ui_kit::CaptionTone::Muted,
+                ));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    lan_qr_painter(ui, &json, 168.0);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+                        let ips: Vec<String> = v["ips"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|i| i.as_str().map(String::from)).collect())
+                            .unwrap_or_default();
+                        if ips.is_empty() {
+                            ui.label(ui_kit::caption(
+                                "адрес пк не определился — телефон и пк в одной сети?",
+                                ui_kit::CaptionTone::Muted,
+                            ));
+                        } else {
+                            for ip in ips {
+                                ui.label(ui_kit::text(
+                                    format!("{}:{}", ip, vgd::lan::PORT),
+                                    ui_kit::TextRole::Body,
+                                ));
+                            }
+                        }
+                        ui.add_space(4.0);
+                        if small_button("новый код").show(ui).clicked() {
+                            self.settings_ui.lan_qr = None;
+                        }
+                        if small_button("копировать код").show(ui).clicked() {
+                            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                                let _ = clipboard.set_text(
+                                    v["one_time_code"].as_str().unwrap_or("").to_string(),
+                                );
+                            }
+                        }
+                    });
+                });
+            },
+        );
+    }
+
+    fn ui_soulseek_row(&mut self, ui: &mut egui::Ui) {
+        let filled = !self.s.slsk_username.is_empty() && !self.s.slsk_password.is_empty();
         let editing = !filled || self.settings_ui.slsk_edit;
         indexed_row(ui, "soulseek", "логин и пароль для поиска отдельных flac-треков; после смены данных перезапустите программу", Some(ui_kit::StatusBadge::new(if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if filled { "данные заданы" } else { "нет входа" })), |ui| {
             if editing {
@@ -1443,5 +1593,39 @@ impl App {
             );
             self.ui_update_rows(ui);
         });
+    }
+}
+
+// ---------- QR пары с телефоном ----------
+
+/// Матрица QR на egui Painter: тихая зона 4 модуля, палитра темы. Без PNG и сети.
+fn lan_qr_painter(ui: &mut egui::Ui, json: &str, side: f32) {
+    let Ok(code) = qrcode::QrCode::new(json.as_bytes()) else {
+        ui.label(ui_kit::caption(
+            "не удалось построить qr",
+            ui_kit::CaptionTone::Muted,
+        ));
+        return;
+    };
+    let quiet = 4usize;
+    let modules = code.width() + quiet * 2;
+    let module = side / modules as f32;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, pal().window);
+    for (i, c) in code.to_colors().into_iter().enumerate() {
+        if c != qrcode::Color::Dark {
+            continue;
+        }
+        let x = (i % code.width()) as f32 + quiet as f32;
+        let y = (i / code.width()) as f32 + quiet as f32;
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                rect.min + Vec2::new(x * module, y * module),
+                Vec2::splat(module * 1.02), // лёгкое перекрытие — без белых щелей
+            ),
+            0.0,
+            pal().text,
+        );
     }
 }
