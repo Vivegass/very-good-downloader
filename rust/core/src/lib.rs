@@ -17,6 +17,7 @@ pub mod net;
 pub mod netease_gw;
 #[cfg(feature = "p2p")]
 pub mod p2p;
+pub mod query;
 pub mod queue;
 pub mod settings;
 pub mod sort;

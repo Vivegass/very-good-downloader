@@ -341,6 +341,10 @@ pub fn source_order(s: &Settings) -> Vec<&'static str> {
             .collect();
     }
     let mut order = order_with(&user_order(s), |k| active(s, k));
+    // KHInsider в авто-каскаде всегда упирается в Cloudflare 403 и даёт пустой
+    // прогон: по умолчанию его пропускаем. Прямые ссылки и расширение браузера
+    // работают через отдельные страницы, а явный строгий список выше не трогаем.
+    order.retain(|k| *k != "khinsider");
     if lossless(s) && cfg!(feature = "p2p") {
         // Вырезаем P2P-источники и ставим их в начало, в порядке soulseek → trackers.
         let mut p2p: Vec<&'static str> = order
@@ -641,17 +645,22 @@ mod tests {
         };
         assert_eq!(source_order(&s), vec!["youtube", "deezer"]);
         // В обычном режиме недостающее (все новые источники) добавляется в конец,
-        // в порядке SOURCES: khinsider, ia, netease, zvuk.
+        // в порядке SOURCES: ia, netease, zvuk. KHInsider из авто-каскада исключён
+        // (Cloudflare 403), но явный строгий список его по-прежнему уважает.
         let s = Settings {
             music_order: vec!["youtube".into(), "deezer".into()],
             music_format: "flac".into(),
             ..Settings::default()
         };
         let order = source_order(&s);
-        assert_eq!(
-            &order[order.len() - 4..],
-            &["khinsider", "ia", "netease", "zvuk"]
-        );
+        assert_eq!(&order[order.len() - 3..], &["ia", "netease", "zvuk"]);
+        assert!(!order.contains(&"khinsider"));
+        let strict = Settings {
+            custom_source_priority: true,
+            music_order: vec!["khinsider".into(), "ia".into()],
+            ..Settings::default()
+        };
+        assert_eq!(source_order(&strict), vec!["khinsider", "ia"]);
     }
 
     #[test]

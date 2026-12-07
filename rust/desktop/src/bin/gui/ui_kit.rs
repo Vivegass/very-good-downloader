@@ -794,6 +794,7 @@ pub(crate) struct CompactInput<'a> {
     hint: &'a str,
     width: f32,
     align: Align2,
+    password: bool,
 }
 
 impl<'a> CompactInput<'a> {
@@ -804,6 +805,7 @@ impl<'a> CompactInput<'a> {
             hint,
             width: 150.0,
             align: Align2::LEFT_CENTER,
+            password: false,
         }
     }
 
@@ -814,6 +816,11 @@ impl<'a> CompactInput<'a> {
 
     pub(crate) fn align(mut self, align: Align2) -> Self {
         self.align = align;
+        self
+    }
+
+    pub(crate) fn password(mut self, password: bool) -> Self {
+        self.password = password;
         self
     }
 
@@ -830,6 +837,7 @@ impl<'a> CompactInput<'a> {
         let id = self.id;
         let hint = self.hint;
         let align = self.align;
+        let password = self.password;
         let value = self.value;
         let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
         let mut outer_ui = ui.new_child(egui::UiBuilder::new().max_rect(outer_rect));
@@ -850,16 +858,25 @@ impl<'a> CompactInput<'a> {
                     box_rect.center(),
                     Vec2::new(box_rect.width(), height.max(row_height)),
                 );
+                // Жёстко обрезаем текст и hint по внутреннему прямоугольнику
+                // поля: длинный placeholder не должен вылезать на соседний контрол.
+                let clip_rect = box_rect.intersect(ui.clip_rect());
                 if value.is_empty() {
                     let hint_pos = if align == Align2::CENTER_CENTER {
                         box_rect.center()
                     } else {
                         egui::pos2(box_rect.left(), box_rect.center().y)
                     };
-                    ui.painter()
-                        .text(hint_pos, align, hint, font(TextRole::Body), pal().faint);
+                    ui.painter_at(box_rect).text(
+                        hint_pos,
+                        align,
+                        hint,
+                        font(TextRole::Body),
+                        pal().faint,
+                    );
                 }
                 let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
+                text_ui.set_clip_rect(clip_rect);
                 text_ui.spacing_mut().button_padding = Vec2::ZERO;
                 text_ui.put(
                     text_rect,
@@ -868,6 +885,7 @@ impl<'a> CompactInput<'a> {
                         .margin(Margin::ZERO)
                         .frame(egui::Frame::NONE)
                         .align(align)
+                        .password(password)
                         .font(TextStyle::Body)
                         .desired_width(box_rect.width()),
                 )

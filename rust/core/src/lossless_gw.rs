@@ -59,7 +59,7 @@ const FEED_URLS: &[&str] = &[
 /// Как часто тянуть списки инстантов (в памяти; после перезапуска — при первом обращении).
 const FEED_TTL: Duration = Duration::from_secs(24 * 3600);
 
-/// Встроенные экземпляры (проверены 2026-12: домены `.tf`/`squid.wtf` пропали из DNS,
+/// Встроенные экземпляры (проверены 2026-12: часть старых доменов пропала из DNS,
 /// vercel-деплой отключён — потому живые адреса приходят из `FEED_URLS`, а список ниже
 /// лишь стартовая точка). Свой список — `VGD_LOSSLESS_GATEWAYS`.
 const BUILTIN_GATEWAYS: &[&str] = &[
@@ -68,7 +68,6 @@ const BUILTIN_GATEWAYS: &[&str] = &[
     "https://dabmusic.xyz",
     // старая гвардия: могут воскреснуть, отказы гасятся кулдаунами
     "https://tidal.monochrome.to",
-    "https://qobuz.squid.wtf",
 ];
 
 /// Слова-отметки варианта записи в названии: совпадением не считаются.
@@ -1535,7 +1534,14 @@ mod tests {
             ["https://a.x", "https://b.y", "https://c.z"]
         );
         assert!(parse_gateways("  ,  ").is_empty());
-        assert_eq!(infer_kind("https://qobuz.squid.wtf"), ApiKind::Qobuz);
+        // Мёртвый хост (DNS os error 11001) из встроенного списка убран.
+        assert!(
+            !BUILTIN_GATEWAYS
+                .iter()
+                .any(|g| g.contains("qobuz.squid.wtf")),
+            "{BUILTIN_GATEWAYS:?}"
+        );
+        assert_eq!(infer_kind("https://qobuz.example.org"), ApiKind::Qobuz);
         assert_eq!(infer_kind("qobuz:example.org"), ApiKind::Qobuz);
         assert_eq!(infer_kind("https://hifi-api.vercel.app"), ApiKind::Tidal);
         assert_eq!(normalize_base("qobuz:example.org/"), "https://example.org");
