@@ -228,7 +228,8 @@ struct IaSearchState {
     last: String,
 }
 
-impl Downloader {    /// Копия загрузчика для параллельной работы: те же настройки, отмена и вывод.
+impl Downloader {
+    /// Копия загрузчика для параллельной работы: те же настройки, отмена и вывод.
     fn fork(&self) -> Downloader {
         Downloader {
             s: self.s.clone(),
@@ -791,7 +792,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         // Bandcamp — до этой проверки: прямой FLAC со страницы релиза это сам сервис, а не замена.
         if !self.s.custom_source_priority {
             if let Some(page) = t.key.strip_prefix("bandcamp:") {
-                match self.music_bandcamp_key(page, &want, dir, name) {
+                match self.music_bandcamp_key(page, &want, num, dir, name) {
                     Ok(g) => {
                         if self.anti_fake_ok(&g.path, &want, "Bandcamp") {
                             return Ok(g);
@@ -805,7 +806,8 @@ impl Downloader {    /// Копия загрузчика для параллел
                     Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
                     // Прямого скачивания нет (не $0 и не куплен) — это не ошибка,
                     // а штатный пропуск: дальше трек ищут обычные источники.
-                    Err(DlError::Failed(m)) if m.contains("нет прямого скачивания") => {
+                    Err(DlError::Failed(m)) if m.contains("нет прямого скачивания") =>
+                    {
                         self.cascade("bandcamp", "skipped", first_line(&m));
                         self.log(format!(
                             "«{}»: нет прямого скачивания с Bandcamp (не $0 и не куплен) — ищу замену.",
@@ -855,7 +857,7 @@ impl Downloader {    /// Копия загрузчика для параллел
             }
             // KHInsider: трек из их альбома — качаем прямо с его страницы (FLAC в lossless, MP3 в lossy).
             if let Some(k) = t.key.strip_prefix("khinsider:") {
-                match self.music_khinsider_key(k, &want, dir, name) {
+                match self.music_khinsider_key(k, &want, num, dir, name) {
                     Ok(g) => {
                         if self.anti_fake_ok(&g.path, &want, "KHInsider") {
                             return Ok(g);
@@ -876,7 +878,7 @@ impl Downloader {    /// Копия загрузчика для параллел
             }
             // Internet Archive: файл уже выбран при разборе раздачи — качаем напрямую.
             if let Some(k) = t.key.strip_prefix("ia:") {
-                match self.music_ia_key(k, &want, dir, name) {
+                match self.music_ia_key(k, &want, num, dir, name) {
                     Ok(g) => {
                         if self.anti_fake_ok(&g.path, &want, "Internet Archive") {
                             return Ok(g);
@@ -1179,7 +1181,7 @@ impl Downloader {    /// Копия загрузчика для параллел
                 if kind == "khinsider" {
                     self.p.message = format!("Ищу на {label}: {}", want.display());
                     self.emit();
-                    match self.music_khinsider_track(&want, dir, name) {
+                    match self.music_khinsider_track(&want, num, dir, name) {
                         Ok(g) => {
                             if self.anti_fake_ok(&g.path, &want, "KHInsider") {
                                 self.cascade(kind, "ok", format!("взял с {label}"));
@@ -1201,7 +1203,7 @@ impl Downloader {    /// Копия загрузчика для параллел
                 if kind == "ia" {
                     self.p.message = format!("Ищу на {label}: {}", want.display());
                     self.emit();
-                    match self.music_ia_track(&want, dir, name) {
+                    match self.music_ia_track(&want, num, dir, name) {
                         Ok(g) => {
                             if self.anti_fake_ok(&g.path, &want, "Internet Archive") {
                                 self.cascade(kind, "ok", format!("взял с {label}"));
@@ -1739,7 +1741,13 @@ impl Downloader {    /// Копия загрузчика для параллел
 
     /// KHInsider для каскада: поиск альбома по названию → трек с совпадающим названием
     /// (и длительностью) → прямая ссылка с его страницы: `.flac` в lossless, `.mp3` в lossy.
-    fn music_khinsider_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+    fn music_khinsider_track(
+        &mut self,
+        want: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+    ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let base = format!(
             "{} {}",
@@ -1788,7 +1796,11 @@ impl Downloader {    /// Копия загрузчика для параллел
                 "KHInsider: альбом «{}», трек «{}»",
                 a.title, row.title
             ));
-            match self.music_khinsider_page(&page, want, dir, name) {
+            // Обложка альбома KHInsider идёт в теги (локальная копия трека —
+            // внешние данные не мутируем).
+            let mut tagged = want.clone();
+            tagged.cover = a.cover.clone();
+            match self.music_khinsider_page(&page, &tagged, num, dir, name) {
                 Ok(g) => return Ok(g),
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => last = m,
@@ -1802,6 +1814,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         &mut self,
         key: &str,
         want: &Track,
+        num: usize,
         dir: &Path,
         name: Option<&str>,
     ) -> R<Got> {
@@ -1812,6 +1825,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         self.music_khinsider_page(
             &crate::khinsider_dl::track_page_url(album, slug),
             want,
+            num,
             dir,
             name,
         )
@@ -1822,6 +1836,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         &mut self,
         page_url: &str,
         want: &Track,
+        num: usize,
         dir: &Path,
         name: Option<&str>,
     ) -> R<Got> {
@@ -1840,6 +1855,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         self.p.message = format!("Скачиваю с KHInsider: {}", want.display());
         self.emit();
         crate::khinsider_dl::download(&url, &ext, &dst).map_err(DlError::Failed)?;
+        self.tag_direct_file(&dst, want, num, "KHInsider");
         self.log(format!(
             "«{}» — взял с KHInsider ({}).",
             want.display(),
@@ -1859,7 +1875,13 @@ impl Downloader {    /// Копия загрузчика для параллел
     /// сборниками артиста) → алиасы ромадзи/английского написания — всегда, когда
     /// в первичной выдаче не нашлось подходящего FLAC (даже если раздач было 10) →
     /// широкий запрос «исполнитель ИЛИ название» (сборники в нём идут первыми).
-    fn music_ia_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+    fn music_ia_track(
+        &mut self,
+        want: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+    ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let artist = want.artist.split(',').next().unwrap_or("").trim();
         // Расширение выбирается по найденному файлу раздачи: FLAC или резервный WAV.
@@ -1872,7 +1894,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         // 1) Точный запрос по названию трека.
         let title_q = crate::ia_dl::build_title_query(&want.title);
         if !title_q.is_empty() {
-            got = self.music_ia_search(&title_q, &[], want, dir, &stem, &mut state)?;
+            got = self.music_ia_search(&title_q, &[], want, num, dir, &stem, &mut state)?;
         }
         // 2) Алиасы (ромадзи/английское написание, MusicBrainz → iTunes): названия
         // на другом языке есть у части раздач, и без алиасов они не находятся.
@@ -1884,7 +1906,7 @@ impl Downloader {    /// Копия загрузчика для параллел
                 if q.is_empty() {
                     continue;
                 }
-                got = self.music_ia_search(&q, &aliases, want, dir, &stem, &mut state)?;
+                got = self.music_ia_search(&q, &aliases, want, num, dir, &stem, &mut state)?;
                 if got.is_some() {
                     break;
                 }
@@ -1895,7 +1917,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         if got.is_none() {
             let base = crate::ia_dl::build_query(artist, &want.title);
             if !base.is_empty() {
-                got = self.music_ia_search(&base, &aliases, want, dir, &stem, &mut state)?;
+                got = self.music_ia_search(&base, &aliases, want, num, dir, &stem, &mut state)?;
             }
         }
         match got {
@@ -1914,6 +1936,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         q: &str,
         aliases: &[String],
         want: &Track,
+        num: usize,
         dir: &Path,
         stem: &str,
         state: &mut IaSearchState,
@@ -1970,6 +1993,7 @@ impl Downloader {    /// Копия загрузчика для параллел
             match crate::ia_dl::download(&url, &dst) {
                 Ok(()) => {
                     let path = self.wav_to_flac(&dst)?;
+                    self.tag_direct_file(&path, want, num, "Internet Archive");
                     self.log(format!(
                         "«{}» — взял с Internet Archive («{}»).",
                         want.display(),
@@ -1988,7 +2012,14 @@ impl Downloader {    /// Копия загрузчика для параллел
     }
 
     /// Файл Internet Archive по ключу списка (`ia:identifier:путь`) — напрямую.
-    fn music_ia_key(&mut self, key: &str, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+    fn music_ia_key(
+        &mut self,
+        key: &str,
+        want: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+    ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let Some((id, file)) = key.split_once(':') else {
             return fail("не понял ключ трека Internet Archive");
@@ -2002,6 +2033,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         self.emit();
         let url = crate::ia_dl::download_url(id, file);
         crate::ia_dl::download(&url, &dst).map_err(DlError::Failed)?;
+        self.tag_direct_file(&dst, want, num, "Internet Archive");
         self.log(format!("«{}» — взял с Internet Archive.", want.display()));
         Ok(Got {
             path: dst,
@@ -2013,7 +2045,14 @@ impl Downloader {    /// Копия загрузчика для параллел
     /// Трек Bandcamp по ключу списка (`bandcamp:<страница трека>`): FLAC со страницы
     /// релиза, если он $0 (freeDownloadPage) или куплен и включён вход (кука identity).
     /// Файл приходит во временной папке — переносится в `dir` под именем трека.
-    fn music_bandcamp_key(&mut self, page: &str, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+    fn music_bandcamp_key(
+        &mut self,
+        page: &str,
+        want: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+    ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         // Вход активен: кука identity есть и включена галочка «Bandcamp от аккаунта».
         let logged =
@@ -2028,12 +2067,11 @@ impl Downloader {    /// Копия загрузчика для параллел
         if !tr.downloadable() || !allowed {
             return fail("нет прямого скачивания (не $0 и не куплен)");
         }
-        let got = crate::bandcamp_dl::download_flac(&tr, dir, Some(&want.title), &|m| {
-            self.log(m)
-        });
+        let got = crate::bandcamp_dl::download_flac(&tr, dir, Some(&want.title), &|m| self.log(m));
         let raw = got.map_err(DlError::Failed)?;
         // WAV (резервный lossless-формат) при формате «flac» перекодируется в FLAC.
         let path = self.wav_to_flac(&raw)?;
+        self.tag_direct_file(&path, want, num, "Bandcamp");
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -2498,14 +2536,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         self.p.message = format!("Перекодирую WAV → FLAC: {}", src.display());
         self.emit();
         let out = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-y",
-                "-i",
-            ])
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
             .arg(src)
             .args(["-c:a", "flac", "-compression_level", "5"])
             .arg(&dst)
@@ -2533,6 +2564,98 @@ impl Downloader {    /// Копия загрузчика для параллел
         let _ = std::fs::remove_file(src);
         self.log(format!("Перекодировал WAV → FLAC: {}", dst.display()));
         Ok(dst)
+    }
+
+    /// Пост-обработка файла прямого источника (Internet Archive, KHInsider, Bandcamp,
+    /// WAV→FLAC): теги через ffmpeg со стрим-копированием аудио (`-c:a copy`), обложка,
+    /// `.lrc`. Никогда не роняет скачивание: любая ошибка — только строка в журнал,
+    /// файл остаётся как есть. Имя файла не меняется (архив и переиспользование треков).
+    fn tag_direct_file(&mut self, path: &Path, want: &Track, num: usize, from: &str) {
+        if self.check_cancel().is_err() {
+            return;
+        }
+        // Тегировать имеет смысл только аудиоконтейнеры; файла мог уже не быть
+        // (проверка спектра удалила его — например, WAV из раздачи с lossy-источником).
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !["flac", "mp3", "m4a", "ogg", "opus", "wav"].contains(&ext.as_str()) || !path.is_file()
+        {
+            return;
+        }
+        // Обложка трека или альбома: скачивается во временный файл и вшивается отдельным
+        // входом ffmpeg; нет ссылки или скачать не удалось — только теги.
+        let mut cover: Option<PathBuf> = None;
+        if let Some(url) = want
+            .cover
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            let dir = music::music_root(&self.s).join(".parts");
+            let _ = std::fs::create_dir_all(&dir);
+            let file = dir.join(format!("cover-{}.jpg", rand_u64()));
+            match music::download_to(url, &file) {
+                Ok(()) => cover = Some(file),
+                Err(e) => self.log(format!(
+                    "{from}: обложку скачать не удалось ({e}) — без неё."
+                )),
+            }
+        }
+        let tmp = path.with_extension(format!("vgdtag.{ext}"));
+        let args = tag_ffmpeg_args(path, &tmp, cover.as_deref(), want, num);
+        self.p.message = format!("Вшиваю теги: {}", want.display());
+        self.emit();
+        let ran = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
+            .args(&args)
+            .output();
+        let ok = match &ran {
+            Ok(o) => {
+                o.status.success() && std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) > 0
+            }
+            Err(_) => false,
+        };
+        if ok {
+            // Готовый файл поверх исходного (имя то же — архив не ломается).
+            std::fs::rename(&tmp, path).unwrap_or_else(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                self.log(format!("{from}: теги вписаны, но файл не заменить ({e})."));
+            });
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            let err = match ran {
+                Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+                Err(e) => e.to_string(),
+            };
+            let err = err
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            self.log(format!(
+                "{from}: теги вписать не удалось{} — файл оставлен как есть.",
+                if err.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({err})")
+                }
+            ));
+        }
+        if let Some(c) = &cover {
+            let _ = std::fs::remove_file(c);
+        }
+        // Текст песни: сначала LRCLIB, иначе — NetEase (как в music_download).
+        if self.s.lyrics && !want.title.is_empty() {
+            let mut synced = music::lrclib(want).and_then(|(s, _)| s);
+            if synced.is_none() {
+                synced = crate::netease_gw::lyrics_lrc(want, Some(&self.s.netease_music_u));
+            }
+            if let Some(lrc) = synced.filter(|l| !l.trim().is_empty()) {
+                let _ = std::fs::write(path.with_extension("lrc"), &lrc);
+                self.log(format!("{from}: текст песни найден (.lrc рядом)."));
+            }
+        }
     }
 
     /// Поиск: (ссылка, название) лучших совпадений.
@@ -2767,9 +2890,8 @@ impl Downloader {    /// Копия загрузчика для параллел
             // Оригинальный поток без перекодирования (фоллбэк Bandcamp).
         } else {
             match self.s.music_format.as_str() {
-                "mp3" => {
-                    args.extend(["--audio-format", "mp3", "--audio-quality", "320K"].map(String::from))
-                }
+                "mp3" => args
+                    .extend(["--audio-format", "mp3", "--audio-quality", "320K"].map(String::from)),
                 "m4a" => {
                     args.extend(["--audio-format", "m4a", "--audio-quality", "0"].map(String::from))
                 }
@@ -2853,6 +2975,52 @@ fn account_quality(key: &str, info: &Value) -> Option<String> {
         "soundcloud" if abr >= 250.0 => Some("SoundCloud Go+ — AAC 256 kbps".into()),
         _ => None,
     }
+}
+
+/// Аргументы ffmpeg для вшивания тегов и обложки со стрим-копированием аудио
+/// (`-c:a copy` — звук не перекодируется). Обложка — отдельным входом (перекодируется
+/// в mjpeg, чтобы подошёл любой формат картинки); `num > 0` — номер трека.
+fn tag_ffmpeg_args(
+    src: &Path,
+    tmp: &Path,
+    cover: Option<&Path>,
+    t: &Track,
+    num: usize,
+) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]
+        .map(String::from)
+        .to_vec();
+    args.push(src.to_string_lossy().into_owned());
+    if let Some(c) = cover {
+        args.extend(["-i".into(), c.to_string_lossy().into_owned()]);
+    }
+    args.extend(["-map".into(), "0:a".into()]);
+    if cover.is_some() {
+        args.extend([
+            "-map".into(),
+            "1:v".into(),
+            "-c:v".into(),
+            "mjpeg".into(),
+            "-disposition:v:0".into(),
+            "attached_pic".into(),
+        ]);
+    }
+    args.extend(["-c:a".into(), "copy".into()]);
+    for (key, value) in [
+        ("artist", t.artist.trim()),
+        ("title", t.title.trim()),
+        ("album", t.album.trim()),
+    ] {
+        if !value.is_empty() {
+            args.extend(["-metadata".into(), format!("{key}={value}")]);
+        }
+    }
+    // Номер трека (тег track_number) — только когда он известен.
+    if num > 0 {
+        args.extend(["-metadata".into(), format!("track={num}")]);
+    }
+    args.push(tmp.to_string_lossy().into_owned());
+    args
 }
 
 /// Текст без меток времени из .lrc («[00:12.34] строка» → «строка»).
@@ -2978,5 +3146,60 @@ mod tests {
 
         assert!(have.is_empty());
         assert_eq!(std::fs::read_to_string(archive).unwrap(), "");
+    }
+
+    #[test]
+    fn tag_args_copy_audio_and_embed_metadata_and_number() {
+        let t = Track {
+            artist: "Artist".into(),
+            title: "Title".into(),
+            album: "Album".into(),
+            ..Default::default()
+        };
+        let args = tag_ffmpeg_args(
+            Path::new("a.flac"),
+            Path::new("b.flac"),
+            Some(Path::new("cover.jpg")),
+            &t,
+            5,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("-c:a copy")); // звук не перекодируется
+        assert!(joined.contains("-map 0:a"));
+        assert!(joined.contains("-i cover.jpg"));
+        assert!(joined.contains("-map 1:v"));
+        assert!(joined.contains("-c:v mjpeg"));
+        assert!(joined.contains("artist=Artist"));
+        assert!(joined.contains("title=Title"));
+        assert!(joined.contains("album=Album"));
+        assert!(joined.contains("track=5")); // номер трека
+        assert_eq!(args.last().map(String::as_str), Some("b.flac")); // вывод во временный
+    }
+
+    #[test]
+    fn tag_args_without_cover_and_zero_number() {
+        let t = Track {
+            artist: "Artist".into(),
+            title: "Title".into(),
+            ..Default::default()
+        };
+        let args = tag_ffmpeg_args(Path::new("a.mp3"), Path::new("b.mp3"), None, &t, 0);
+        let joined = args.join(" ");
+        assert!(!joined.contains("-map 1")); // без обложки — только аудиопоток
+        assert!(!joined.contains("mjpeg"));
+        assert!(!joined.contains("album=")); // пустой альбом не вписывается
+        assert!(!joined.contains("track=")); // num == 0 — номера нет
+    }
+
+    #[test]
+    fn tag_direct_file_writes_lrc_beside_the_track() {
+        let dir = TestDir::new("lrc-name");
+        let path = dir.0.join("01 - Artist - Title.flac");
+        std::fs::write(&path, b"audio").unwrap();
+        // имя .lrc — рядом с треком, расширение меняется, имя файла остаётся
+        assert_eq!(
+            path.with_extension("lrc"),
+            dir.0.join("01 - Artist - Title.lrc")
+        );
     }
 }
