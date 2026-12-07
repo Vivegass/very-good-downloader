@@ -1127,6 +1127,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             self.ui_netease_row(ui);
             ui_kit::SettingCard::divider(ui);
+            self.ui_khinsider_row(ui);
+            ui_kit::SettingCard::divider(ui);
             self.ui_zvuk_row(ui);
             ui_kit::SettingCard::divider(ui);
             indexed_row(ui, "куки для 18+ и закрытых", "берутся только при необходимости; firefox или cookies.txt обычно удобнее зашифрованных кук chrome", None, |ui| {
@@ -1538,6 +1540,32 @@ impl App {
                         .hint_text("music_u")
                         .desired_width(160.0),
                 );
+            },
+        );
+    }
+
+    fn ui_khinsider_row(&mut self, ui: &mut egui::Ui) {
+        let state = vgd::khinsider_web::state(); // "ready" | "expired" | "none"
+        let (kind, label) = match state.as_str() {
+            "ready" => (ui_kit::StatusKind::Ok, "активен"),
+            "expired" => (ui_kit::StatusKind::Warn, "нужно обновить"),
+            _ => (ui_kit::StatusKind::Neutral, "не пройден"),
+        };
+        indexed_row(
+            ui,
+            "khinsider (cloudflare)",
+            "осты игр с khinsider.com: flac в lossless и mp3 в lossy; сайт за cloudflare — раз в пару недель подтверждайте проверку",
+            Some(ui_kit::StatusBadge::new(kind, label)),
+            |ui| {
+                if small_button("пройти проверку")
+                    .min_width(dens(156.0))
+                    .show(ui)
+                    .clicked()
+                {
+                    if let Err(error) = vgd::khinsider_web::open_login() {
+                        self.status = format!("khinsider: {error}");
+                    }
+                }
             },
         );
     }

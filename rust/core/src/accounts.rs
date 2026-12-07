@@ -253,8 +253,8 @@ impl MusicSource {
 /// режиме при lossless-формате поднимаются наверх (см. `source_order`).
 /// `deezer` — прямое скачивание с Deezer через пул публичных ARL (без входа);
 /// `hires` — Hi-Res шлюз (Tidal/Qobuz), отдаёт только настоящий lossless,
-/// в mp3-формате пропускается; `khinsider` — осты игр с KHInsider (FLAC в lossless,
-/// MP3 в lossy); `ia` — оригинальные FLAC-раздачи Internet Archive (только lossless);
+/// в mp3-формате пропускается; `khinsider` — осты игр с KHInsider (FLAC в lossless, MP3 в lossy),
+/// активен после проверки Cloudflare; `ia` — оригинальные FLAC-раздачи Internet Archive (только lossless);
 /// `netease` — пул публичных шлюзов NetEase (Meting/NCMA), только настоящий FLAC;
 /// `zvuk` — прямой FLAC «Звука», активен только при заданном `zvuk_token`.
 pub const SOURCES: [(&str, &str); 14] = [
@@ -293,6 +293,8 @@ pub fn active(s: &Settings, kind: &str) -> bool {
         "zvuk" => !s.zvuk_token.trim().is_empty(),
         // NetEase без VIP-cookie/своих шлюзов отдаёт только MP3-превью.
         "netease" => netease_ready(s),
+        // KHInsider работает только с куками пользователя: проверка cloudflare пройдена.
+        "khinsider" => crate::khinsider_dl::state_ready(),
         _ => false,
     }
 }
@@ -348,10 +350,8 @@ pub fn source_order(s: &Settings) -> Vec<&'static str> {
             .collect();
     }
     let mut order = order_with(&user_order(s), |k| active(s, k));
-    // KHInsider в авто-каскаде всегда упирается в Cloudflare 403 и даёт пустой
-    // прогон: по умолчанию его пропускаем. Прямые ссылки и расширение браузера
-    // работают через отдельные страницы, а явный строгий список выше не трогаем.
-    order.retain(|k| *k != "khinsider");
+    // khinsider участвует в авто-каскаде только когда проверка cloudflare пройдена
+    // (khinsider_state == ready): активность решает accounts::active.
     if lossless(s) && cfg!(feature = "p2p") {
         // Вырезаем P2P-источники и ставим их в начало, в порядке soulseek → trackers.
         let mut p2p: Vec<&'static str> = order
@@ -656,16 +656,26 @@ mod tests {
         };
         assert_eq!(source_order(&s), vec!["youtube", "deezer"]);
         // В обычном режиме недостающее (все новые источники) добавляется в конец,
-        // в порядке SOURCES: ia, netease, zvuk. KHInsider из авто-каскада исключён
-        // (Cloudflare 403), но явный строгий список его по-прежнему уважает.
+        // в порядке SOURCES: hires, khinsider, ia, netease, zvuk. KHInsider участвует
+        // в авто-каскаде (активен после проверки cloudflare), явный строгий список
+        // его по-прежнему уважает.
         let s = Settings {
             music_order: vec!["youtube".into(), "deezer".into()],
             music_format: "flac".into(),
             ..Settings::default()
         };
         let order = source_order(&s);
-        assert_eq!(&order[order.len() - 3..], &["ia", "netease", "zvuk"]);
-        assert!(!order.contains(&"khinsider"));
+        assert!(
+            order.contains(&"khinsider"),
+            "khinsider теперь присутствует в обычном порядке (активность решает проверка cloudflare)"
+        );
+        // хвост без khinsider — как раньше (позиция khinsider зависит от пройденной проверки)
+        let tail: Vec<&str> = order
+            .iter()
+            .copied()
+            .filter(|k| *k != "khinsider")
+            .collect();
+        assert_eq!(&tail[tail.len() - 4..], &["hires", "ia", "netease", "zvuk"]);
         let strict = Settings {
             custom_source_priority: true,
             music_order: vec!["khinsider".into(), "ia".into()],

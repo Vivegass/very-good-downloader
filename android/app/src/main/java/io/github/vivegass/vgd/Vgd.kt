@@ -67,6 +67,7 @@ object Vgd {
                     }
                 }
                 io.github.vivegass.vgd.core.setVkSearcher(VkAgent)
+                io.github.vivegass.vgd.core.setKhinsiderSearcher(KhinsiderAgent)
                 io.github.vivegass.vgd.core.setSpotifyPage(SpotifyAgent)
                 // yt-dlp, вшитый в APK, стареет (2025.11 уже не качает SoundCloud): обновить до первой загрузки,
                 // иначе первая же ссылка из «Поделиться» пошла бы старым
