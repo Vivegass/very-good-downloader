@@ -54,6 +54,7 @@ import java.io.File
  *   при повторе» остаётся) и в аккаунт ядра (`accounts/youtube.txt`): с Premium музыка YouTube Music — AAC 256.
  *   Google может не пустить во встроенный браузер — тогда `cookies.txt` с ПК.
  * - SoundCloud: куки → `accounts/soundcloud.txt` (с Go+ — AAC 256 и полные треки Go+).
+ * - Bandcamp: куки → `accounts/bandcamp.txt` (кука identity — прямой FLAC бесплатных ($0) и купленных релизов).
  */
 class LoginActivity : ComponentActivity() {
     private var web: WebView? = null
@@ -70,6 +71,7 @@ class LoginActivity : ComponentActivity() {
         val title = when (site) {
             VK -> "Вход в VK"
             SOUNDCLOUD -> "Вход в SoundCloud"
+            BANDCAMP -> "Вход в Bandcamp"
             else -> "Вход в YouTube"
         }
         val start = when (site) {
@@ -79,6 +81,7 @@ class LoginActivity : ComponentActivity() {
                 "https://m.vk.com/"
             }
             SOUNDCLOUD -> "https://soundcloud.com/"
+            BANDCAMP -> "https://bandcamp.com/"
             else -> "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F"
         }
         setContent {
@@ -293,6 +296,9 @@ class LoginActivity : ComponentActivity() {
                 }
                 if (logged) done(SOUNDCLOUD)
             }
+            BANDCAMP -> {
+                if (cm.getCookie("https://bandcamp.com")?.contains("identity=") == true) done(BANDCAMP)
+            }
             YOUTUBE -> {
                 val logged = url.contains("youtube.com") && listOf(
                     "https://www.youtube.com",
@@ -357,6 +363,13 @@ class LoginActivity : ComponentActivity() {
                 ), "SoundCloud")
                 Vgd.addLog(if (text != null && saveAccount("soundcloud", text)) "SoundCloud: вход выполнен" else "SoundCloud: вход не найден — куки не сохранены")
             }
+            BANDCAMP -> {
+                val text = netscape(listOf(
+                    "https://bandcamp.com" to ".bandcamp.com",
+                    "https://secure.bandcamp.com" to ".bandcamp.com",
+                ), "Bandcamp")
+                Vgd.addLog(if (text != null && saveAccount("bandcamp", text)) "Bandcamp: вход выполнен" else "Bandcamp: вход не найден — куки не сохранены")
+            }
             else -> {
                 val n = saveYoutubeCookies(this)
                 Vgd.addLog(if (n > 0) "YouTube: сохранено кук — $n (cookies.txt)" else "YouTube: вход не найден — куки не сохранены")
@@ -381,6 +394,7 @@ class LoginActivity : ComponentActivity() {
         const val VK = "vk"
         const val YOUTUBE = "youtube"
         const val SOUNDCLOUD = "soundcloud"
+        const val BANDCAMP = "bandcamp"
 
         fun intent(ctx: Context, site: String, mode: String = MODE_DEFAULT) = Intent(ctx, LoginActivity::class.java)
             .putExtra(EXTRA_SITE, site)
@@ -398,6 +412,19 @@ class LoginActivity : ComponentActivity() {
             cm.flush()
             VkAgent.setLogged(false)
             VkAgent.reset()
+        }
+
+        /** Гасим куки bandcamp.com в WebView (аккаунт ядра удаляет accountLogout). */
+        fun logoutBandcamp() {
+            val cm = CookieManager.getInstance()
+            for (url in listOf("https://bandcamp.com", "https://secure.bandcamp.com")) {
+                val raw = cm.getCookie(url) ?: continue
+                raw.split(';').map { it.trim() }.filter { it.contains('=') }.forEach { cookie ->
+                    val name = cookie.substringBefore('=')
+                    cm.setCookie(url, "$name=; Max-Age=0; Path=/")
+                }
+            }
+            cm.flush()
         }
 
         fun cookiesFile(ctx: Context) = File(File(ctx.filesDir, "vgd"), "cookies.txt")
