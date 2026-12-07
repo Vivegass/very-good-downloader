@@ -174,6 +174,9 @@ class ScreensTest(private val style: String, private val dark: Boolean) {
         rule.onNode(androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.HorizontalScrollAxisRange))
             .performScrollToNode(hasText("Аккаунты"))
         rule.onNodeWithText("Аккаунты").performClick()
+        // Bandcamp сместил Soulseek ниже сгиба — доскроллить до «Deezer (ARL)» под ним, иначе клик уходит под навбар.
+        rule.onNode(androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange))
+            .performScrollToNode(hasText("Deezer (ARL)"))
         rule.onNodeWithText(rowText).performClick()
         rule.onNodeWithText("Логин").performTextInput("tester")
         rule.onNodeWithText("Пароль").performTextInput("secret")
