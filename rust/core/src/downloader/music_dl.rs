@@ -1733,6 +1733,18 @@ impl Downloader {
         Some(path)
     }
 
+    /// Эталонный отрывок звука трека для сверки по отпечатку: Deezer → iTunes →
+    /// превью исходного сервиса (`preview_url`). None — эталона нет, сверять нечем.
+    fn reference_sample(&mut self, want: &Track) -> Option<PathBuf> {
+        let url = music::preview_url_for(want)?;
+        self.p.message = format!("Беру образец звука: {}", want.display());
+        self.emit();
+        let path = music::music_root(&self.s)
+            .join(".parts")
+            .join(format!("sample-{}.mp3", rand_u64()));
+        music::download_to(&url, &path).ok().map(|_| path)
+    }
+
     /// KHInsider для каскада: поиск альбома по названию → трек с совпадающим названием
     /// (и длительностью) → прямая ссылка с его страницы: `.flac` в lossless, `.mp3` в lossy.
     fn music_khinsider_track(
@@ -1758,6 +1770,8 @@ impl Downloader {
             albums.sort_by_key(|(_, title)| (music::normalize(title) != album) as u8);
         }
         let mut last = String::from("на KHInsider похожего трека нет");
+        // Эталон звука (превью трека) качается один раз — при первом скачанном кандидате.
+        let mut sample: Option<Option<PathBuf>> = None;
         for (album, _) in albums.into_iter().take(3) {
             let html = match crate::khinsider_dl::fetch(&crate::khinsider_dl::album_url(&album)) {
                 Ok(h) => h,
@@ -1794,7 +1808,7 @@ impl Downloader {
             // внешние данные не мутируем).
             let mut tagged = want.clone();
             tagged.cover = a.cover.clone();
-            match self.music_khinsider_page(&page, &tagged, num, dir, name) {
+            match self.music_khinsider_page(&page, &tagged, num, dir, name, &mut sample) {
                 Ok(g) => return Ok(g),
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => last = m,
@@ -1816,12 +1830,14 @@ impl Downloader {
         let Some((album, slug)) = key.split_once(':') else {
             return fail("не понял ключ трека KHInsider");
         };
+        let mut sample: Option<Option<PathBuf>> = None;
         self.music_khinsider_page(
             &crate::khinsider_dl::track_page_url(album, slug),
             want,
             num,
             dir,
             name,
+            &mut sample,
         )
     }
 
@@ -1833,6 +1849,7 @@ impl Downloader {
         num: usize,
         dir: &Path,
         name: Option<&str>,
+        sample: &mut Option<Option<PathBuf>>,
     ) -> R<Got> {
         let html = crate::khinsider_dl::fetch(page_url).map_err(DlError::Failed)?;
         let page = crate::khinsider_dl::parse_track_page(&html).map_err(DlError::Failed)?;
@@ -1849,6 +1866,29 @@ impl Downloader {
         self.p.message = format!("Скачиваю с KHInsider: {}", want.display());
         self.emit();
         crate::khinsider_dl::download(&url, &ext, &dst).map_err(DlError::Failed)?;
+        // Проверка по звуку: тот ли это трек, а не однофамилец из чужого альбома
+        // (эталон — превью трека, как у остальных источников каскада).
+        if sample.is_none() {
+            *sample = Some(self.reference_sample(want));
+        }
+        if let Some(Some(sp)) = sample {
+            self.p.message = format!("Сверяю по звуку: {}", want.display());
+            self.emit();
+            match crate::fingerprint::compare(sp, &dst) {
+                Some(sim) if sim < crate::fingerprint::SAME_MIN => {
+                    self.log(format!(
+                        "«{}»: на KHInsider нашёлся {}, но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
+                        want.display(),
+                        ext,
+                        sim * 100.0
+                    ));
+                    let _ = std::fs::remove_file(&dst);
+                    let _ = std::fs::remove_file(dst.with_extension("lrc"));
+                    return fail("звук не совпал с оригиналом");
+                }
+                _ => {}
+            }
+        }
         self.tag_direct_file(&dst, want, num, "KHInsider");
         self.log(format!(
             "«{}» — взял с KHInsider ({}).",
@@ -1885,10 +1925,25 @@ impl Downloader {
             last: String::from("в Internet Archive похожего FLAC нет"),
         };
         let mut got: Option<Got> = None;
+        // Латинские алиасы исполнителя: авторы раздач archive.org обычно латиницей,
+        // кириллические/CJK-запросы без них исполнителя не сверят.
+        let artist_aliases = crate::ia_dl::artist_alias_variants(artist);
+        // Эталон звука (превью трека) качается один раз — при первом скачанном кандидате.
+        let mut sample: Option<Option<PathBuf>> = None;
         // 1) Точный запрос по названию трека.
         let title_q = crate::ia_dl::build_title_query(&want.title);
         if !title_q.is_empty() {
-            got = self.music_ia_search(&title_q, &[], want, num, dir, &stem, &mut state)?;
+            got = self.music_ia_search(
+                &title_q,
+                &[],
+                want,
+                num,
+                dir,
+                &stem,
+                &artist_aliases,
+                &mut sample,
+                &mut state,
+            )?;
         }
         // 2) Алиасы (ромадзи/английское написание, MusicBrainz → iTunes): названия
         // на другом языке есть у части раздач, и без алиасов они не находятся.
@@ -1900,7 +1955,17 @@ impl Downloader {
                 if q.is_empty() {
                     continue;
                 }
-                got = self.music_ia_search(&q, &aliases, want, num, dir, &stem, &mut state)?;
+                got = self.music_ia_search(
+                    &q,
+                    &aliases,
+                    want,
+                    num,
+                    dir,
+                    &stem,
+                    &artist_aliases,
+                    &mut sample,
+                    &mut state,
+                )?;
                 if got.is_some() {
                     break;
                 }
@@ -1911,7 +1976,17 @@ impl Downloader {
         if got.is_none() {
             let base = crate::ia_dl::build_query(artist, &want.title);
             if !base.is_empty() {
-                got = self.music_ia_search(&base, &aliases, want, num, dir, &stem, &mut state)?;
+                got = self.music_ia_search(
+                    &base,
+                    &aliases,
+                    want,
+                    num,
+                    dir,
+                    &stem,
+                    &artist_aliases,
+                    &mut sample,
+                    &mut state,
+                )?;
             }
         }
         match got {
@@ -1925,6 +2000,7 @@ impl Downloader {
     /// подходящего нет (причина — в `state.last`); раздачи из `checked` пропускаются,
     /// они уже проверялись в предыдущем запросе. Обрыв связи — `Err`: загрузчик
     /// дождётся сети и повторит трек целиком.
+    #[allow(clippy::too_many_arguments)]
     fn music_ia_search(
         &mut self,
         q: &str,
@@ -1933,6 +2009,8 @@ impl Downloader {
         num: usize,
         dir: &Path,
         stem: &str,
+        artist_aliases: &[String],
+        sample: &mut Option<Option<PathBuf>>,
         state: &mut IaSearchState,
     ) -> R<Option<Got>> {
         let cands = match crate::ia_dl::search_items(q, 10) {
@@ -1948,6 +2026,10 @@ impl Downloader {
         for cand in cands {
             if !state.checked.insert(cand.id.clone()) {
                 continue; // уже проверяли в предыдущем запросе
+            }
+            // Шеллак-78 (`78_…`) — мимо ещё до запроса метаданных.
+            if crate::ia_dl::junk_identifier(&cand.id, want) {
+                continue;
             }
             self.p.message = format!(
                 "Internet Archive: «{}» — проверяю раздачу…",
@@ -1965,7 +2047,8 @@ impl Downloader {
                     continue;
                 }
             };
-            let Some(f) = crate::ia_dl::find_file_with_aliases(&item, want, aliases) else {
+            let Some(f) = crate::ia_dl::find_file_precise(&item, want, aliases, artist_aliases)
+            else {
                 continue;
             };
             // Резервный WAV скачивается в .wav и перекодируется в FLAC; FLAC — сразу в .flac.
@@ -1986,6 +2069,49 @@ impl Downloader {
             self.emit();
             match crate::ia_dl::download(&url, &dst) {
                 Ok(()) => {
+                    // Длительности в метаданных раздачи не было — сверяется реальная
+                    // (ffmpeg): дальше ±7 с от искомой это точно не тот трек.
+                    if let Some(wd) = want.duration.filter(|d| *d > 0.0) {
+                        if f.length.is_none() {
+                            let real = crate::media::probe(&dst).duration;
+                            if real > 0.0 && (real - wd).abs() > 7.0 {
+                                self.log(format!(
+                                    "Internet Archive: «{}» — длительность файла {:.0} с не совпала с искомой ({:.0} с) — мимо.",
+                                    item.title, real, wd
+                                ));
+                                let _ = std::fs::remove_file(&dst);
+                                let _ = std::fs::remove_file(dst.with_extension("lrc"));
+                                state.last = format!(
+                                    "длительность не совпала ({real:.0} с вместо {wd:.0} с)"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    // Проверка по звуку: тот ли это трек, а не однофамилец из чужого
+                    // альбома (эталон — превью трека, как у остальных источников).
+                    if sample.is_none() {
+                        *sample = Some(self.reference_sample(want));
+                    }
+                    if let Some(Some(sp)) = sample {
+                        self.p.message = format!("Сверяю по звуку: {}", want.display());
+                        self.emit();
+                        match crate::fingerprint::compare(sp, &dst) {
+                            Some(sim) if sim < crate::fingerprint::SAME_MIN => {
+                                self.log(format!(
+                                    "«{}»: на Internet Archive нашёлся {}, но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
+                                    want.display(),
+                                    if is_wav { "wav" } else { "flac" },
+                                    sim * 100.0
+                                ));
+                                let _ = std::fs::remove_file(&dst);
+                                let _ = std::fs::remove_file(dst.with_extension("lrc"));
+                                state.last = "звук не совпал с оригиналом".into();
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     let path = self.wav_to_flac(&dst)?;
                     self.tag_direct_file(&path, want, num, "Internet Archive");
                     self.log(format!(
