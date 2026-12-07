@@ -5,7 +5,9 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::{fail, first_line, rand_u64, str_of, CascadeAttempt, DlError, Downloader, Progress, R};
+use super::{
+    fail, first_line, kill_tree, rand_u64, str_of, CascadeAttempt, DlError, Downloader, Progress, R,
+};
 use crate::music::{self, MusicList, Track};
 use crate::net::is_network_error;
 use crate::sort::safe_name;
@@ -160,6 +162,76 @@ fn yandex_codec_ok(format: &str, codec: &str) -> bool {
     } else {
         true
     }
+}
+
+/// VK id из ключа трека: `vk:{owner_id}_{audio_id}` (расширение) или
+/// `vkname:{owner_id}_{audio_id}` (ссылка без входа) → «{owner_id}_{audio_id}»
+/// для `vk::by_id`. Хвост после первых двух сегментов (ключ доступа) не теряем.
+fn vk_audio_id_from_key(key: &str) -> Option<String> {
+    let id = key
+        .strip_prefix("vk:")
+        .or_else(|| key.strip_prefix("vkname:"))?
+        .trim();
+    let mut parts = id.split('_');
+    let owner = parts.next()?;
+    let audio = parts.next()?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(owner.trim_start_matches('-')) || !digits(audio) {
+        return None;
+    }
+    if !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        Some(id.to_string())
+    } else {
+        Some(format!("{owner}_{audio}"))
+    }
+}
+
+/// Id трека Яндекс Музыки: из ключа `yandex:{id}` или из страницы
+/// `music.yandex.*/track/{id}` / `.../album/{aid}/track/{tid}` в `source`.
+fn yandex_track_id(t: &Track) -> Option<String> {
+    if let Some(id) = t.key.strip_prefix("yandex:") {
+        let id = id.trim();
+        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(id.to_string());
+        }
+    }
+    let src = t.source.as_deref()?;
+    if !src.contains("music.yandex.") {
+        return None;
+    }
+    let segs: Vec<&str> = src.split('/').collect();
+    for (i, seg) in segs.iter().enumerate() {
+        if *seg == "track" {
+            if let Some(next) = segs.get(i + 1) {
+                let id: String = next.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !id.is_empty() {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `source` — уже прямая ссылка на поток (CDN/медиа URL), а не страница сервиса:
+/// её можно сразу отдать в ffmpeg-окно эталона, без резолверов.
+fn is_direct_stream_url(u: &str) -> bool {
+    let u = u.trim();
+    if !u.starts_with("http") {
+        return false;
+    }
+    let host = crate::http::host(u).to_ascii_lowercase();
+    host.contains("sndcdn")
+        || host.contains("vkuseraudio")
+        || u.contains("/media/soundcloud:tracks:")
+        || u.split(['?', '#']).next().is_some_and(|p| {
+            let p = p.to_ascii_lowercase();
+            p.ends_with(".m3u8") || p.ends_with(".mp3")
+        })
 }
 
 /// FLAC, спрятанный в контейнере MP4/M4A, надо пересобрать в обычный .flac: Яндекс отдаёт
@@ -1213,11 +1285,13 @@ impl Downloader {
             queries.retain(|(k, _, _)| *k == only.as_str());
         }
         let mut last_err = String::from("ничего похожего не нашлось");
-        // Образец для проверки по звуку: 30 с оригинала с Deezer (скачивается один раз, если понадобится).
-        let mut sample: Option<Option<PathBuf>> = if self.s.music_verify {
-            None
+        // Эталон для проверки по звуку: строится один раз при первом кандидате
+        // (preview сервиса → Deezer/iTunes → ленивый нативный поток), дальше — кэш.
+        // Сверка выключена настройкой — кэш сразу resolved-None, шагов каскада нет.
+        let mut sample = if self.s.music_verify {
+            crate::fingerprint::ReferenceCache::new()
         } else {
-            Some(None)
+            crate::fingerprint::ReferenceCache::disabled()
         };
         let mut tried = std::collections::HashSet::new();
         // P2P-запрос: один на источник (Soulseek или трекеры) — качает напрямую,
@@ -1261,12 +1335,23 @@ impl Downloader {
                     self.emit();
                     match self.music_p2p_track(&p2p_query, &want, dir, name, kind) {
                         Ok(g) => {
-                            if self.anti_fake_ok(&g.path, &want, &g.from) {
-                                self.cascade(kind, "ok", format!("взял на {label}"));
-                                break 'search Ok(g);
+                            if !self.anti_fake_ok(&g.path, &want, &g.from) {
+                                self.cascade(kind, "failed", "flac пережат из lossy (спектр)");
+                                last_err = "нашёлся flac, но пережат из lossy".into();
+                            } else {
+                                // Тот ли это трек по звуку (эталон — каскад
+                                // preview/каталоги/ленивый нативный, один на всех кандидатов).
+                                match self.sample_check(&mut sample, &want, &g.path, label) {
+                                    Ok(_) => {
+                                        self.cascade(kind, "ok", format!("взял на {label}"));
+                                        break 'search Ok(g);
+                                    }
+                                    Err(reason) => {
+                                        self.cascade(kind, "failed", reason.clone());
+                                        last_err = reason;
+                                    }
+                                }
                             }
-                            self.cascade(kind, "failed", "flac пережат из lossy (спектр)");
-                            last_err = "нашёлся flac, но пережат из lossy".into();
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) if is_network_error(&m) => {
@@ -1293,12 +1378,21 @@ impl Downloader {
                     self.emit();
                     match self.music_deezer_track(&want, dir, name) {
                         Ok(g) => {
-                            if self.anti_fake_ok(&g.path, &want, "Deezer") {
-                                self.cascade(kind, "ok", format!("взял с {label}"));
-                                break 'search Ok(g);
+                            if !self.anti_fake_ok(&g.path, &want, "Deezer") {
+                                self.cascade(kind, "failed", "flac пережат из lossy (спектр)");
+                                last_err = "нашёлся flac, но пережат из lossy".into();
+                            } else {
+                                match self.sample_check(&mut sample, &want, &g.path, label) {
+                                    Ok(_) => {
+                                        self.cascade(kind, "ok", format!("взял с {label}"));
+                                        break 'search Ok(g);
+                                    }
+                                    Err(reason) => {
+                                        self.cascade(kind, "failed", reason.clone());
+                                        last_err = reason;
+                                    }
+                                }
                             }
-                            self.cascade(kind, "failed", "flac пережат из lossy (спектр)");
-                            last_err = "нашёлся flac, но пережат из lossy".into();
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
@@ -1317,12 +1411,21 @@ impl Downloader {
                     self.emit();
                     match self.music_hires_track(&want, dir, name) {
                         Ok(g) => {
-                            if self.anti_fake_ok(&g.path, &want, "Hi-Res шлюз") {
-                                self.cascade(kind, "ok", format!("взял с {label}"));
-                                break 'search Ok(g);
+                            if !self.anti_fake_ok(&g.path, &want, "Hi-Res шлюз") {
+                                self.cascade(kind, "failed", "flac пережат из lossy (спектр)");
+                                last_err = "нашёлся flac, но пережат из lossy".into();
+                            } else {
+                                match self.sample_check(&mut sample, &want, &g.path, label) {
+                                    Ok(_) => {
+                                        self.cascade(kind, "ok", format!("взял с {label}"));
+                                        break 'search Ok(g);
+                                    }
+                                    Err(reason) => {
+                                        self.cascade(kind, "failed", reason.clone());
+                                        last_err = reason;
+                                    }
+                                }
                             }
-                            self.cascade(kind, "failed", "flac пережат из lossy (спектр)");
-                            last_err = "нашёлся flac, но пережат из lossy".into();
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
@@ -1615,49 +1718,28 @@ impl Downloader {
                                 continue;
                             }
                             // Проверка по звуку: тот ли это трек, а не кавер, ремикс или «sped up».
-                            if sample.is_none() {
-                                self.p.message = format!("Беру образец звука: {}", want.display());
-                                self.emit();
-                                let path = music::music_root(&self.s)
-                                    .join(".parts")
-                                    .join(format!("sample-{}.mp3", rand_u64()));
-                                // Эталон кэшируется один раз на весь каскад кандидатов:
-                                // Deezer → iTunes → отрывок самого сервиса.
-                                sample = Some(music::preview_url_for(&want).and_then(|u| {
-                                    music::download_to(&u, &path).ok().map(|_| path)
-                                }));
-                            }
+                            // Эталон строится один раз на весь каскад кандидатов
+                            // (preview сервиса → Deezer/iTunes → ленивый нативный поток).
                             let mut note = String::new();
-                            if let Some(Some(sp)) = &sample {
-                                self.p.message = format!("Сверяю по звуку: {}", want.display());
-                                self.emit();
-                                match crate::fingerprint::compare(sp, &p) {
-                                    Some(sim) if sim < crate::fingerprint::SAME_MIN => {
-                                        self.log(format!(
+                            if let Some(sim) = self.reference_similarity(&mut sample, &want, &p) {
+                                if sim < crate::fingerprint::SAME_MIN {
+                                    self.log(format!(
                                         "«{}»: на {label} нашёлся «{ct}», но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
                                         want.display(),
                                         sim * 100.0
                                     ));
-                                        let _ = std::fs::remove_file(&p);
-                                        let _ = std::fs::remove_file(p.with_extension("lrc"));
-                                        pending = Some((
-                                            kind,
-                                            "failed".into(),
-                                            "звук не совпал с оригиналом".into(),
-                                        ));
-                                        last_err =
-                                            "нашлись похожие, но звук не совпал с оригиналом"
-                                                .into();
-                                        continue;
-                                    }
-                                    Some(sim) => {
-                                        note = format!(
-                                            ", звук совпал с оригиналом на {:.0}%",
-                                            sim * 100.0
-                                        )
-                                    }
-                                    None => {}
+                                    let _ = std::fs::remove_file(&p);
+                                    let _ = std::fs::remove_file(p.with_extension("lrc"));
+                                    pending = Some((
+                                        kind,
+                                        "failed".into(),
+                                        "звук не совпал с оригиналом".into(),
+                                    ));
+                                    last_err =
+                                        "нашлись похожие, но звук не совпал с оригиналом".into();
+                                    continue;
                                 }
+                                note = format!(", звук совпал с оригиналом на {:.0}%", sim * 100.0);
                             }
                             if t.source.is_some() || !label.is_empty() {
                                 self.log(format!("«{}» — взял с {label}{note}.", want.display()));
@@ -1773,9 +1855,7 @@ impl Downloader {
             }
             fail(last_err)
         };
-        if let Some(Some(sp)) = sample {
-            let _ = std::fs::remove_file(sp);
-        }
+        // Временный файл образца больше не нужен: эталон живёт кадрами в кэше.
         result
     }
 
@@ -2021,16 +2101,167 @@ impl Downloader {
         Some(path)
     }
 
-    /// Эталонный отрывок звука трека для сверки по отпечатку: Deezer → iTunes →
-    /// превью исходного сервиса (`preview_url`). None — эталона нет, сверять нечем.
-    fn reference_sample(&mut self, want: &Track) -> Option<PathBuf> {
-        let url = music::preview_url_for(want)?;
-        self.p.message = format!("Беру образец звука: {}", want.display());
-        self.emit();
-        let path = music::music_root(&self.s)
-            .join(".parts")
-            .join(format!("sample-{}.mp3", rand_u64()));
-        music::download_to(&url, &path).ok().map(|_| path)
+    /// Эталон звука трека для сверки по отпечатку — строгий каскад
+    /// (`fingerprint::resolve_reference_frames`): 1) `preview_url` самого сервиса,
+    /// 2) каталоги Deezer → iTunes, 3) лениво — нативный поток исходного сервиса
+    /// (ВК/Яндекс/SoundCloud; только 30-секундное окно через ffmpeg). Шаг 3
+    /// вызывается только если шаги 1–2 не дали кадров; результат кэширует
+    /// `ReferenceCache` вызывающего, так что нативный поток запрашивается
+    /// ровно один раз на трек. Любая ошибка — `None` (сверять нечем).
+    fn build_reference_frames(&self, want: &Track) -> Option<crate::fingerprint::ReferenceFrames> {
+        crate::fingerprint::resolve_reference_frames(
+            || {
+                music::own_preview_url(want)
+                    .and_then(|u| crate::fingerprint::frames_of_preview_url(&u))
+            },
+            || {
+                // Deezer, затем iTunes: распаковался только URL, но кадры не вышли —
+                // пробуем следующий каталог, а не сдаёмся сразу.
+                if let Some(u) = music::deezer_preview(want) {
+                    if let Some(f) = crate::fingerprint::frames_of_preview_url(&u) {
+                        return Some(f);
+                    }
+                }
+                if let Some(u) = music::itunes_preview(want) {
+                    if let Some(f) = crate::fingerprint::frames_of_preview_url(&u) {
+                        return Some(f);
+                    }
+                }
+                None
+            },
+            || self.native_reference_frames(want),
+        )
+    }
+
+    /// Шаг 3 каскада: эталон из нативного потока исходного сервиса — только его
+    /// 30-секундное окно (`-ss 10 -t 30`), весь трек не скачивается.
+    fn native_reference_frames(&self, want: &Track) -> Option<crate::fingerprint::ReferenceFrames> {
+        let url = self.native_reference_stream_url(want)?;
+        crate::fingerprint::frames_of_native_window(&url)
+    }
+
+    /// Прямая ссылка на поток исходного сервиса для шага 3 — только по контексту
+    /// самого трека (`key`/`source`), без поиска по названию:
+    /// * ВК (`vk:`/`vkname:` или ссылка vk в `source`, агент активен) — свежий
+    ///   поток через `vk::by_id`; запасной путь — уже лежащий в `source` поток от
+    ///   расширения. Ошибка/нет входа — `None`, не сбой.
+    /// * Яндекс (`yandex:{id}` или страница в `source`, аккаунт активен) —
+    ///   `yandex_acc::file_url` (не lossless: для окна эталона хватает hq-потока).
+    /// * SoundCloud (страница в `source`) — прямой медиа-URL как есть, иначе
+    ///   `yt-dlp -g --no-playlist` с общим таймаутом 6 с (`ytdlp_stream_url`).
+    fn native_reference_stream_url(&self, want: &Track) -> Option<String> {
+        // --- ВК ---
+        let source = want.source.as_deref().unwrap_or("").trim();
+        let host = crate::http::host(source).to_ascii_lowercase();
+        let vk_by_source = host.contains("vk.com")
+            || host.contains("vk.ru")
+            || host.contains("vkuseraudio")
+            || host.contains("vk.me");
+        let vk_id = vk_audio_id_from_key(&want.key);
+        if vk_id.is_some() || vk_by_source {
+            if let Some(id) = &vk_id {
+                if crate::accounts::active(&self.s, "vk") {
+                    if let Ok(hits) = crate::vk::by_id(id) {
+                        if let Some(hit) =
+                            hits.into_iter().find(|h| h.url.trim().starts_with("http"))
+                        {
+                            return Some(hit.url);
+                        }
+                    }
+                }
+            }
+            // Поток от расширения уже в `source` (страница vk.com/audio — не поток).
+            let page_like = host.contains("vk.com") || host.contains("vk.ru");
+            if !source.is_empty() && is_direct_stream_url(source) && !page_like {
+                return Some(source.to_string());
+            }
+            if vk_id.is_some() {
+                return None; // это ВК-трек, других исходных сервисов у него нет
+            }
+        }
+        // --- Яндекс Музыка ---
+        if let Some(id) = yandex_track_id(want) {
+            if self.s.yandex_acc && crate::yandex_acc::logged_in() {
+                if let Ok((url, _codec)) = crate::yandex_acc::file_url(&id, false) {
+                    if url.trim().starts_with("http") {
+                        return Some(url);
+                    }
+                }
+            }
+            return None; // Яндекс-трек без активного аккаунта: нативного потока нет
+        }
+        // --- SoundCloud ---
+        let sc_source = want.source.as_deref().map(str::trim).filter(|u| {
+            let h = crate::http::host(u).to_ascii_lowercase();
+            h.contains("soundcloud.com") || h.contains("sndcdn")
+        });
+        if sc_source.is_some() || want.key.starts_with("soundcloud:") {
+            if let Some(src) = sc_source {
+                if is_direct_stream_url(src) {
+                    return Some(src.to_string());
+                }
+                if let Some(url) = self.ytdlp_stream_url(src) {
+                    return Some(url);
+                }
+            }
+        }
+        None
+    }
+
+    /// `yt-dlp -g --no-playlist <страница>` с общим таймаутом 6 с: процесс
+    /// старше срока (или отменённый) гасится по дереву, ответ — первая
+    /// http-строка. Любой сбой — `None` (шаг 3 тихий по контракту).
+    fn ytdlp_stream_url(&self, page: &str) -> Option<String> {
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut cmd = crate::appinfo::command(crate::appinfo::tool("yt-dlp"));
+        cmd.args([
+            "--no-warnings",
+            "-g",
+            "--no-playlist",
+            "-f",
+            "bestaudio/best",
+            "--",
+            page,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let pid = child.id();
+        self.cancel
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pid);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(s),
+                Ok(None) => {
+                    if self.cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+                        kill_tree(pid);
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => break None,
+            }
+        };
+        let mut pids = self.cancel.child.lock().unwrap_or_else(|e| e.into_inner());
+        pids.retain(|p| *p != pid);
+        drop(pids);
+        let status = status?;
+        if !status.success() {
+            return None;
+        }
+        let mut out = String::new();
+        child.stdout.take()?.read_to_string(&mut out).ok()?;
+        out.lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("http"))
+            .map(String::from)
     }
 
     /// KHInsider для каскада: поиск альбома по названию → трек с совпадающим названием
@@ -2058,8 +2289,8 @@ impl Downloader {
             albums.sort_by_key(|(_, title)| (music::normalize(title) != album) as u8);
         }
         let mut last = String::from("на KHInsider похожего трека нет");
-        // Эталон звука (превью трека) качается один раз — при первом скачанном кандидате.
-        let mut sample: Option<Option<PathBuf>> = None;
+        // Эталон звука строится один раз — при первом скачанном кандидате.
+        let mut sample = crate::fingerprint::ReferenceCache::new();
         for (album, _) in albums.into_iter().take(3) {
             let html = match crate::khinsider_dl::fetch(&crate::khinsider_dl::album_url(&album)) {
                 Ok(h) => h,
@@ -2118,7 +2349,7 @@ impl Downloader {
         let Some((album, slug)) = key.split_once(':') else {
             return fail("не понял ключ трека KHInsider");
         };
-        let mut sample: Option<Option<PathBuf>> = None;
+        let mut sample = crate::fingerprint::ReferenceCache::new();
         self.music_khinsider_page(
             &crate::khinsider_dl::track_page_url(album, slug),
             want,
@@ -2137,7 +2368,7 @@ impl Downloader {
         num: usize,
         dir: &Path,
         name: Option<&str>,
-        sample: &mut Option<Option<PathBuf>>,
+        sample: &mut crate::fingerprint::ReferenceCache,
     ) -> R<Got> {
         let html = crate::khinsider_dl::fetch(page_url).map_err(DlError::Failed)?;
         let page = crate::khinsider_dl::parse_track_page(&html).map_err(DlError::Failed)?;
@@ -2155,26 +2386,18 @@ impl Downloader {
         self.emit();
         crate::khinsider_dl::download(&url, &ext, &dst).map_err(DlError::Failed)?;
         // Проверка по звуку: тот ли это трек, а не однофамилец из чужого альбома
-        // (эталон — превью трека, как у остальных источников каскада).
-        if sample.is_none() {
-            *sample = Some(self.reference_sample(want));
-        }
-        if let Some(Some(sp)) = sample {
-            self.p.message = format!("Сверяю по звуку: {}", want.display());
-            self.emit();
-            match crate::fingerprint::compare(sp, &dst) {
-                Some(sim) if sim < crate::fingerprint::SAME_MIN => {
-                    self.log(format!(
-                        "«{}»: на KHInsider нашёлся {}, но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
-                        want.display(),
-                        ext,
-                        sim * 100.0
-                    ));
-                    let _ = std::fs::remove_file(&dst);
-                    let _ = std::fs::remove_file(dst.with_extension("lrc"));
-                    return fail("звук не совпал с оригиналом");
-                }
-                _ => {}
+        // (эталон — каскад preview/каталоги/нативный, как у остальных источников).
+        if let Some(sim) = self.reference_similarity(sample, want, &dst) {
+            if sim < crate::fingerprint::SAME_MIN {
+                self.log(format!(
+                    "«{}»: на KHInsider нашёлся {}, но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
+                    want.display(),
+                    ext,
+                    sim * 100.0
+                ));
+                let _ = std::fs::remove_file(&dst);
+                let _ = std::fs::remove_file(dst.with_extension("lrc"));
+                return fail("звук не совпал с оригиналом");
             }
         }
         self.tag_direct_file(&dst, want, num, "KHInsider");
@@ -2216,8 +2439,8 @@ impl Downloader {
         // Латинские алиасы исполнителя: авторы раздач archive.org обычно латиницей,
         // кириллические/CJK-запросы без них исполнителя не сверят.
         let artist_aliases = crate::ia_dl::artist_alias_variants(artist);
-        // Эталон звука (превью трека) качается один раз — при первом скачанном кандидате.
-        let mut sample: Option<Option<PathBuf>> = None;
+        // Эталон звука строится один раз — при первом скачанном кандидате.
+        let mut sample = crate::fingerprint::ReferenceCache::new();
         // 1) Точный запрос по названию трека.
         let title_q = crate::ia_dl::build_title_query(&want.title);
         if !title_q.is_empty() {
@@ -2298,7 +2521,7 @@ impl Downloader {
         dir: &Path,
         stem: &str,
         artist_aliases: &[String],
-        sample: &mut Option<Option<PathBuf>>,
+        sample: &mut crate::fingerprint::ReferenceCache,
         state: &mut IaSearchState,
     ) -> R<Option<Got>> {
         let cands = match crate::ia_dl::search_items(q, 10) {
@@ -2377,27 +2600,19 @@ impl Downloader {
                         }
                     }
                     // Проверка по звуку: тот ли это трек, а не однофамилец из чужого
-                    // альбома (эталон — превью трека, как у остальных источников).
-                    if sample.is_none() {
-                        *sample = Some(self.reference_sample(want));
-                    }
-                    if let Some(Some(sp)) = sample {
-                        self.p.message = format!("Сверяю по звуку: {}", want.display());
-                        self.emit();
-                        match crate::fingerprint::compare(sp, &dst) {
-                            Some(sim) if sim < crate::fingerprint::SAME_MIN => {
-                                self.log(format!(
-                                    "«{}»: на Internet Archive нашёлся {}, но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
-                                    want.display(),
-                                    if is_wav { "wav" } else { "flac" },
-                                    sim * 100.0
-                                ));
-                                let _ = std::fs::remove_file(&dst);
-                                let _ = std::fs::remove_file(dst.with_extension("lrc"));
-                                state.last = "звук не совпал с оригиналом".into();
-                                continue;
-                            }
-                            _ => {}
+                    // альбома (эталон — каскад preview/каталоги/нативный, как везде).
+                    if let Some(sim) = self.reference_similarity(sample, want, &dst) {
+                        if sim < crate::fingerprint::SAME_MIN {
+                            self.log(format!(
+                                "«{}»: на Internet Archive нашёлся {}, но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
+                                want.display(),
+                                if is_wav { "wav" } else { "flac" },
+                                sim * 100.0
+                            ));
+                            let _ = std::fs::remove_file(&dst);
+                            let _ = std::fs::remove_file(dst.with_extension("lrc"));
+                            state.last = "звук не совпал с оригиналом".into();
+                            continue;
                         }
                     }
                     let path = self.wav_to_flac(&dst)?;
@@ -2745,48 +2960,53 @@ impl Downloader {
         }
     }
 
-    /// Образец оригинала (Deezer, ленивый — один на весь каскад кандидатов) и сверка
-    /// скачанного кандидата по звуку. `Ok(note)` — совпало (или сверять нечем);
-    /// `Err` — не совпал: кандидат удалён вместе с его .lrc.
+    /// Сходство кандидата с эталоном из кэша каскада: эталон строится один раз
+    /// при первом кандидате (каскад preview → каталоги → ленивый нативный поток,
+    /// см. `build_reference_frames`), дальше — только кэш `ReferenceCache`.
+    /// `None` — эталона нет (или кандидат не читается): сверять нечем.
+    fn reference_similarity(
+        &mut self,
+        sample: &mut crate::fingerprint::ReferenceCache,
+        want: &Track,
+        candidate: &Path,
+    ) -> Option<f32> {
+        if !sample.is_resolved() {
+            self.p.message = format!("Беру образец звука: {}", want.display());
+            self.emit();
+            sample.set(self.build_reference_frames(want));
+        }
+        if sample.frames().is_none() {
+            return None;
+        }
+        self.p.message = format!("Сверяю по звуку: {}", want.display());
+        self.emit();
+        sample.compare_candidate(candidate)
+    }
+
+    /// Сверка скачанного кандидата по звуку с эталоном каскада. `Ok(note)` —
+    /// совпало (или сверять нечем); `Err` — не совпал: кандидат удалён вместе
+    /// с его .lrc, каскад идёт дальше.
     fn sample_check(
         &mut self,
-        sample: &mut Option<Option<PathBuf>>,
+        sample: &mut crate::fingerprint::ReferenceCache,
         want: &Track,
         p: &Path,
         label: &str,
     ) -> Result<String, String> {
-        if sample.is_none() {
-            self.p.message = format!("Беру образец звука: {}", want.display());
-            self.emit();
-            let path = music::music_root(&self.s)
-                .join(".parts")
-                .join(format!("sample-{}.mp3", rand_u64()));
-            // Тот же кэш эталона на весь каскад кандидатов: Deezer → iTunes → отрывок сервиса.
-            *sample = Some(
-                music::preview_url_for(want)
-                    .and_then(|u| music::download_to(&u, &path).ok().map(|_| path)),
-            );
-        }
-        let mut note = String::new();
-        if let Some(Some(sp)) = sample {
-            self.p.message = format!("Сверяю по звуку: {}", want.display());
-            self.emit();
-            match crate::fingerprint::compare(sp, p) {
-                Some(sim) if sim < crate::fingerprint::SAME_MIN => {
-                    self.log(format!(
-                        "«{}»: на {label} нашёлся flac, но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
-                        want.display(),
-                        sim * 100.0
-                    ));
-                    let _ = std::fs::remove_file(p);
-                    let _ = std::fs::remove_file(p.with_extension("lrc"));
-                    return Err("нашлись похожие, но звук не совпал с оригиналом".into());
-                }
-                Some(sim) => note = format!(", звук совпал с оригиналом на {:.0}%", sim * 100.0),
-                None => {}
+        match self.reference_similarity(sample, want, p) {
+            Some(sim) if sim < crate::fingerprint::SAME_MIN => {
+                self.log(format!(
+                    "«{}»: на {label} нашёлся трек, но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
+                    want.display(),
+                    sim * 100.0
+                ));
+                let _ = std::fs::remove_file(p);
+                let _ = std::fs::remove_file(p.with_extension("lrc"));
+                Err("нашлись похожие, но звук не совпал с оригиналом".into())
             }
+            Some(sim) => Ok(format!(", звук совпал с оригиналом на {:.0}%", sim * 100.0)),
+            None => Ok(String::new()),
         }
-        Ok(note)
     }
 
     /// Soulseek/трекеры: FLAC идёт через локальный Hyper Range в нативный FFmpeg.
@@ -3966,5 +4186,49 @@ mod tests {
             );
             assert_eq!(std::fs::read(&m4a).unwrap(), before);
         }
+    }
+
+    /// Ключи исходных сервисов для ленивого нативного эталона (шаг 3 каскада):
+    /// ВК — `vk:`/`vkname:` с owner_audio, Яндекс — `yandex:{id}` или страница.
+    #[test]
+    fn native_reference_key_parsing() {
+        assert_eq!(
+            vk_audio_id_from_key("vk:-2001949618_118949618").as_deref(),
+            Some("-2001949618_118949618")
+        );
+        assert_eq!(
+            vk_audio_id_from_key("vkname:371745461_456289486").as_deref(),
+            Some("371745461_456289486")
+        );
+        assert_eq!(vk_audio_id_from_key("spotify:abc"), None);
+        assert_eq!(vk_audio_id_from_key("vk:без_цифр"), None);
+        assert_eq!(vk_audio_id_from_key("vk:"), None);
+
+        let by_key = Track {
+            key: "yandex:1234567".into(),
+            ..Default::default()
+        };
+        assert_eq!(yandex_track_id(&by_key).as_deref(), Some("1234567"));
+        let by_page = Track {
+            source: Some("https://music.yandex.ru/album/99/track/7654321?from=search".into()),
+            ..Default::default()
+        };
+        assert_eq!(yandex_track_id(&by_page).as_deref(), Some("7654321"));
+        let spotify = Track {
+            key: "spotify:abc".into(),
+            ..Default::default()
+        };
+        assert_eq!(yandex_track_id(&spotify), None);
+
+        // Прямой поток от расширения (CDN) — не страница сервиса.
+        assert!(is_direct_stream_url(
+            "https://sun9-10.userapi.com/c1/audio/index.m3u8?x=1"
+        ));
+        assert!(is_direct_stream_url(
+            "https://audio-endpoint.sndcdn.com/abc/stream.mp3"
+        ));
+        assert!(!is_direct_stream_url("https://soundcloud.com/artist/track"));
+        assert!(!is_direct_stream_url("https://vk.com/audio-2001_123"));
+        assert!(!is_direct_stream_url(""));
     }
 }
