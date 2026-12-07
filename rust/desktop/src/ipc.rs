@@ -808,6 +808,41 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 403") && got.is_empty());
     }
 
+    /// Куки нового сервиса (`service=bandcamp`): без включённой галочки в настройках эндпоинт
+    /// отвечает `unwanted` — и на чтение (GET), и на запись (POST). Эндпоинт generic: он сам
+    /// понимает новый ключ, как только ядро добавит его в `accounts::wanted`.
+    #[test]
+    fn cookies_bandcamp_unwanted_without_switch() {
+        let ask = |req: String| -> String {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            let t = std::thread::spawn(move || {
+                let (c, _) = l.accept().unwrap();
+                let _ = handle(c, IpAddr::from([127, 0, 0, 1]), &|_| {});
+            });
+            let mut s = TcpStream::connect(a).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            t.join().unwrap();
+            out
+        };
+        let get = ask("GET /cookies?service=bandcamp HTTP/1.1\r\nX-VGD: 1\r\nOrigin: chrome-extension://vgd-test\r\n\r\n".to_string());
+        assert!(
+            get.starts_with("HTTP/1.1 200") && get.contains(r#""state":"unwanted""#),
+            "{get}"
+        );
+        let body = r#"{"service":"bandcamp","cookies":[{"name":"identity","value":"x"}]}"#;
+        let post = ask(format!(
+            "POST /cookies HTTP/1.1\r\nX-VGD: 1\r\nOrigin: chrome-extension://vgd-test\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(
+            post.starts_with("HTTP/1.1 200") && post.contains(r#""state":"unwanted""#),
+            "{post}"
+        );
+    }
+
     // ---------- LAN bridge ----------
 
     /// Тесты пары идут по очереди: `pair_with_code` меняет общий `LAN_TOKEN` и коды.
