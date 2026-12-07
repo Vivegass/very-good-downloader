@@ -2,7 +2,8 @@
 //! `netease` (см. `downloader/music_dl.rs`).
 //!
 //! Как это работает:
-//! 1. Основной бэкенд — GD Studio Music API (`https://gdstudio.xyz`): поиск и поток идут
+//! 1. Основной бэкенд — GD Studio Music API (`https://music-api.gdstudio.xyz/api.php`):
+//!    поиск и поток идут
 //!    через один бесплатный шлюз (`source=netease`, фоллбэк — `source=joox`).
 //!    Кандидаты жёстко фильтруются по совпадению названия/исполнителя и
 //!    длительности (±4 с), поток принимается только настоящим FLAC: ответ
@@ -75,7 +76,7 @@ pub const FLAC_BR: f64 = 999_000.0;
 // ---------- GD Studio Music API (основной бэкенд) ----------
 
 /// Основной бесплатный шлюз: поиск и поток на одном хосте.
-pub const GD_BASE: &str = "https://gdstudio.xyz";
+pub const GD_BASE: &str = "https://music-api.gdstudio.xyz/api.php";
 /// Все запросы к GD — короткие (8 с, соединение 5 с, без повторов): ответ или
 /// ошибка мгновенно уводит источник netease вниз каскада, каскад не подвисает.
 pub const GD_SECS: u64 = 8;
@@ -367,7 +368,7 @@ fn gd_source_stream(source: &str, q: &TrackQuery, dst: &Path) -> Result<Option<P
 /// Адрес поиска GD (чистая функция для тестов).
 fn gd_search_url(source: &str, query: &str) -> String {
     format!(
-        "{GD_BASE}/?types=search&source={source}&name={}&count={GD_SEARCH_COUNT}&pages=1",
+        "{GD_BASE}?types=search&source={source}&name={}&count={GD_SEARCH_COUNT}&pages=1",
         urlencode(query)
     )
 }
@@ -375,14 +376,14 @@ fn gd_search_url(source: &str, query: &str) -> String {
 /// Адрес потока GD (чистая функция для тестов).
 fn gd_stream_url(source: &str, id: &str, br: &str) -> String {
     format!(
-        "{GD_BASE}/?types=url&source={source}&id={}&br={br}",
+        "{GD_BASE}?types=url&source={source}&id={}&br={br}",
         safe_id(id)
     )
 }
 
 /// Адрес синхронного текста GD.
 fn gd_lyric_url(id: &str) -> String {
-    format!("{GD_BASE}/?types=lyric&source=netease&id={}", safe_id(id))
+    format!("{GD_BASE}?types=lyric&source=netease&id={}", safe_id(id))
 }
 
 /// GET JSON у GD: короткий таймаут, без повторов; html вместо json — ошибка шлюза.
@@ -1441,7 +1442,9 @@ mod tests {
     fn gd_urls_shapes() {
         let u = gd_search_url("netease", "Yorushika 花に亡霊");
         assert!(
-            u.starts_with("https://gdstudio.xyz/?types=search&source=netease&name="),
+            u.starts_with(
+                "https://music-api.gdstudio.xyz/api.php?types=search&source=netease&name="
+            ),
             "{u}"
         );
         assert!(u.contains("count=5") && u.contains("pages=1"), "{u}");
@@ -1452,10 +1455,13 @@ mod tests {
         let u = gd_stream_url("netease", "3336542475", "999");
         assert_eq!(
             u,
-            "https://gdstudio.xyz/?types=url&source=netease&id=3336542475&br=999"
+            "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=3336542475&br=999"
         );
         let u = gd_lyric_url("123");
-        assert_eq!(u, "https://gdstudio.xyz/?types=lyric&source=netease&id=123");
+        assert_eq!(
+            u,
+            "https://music-api.gdstudio.xyz/api.php?types=lyric&source=netease&id=123"
+        );
     }
 
     #[test]
