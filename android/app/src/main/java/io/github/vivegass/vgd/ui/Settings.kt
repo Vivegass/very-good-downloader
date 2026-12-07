@@ -459,7 +459,7 @@ fun SettingsContent(
                     ) { sheet = "netease_music_u" }
                     nav(
                         "KHInsider",
-                        value = when (khiState) {
+                        value = when (env.khiState) {
                             "ready" -> "Активен"
                             "expired" -> "Нужно обновить"
                             else -> "Не пройдена"
