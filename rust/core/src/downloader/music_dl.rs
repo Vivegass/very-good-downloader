@@ -74,6 +74,7 @@ fn site_of(url: &str) -> String {
         h if h.contains("soundcloud") || h.contains("sndcdn") => "SoundCloud".into(),
         h if h.contains("audius") => "Audius".into(),
         h if h.contains("yandex") => "Яндекс Музыка".into(),
+        h if h.contains("bandcamp") || h.contains("bcbits") => "Bandcamp".into(),
         "" => "сайт".into(),
         h => h.to_string(),
     }
@@ -667,7 +668,13 @@ impl Downloader {    /// Копия загрузчика для параллел
         // попытки прошлого захода не должны прилипать к нему).
         self.p.cascade.clear();
         let mut want = t.clone();
-        if let Some(src) = t.source.clone().filter(|_| !self.s.custom_source_priority) {
+        // Bandcamp: yt-dlp по source идёт фоллбэком после каскада (поток mp3-128 хуже
+        // прямого FLAC со страницы релиза), поэтому в ранний путь не попадает.
+        if let Some(src) = t
+            .source
+            .clone()
+            .filter(|_| !self.s.custom_source_priority && !t.key.starts_with("bandcamp:"))
+        {
             // Сервер ответил 5xx / не дождались ответа (у VK бывает 504) — повторяем, а не ищем замену сразу.
             let mut info = self.music_info(&src);
             for wait in [3, 8] {
@@ -698,7 +705,7 @@ impl Downloader {    /// Копия загрузчика для параллел
                         want.duration = info.get("duration").and_then(Value::as_f64);
                     }
                     let page = str_of(&info, &["webpage_url", "original_url"]).if_empty_else(&src);
-                    match self.music_download(info, &want, num, dir, name) {
+                    match self.music_download(info, &want, num, dir, name, false) {
                         Ok(p) => {
                             // Фейковый lossless (апскейл из mp3) — выбрасываем и ищем настоящий дальше.
                             if !self.anti_fake_ok(&p, &want, &page) {
@@ -781,6 +788,38 @@ impl Downloader {    /// Копия загрузчика для параллел
         }
         // В строгом режиме исходный сервис не получает привилегии: замена нужна, если его нет
         // в списке или очередь до него ещё не дошла. Поэтому music_no_replace применяется только к обычному режиму.
+        // Bandcamp — до этой проверки: прямой FLAC со страницы релиза это сам сервис, а не замена.
+        if !self.s.custom_source_priority {
+            if let Some(page) = t.key.strip_prefix("bandcamp:") {
+                match self.music_bandcamp_key(page, &want, dir, name) {
+                    Ok(g) => {
+                        if self.anti_fake_ok(&g.path, &want, "Bandcamp") {
+                            return Ok(g);
+                        }
+                        self.log(format!(
+                            "«{}» не подошёл с Bandcamp — ищу замену.",
+                            want.display()
+                        ));
+                    }
+                    Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
+                    Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
+                    // Прямого скачивания нет (не $0 и не куплен) — это не ошибка,
+                    // а штатный пропуск: дальше трек ищут обычные источники.
+                    Err(DlError::Failed(m)) if m.contains("нет прямого скачивания") => {
+                        self.cascade("bandcamp", "skipped", first_line(&m));
+                        self.log(format!(
+                            "«{}»: нет прямого скачивания с Bandcamp (не $0 и не куплен) — ищу замену.",
+                            want.display()
+                        ));
+                    }
+                    Err(DlError::Failed(m)) => self.log(format!(
+                        "«{}» не скачался с Bandcamp ({}) — ищу замену.",
+                        want.display(),
+                        first_line(&m)
+                    )),
+                }
+            }
+        }
         if !self.s.custom_source_priority && t.source.is_some() && self.s.music_no_replace {
             return fail("недоступен на сервисе, замену не ищу (выключено в настройках музыки)");
         }
@@ -1306,7 +1345,7 @@ impl Downloader {    /// Копия загрузчика для параллел
                         continue;
                     }
                     let page = str_of(&info, &["webpage_url", "original_url"]).if_empty_else(&url);
-                    match self.music_download(info, &want, num, dir, name) {
+                    match self.music_download(info, &want, num, dir, name, false) {
                         Ok(p) => {
                             // Апскейл из lossy в .flac — выбрасываем и идём к следующему источнику.
                             if !self.anti_fake_ok(&p, &want, label) {
@@ -1391,6 +1430,58 @@ impl Downloader {    /// Копия загрузчика для параллел
             // Последняя попытка, не выгруженная в каскад, — она же причина отказа.
             if let Some((pk, st, rs)) = pending.take() {
                 self.cascade(pk, &st, rs);
+            }
+            // Bandcamp: каскад не нашёл — yt-dlp по странице трека, в самую последнюю
+            // очередь: оригинальный поток сервиса (mp3-128) без апконверта во FLAC.
+            if t.key.starts_with("bandcamp:") {
+                if let Some(src) = &t.source {
+                    self.p.message = format!("Пробую сам Bandcamp: {}", want.display());
+                    self.emit();
+                    let got = self.music_info(src);
+                    match got {
+                        Ok(info) => {
+                            let got = self.music_download(info, &want, num, dir, name, true);
+                            match got {
+                                Ok(p) => {
+                                    if self.anti_fake_ok(&p, &want, "Bandcamp") {
+                                        self.cascade("bandcamp", "ok", "взял с Bandcamp");
+                                        break 'search Ok(Got {
+                                            path: p,
+                                            from: "Bandcamp".into(),
+                                            url: src.clone(),
+                                        });
+                                    }
+                                    last_err = "нашёлся flac, но пережат из lossy".into();
+                                    self.cascade(
+                                        "bandcamp",
+                                        "failed",
+                                        "flac пережат из lossy (спектр)",
+                                    );
+                                }
+                                Err(DlError::Cancelled(m)) => {
+                                    break 'search Err(DlError::Cancelled(m))
+                                }
+                                Err(DlError::Failed(m)) if is_network_error(&m) => {
+                                    break 'search fail(m)
+                                }
+                                Err(DlError::Failed(m)) => {
+                                    let line = first_line(&m);
+                                    self.log(format!("Bandcamp (yt-dlp): {line}"));
+                                    self.cascade("bandcamp", "failed", line.clone());
+                                    last_err = format!("Bandcamp: {line}");
+                                }
+                            }
+                        }
+                        Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m)) if is_network_error(&m) => break 'search fail(m),
+                        Err(DlError::Failed(m)) => {
+                            let line = first_line(&m);
+                            self.log(format!("Bandcamp (yt-dlp): {line}"));
+                            self.cascade("bandcamp", "failed", line.clone());
+                            last_err = format!("Bandcamp: {line}");
+                        }
+                    }
+                }
             }
             // SoundCloud Go+ и лицензированные треки зашифрованы — yt-dlp их не скачивает.
             if last_err.contains("DRM") {
@@ -1919,6 +2010,54 @@ impl Downloader {    /// Копия загрузчика для параллел
         })
     }
 
+    /// Трек Bandcamp по ключу списка (`bandcamp:<страница трека>`): FLAC со страницы
+    /// релиза, если он $0 (freeDownloadPage) или куплен и включён вход (кука identity).
+    /// Файл приходит во временной папке — переносится в `dir` под именем трека.
+    fn music_bandcamp_key(&mut self, page: &str, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
+        // Вход активен: кука identity есть и включена галочка «Bandcamp от аккаунта».
+        let logged =
+            crate::accounts::logged_in("bandcamp") && crate::accounts::wanted(&self.s, "bandcamp");
+        let got = crate::bandcamp_dl::fetch_tralbum(page, &|m| self.log(m));
+        let tr = match got.map_err(DlError::Failed) {
+            Ok(tr) => tr,
+            Err(e) => return Err(e),
+        };
+        // Есть страница скачивания и (вход активен или релиз $0/куплен) — качаем FLAC.
+        let allowed = logged || tr.free_download_page.is_some() || tr.purchased;
+        if !tr.downloadable() || !allowed {
+            return fail("нет прямого скачивания (не $0 и не куплен)");
+        }
+        let got = crate::bandcamp_dl::download_flac(&tr, dir, Some(&want.title), &|m| {
+            self.log(m)
+        });
+        let raw = got.map_err(DlError::Failed)?;
+        // WAV (резервный lossless-формат) при формате «flac» перекодируется в FLAC.
+        let path = self.wav_to_flac(&raw)?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("flac")
+            .to_string();
+        let dst = dir.join(format!("{}.{ext}", track_stem(want, name)));
+        std::fs::copy(&path, &dst)
+            .map_err(|e| DlError::Failed(format!("не перенести файл: {e}")))?;
+        let _ = std::fs::remove_file(&path);
+        if let Some(tmp) = path.parent() {
+            let _ = std::fs::remove_dir(tmp); // пустая временная папка больше не нужна
+        }
+        self.log(format!(
+            "«{}» — взял с Bandcamp ({}).",
+            want.display(),
+            ext.to_uppercase()
+        ));
+        Ok(Got {
+            path: dst,
+            from: "Bandcamp".into(),
+            url: page.to_string(),
+        })
+    }
+
     /// NetEase: пул публичных шлюзов (Meting/NCMA) качает настоящий FLAC; после пула —
     /// резерв с пользовательской cookie MUSIC_U. Непригодное (lossy/подмена) отбрасывается внутри.
     fn music_netease_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
@@ -2288,7 +2427,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         let lossless = self.s.music_format == "flac" || self.s.music_format == "best";
         let (url, codec) = crate::yandex_acc::file_url(id, lossless).map_err(DlError::Failed)?;
         let info = self.music_info(&url)?;
-        let p = self.music_download(info, want, num, dir, name)?;
+        let p = self.music_download(info, want, num, dir, name, false)?;
         self.log(format!(
             "«{}» — взял с Яндекс Музыки ({codec}).",
             want.display()
@@ -2527,6 +2666,8 @@ impl Downloader {    /// Копия загрузчика для параллел
     }
 
     /// Скачать звук по сведениям, вписав правильные теги и обложку.
+    /// `keep_original` — не перекодировать в формат настройки даже для lossless
+    /// источника (фоллбэк Bandcamp: качается оригинальный поток, а не транскод).
     fn music_download(
         &mut self,
         mut info: Value,
@@ -2534,6 +2675,7 @@ impl Downloader {    /// Копия загрузчика для параллел
         num: usize,
         dir: &Path,
         prefix: Option<&str>,
+        keep_original: bool,
     ) -> R<PathBuf> {
         // Сведения взяты от аккаунта пользователя — и качаем с его куками (и тем же выбором формата).
         let account = info
@@ -2621,25 +2763,29 @@ impl Downloader {    /// Копия загрузчика для параллел
             "download:VGDP|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|none|%(info.format_note)s|%(info.format_id)s".into(),
             "--print".into(), "after_move:VGDF|%(filepath)s".into(),
         ];
-        match self.s.music_format.as_str() {
-            "mp3" => {
-                args.extend(["--audio-format", "mp3", "--audio-quality", "320K"].map(String::from))
+        if keep_original {
+            // Оригинальный поток без перекодирования (фоллбэк Bandcamp).
+        } else {
+            match self.s.music_format.as_str() {
+                "mp3" => {
+                    args.extend(["--audio-format", "mp3", "--audio-quality", "320K"].map(String::from))
+                }
+                "m4a" => {
+                    args.extend(["--audio-format", "m4a", "--audio-quality", "0"].map(String::from))
+                }
+                "flac" if crate::media::info_has_lossless_audio(&info) => {
+                    // Настоящий lossless можно привести к FLAC; yt-dlp не перекодирует уже готовый FLAC зря.
+                    args.extend(["--audio-format", "flac"].map(String::from));
+                }
+                "flac" => {
+                    // Как в режиме best: оставить исходный opus/aac/mp3, только вшить метаданные и обложку.
+                    self.log(format!(
+                        "«{}»: источник lossy — сохраняю исходный формат без апконверта в FLAC.",
+                        t.display()
+                    ));
+                }
+                _ => {} // как есть: лучший звук без перекодирования (opus / m4a)
             }
-            "m4a" => {
-                args.extend(["--audio-format", "m4a", "--audio-quality", "0"].map(String::from))
-            }
-            "flac" if crate::media::info_has_lossless_audio(&info) => {
-                // Настоящий lossless можно привести к FLAC; yt-dlp не перекодирует уже готовый FLAC зря.
-                args.extend(["--audio-format", "flac"].map(String::from));
-            }
-            "flac" => {
-                // Как в режиме best: оставить исходный opus/aac/mp3, только вшить метаданные и обложку.
-                self.log(format!(
-                    "«{}»: источник lossy — сохраняю исходный формат без апконверта в FLAC.",
-                    t.display()
-                ));
-            }
-            _ => {} // как есть: лучший звук без перекодирования (opus / m4a)
         }
         if let Some((_, f)) = &account {
             args.extend(["--cookies".to_string(), f.to_string_lossy().into_owned()]);

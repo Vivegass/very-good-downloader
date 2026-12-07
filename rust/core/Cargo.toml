@@ -26,6 +26,9 @@ base64 = "0.23.1"
 # HTTP вместо curl.exe: rustls + встроенные корневые сертификаты, gzip, SOCKS-прокси
 ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip", "socks-proxy"] }
 
+# ZIP-архивы бесплатных релизов Bandcamp (альбом одним файлом); нужен только deflate
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
 async-trait = { version = "0.1.92", optional = true }
 futures = { version = "0.3.34", optional = true }
 bytes = { version = "1", optional = true }

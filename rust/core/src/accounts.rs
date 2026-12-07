@@ -24,7 +24,7 @@ pub struct CookieService {
     pub auth: &'static [&'static str],
 }
 
-pub const COOKIE_SERVICES: [CookieService; 2] = [
+pub const COOKIE_SERVICES: [CookieService; 3] = [
     CookieService {
         key: "youtube",
         name: "YouTube",
@@ -36,6 +36,12 @@ pub const COOKIE_SERVICES: [CookieService; 2] = [
         name: "SoundCloud",
         domains: &["soundcloud.com"],
         auth: &["oauth_token"],
+    },
+    CookieService {
+        key: "bandcamp",
+        name: "Bandcamp",
+        domains: &["bandcamp.com"],
+        auth: &["identity"],
     },
 ];
 
@@ -171,6 +177,7 @@ pub fn wanted(s: &Settings, key: &str) -> bool {
     match key {
         "youtube" => s.ytm_acc,
         "soundcloud" => s.sc_acc,
+        "bandcamp" => s.bc_acc,
         _ => false,
     }
 }
@@ -367,7 +374,8 @@ fn order_with(order: &[&'static str], is_active: impl Fn(&str) -> bool) -> Vec<&
     first
 }
 
-/// Какой аккаунт с куками относится к ссылке (YouTube / YouTube Music, SoundCloud), если он включён и есть вход.
+/// Какой аккаунт с куками относится к ссылке (YouTube / YouTube Music, SoundCloud, Bandcamp),
+/// если он включён и есть вход.
 pub fn for_url(s: &Settings, url: &str) -> Option<(&'static str, PathBuf)> {
     let host = url
         .split("://")
@@ -381,6 +389,8 @@ pub fn for_url(s: &Settings, url: &str) -> Option<(&'static str, PathBuf)> {
         "youtube"
     } else if host.ends_with("soundcloud.com") || host.ends_with("sndcdn.com") {
         "soundcloud"
+    } else if host.ends_with("bandcamp.com") {
+        "bandcamp"
     } else {
         return None;
     };
@@ -399,11 +409,12 @@ pub struct AccountInfo {
     pub gives: &'static str,
 }
 
-pub const ACCOUNTS: [AccountInfo; 10] = [
+pub const ACCOUNTS: [AccountInfo; 11] = [
     AccountInfo { key: "vk", name: "VK", audio: true, gives: "звук прямо из vk (часто mp3 320 и редкие треки), поиск замены там первым" },
     AccountInfo { key: "yandex", name: "Яндекс Музыка", audio: true, gives: "с подпиской плюс — flac (бывает hi-res 24 бит), иначе mp3 320 / aac; поиск замены там" },
     AccountInfo { key: "youtube", name: "YouTube и YouTube Music", audio: true, gives: "с premium — aac 256 kbps вместо opus ~160; 18+ и закрытые видео" },
     AccountInfo { key: "soundcloud", name: "SoundCloud", audio: true, gives: "с go+ — aac 256 kbps и треки go+, которые без входа отдаются отрывком" },
+    AccountInfo { key: "bandcamp", name: "Bandcamp", audio: true, gives: "прямой flac бесплатных ($0) и купленных релизов; у остальных — поиск замены в обычных источниках" },
     AccountInfo { key: "spotify", name: "Spotify", audio: false, gives: "свои плейлисты, «любимые треки» и списки больше 100 треков — кнопкой расширения на странице" },
     AccountInfo { key: "deezer", name: "Deezer", audio: false, gives: "свои плейлисты и «любимые треки» — кнопкой расширения на странице" },
     AccountInfo { key: "tidal", name: "Tidal", audio: false, gives: "свои плейлисты и избранное — кнопкой расширения на listen.tidal.com" },
@@ -670,11 +681,28 @@ mod tests {
         assert!(domain_ok(yt, "music.youtube.com"));
         assert!(!domain_ok(yt, "notyoutube.com"));
         assert!(!domain_ok(yt, ".google.com"));
+        // Bandcamp: домен один, кука входа — identity; bcbits.com (обложки) — не его домен.
+        let bc = service("bandcamp").unwrap();
+        assert!(domain_ok(bc, ".bandcamp.com"));
+        assert!(domain_ok(bc, "artist.bandcamp.com"));
+        assert!(!domain_ok(bc, ".bcbits.com"));
+        assert_eq!(bc.auth, &["identity"]);
     }
 
     #[test]
     fn urls() {
         let s = Settings::default();
         assert!(for_url(&s, "https://music.youtube.com/watch?v=x").is_none()); // выключено
+        // Bandcamp: без галочки — None; с галочкой, но без входа — тоже None.
+        assert!(for_url(&s, "https://artist.bandcamp.com/track/x").is_none());
+        assert!(!wanted(&s, "bandcamp"));
+        let bc = Settings {
+            bc_acc: true,
+            ..Settings::default()
+        };
+        assert!(wanted(&bc, "bandcamp"));
+        assert!(for_url(&bc, "https://artist.bandcamp.com/track/x").is_none());
+        // Обложка с bcbits.com — не аккаунт Bandcamp (звука не даёт).
+        assert!(for_url(&bc, "https://f4.bcbits.com/img/a1_10.jpg").is_none());
     }
 }
