@@ -88,6 +88,7 @@ pub const SYNC_SETTINGS: &[&str] = &[
 pub const SYNC_FILES: &[&str] = &[
     "accounts/youtube.txt",
     "accounts/soundcloud.txt",
+    "accounts/bandcamp.txt",
     "yandex_token.json",
 ];
 
@@ -322,6 +323,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vgd-lan-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("accounts")).unwrap();
         std::fs::write(dir.join("accounts/youtube.txt"), "cookies").unwrap();
+        std::fs::write(dir.join("accounts/bandcamp.txt"), "cookies").unwrap();
         std::fs::write(dir.join("accounts/extra.txt"), "посторонний").unwrap();
         std::fs::write(dir.join("yandex_token.json"), "{}").unwrap();
         std::fs::write(dir.join("spotify_secret.txt"), "не входить").unwrap();
@@ -349,8 +351,9 @@ mod tests {
         assert!(!got.contains("spotify_secret"));
         assert!(!got.contains("spotify_id"));
         let f = v["files"].as_object().unwrap();
-        assert_eq!(f.keys().len(), 2);
+        assert_eq!(f.keys().len(), 3);
         assert_eq!(f["accounts/youtube.txt"], "cookies");
+        assert_eq!(f["accounts/bandcamp.txt"], "cookies");
         assert_eq!(f["yandex_token.json"], "{}");
         std::fs::remove_dir_all(&dir).ok();
     }
