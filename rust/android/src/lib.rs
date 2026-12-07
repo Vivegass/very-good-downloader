@@ -7,6 +7,7 @@
 //! - `Core` — очередь (`add`, `pause`, `resume`, `move_job`, `cancel`, …) со слушателем `QueueListener`
 //!   (изменения карточек, журнал, «загрузка закончилась»);
 //! - `set_vk_searcher` — поиск VK, который делает скрытый WebView на Kotlin (`vk_agent_js`);
+//! - `set_khinsider_searcher` — страницы khinsider с куками пользователя (тот же приём, `khinsider_agent_js`);
 //! - версия и обновление yt-dlp.
 
 use std::collections::HashMap;
@@ -1208,6 +1209,48 @@ pub fn set_vk_searcher(searcher: Arc<dyn VkSearcher>) {
 #[uniffi::export]
 pub fn vk_agent_js() -> String {
     vgd_core::vk::AGENT_JS.to_string()
+}
+
+// ---------- KHInsider: страницы сайта с куками пользователя ----------
+
+/// Страницы khinsider: делает скрытый WebView с `khinsider_agent_js()` (Kotlin).
+#[uniffi::export(with_foreign)]
+pub trait KhinsiderSearcher: Send + Sync {
+    /// html страницы khinsider с куками пользователя; err("cloudflare_expired: …") — истекла.
+    fn direct_fetch(&self, url: String) -> Result<String, VgdError>;
+}
+
+struct KhinsiderBridge(Arc<dyn KhinsiderSearcher>);
+
+impl vgd_core::khinsider_dl::KhinsiderBackend for KhinsiderBridge {
+    fn direct_fetch(&self, url: &str) -> Result<String, String> {
+        self.0
+            .direct_fetch(url.to_string())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[uniffi::export]
+pub fn set_khinsider_searcher(s: Arc<dyn KhinsiderSearcher>) {
+    vgd_core::khinsider_dl::set_backend(Arc::new(KhinsiderBridge(s)));
+}
+
+/// Код для страницы khinsider.com (тот же, что у WebView2 на ПК).
+#[uniffi::export]
+pub fn khinsider_agent_js() -> String {
+    vgd_core::khinsider_dl::KHINSIDER_AGENT_JS.to_string()
+}
+
+/// Состояние проверки cloudflare ("ready" | "expired" | "none") — для настроек.
+#[uniffi::export]
+pub fn khinsider_state() -> String {
+    vgd_core::khinsider_dl::read_state()
+}
+
+/// Записать состояние проверки (готово — окно входа `LoginActivity`).
+#[uniffi::export]
+pub fn khinsider_set_state(state: String) {
+    vgd_core::khinsider_dl::write_state(&state)
 }
 
 // ---------- Spotify: весь плейлист со страницы ----------

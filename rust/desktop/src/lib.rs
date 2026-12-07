@@ -8,6 +8,7 @@ pub use vgd_core::{
 
 pub mod appinfo;
 pub mod ipc;
+pub mod khinsider_web;
 pub mod lan;
 pub mod opener;
 pub mod spotify_app;

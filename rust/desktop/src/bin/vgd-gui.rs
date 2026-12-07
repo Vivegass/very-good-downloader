@@ -4213,7 +4213,19 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // Окно проверки khinsider и невидимый браузер для его страниц (отдельные процессы, см. khinsider_web.rs).
+    if let Some(login) = std::env::args().find_map(|a| match a.as_str() {
+        "--khinsider-login" => Some(true),
+        "--khinsider-agent" => Some(false),
+        _ => None,
+    }) {
+        if let Err(e) = vgd::khinsider_web::run_window(login) {
+            eprintln!("{e}");
+        }
+        return Ok(());
+    }
     vgd::vk_web::install();
+    vgd::khinsider_web::install();
     // При входе в Windows: вернуть кнопки в Spotify, если он обновился, — без окна.
     if std::env::args().any(|a| a == "--spotify-repair") {
         if let Some(Err(e)) = vgd::spotify_app::repair(&|_| {}) {

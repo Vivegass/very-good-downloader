@@ -133,6 +133,7 @@ import io.github.vivegass.vgd.core.updateYtdlp
 import io.github.vivegass.vgd.core.accountLoggedIn
 import io.github.vivegass.vgd.core.accountLogout
 import io.github.vivegass.vgd.core.accountSaveNetscape
+import io.github.vivegass.vgd.core.khinsiderState
 import io.github.vivegass.vgd.core.yandexLoggedIn
 import io.github.vivegass.vgd.core.yandexLogout
 import io.github.vivegass.vgd.core.yandexPoll
@@ -158,6 +159,8 @@ data class SettingsEnv(
     val ytLogged: Boolean = false,
     val scLogged: Boolean = false,
     val bcLogged: Boolean = false,
+    /** проверка cloudflare у khinsider: "ready" | "expired" | "none" */
+    val khiState: String = "none",
     val battery: Boolean = false,
     /** темы с ПК: ключ, название, цвет акцента */
     val themes: List<Triple<String, String, Color>> = emptyList(),
@@ -177,6 +180,8 @@ interface SettingsHandler {
     fun youtubeLogin() {}
     fun soundcloud() {}
     fun bandcamp() {}
+    /** окно проверки cloudflare у khinsider */
+    fun khinsider() {}
     fun openSite(url: String) {}
     fun pickCookies() {}
     fun clearCookies() {}
@@ -452,6 +457,17 @@ fun SettingsContent(
                         icon = Icons.Rounded.Key,
                         tint = Tint.RED,
                     ) { sheet = "netease_music_u" }
+                    nav(
+                        "KHInsider",
+                        value = when (khiState) {
+                            "ready" -> "Активен"
+                            "expired" -> "Нужно обновить"
+                            else -> "Не пройдена"
+                        },
+                        subtitle = "Осты игр: FLAC/MP3 с khinsider.com — после проверки Cloudflare в окне входа",
+                        icon = Icons.Rounded.MusicNote,
+                        tint = Tint.PURPLE,
+                    ) { h.khinsider() }
                     nav(
                         "Звук (токен)",
                         value = if (o.optString("zvuk_token").isNotBlank()) "Задан" else "Не задан",
@@ -1243,6 +1259,9 @@ private fun LanSheet(
 
 // ---------- на телефоне: данные и системные окна ----------
 
+/** Состояние проверки khinsider («ready»/«expired»/«none»); ядро может быть ещё не готово. */
+internal fun khiStateNow(): String = runCatching { khinsiderState() }.getOrDefault("none")
+
 @Composable
 internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: String, onStyle: (String) -> Unit, onColors: (String) -> Unit) {
     val ctx = LocalContext.current
@@ -1270,6 +1289,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
                     ytLogged = runCatching { accountLoggedIn("youtube") }.getOrDefault(false),
                     scLogged = runCatching { accountLoggedIn("soundcloud") }.getOrDefault(false),
                     bcLogged = runCatching { accountLoggedIn("bandcamp") }.getOrDefault(false),
+                    khiState = khiStateNow(),
                     themes = themes,
                     version = "Very Good Downloader для Android ${BuildConfig.VERSION_NAME} · ядро ${io.github.vivegass.vgd.core.version()}\n${ctx.packageName}",
                 )
@@ -1279,7 +1299,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
         }
     }
     LifecycleResumeEffect(Unit) {
-        env = env.copy(battery = ignoresBattery(ctx), vkLogged = VkAgent.loggedIn(), hasCookies = LoginActivity.cookiesFile(ctx).isFile)
+        env = env.copy(battery = ignoresBattery(ctx), vkLogged = VkAgent.loggedIn(), hasCookies = LoginActivity.cookiesFile(ctx).isFile, khiState = khiStateNow())
         onPauseOrDispose { }
     }
     val cookies = LoginActivity.cookiesFile(ctx)
@@ -1306,6 +1326,9 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
     val vkLogin = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         env = env.copy(vkLogged = VkAgent.loggedIn())
         saveNow { it.put("vk_search", env.vkLogged) }
+    }
+    val khiLogin = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        env = env.copy(khiState = khiStateNow())
     }
     fun accounts() = env.copy(
         hasCookies = cookies.isFile,
@@ -1371,6 +1394,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
         override fun save(change: (JSONObject) -> Unit) = saveNow {}
         override fun pickFolder() = pickFolder.launch(null)
         override fun vkLogin(mode: String) = vkLogin.launch(LoginActivity.intent(ctx, LoginActivity.VK, mode))
+        override fun khinsider() = khiLogin.launch(LoginActivity.intent(ctx, LoginActivity.KHINSIDER, LoginActivity.MODE_KHINSIDER))
         override fun vkLogout() {
             LoginActivity.logoutVk()
             env = env.copy(vkLogged = false)
