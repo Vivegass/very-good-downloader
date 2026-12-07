@@ -679,8 +679,9 @@ pub(crate) fn candidate_matches(
 }
 
 /// Совпадение названий: нормализованные слова пересекаются достаточно, а лишние слова
-/// кандидата не отмечают вариант (ремикс, живая запись, кавер).
-fn title_matches(want: &str, cand: &str) -> bool {
+/// кандидата не отмечают вариант (ремикс, живая запись, кавер). Используется также
+/// в жёсткой сверке файлов Internet Archive (`ia_dl`).
+pub(crate) fn title_matches(want: &str, cand: &str) -> bool {
     let w = tokens(want);
     let c = tokens(cand);
     if w.is_empty() || c.is_empty() {
@@ -695,7 +696,8 @@ fn title_matches(want: &str, cand: &str) -> bool {
 }
 
 /// Совпадение исполнителей: главное слово первое, полное вхождение — тоже совпадение.
-fn artist_matches(want: &str, cand: &str) -> bool {
+/// Пустой запрос не судим; используется также в `ia_dl`.
+pub(crate) fn artist_matches(want: &str, cand: &str) -> bool {
     let mut w = tokens(want);
     let mut c = tokens(cand);
     // определённый артикль в начале не считается («The Prodigy» = «Prodigy»)

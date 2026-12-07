@@ -7,8 +7,10 @@
 //!    по популярности (`downloads desc`); у каждого элемента — identifier, title, creator.
 //! 2. `metadata/<identifier>` — JSON раздачи: заголовок, автор и список файлов с форматом,
 //!    размером, длительностью (`length`) и `source: "original"` у оригиналов.
-//! 3. Файл сверяется с искомым треком жёстко: название, автор и длительность (±8 с,
-//!    через `music::matches`); оригиналы (`source == "original"`) предпочтительнее
+//! 3. Файл сверяется с искомым треком жёстко: название (тег title или очищенное имя
+//!    файла — название альбома не выдаёт себя за трек), исполнитель (обязателен) и
+//!    длительность (±7 с); раздачи шеллака-78, аудиокниг, старого радио и подкастов
+//!    отсеиваются целиком. Оригиналы (`source == "original"`) предпочтительнее
 //!    производных. Скачивание — `download/<identifier>/<файл>`, затем проверка магии `fLaC`.
 //!
 //! Адреса только archive.org: страницы раздач — `/details/<id>`, файлы — `/download/<id>/…`.
@@ -155,6 +157,20 @@ pub fn text_of(v: &Value) -> String {
     }
 }
 
+/// Значение-строка или массив строк → список строк (коллекции и темы раздачи).
+fn strings_of(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = match v {
+        Value::String(s) => vec![s.trim().to_string()],
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    out.retain(|s| !s.is_empty());
+    out
+}
+
 /// Запрос для поиска «исполнитель + название» в FLAC-раздачах.
 /// Автор и название в кавычках — точная фраза, не слова по отдельности.
 /// Хвостовые пометки года/издания (`- 2017`, `(Remastered)`) отбрасываются:
@@ -224,7 +240,7 @@ pub fn alias_variants(artist: &str, title: &str) -> Vec<String> {
 // ---------- метаданные раздачи ----------
 
 /// Файл раздачи.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct IaFile {
     /// путь внутри раздачи, например «disc1/01. Song.flac»
     pub name: String,
@@ -239,6 +255,8 @@ pub struct IaFile {
     pub track: Option<u32>,
     /// «original» — оригинал, «derivative» — производная копия
     pub source: String,
+    /// исполнитель файла (теги creator/artist — у части раздач они на уровне файла)
+    pub creator: String,
     /// у производных файлов — имя исходника («01 Track.wav»), как его отдаёт archive.org.
     /// Разбирается вручную в `parse_item` (пусто, если archive.org его не отдал).
     pub original: Option<String>,
@@ -250,6 +268,9 @@ pub struct IaItem {
     pub id: String,
     pub title: String,
     pub creator: String,
+    /// коллекции и темы раздачи (collection/subject): «78rpm», «georgeblood»,
+    /// «librivox», «oldtimeradio», «podcasts» — мусор для музыкального поиска.
+    pub collections: Vec<String>,
     pub files: Vec<IaFile>,
 }
 
@@ -328,6 +349,15 @@ pub fn parse_item(id: &str, v: &Value) -> Result<IaItem, String> {
             if name.is_empty() || name.contains("..") {
                 return None;
             }
+            // Исполнитель файла: тег creator, если его нет — тег artist.
+            let creator = {
+                let c = text_of(&f["creator"]);
+                if c.is_empty() {
+                    text_of(&f["artist"])
+                } else {
+                    c
+                }
+            };
             Some(IaFile {
                 title: crate::music::s(f, "title"),
                 format: crate::music::s(f, "format"),
@@ -337,6 +367,7 @@ pub fn parse_item(id: &str, v: &Value) -> Result<IaItem, String> {
                 length: parse_length(&f["length"]),
                 track: crate::music::s(f, "track").trim().parse().ok(),
                 source: crate::music::s(f, "source"),
+                creator,
                 original: f["original"]
                     .as_str()
                     .map(|o| o.trim().trim_start_matches('/').to_string())
@@ -345,10 +376,15 @@ pub fn parse_item(id: &str, v: &Value) -> Result<IaItem, String> {
             })
         })
         .collect();
+    let mut collections = strings_of(&meta["collection"]);
+    collections.extend(strings_of(&meta["subject"]));
+    collections.sort();
+    collections.dedup();
     Ok(IaItem {
         id: id.to_string(),
         title,
         creator: text_of(&meta["creator"]),
+        collections,
         files,
     })
 }
@@ -404,36 +440,188 @@ fn strip_track_number(title: &str) -> String {
     }
 }
 
-/// Жёсткая проверка файла: название, автор и длительность раздачи против искомого трека.
-///
-/// Приоритет 1 — честный FLAC (`source == "original"` или доверенный `derivative`
-/// от lossless-оригинала, см. [`is_trusted_lossless_file`]): производный FLAC мог
-/// быть пережат из lossy, поэтому производные без подтверждённого lossless-исходника
-/// не берутся. Приоритет 2 (резерв) — оригинальный WAV (`source == "original"`),
-/// когда подходящего FLAC в раздаче нет: его потом программа перекодирует в FLAC.
-/// music::matches сверяет слова названия (2/3), автора и длительность (±8 с).
-pub fn find_file<'a>(item: &'a IaItem, want: &crate::music::Track) -> Option<&'a IaFile> {
-    // Сверяются и `title` из метаданных, и имя файла — у части раздач их заголовки разные.
-    let title_hit = |f: &'a IaFile| -> bool {
-        let mut candidates = Vec::new();
-        if !f.title.trim().is_empty() {
-            candidates.push(f.title.trim().to_string());
-        }
-        candidates.push(file_title(f));
-        candidates
-            .iter()
-            .any(|t| !t.is_empty() && crate::music::matches(want, t, &item.creator, f.length))
-    };
-    // Приоритет 1: честный FLAC.
-    for f in item.flac_files() {
-        if is_trusted_lossless_file(f, &item.files) && title_hit(f) {
-            return Some(f);
+// ---------- мусорные раздачи ----------
+
+/// Мусор для музыкального поиска: шеллак-78 и оцифровки George Blood, аудиокниги
+/// LibriVox, старое радио и подкасты. Сверяются по «плоским» строкам (без знаков
+/// и пробелов: «Old Time Radio» → «oldtimeradio»).
+const JUNK_TOPICS: &[&str] = &["78rpm", "georgeblood", "librivox", "oldtimeradio", "podcasts"];
+
+/// Только буквы и цифры в нижнем регистре: метки сверяются без знаков и пробелов.
+fn flat_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Раздача-мусор для музыкального поиска → название мусорной метки. Шеллак-78 — по
+/// идентификатору (`78_…`) и по темам/коллекциям; аудиокниги, старое радио и подкасты
+/// — по темам/коллекциям. Исключение: искомый исполнитель сам явно назван в метке или
+/// идентификаторе — значит ищут именно его запись (артист шеллака, выпуск LibriVox).
+pub fn junk_reason(item: &IaItem, want: &crate::music::Track) -> Option<String> {
+    let artist = flat_text(&want.artist);
+    let id = item.id.to_ascii_lowercase();
+    let id_flat = flat_text(&id);
+    let topics = flat_text(&item.collections.join(" "));
+    // «Ищут именно его»: исполнитель назван в метках или в идентификаторе раздачи.
+    let named = |text: &str| !artist.is_empty() && text.contains(&artist);
+    let keep = named(&topics) || named(&id_flat);
+    if let Some(t) = JUNK_TOPICS.iter().find(|t| topics.contains(*t)) {
+        if !keep {
+            return Some((*t).to_string());
         }
     }
-    // Приоритет 2: оригинальный WAV — резерв, если честного FLAC в раздаче нет.
-    item.files.iter().find(|f| {
-        f.source == "original" && f.name.to_ascii_lowercase().ends_with(".wav") && title_hit(f)
-    })
+    // `78_…` — шеллак (Great 78 Project). `lp_…` отсеивается теми же темами/коллекциями:
+    // обычные LP-ризы album_recordings с чистыми коллекциями — легитимный источник.
+    if id.starts_with("78_") && !keep {
+        return Some("78rpm".into());
+    }
+    None
+}
+
+/// Шеллак-78 уже по идентификатору выдачи (коллекции запрашиваются только вместе с
+/// метаданными): такой кандидат пропускается ещё до запроса метаданных.
+pub fn junk_identifier(id: &str, want: &crate::music::Track) -> bool {
+    if !id.to_ascii_lowercase().starts_with("78_") {
+        return false;
+    }
+    let artist = flat_text(&want.artist);
+    artist.is_empty() || !flat_text(id).contains(&artist)
+}
+
+// ---------- жёсткая сверка файла ----------
+
+/// Кандидаты названия из имени файла: у «Исполнитель - Альбом - 07 Трек» остаётся
+/// «Трек» — название альбома и чужой исполнитель не матчятся вместо трека. Хвост
+/// берётся с номером и без (номер мог быть частью названия: «Nena - 99 Luftballons»);
+/// если номером хвост не выглядит («Nirvana - Smells Like Teen Spirit»), годен и весь
+/// стем — « - » там внутри названия.
+pub fn stem_titles(f: &IaFile) -> Vec<String> {
+    let full = file_title(f);
+    let Some(pos) = full.rfind(" - ") else {
+        return vec![full];
+    };
+    let last = full[pos + 3..].trim();
+    let stripped = strip_segment_number(last);
+    let mut out = vec![stripped.clone()];
+    if stripped != last {
+        out.push(last.to_string());
+    } else {
+        out.push(full);
+    }
+    out
+}
+
+/// Очищенное название из имени файла: первый (без номера) кандидат [`stem_titles`].
+pub fn clean_stem(f: &IaFile) -> String {
+    stem_titles(f).remove(0)
+}
+
+/// Ведущий номер сегмента после « - »: «06 Tetris Theme A» → «Tetris Theme A».
+/// В отличие от [`strip_track_number`] разделитель после номера не обязателен —
+/// дефис уже съело « - », по которому резался префикс.
+fn strip_segment_number(seg: &str) -> String {
+    let t = seg.trim();
+    let Some(i) = t.find(|c: char| !c.is_ascii_digit()) else {
+        return t.to_string();
+    };
+    if i == 0 || i > 4 {
+        return t.to_string();
+    }
+    let rest = t[i..].trim_start_matches([' ', '-', '.']).trim();
+    if rest.is_empty() {
+        t.to_string()
+    } else {
+        rest.to_string()
+    }
+}
+
+/// Префикс имени файла до первого « - » — часто там исполнитель («Artist - 01 Song.flac»);
+/// без разделителя — само имя файла (у части раздач автор есть только в нём).
+fn stem_prefix(f: &IaFile) -> String {
+    let stem = file_title(f);
+    stem.split(" - ").next().unwrap_or("").trim().to_string()
+}
+
+/// Жёсткая сверка одного файла с искомым треком: строгое название (тег title или
+/// очищенное имя файла), обязательный исполнитель и длительность ±7 с.
+fn file_hit(
+    item: &IaItem,
+    f: &IaFile,
+    want: &crate::music::Track,
+    artist_aliases: &[String],
+) -> bool {
+    // Длительность: обе известны — разрыв не больше ±7 с. В метаданных раздачи её
+    // нет — файл сверится по реальной длительности после скачивания (downloader).
+    if let Some(d) = want.duration.filter(|d| *d > 0.0) {
+        if let Some(l) = f.length {
+            if (l - d).abs() > 7.0 {
+                return false;
+            }
+        }
+    }
+    // Название: тег title (кроме случая, когда тег — название самой раздачи:
+    // иначе имя альбома матчится вместо трека) и кандидаты из имени файла.
+    let mut titles: Vec<String> = Vec::new();
+    if !f.title.trim().is_empty()
+        && crate::music::normalize(&f.title) != crate::music::normalize(&item.title)
+    {
+        titles.push(f.title.trim().to_string());
+    }
+    for t in stem_titles(f) {
+        if !t.trim().is_empty() && !titles.iter().any(|x| x == &t) {
+            titles.push(t);
+        }
+    }
+    if !titles
+        .iter()
+        .any(|t| crate::lossless_gw::title_matches(&want.title, t))
+    {
+        return false;
+    }
+    // Исполнитель: creator и название раздачи, creator/artist файла, префикс имени
+    // файла. Совсем чужой исполнитель не проходит; у кириллицы и CJK — латинские
+    // алиасы из MusicBrainz.
+    let mut sources = vec![item.creator.as_str(), f.creator.as_str(), item.title.as_str()];
+    let prefix = stem_prefix(f);
+    if !prefix.is_empty() {
+        sources.push(prefix.as_str());
+    }
+    let hay = sources.join(" ");
+    let artist_ok = |a: &str| !a.trim().is_empty() && crate::lossless_gw::artist_matches(a, &hay);
+    want.artist.trim().is_empty()
+        || artist_ok(&want.artist)
+        || artist_aliases.iter().any(|a| artist_ok(a))
+}
+
+/// Латинские алиасы исполнителя (ромадзи/английское написание из MusicBrainz):
+/// авторы раздач archive.org обычно латиницей, кириллические/CJK-запросы без них
+/// исполнителя не сверят. Пусто, если запрос уже латинский или MusicBrainz молчит.
+pub fn artist_alias_variants(artist: &str) -> Vec<String> {
+    let artist = artist.trim();
+    if artist.is_empty() || !crate::query::has_native_script(artist) {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    crate::query::musicbrainz_variants(artist, deadline)
+        .into_iter()
+        .filter(|v| !v.trim().is_empty() && !crate::query::has_native_script(v))
+        .take(3)
+        .collect()
+}
+
+/// Жёсткая проверка файла: название, автор и длительность раздачи против искомого трека.
+///
+/// Раздачи-мусор (шеллак-78, аудиокниги, старое радио, подкасты) не рассматриваются
+/// вовсе ([`junk_reason`]). Приоритет 1 — честный FLAC (`source == "original"` или
+/// доверенный `derivative` от lossless-оригинала, см. [`is_trusted_lossless_file`]):
+/// производный FLAC мог быть пережат из lossy, поэтому производные без
+/// подтверждённого lossless-исходника не берутся. Приоритет 2 (резерв) —
+/// оригинальный WAV (`source == "original"`), когда подходящего FLAC в раздаче нет:
+/// его потом программа перекодирует в FLAC.
+pub fn find_file<'a>(item: &'a IaItem, want: &crate::music::Track) -> Option<&'a IaFile> {
+    find_file_precise(item, want, &[], &[])
 }
 
 /// Как [`find_file`], но если название не совпало, пробует латинские алиасы
@@ -443,17 +631,46 @@ pub fn find_file_with_aliases<'a>(
     want: &crate::music::Track,
     aliases: &[String],
 ) -> Option<&'a IaFile> {
-    if let Some(f) = find_file(item, want) {
-        return Some(f);
+    find_file_precise(item, want, aliases, &[])
+}
+
+/// Полная жёсткая проверка: латинские алиасы названия (`title_aliases`) и латинские
+/// алиасы исполнителя (`artist_aliases`) добавляются к сверке.
+pub fn find_file_precise<'a>(
+    item: &'a IaItem,
+    want: &crate::music::Track,
+    title_aliases: &[String],
+    artist_aliases: &[String],
+) -> Option<&'a IaFile> {
+    if junk_reason(item, want).is_some() {
+        return None;
     }
-    for alias in aliases {
-        let alias = alias.trim();
-        if alias.is_empty() {
+    let hit = |title: &str| -> Option<&'a IaFile> {
+        let mut alt = want.clone();
+        alt.title = title.trim().to_string();
+        // Приоритет 1: честный FLAC.
+        if let Some(f) = item
+            .flac_files()
+            .into_iter()
+            .find(|f| {
+                is_trusted_lossless_file(f, &item.files) && file_hit(item, f, &alt, artist_aliases)
+            })
+        {
+            return Some(f);
+        }
+        // Приоритет 2: оригинальный WAV — резерв, если честного FLAC в раздаче нет.
+        item.files.iter().find(|f| {
+            f.source == "original"
+                && f.name.to_ascii_lowercase().ends_with(".wav")
+                && file_hit(item, f, &alt, artist_aliases)
+        })
+    };
+    for title in std::iter::once(want.title.as_str()).chain(title_aliases.iter().map(String::as_str))
+    {
+        if title.trim().is_empty() {
             continue;
         }
-        let mut alt = want.clone();
-        alt.title = alias.to_string();
-        if let Some(f) = find_file(item, &alt) {
+        if let Some(f) = hit(title) {
             return Some(f);
         }
     }
@@ -542,6 +759,7 @@ mod tests {
     "creator": ["Mike Mainieri"],
     "mediatype": "audio",
     "collection": ["album_recordings", "audio_music"],
+    "subject": ["Jazz", "Rock"],
     "date": "1968"
   },
   "files": [
@@ -613,12 +831,27 @@ mod tests {
         }
     }
 
+    fn want_by(artist: &str, title: &str, dur: Option<f64>) -> crate::music::Track {
+        crate::music::Track {
+            artist: artist.into(),
+            title: title.into(),
+            duration: dur,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn metadata_parses_item_and_files() {
         let it = item();
         assert_eq!(it.id, "lp_journey-thru-an-electric-tube_mike-mainieri");
         assert_eq!(it.title, "Journey Thru An Electric Tube");
         assert_eq!(it.creator, "Mike Mainieri");
+        // Коллекции и темы раздачи — для отсева шеллака/аудиокниг/радио/подкастов
+        // (порядок отсортированный, повторы склеены).
+        assert_eq!(
+            it.collections,
+            ["Jazz", "Rock", "album_recordings", "audio_music"]
+        );
         let flacs = it.flac_files();
         assert_eq!(flacs.len(), 4);
         assert_eq!(flacs[0].source, "original");
@@ -709,6 +942,7 @@ mod tests {
             id: "exp_wav".into(),
             title: "WAV Release".into(),
             creator: "Artist".into(),
+            collections: Vec::new(),
             files: vec![
                 IaFile {
                     name: "01 Track.wav".into(),
@@ -718,6 +952,7 @@ mod tests {
                     length: Some(200.0),
                     track: Some(1),
                     source: "original".into(),
+                    creator: String::new(),
                     original: None,
                 },
                 IaFile {
@@ -728,6 +963,7 @@ mod tests {
                     length: Some(200.0),
                     track: Some(1),
                     source: "derivative".into(),
+                    creator: String::new(),
                     original: Some("01 Track.wav".into()),
                 },
                 IaFile {
@@ -738,6 +974,7 @@ mod tests {
                     length: Some(200.0),
                     track: Some(2),
                     source: "derivative".into(),
+                    creator: String::new(),
                     original: Some("02 Fake.mp3".into()),
                 },
                 IaFile {
@@ -748,6 +985,7 @@ mod tests {
                     length: Some(200.0),
                     track: Some(2),
                     source: "original".into(),
+                    creator: String::new(),
                     original: None,
                 },
                 // Производный FLAC от lossy, у которого исходник не найден или не указан.
@@ -759,6 +997,7 @@ mod tests {
                     length: Some(200.0),
                     track: Some(3),
                     source: "derivative".into(),
+                    creator: String::new(),
                     original: None,
                 },
             ],
@@ -773,12 +1012,13 @@ mod tests {
         assert!(is_trusted_lossless_file(&slash, &it.files));
         // Трек находится в честном производном FLAC, а не в WAV и не в фейке.
         assert_eq!(
-            find_file(&it, &want("Track", Some(200.0))).map(|f| f.name.as_str()),
+            find_file(&it, &want_by("Artist", "Track", Some(200.0)))
+                .map(|f| f.name.as_str()),
             Some("01 Track.flac")
         );
         // Названия других производных не соврут: «Fake» и «Lost» не матчатся из-за lossy-исходника.
-        assert_eq!(find_file(&it, &want("Fake", Some(200.0))), None);
-        assert_eq!(find_file(&it, &want("Lost", Some(200.0))), None);
+        assert_eq!(find_file(&it, &want_by("Artist", "Fake", Some(200.0))), None);
+        assert_eq!(find_file(&it, &want_by("Artist", "Lost", Some(200.0))), None);
     }
 
     /// Если подходящего FLAC в раздаче нет — резерв: оригинальный WAV.
@@ -788,6 +1028,7 @@ mod tests {
             id: "exp_wav_only".into(),
             title: "WAV Only Release".into(),
             creator: "Artist".into(),
+            collections: Vec::new(),
             files: vec![
                 IaFile {
                     name: "01. Song.wav".into(),
@@ -797,6 +1038,7 @@ mod tests {
                     length: Some(200.0),
                     track: Some(1),
                     source: "original".into(),
+                    creator: String::new(),
                     original: None,
                 },
                 // Производный MP3 не должен выиграть у WAV.
@@ -808,11 +1050,12 @@ mod tests {
                     length: Some(200.0),
                     track: Some(1),
                     source: "derivative".into(),
+                    creator: String::new(),
                     original: Some("01. Song.wav".into()),
                 },
             ],
         };
-        let f = find_file(&it, &want("Song", Some(200.0))).unwrap();
+        let f = find_file(&it, &want_by("Artist", "Song", Some(200.0))).unwrap();
         assert_eq!(f.name, "01. Song.wav");
         assert_eq!(f.source, "original");
         // Название из имени файла без расширения: «01. Song.wav» → «Song».
@@ -820,7 +1063,7 @@ mod tests {
         // Производный WAV (не оригинал) резервом не считается.
         let mut derivative_wav = it.clone();
         derivative_wav.files[0].source = "derivative".into();
-        assert!(find_file(&derivative_wav, &want("Song", Some(200.0))).is_none());
+        assert!(find_file(&derivative_wav, &want_by("Artist", "Song", Some(200.0))).is_none());
     }
 
     #[test]
@@ -898,6 +1141,235 @@ mod tests {
         );
     }
 
+    // ---------- журнальные случаи (бой 2026-12: 5 чужих треков из IA) ----------
+
+    /// «Vacations — Telephones» против шеллака «78_cohen-telephones-the-garage_george-l-thompson…»:
+    /// название и длительность совпадают, но шеллак-78 не годится для музыки вовсе.
+    #[test]
+    fn combat_shellac_78_is_rejected() {
+        let it = IaItem {
+            id: "78_cohen-telephones-the-garage_george-l-thompson-1919".into(),
+            title: "Cohen Telephones, The Garage (1919 monologue)".into(),
+            creator: "George L. Thompson".into(),
+            collections: vec!["78rpm".into(), "georgeblood".into()],
+            files: vec![IaFile {
+                name: "78_cohen-telephones-the-garage_george-l-thompson-1919.flac".into(),
+                title: "Telephones, The Garage".into(),
+                format: "Flac".into(),
+                size: 10_000_000,
+                length: Some(181.0),
+                track: None,
+                source: "original".into(),
+                creator: "George L. Thompson".into(),
+                original: None,
+            }],
+        };
+        let w = crate::music::Track {
+            artist: "Vacations".into(),
+            title: "Telephones".into(),
+            duration: Some(181.0),
+            ..Default::default()
+        };
+        // Мусорная метка и идентификатор: раздача отсеивается целиком…
+        assert_eq!(junk_reason(&it, &w).as_deref(), Some("78rpm"));
+        // …и ещё до запроса метаданных по идентификатору выдачи.
+        assert!(junk_identifier(&it.id, &w));
+        assert_eq!(find_file(&it, &w), None);
+        // Исключение: искомый исполнитель сам явно назван в идентификаторе.
+        let own = crate::music::Track {
+            artist: "George L. Thompson".into(),
+            title: "Telephones".into(),
+            duration: Some(181.0),
+            ..Default::default()
+        };
+        assert_eq!(junk_reason(&it, &own), None);
+        assert_eq!(find_file(&it, &own).map(|f| f.name.as_str()), Some(it.files[0].name.as_str()));
+        // Аудиокниги/радио/подкасты — та же отсевка по темам и коллекциям.
+        let audiobook = IaItem {
+            id: "hounds_of_the_baskervilles".into(),
+            title: "The Hound of the Baskervilles".into(),
+            creator: "Arthur Conan Doyle".into(),
+            collections: vec!["librivoxaudio".into()],
+            files: Vec::new(),
+        };
+        assert_eq!(junk_reason(&audiobook, &w).as_deref(), Some("librivox"));
+    }
+
+    /// «Nikita Kryukov — Choose?» против альбома «Choose Your Character!»
+    /// (The 8-Bit Big Band): слово названия есть и в названии альбома, и в имени
+    /// файла — но это не трек «Choose?», и исполнитель чужой.
+    #[test]
+    fn combat_album_title_is_not_the_track() {
+        let it = IaItem {
+            id: "lp_choose-your-character_the-8-bit-big-band".into(),
+            title: "Choose Your Character!".into(),
+            creator: "The 8-Bit Big Band".into(),
+            collections: vec!["album_recordings".into()],
+            files: vec![IaFile {
+                name: "The 8-Bit Big Band - Choose Your Character! - 06 Tetris Theme A.flac"
+                    .into(),
+                // У части раздач тег title — название альбома, не трека.
+                title: "Choose Your Character!".into(),
+                format: "Flac".into(),
+                size: 20_000_000,
+                length: Some(200.0),
+                track: Some(6),
+                source: "original".into(),
+                creator: String::new(),
+                original: None,
+            }],
+        };
+        let w = crate::music::Track {
+            artist: "Nikita Kryukov".into(),
+            title: "Choose?".into(),
+            duration: Some(200.0),
+            ..Default::default()
+        };
+        assert_eq!(junk_reason(&it, &w), None);
+        // Тег title совпадает с названием раздачи — не считается названием трека;
+        // в очищенном имени файла «Tetris Theme A» слова «Choose» нет.
+        assert_eq!(find_file(&it, &w), None);
+        assert_eq!(
+            clean_stem(&it.files[0]),
+            "Tetris Theme A",
+            "префикс «Исполнитель - Альбом - NN» отбрасывается"
+        );
+        // А трек самого альбома по настоящему названию находится.
+        let own = crate::music::Track {
+            artist: "The 8-Bit Big Band".into(),
+            title: "Tetris Theme A".into(),
+            duration: Some(200.0),
+            ..Default::default()
+        };
+        assert_eq!(find_file(&it, &own).map(|f| f.track), Some(Some(6)));
+    }
+
+    /// «Tame Impala — Dracula» против «Theme From Legend Of Dracula (Castlevania OST)»:
+    /// название и длительность совпадают, но исполнитель совершенно чужой.
+    #[test]
+    fn combat_foreign_artist_is_rejected() {
+        let it = IaItem {
+            id: "theme-from-legend-of-dracula-castlevania-ost".into(),
+            title: "Theme From Legend Of Dracula (Castlevania OST)".into(),
+            creator: "Castlevania".into(),
+            collections: Vec::new(),
+            files: vec![IaFile {
+                name: "05 Theme From Legend Of Dracula.flac".into(),
+                title: "Theme From Legend Of Dracula".into(),
+                format: "Flac".into(),
+                size: 30_000_000,
+                length: Some(233.0),
+                track: Some(5),
+                source: "original".into(),
+                creator: String::new(),
+                original: None,
+            }],
+        };
+        let w = crate::music::Track {
+            artist: "Tame Impala".into(),
+            title: "Dracula".into(),
+            duration: Some(233.0),
+            ..Default::default()
+        };
+        assert_eq!(junk_reason(&it, &w), None);
+        // Ни creator раздачи, ни тег исполнителя файла, ни название, ни префикс имени
+        // файла не содержат «Tame Impala» — файл не берётся.
+        assert_eq!(find_file(&it, &w), None);
+        // Свой файл того же раздачи-вида берётся.
+        let own = crate::music::Track {
+            artist: "Castlevania".into(),
+            title: "Dracula".into(),
+            duration: Some(233.0),
+            ..Default::default()
+        };
+        assert_eq!(find_file(&it, &own).map(|f| f.track), Some(Some(5)));
+        // Длительность строже, чем была (±7 с, было ±8 с): 241-я секунда уже мимо.
+        assert_eq!(
+            find_file(
+                &it,
+                &crate::music::Track {
+                    duration: Some(241.0),
+                    ..own.clone()
+                }
+            ),
+            None
+        );
+    }
+
+    /// «Holy Fawn — Yawning» против «Yawning Mondo Qube - 07 Silhouette A» без
+    /// исполнителя в запросе: префикс «Исполнитель - NN» из имени файла не выдаёт
+    /// себя за совпавшее слово названия.
+    #[test]
+    fn combat_stem_prefix_does_not_match_the_title() {
+        let it = IaItem {
+            id: "mondo-qube_yawning-mondo-qube".into(),
+            title: "Yawning Mondo Qube".into(),
+            creator: String::new(),
+            collections: Vec::new(),
+            files: vec![IaFile {
+                name: "Yawning Mondo Qube - 07 Silhouette A.flac".into(),
+                title: "Silhouette A".into(),
+                format: "Flac".into(),
+                size: 25_000_000,
+                length: Some(214.0),
+                track: Some(7),
+                source: "original".into(),
+                creator: String::new(),
+                original: None,
+            }],
+        };
+        let w = crate::music::Track {
+            title: "Yawning".into(),
+            duration: Some(214.0),
+            ..Default::default()
+        };
+        // Исполнителя в запросе нет — по нему не судим; но и «Yawning» в очищенном
+        // названии трека («Silhouette A») нет.
+        assert_eq!(find_file(&it, &w), None);
+        // Настоящий трек находится.
+        let own = crate::music::Track {
+            title: "Silhouette A".into(),
+            duration: Some(214.0),
+            ..Default::default()
+        };
+        assert_eq!(find_file(&it, &own).map(|f| f.track), Some(Some(7)));
+    }
+
+    /// «Увула — Сёрф (Live)» против чужого «Louie Louie»: ни названия, ни исполнителя
+    /// в кандидате нет — даже кириллический запрос без алиасов ничего не примет.
+    #[test]
+    fn combat_unrelated_title_and_artist_is_rejected() {
+        let it = IaItem {
+            id: "louie-louie_the-kingsmen".into(),
+            title: "Louie Louie".into(),
+            creator: "The Kingsmen".into(),
+            collections: Vec::new(),
+            files: vec![IaFile {
+                name: "Louie Louie.flac".into(),
+                title: "Louie Louie".into(),
+                format: "Flac".into(),
+                size: 15_000_000,
+                length: Some(162.0),
+                track: None,
+                source: "original".into(),
+                creator: String::new(),
+                original: None,
+            }],
+        };
+        let w = crate::music::Track {
+            artist: "Увула".into(),
+            title: "Сёрф - Live".into(),
+            duration: Some(162.0),
+            ..Default::default()
+        };
+        assert_eq!(find_file(&it, &w), None);
+        // Латинский алиас названия не спасёт: слово названия в кандидате отсутствует.
+        assert_eq!(
+            find_file_with_aliases(&it, &w, &["Surf".into()]),
+            None
+        );
+    }
+
     #[test]
     fn item_list_turns_flac_files_into_tracks() {
         let it = item();
@@ -923,6 +1395,7 @@ mod tests {
             id: "x".into(),
             title: "Only MP3".into(),
             creator: "Someone".into(),
+            collections: Vec::new(),
             files: vec![IaFile {
                 name: "a.mp3".into(),
                 title: String::new(),
@@ -931,6 +1404,7 @@ mod tests {
                 length: None,
                 track: None,
                 source: "derivative".into(),
+                creator: String::new(),
                 original: None,
             }],
         };
