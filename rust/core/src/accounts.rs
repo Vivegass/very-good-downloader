@@ -255,7 +255,7 @@ impl MusicSource {
 /// `hires` — Hi-Res шлюз (Tidal/Qobuz), отдаёт только настоящий lossless,
 /// в mp3-формате пропускается; `khinsider` — осты игр с KHInsider (FLAC в lossless,
 /// MP3 в lossy); `ia` — оригинальные FLAC-раздачи Internet Archive (только lossless);
-/// `netease` — пул публичных шлюзов NetEase (Meting/NCMA), только настоящий FLAC;
+/// netease — GD Studio Music API (бесплатный шлюз, lossless только настоящий FLAC), MUSIC_U и VGD_NETEASE_GATEWAYS — резерв/override;
 /// `zvuk` — прямой FLAC «Звука», активен только при заданном `zvuk_token`.
 pub const SOURCES: [(&str, &str); 14] = [
     ("vk", "VK"),
@@ -291,24 +291,18 @@ pub fn active(s: &Settings, kind: &str) -> bool {
         "trackers" => cfg!(feature = "p2p"),
         // Звук качает напрямую только по своему токену.
         "zvuk" => !s.zvuk_token.trim().is_empty(),
-        // NetEase без VIP-cookie/своих шлюзов отдаёт только MP3-превью.
+        // NetEase активен всегда (GD Studio работает бесплатно): живой шлюз сам решает,
+        // нашёлся ли настоящий lossless.
         "netease" => netease_ready(s),
         _ => false,
     }
 }
 
-/// NetEase имеет смысл только когда доступен настоящий FLAC: VIP-cookie
-/// `netease_music_u` или свои шлюзы (`VGD_NETEASE_GATEWAYS`). Явный выбор
-/// источника в строгом списке тоже считается включением.
+/// NetEase (GD Studio) работает бесплатно из коробки: MUSIC_U и свои шлюзы
+/// остались только резервом/override, активность от них больше не зависит.
 pub fn netease_ready(s: &Settings) -> bool {
-    netease_ready_with(s, std::env::var("VGD_NETEASE_GATEWAYS").ok().as_deref())
-}
-
-/// Чистая часть [`netease_ready`] для тестов: `gateways` — значение переменной.
-pub fn netease_ready_with(s: &Settings, gateways: Option<&str>) -> bool {
-    !s.netease_music_u.trim().is_empty()
-        || gateways.is_some_and(|g| !g.trim().is_empty())
-        || (s.custom_source_priority && s.music_order.iter().any(|k| k == "netease"))
+    let _ = s;
+    true
 }
 
 /// Lossless-формат («как есть» / flac): в обычном режиме P2P-источники автоматически
@@ -533,37 +527,13 @@ mod tests {
         ));
     }
 
-    /// NetEase активен только с MUSIC_U, своими шлюзами или явным выбором в строгом списке.
+    /// NetEase активен на дефолтных настройках: GD Studio работает бесплатно,
+    /// MUSIC_U и свои шлюзы — только резерв/override.
     #[test]
-    fn netease_needs_cookie_gateways_or_explicit_choice() {
+    fn netease_active_by_default() {
         let s = Settings::default();
-        assert!(
-            !netease_ready_with(&s, None),
-            "по умолчанию — не тратит время"
-        );
-        assert!(!netease_ready_with(&s, Some("  ")));
-        assert!(netease_ready_with(&s, Some("https://gw.example")));
-        let with_cookie = Settings {
-            netease_music_u: " MUSIC_U ".into(),
-            ..Settings::default()
-        };
-        assert!(netease_ready_with(&with_cookie, None));
-        // Явный выбор источника в строгом режиме = включение.
-        let strict = Settings {
-            custom_source_priority: true,
-            music_order: vec!["netease".into()],
-            ..Settings::default()
-        };
-        assert!(netease_ready_with(&strict, None));
-        // В обычном режиме наличие в music_order ничего не «включает».
-        let normal = Settings {
-            music_order: vec!["netease".into()],
-            ..Settings::default()
-        };
-        assert!(!netease_ready_with(&normal, None));
-        // active() согласован с чистой частью.
-        assert!(!active(&s, "netease"));
-        assert!(active(&with_cookie, "netease"));
+        assert!(netease_ready(&s));
+        assert!(active(&s, "netease"));
     }
 
     #[cfg(feature = "p2p")]
@@ -581,7 +551,9 @@ mod tests {
         };
         assert_eq!(source_order(&s)[0], "soulseek");
         assert_eq!(source_order(&s)[1], "trackers");
-        assert_eq!(source_order(&s)[2], "ytmusic");
+        // NetEase активен по умолчанию (GD Studio) — идёт сразу после P2P.
+        assert_eq!(source_order(&s)[2], "netease");
+        assert_eq!(source_order(&s)[3], "ytmusic");
 
         // В сжатом формате автоподъёма нет; сам P2P-запрос пропускается загрузчиком.
         let s = Settings {
@@ -590,8 +562,9 @@ mod tests {
             ..Settings::default()
         };
         let order = source_order(&s);
-        assert_eq!(order.iter().position(|k| *k == "soulseek"), Some(2));
         assert_eq!(order[0], "trackers");
+        assert_eq!(order[1], "netease");
+        assert_eq!(order.iter().position(|k| *k == "soulseek"), Some(3));
     }
 
     #[test]
@@ -656,15 +629,23 @@ mod tests {
         };
         assert_eq!(source_order(&s), vec!["youtube", "deezer"]);
         // В обычном режиме недостающее (все новые источники) добавляется в конец,
-        // в порядке SOURCES: ia, netease, zvuk. KHInsider из авто-каскада исключён
+        // в порядке SOURCES: ia, zvuk. KHInsider из авто-каскада исключён
         // (Cloudflare 403), но явный строгий список его по-прежнему уважает.
+        // NetEase активен по умолчанию (GD Studio работает бесплатно) и потому
+        // поднимается наверх авто-каскада как активный источник.
         let s = Settings {
             music_order: vec!["youtube".into(), "deezer".into()],
             music_format: "flac".into(),
             ..Settings::default()
         };
         let order = source_order(&s);
-        assert_eq!(&order[order.len() - 3..], &["ia", "netease", "zvuk"]);
+        // NetEase активен по умолчанию (GD Studio работает бесплатно) и в
+        // авто-каскаде идёт раньше пассивных новых источников (сборки с p2p
+        // ставят ещё и Soulseek/трекеры вперёд).
+        assert!(order.contains(&"netease"));
+        let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
+        assert!(pos("netease") < pos("ia"));
+        assert_eq!(&order[order.len() - 2..], &["ia", "zvuk"]);
         assert!(!order.contains(&"khinsider"));
         let strict = Settings {
             custom_source_priority: true,
