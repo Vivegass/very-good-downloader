@@ -613,24 +613,42 @@ pub fn pick_file(files: &[(String, String)], lossless: bool) -> Option<(String, 
 // ---------- поиск ----------
 
 /// Поиск альбомов по названию трека или альбома: `[(слаг альбома, название)]` в порядке выдачи.
-/// Если поиск сразу переадресовал на страницу альбома — это единственный точный ответ.
+///
+/// После переработки сайта (декабрь 2026) запрос без `type` ищет только по
+/// названиям альбомов; по названиям песен — отдельный запрос `type=song`.
+/// Для каскада важнее совпадение по треку, поэтому сначала песни, затем —
+/// названия альбомов. Страница альбома вместо списка (единственное совпадение
+/// переадресует) — единственный точный ответ.
 pub fn search_albums(q: &str) -> Result<Vec<(String, String)>, String> {
     let q = q.trim();
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    let html = page_html(&format!("{BASE}/search?search={}", urlencode(q)))?;
-    // Страница альбома вместо списка (поиск с единственным совпадением переадресует) —
-    // единственный точный ответ.
-    if let Some(album) = redirected_album(&html) {
-        return Ok(vec![(album, String::new())]);
+    let mut out = Vec::new();
+    for path in [
+        format!("/search?search={}&type=song&sort=name", urlencode(q)),
+        format!("/search?search={}", urlencode(q)),
+    ] {
+        let html = page_html(&format!("{BASE}{path}"))?;
+        if let Some(album) = redirected_album(&html) {
+            return Ok(vec![(album, String::new())]);
+        }
+        out = search_html_albums(&html);
+        if !out.is_empty() {
+            break;
+        }
     }
+    Ok(out)
+}
+
+/// Альбомы из таблиц поиска (`class="albumList"`): `[(слаг, название)]` без сети.
+pub fn search_html_albums(html: &str) -> Vec<(String, String)> {
     if html.contains("No such album") {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut rest = html.as_str();
+    let mut rest = html;
     while let Some(a) = rest.find("class=\"albumList\"") {
         let (table, tail) = rest[a..].split_once("</table>").unwrap_or(("", ""));
         rest = &rest[rest.len() - tail.len()..];
@@ -662,7 +680,7 @@ pub fn search_albums(q: &str) -> Result<Vec<(String, String)>, String> {
             break;
         }
     }
-    Ok(out)
+    out
 }
 
 /// Поиск с единственным совпадением переадресует прямо на страницу альбома: слаг её
@@ -735,11 +753,11 @@ mod tests {
 <table id="songlist">
 <tr id="songlist_header">
     <th width="25px" align="center">&nbsp;</th>
-    <th width="25px" align="center"><b>#</b></th>
+    <th class="album-track-number" width="25px" align="center"><b>#</b></th>
     <th colspan="2"><b>Song Name</b></th>
-    <th width="60px" align="right"><b>MP3</b></th>
-    <th width="60px" align="right"><b>FLAC</b></th>
-    <th width="20px">&nbsp;</th>
+    <th class="album-track-size" width="60px" align="right"><b>MP3</b></th>
+    <th class="album-track-size" width="60px" align="right"><b>FLAC</b></th>
+    <th class="album-download-heading" width="20px">&nbsp;</th>
     <th align="center">&nbsp;</th>
 </tr>
     <tr>
@@ -755,9 +773,9 @@ mod tests {
     <tr>
         <td align="center" title="play track"><div class="playTrack"><div class="arrow-play">&nbsp;</div></div></td>
         <td align="right" style="padding-right: 8px;">2.</td>
-        <td class="clickable-row"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/02.%20Baka%20Weeb%20Pantsu.mp3">Baka Weeb Pantsu</a></td>
-        <td class="clickable-row" align="right"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/02.%20Baka%20Weeb%20Pantsu.mp3" style="font-weight:normal;">1:33</a></td>
-        <td class="playlistDownloadSong"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/02.%20Baka%20Weeb%20Pantsu.mp3"><i class="material-icons">get_app</i></a></td>
+        <td class="clickable-row"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/0001.%2520100_%2520Baka.mp3">100_ Baka</a></td>
+        <td class="clickable-row" align="right"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/0001.%2520100_%2520Baka.mp3" style="font-weight:normal;">1:33</a></td>
+        <td class="playlistDownloadSong"><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021/0001.%2520100_%2520Baka.mp3"><i class="material-icons">get_app</i></a></td>
         <td class="playlistAddCell"><div class="playlistAddTo" songid="3233270"><i class="material-icons">playlist_add</i></div></td>
     </tr>
 </table>
@@ -767,8 +785,8 @@ mod tests {
     const TRACK_HTML: &str = r#"<div id="pageContent">
 <p align="left">Go back to the album - <b><a href="https://downloads.khinsider.com/game-soundtracks/album/alfheim-2021">Álfheim (2021)</a></b></p>
 <p align="left">
-    Album name: <b>Álfheim (2021)</b><br>
-    Song name: <b>Jdun</b></p>
+    <span class="song-metadata">Album name: <b>Álfheim (2021)</b></span><br>
+    <span class="song-metadata">Song name: <b>Jdun</b></span></p>
 <p><a href="https://lambda.vgmtreasurechest.com/soundtracks/alfheim-2021/uqwlqubw/01.%20Jdun.mp3"><span class="songDownloadLink"><i class="material-icons">get_app</i>Click here to download as MP3</span></a></b> (5.61 MB)</p>
 <p><a href="https://lambda.vgmtreasurechest.com/soundtracks/alfheim-2021/uqwlqubw/01.%20Jdun.flac"><span class="songDownloadLink"><i class="material-icons">get_app</i>Click here to download as FLAC</span></a></b> (18.08 MB)</p>
 <p>(right click, Save Link As... to download the file)</p>
@@ -818,7 +836,7 @@ mod tests {
         assert_eq!(a.tracks[0].title, "Jdun");
         assert_eq!(a.tracks[0].slug, "01.%20Jdun.mp3");
         assert_eq!(a.tracks[0].duration, Some(174.0));
-        assert_eq!(a.tracks[1].title, "Baka Weeb Pantsu");
+        assert_eq!(a.tracks[1].title, "100_ Baka");
         assert_eq!(a.tracks[1].duration, Some(93.0));
     }
 
@@ -857,6 +875,43 @@ mod tests {
         assert_eq!(pick_file(&p.files, false).unwrap().1, "mp3");
     }
 
+    /// Страница песенного поиска новой вёрстки (декабрь 2026): `albumListWrapper`
+    /// вокруг той же таблицы `albumList`, ссылки альбомов относительные.
+    const SONG_SEARCH_HTML: &str = r#"<div id="pageContent">
+<p align="left">Found 2 albums matching song names.</p>
+<div class="albumListWrapper">
+    <div class="albumListSize">
+        <a href="?search=jdun&albumListSize=compact" class="albumListSizeIconCompact" aria-label="Compact album list"><i class="material-icons">grid_on</i></a>
+        <a href="?search=jdun&albumListSize=large" class="albumListSizeIconLarge" aria-label="Show album covers"><i class="material-icons">window</i></a>
+    </div>
+    <div class="albumListDiv">
+<table class="albumList">
+<tr>
+    <th></th>
+    <th><a href="/search?search=jdun&type=song&album_year=&album_category=&album_type=&sort=name"><b>Album</b></a></th>
+    <th><b>Platform</b></th>
+    <th><b>Type</b></th>
+    <th><a href="/search?search=jdun&type=song&album_year=&album_category=&album_type=&sort=year"><b>Year</b></a></th>
+</tr>
+<tr>
+    <td class="albumIcon"><a href="/game-soundtracks/album/alfheim-2021"><img src="https://jetta.vgmtreasurechest.com/soundtracks/alfheim-2021/thumbs_small/folder.jpg"></a></td>
+    <td><a href="/game-soundtracks/album/alfheim-2021">Álfheim (2021)</a></td>
+    <td><a href="/game-soundtracks/pc">PC</a></td>
+    <td>Gamerip</td>
+    <td>2021</td>
+</tr>
+<tr>
+    <td class="albumIcon"><a href="/game-soundtracks/album/jdun-forever"><img src="https://jetta.vgmtreasurechest.com/soundtracks/jdun-forever/thumbs_small/f.jpg"></a></td>
+    <td><a href="/game-soundtracks/album/jdun-forever">Jdun Forever</a></td>
+    <td><a href="/game-soundtracks/arcade">Arcade</a></td>
+    <td>Soundtrack</td>
+    <td>1994</td>
+</tr>
+</table>
+    </div>
+</div>
+</div>"#;
+
     #[test]
     fn search_page_lists_albums_and_deduplicates_icons() {
         let albums = search_html_albums(SEARCH_HTML);
@@ -883,43 +938,28 @@ mod tests {
         assert_eq!(redirected_album(TRACK_HTML), None);
     }
 
-    /// Таблицы поиска из текста страницы (без сети — то же, что делает search_albums).
-    fn search_html_albums(html: &str) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut rest = html;
-        while let Some(a) = rest.find("class=\"albumList\"") {
-            let (table, tail) = rest[a..].split_once("</table>").unwrap_or(("", ""));
-            rest = &rest[rest.len() - tail.len()..];
-            let mut rows = table;
-            while let Some(t) = rows.find("<tr") {
-                let row = &rows[t..];
-                let len = row.find("</tr>").unwrap_or(0);
-                if len == 0 {
-                    break;
-                }
-                let (row, after) = row.split_at(len);
-                rows = &rows[rows.len() - after.len()..];
-                if row.contains("<th") {
-                    continue;
-                }
-                for (href, text) in anchors(row) {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    if let Some((album, None)) = album_path(href) {
-                        if seen.insert(album.clone()) {
-                            out.push((album, text));
-                        }
-                        break;
-                    }
-                }
-            }
-            if tail.is_empty() {
-                break;
-            }
-        }
-        out
+    /// Песенный поиск новой вёрстки (декабрь 2026): таблица `albumList` внутри
+    /// `albumListWrapper`, ссылки альбомов относительные, иконки без текста.
+    #[test]
+    fn song_search_of_new_layout_lists_albums() {
+        let albums = search_html_albums(SONG_SEARCH_HTML);
+        assert_eq!(
+            albums,
+            vec![
+                ("alfheim-2021".to_string(), "Álfheim (2021)".to_string()),
+                ("jdun-forever".to_string(), "Jdun Forever".to_string())
+            ]
+        );
+    }
+
+    /// Строка альбома с двойным кодированием слага (`%2520`) — как в новой вёрстке.
+    #[test]
+    fn album_row_with_double_encoded_slug() {
+        let a = parse_album(ALBUM_HTML).unwrap();
+        assert_eq!(a.tracks[0].slug, "01.%20Jdun.mp3");
+        assert_eq!(a.tracks[1].slug, "0001.%2520100_%2520Baka.mp3");
+        assert_eq!(a.tracks[1].title, "100_ Baka");
+        assert_eq!(a.tracks[1].duration, Some(93.0));
     }
 
     #[test]
