@@ -134,9 +134,13 @@ async function sendTracks(msg) {
   return { ok: true, via: "launch" };
 }
 
-// Вход в YouTube / SoundCloud для программы (login.js): куки сайта → POST /cookies на 127.0.0.1.
+// Вход в YouTube / SoundCloud / Bandcamp для программы (login.js): куки сайта → POST /cookies на 127.0.0.1.
 // Программа берёт их, только если в ней включено «брать звук от аккаунта»; иначе отвечает unwanted.
-const COOKIE_SITES = { youtube: ["youtube.com"], soundcloud: ["soundcloud.com"] };
+const COOKIE_SITES = {
+  youtube: ["youtube.com"],
+  soundcloud: ["soundcloud.com"],
+  bandcamp: ["bandcamp.com"],
+};
 
 /** Запрос к программе; ответ JSON или null (не запущена). */
 async function askApp(method, path, body) {
