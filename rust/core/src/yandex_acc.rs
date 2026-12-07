@@ -30,6 +30,11 @@ const CODECS: [&str; 7] = [
     "mp3",
 ];
 
+/// Кодек — это FLAC (обычный контейнер или FLAC в MP4/M4A — «flac-mp4»).
+pub fn is_flac_codec(codec: &str) -> bool {
+    codec.trim().to_ascii_lowercase().starts_with("flac")
+}
+
 fn token_file() -> PathBuf {
     data_dir().join("yandex_token.json")
 }
@@ -169,6 +174,8 @@ fn file_info_sign(ts: u64, track_id: &str, quality: &str, transport: &str) -> St
 }
 
 /// Прямая ссылка на файл трека: (ссылка, кодек). `lossless` — flac, если есть; иначе лучший из остальных.
+/// Возвращённый кодек используется дальше: у «flac-mp4» файл — FLAC в контейнере MP4,
+/// его пересобирают в обычный .flac без перекодирования (см. music_dl::flac_mp4_remux).
 pub fn file_url(track_id: &str, lossless: bool) -> Result<(String, String), String> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
