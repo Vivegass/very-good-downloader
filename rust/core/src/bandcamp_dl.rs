@@ -149,6 +149,10 @@ pub struct TralbumTrack {
     pub duration: Option<f64>,
     /// страница трека — она же прямой источник звука (yt-dlp) и ссылка для скачивания
     pub url: String,
+    /// открытое превью `file["mp3-128"]` из data-tralbum: 100% родной эталон для
+    /// `fingerprint` без единого лишнего запроса, когда платный релиз пойдёт
+    /// искаться во FLAC по каскаду (Soulseek/IA/трекеры)
+    pub preview_url: Option<String>,
 }
 
 /// Сведения о релизе со страницы Bandcamp.
@@ -282,6 +286,16 @@ fn art_of(ld: &Value) -> Option<String> {
         .map(art_cover)
 }
 
+/// Открытое превью трека из trackinfo: `file["mp3-128"]` (поток Bandcamp —
+/// родной эталон, лежит рядом с остальными полями, запросов не стоит).
+fn preview_of(tr: &Value) -> Option<String> {
+    tr.get("file")?
+        .get("mp3-128")
+        .and_then(Value::as_str)
+        .filter(|u| u.starts_with("http"))
+        .map(String::from)
+}
+
 /// Tralbum из JSON атрибута data-tralbum; `html` нужен для резервов (og:image, redownload).
 fn tralbum_from_json(v: &Value, html: &str) -> Tralbum {
     let artist = ld_str(v, "artist");
@@ -318,6 +332,7 @@ fn tralbum_from_json(v: &Value, html: &str) -> Tralbum {
                 title,
                 duration,
                 url: absolute_url(&base, &link),
+                preview_url: preview_of(tr),
             })
         })
         .collect();
@@ -801,6 +816,8 @@ fn list_from(page: &str, t: &Tralbum) -> Result<MusicList, String> {
                 title: tt.title.clone(),
                 album: t.title.clone(),
                 duration: tt.duration,
+                // mp3-128 из data-tralbum — эталон шага 1 для fingerprint, без сети.
+                preview_url: tt.preview_url.clone(),
                 cover: t.cover.clone(),
                 source: Some(if tt.url.is_empty() {
                     page.to_string()
@@ -849,6 +866,8 @@ fn list_from(page: &str, t: &Tralbum) -> Result<MusicList, String> {
         },
         album: t.album.clone().unwrap_or_default(),
         duration: tt.duration,
+        // mp3-128 из data-tralbum — эталон шага 1 для fingerprint, без сети.
+        preview_url: tt.preview_url.clone(),
         cover: t.cover.clone(),
         source: Some(track_url.clone()),
         key: format!("bandcamp:{track_url}"),
@@ -1397,6 +1416,58 @@ mod tests {
             })
             .collect();
         assert_eq!(pick_search_candidates(&want, &many).len(), 2);
+    }
+
+    /// Платный трек с открытым `file["mp3-128"]` в trackinfo: FLAC с Bandcamp не
+    /// отдаётся, но превью — готовый эталон шага 1 для fingerprint в каскаде.
+    const PREVIEW_HTML: &str = r#"<html><head>
+<meta property="og:title" content="Paid Song, by Paid Artist">
+</head><body>
+<script type="text/javascript" data-tralbum="{&quot;artist&quot;:&quot;Paid Artist&quot;,&quot;current&quot;:{&quot;title&quot;:&quot;Paid Song&quot;,&quot;minimum_price&quot;:2.99},&quot;art_id&quot;:111,&quot;item_type&quot;:&quot;track&quot;,&quot;url&quot;:&quot;https://paidartist.bandcamp.com/track/paid-song&quot;,&quot;trackinfo&quot;:[{&quot;title&quot;:&quot;Paid Song&quot;,&quot;duration&quot;:214.2,&quot;title_link&quot;:&quot;/track/paid-song&quot;,&quot;file&quot;:{&quot;mp3-128&quot;:&quot;https://t4.bcbits.com/stream/abc123/mp3-128/xyz.mp3&quot;},&quot;track_num&quot;:1}]}">
+</script></body></html>"#;
+
+    /// Альбом: `mp3-128` есть только у первого трека — второй остаётся без превью.
+    const ALBUM_PREVIEW_HTML: &str = r#"<html><body>
+<script type="text/javascript" data-tralbum="{&quot;artist&quot;:&quot;Amber Route&quot;,&quot;current&quot;:{&quot;title&quot;:&quot;Ghost Tracks&quot;},&quot;art_id&quot;:3689988290,&quot;item_type&quot;:&quot;album&quot;,&quot;url&quot;:&quot;https://projektrecords.bandcamp.com/album/ghost-tracks&quot;,&quot;trackinfo&quot;:[{&quot;title&quot;:&quot;First&quot;,&quot;duration&quot;:100.0,&quot;title_link&quot;:&quot;/track/first&quot;,&quot;file&quot;:{&quot;mp3-128&quot;:&quot;https://t4.bcbits.com/stream/first/mp3-128/a.mp3&quot;}},{&quot;title&quot;:&quot;Second&quot;,&quot;duration&quot;:200.0,&quot;title_link&quot;:&quot;/track/second&quot;}]}">
+</script></body></html>"#;
+
+    /// `file.mp3-128` из data-tralbum попадает в `Track.preview_url` — и у одиночного
+    /// платного трека, и у треков альбома по отдельности.
+    #[test]
+    fn mp3_128_preview_lands_in_track_preview_url() {
+        let t = parse_tralbum(PREVIEW_HTML).unwrap();
+        assert!(
+            !t.downloadable_for(false),
+            "платный релиз FLAC не отдаёт: {t:?}"
+        );
+        assert_eq!(
+            t.tracks[0].preview_url.as_deref(),
+            Some("https://t4.bcbits.com/stream/abc123/mp3-128/xyz.mp3")
+        );
+        let list = list_from("https://paidartist.bandcamp.com/track/paid-song", &t).unwrap();
+        assert_eq!(list.tracks.len(), 1);
+        assert_eq!(
+            list.tracks[0].preview_url.as_deref(),
+            Some("https://t4.bcbits.com/stream/abc123/mp3-128/xyz.mp3")
+        );
+        // Шаг 1 каскада fingerprint берёт его первым, без запросов в каталоги.
+        assert_eq!(
+            crate::music::own_preview_url(&list.tracks[0]).as_deref(),
+            list.tracks[0].preview_url.as_deref()
+        );
+
+        let album = parse_tralbum(ALBUM_PREVIEW_HTML).unwrap();
+        let list = list_from(
+            "https://projektrecords.bandcamp.com/album/ghost-tracks",
+            &album,
+        )
+        .unwrap();
+        assert_eq!(list.tracks.len(), 2);
+        assert_eq!(
+            list.tracks[0].preview_url.as_deref(),
+            Some("https://t4.bcbits.com/stream/first/mp3-128/a.mp3")
+        );
+        assert_eq!(list.tracks[1].preview_url, None);
     }
 
     /// Платный релиз без входа и даже со входом (не куплен): мгновенный skip —

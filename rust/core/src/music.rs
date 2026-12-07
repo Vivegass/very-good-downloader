@@ -1503,16 +1503,28 @@ pub fn itunes_preview(t: &Track) -> Option<String> {
     None
 }
 
-/// Эталон для проверки по звуку. Сначала отрывок самого Spotify (`p.scdn.co/mp3-preview`):
-/// это 100% оригинал той записи, что пользователь видит в плеере (тот же мастер, та же версия).
-/// Дальше каталог Deezer → Apple/iTunes → любой другой отрывок, записанный у трека.
+/// Отрывок самого сервиса, записанный у трека при резолве (`Track.preview_url`):
+/// Spotify `audioPreview`, Bandcamp `file["mp3-128"]`, SoundCloud preview из
+/// расширения, Apple/Deezer preview карточки трека. Это 100% оригинал той записи,
+/// что пользователь видит на сервисе (тот же мастер, та же версия) — и ни одного
+/// лишнего запроса сети, чтобы его получить.
+pub fn own_preview_url(t: &Track) -> Option<String> {
+    t.preview_url.clone().filter(|u| u.starts_with("http"))
+}
+
+/// Публичные каталоги для эталона: сначала Deezer, затем iTunes Search API
+/// (оба без авторизации; у Deezer/iTunes отрывок ищется по ISRC или
+/// «исполнитель — название» с проверкой по длительности).
+pub fn catalog_preview_url(t: &Track) -> Option<String> {
+    deezer_preview(t).or_else(|| itunes_preview(t))
+}
+
+/// Эталон для проверки по звуку (шаги 1–2 каскада; шаг 3 — ленивый нативный
+/// поток — добавляет `fingerprint::resolve_reference_frames` в downloader):
+/// сначала отрывок самого сервиса (`preview_url` любого сервиса — Spotify,
+/// Bandcamp, SoundCloud, Apple, Deezer), затем каталоги Deezer → iTunes.
 pub fn preview_url_for(t: &Track) -> Option<String> {
-    t.preview_url
-        .clone()
-        .filter(|u| u.contains("p.scdn.co/mp3-preview"))
-        .or_else(|| deezer_preview(t))
-        .or_else(|| itunes_preview(t))
-        .or_else(|| t.preview_url.clone().filter(|u| u.starts_with("http")))
+    own_preview_url(t).or_else(|| catalog_preview_url(t))
 }
 
 /// Скачать файл по ссылке.
@@ -2823,6 +2835,33 @@ mod tests {
             preview_url_for(&t).as_deref(),
             Some("https://p.scdn.co/mp3-preview/deadbeef")
         );
+    }
+
+    /// Bandcamp `mp3-128` и SoundCloud preview — тоже `preview_url` самого сервиса:
+    /// они стоят первыми, выше каталогов (иначе эталон искался бы лишними
+    /// запросами в Deezer/iTunes и для редких треков не находился бы вовсе).
+    /// Без сети: при сработавшем шаге 1 каталоги не вызываются.
+    #[test]
+    fn own_preview_is_first_reference() {
+        for url in [
+            "https://t4.bcbits.com/stream/abc/mp3-128/x.mp3",
+            "https://sndcdn.com/preview/1.mp3",
+        ] {
+            let t = Track {
+                artist: "Someone".into(),
+                title: "Song".into(),
+                preview_url: Some(url.into()),
+                ..Default::default()
+            };
+            assert_eq!(own_preview_url(&t).as_deref(), Some(url));
+            assert_eq!(preview_url_for(&t).as_deref(), Some(url));
+        }
+        // Не http — не эталон (пустой/битый preview_url каталогам не мешает).
+        let bad = Track {
+            preview_url: Some("не ссылка".into()),
+            ..Default::default()
+        };
+        assert_eq!(own_preview_url(&bad), None);
     }
 }
 

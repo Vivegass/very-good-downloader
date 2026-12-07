@@ -5,9 +5,15 @@
 //! корреляция спектрограмм (у каждой полосы вычтено среднее). Та же запись — 0,8–1,
 //! другая песня — около 0–0,3; ускоренная («sped up») и кавер расходятся во времени и тоже дают мало.
 //!
-//! Эталон-отрывок выбирает `music::preview_url_for`: сначала 30-секундный `audioPreview` самого
-//! Spotify (p.scdn.co/mp3-preview — 100% оригинал той записи, что играет у пользователя),
-//! затем каталоги Deezer и iTunes, затем любой другой отрывок, записанный у трека.
+//! Эталон выбирает каскад `resolve_reference_frames` (вызывающий — `music_dl`):
+//! 1) `Track.preview_url` — отрывок самого сервиса (Spotify `p.scdn.co/mp3-preview`,
+//!    Bandcamp `mp3-128`, SoundCloud preview из расширения; мгновенно, без запросов);
+//! 2) каталоги Deezer → iTunes (публичные превью по ISRC/поиску, без авторизации);
+//! 3) лениво — 30-секундное окно нативного потока исходного сервиса (ВК/Яндекс/
+//!    SoundCloud): резолвер шага 3 вызывается только если шаги 1–2 не дали эталона.
+//! Рассчитанный эталон кэшируется в `ReferenceCache` на время обработки одного
+//! `Track`, поэтому при проверке нескольких кандидатов нативный поток запрашивается
+//! ровно один раз; любая ошибка шага 3 — просто `None` (эталона нет), не сбой.
 
 use std::path::Path;
 
@@ -20,6 +26,18 @@ const BANDS: usize = 24;
 
 /// Сходство, начиная с которого считаем, что запись та же.
 pub const SAME_MIN: f32 = 0.5;
+
+/// Эталонный отпечаток: спектрограмма короткого окна оригинала.
+pub type ReferenceFrames = Vec<[f32; BANDS]>;
+
+/// Минимум кадров эталона, с которым есть смысл сравнивать (как в `best_match`).
+pub const MIN_REFERENCE_FRAMES: usize = 100;
+/// Сдвиг окна нативного потока: первые секунды часто тишина/интро — берём с 10-й.
+pub const REF_SEEK_SECS: u32 = 10;
+/// Длина окна нативного потока для эталона, секунды (~300–500 КБ трафика).
+pub const REF_WINDOW_SECS: u32 = 30;
+/// Сетевой таймаут чтения ffmpeg на удалённом потоке, микросекунды (8 с).
+pub const REF_RW_TIMEOUT: &str = "8000000";
 
 /// Звук файла (или ссылки) моно 11 025 Гц, не длиннее `max_secs`.
 pub fn decode(src: &Path, max_secs: u32) -> Option<Vec<f32>> {
@@ -49,6 +67,152 @@ pub fn decode(src: &Path, max_secs: u32) -> Option<Vec<f32>> {
             .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
             .collect(),
     )
+}
+
+/// Аргументы ffmpeg для чтения окна удалённого потока: `-rw_timeout 8000000`
+/// (8 с) перед входом, быстрый `-ss <seek>` перед `-i` (если seek > 0) и
+/// `-t <secs>` на выходе — читается только окно, а не весь файл. Чистая функция.
+pub fn remote_window_args(url: &str, seek_secs: u32, max_secs: u32) -> Vec<String> {
+    let mut args = vec![
+        "-v".to_string(),
+        "error".to_string(),
+        "-nostdin".to_string(),
+        "-rw_timeout".to_string(),
+        REF_RW_TIMEOUT.to_string(),
+    ];
+    if seek_secs > 0 {
+        args.push("-ss".to_string());
+        args.push(seek_secs.to_string());
+    }
+    args.push("-i".to_string());
+    args.push(url.to_string());
+    args.extend(
+        [
+            "-t",
+            &max_secs.to_string(),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            &RATE.to_string(),
+            "-f",
+            "s16le",
+            "-",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    args
+}
+
+/// Звук удалённого потока (`.mp3`/`.m3u8`): моно 11 025 Гц, только окно
+/// `[seek_secs, seek_secs + max_secs)` — весь файл не скачивается.
+/// Любой сбой (сеть, кодек, таймаут `-rw_timeout`) — `None`.
+pub fn decode_remote_window(url: &str, seek_secs: u32, max_secs: u32) -> Option<Vec<f32>> {
+    if url.trim().is_empty() {
+        return None;
+    }
+    let out = command(tool("ffmpeg"))
+        .args(remote_window_args(url, seek_secs, max_secs))
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < FRAME * 4 {
+        return None;
+    }
+    Some(
+        out.stdout
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+            .collect(),
+    )
+}
+
+/// Кадры эталона из удалённого потока; короче `MIN_REFERENCE_FRAMES` — не эталон.
+pub fn frames_of_remote(url: &str, seek_secs: u32, max_secs: u32) -> Option<ReferenceFrames> {
+    let frames = fingerprint(&decode_remote_window(url, seek_secs, max_secs)?);
+    (frames.len() >= MIN_REFERENCE_FRAMES).then_some(frames)
+}
+
+/// Кадры короткого превью (Spotify/Deezer/iTunes/Bandcamp/SoundCloud): с самого
+/// начала отрывка, до 60 с (как раньше `compare` читал образец файлом).
+pub fn frames_of_preview_url(url: &str) -> Option<ReferenceFrames> {
+    frames_of_remote(url, 0, 60)
+}
+
+/// Кадры окна нативного полного потока (`REF_SEEK_SECS` + `REF_WINDOW_SECS`):
+/// быстрый seek не у всех потоков выходит — тогда повторяем без сдвига.
+pub fn frames_of_native_window(url: &str) -> Option<ReferenceFrames> {
+    frames_of_remote(url, REF_SEEK_SECS, REF_WINDOW_SECS)
+        .or_else(|| frames_of_remote(url, 0, REF_WINDOW_SECS))
+}
+
+/// Каскад эталона в строгом порядке: превью самого сервиса → публичные каталоги
+/// (Deezer/iTunes) → ленивый нативный поток исходного сервиса. `Option::or_else`
+/// ленив: замыкание следующего шага вызывается, только если предыдущий дал `None`
+/// (в т.ч. не распаковался в кадры), — нативный резолвер не дёргается, когда
+/// сработали превью или каталоги.
+pub fn resolve_reference_frames<FPreview, FCatalog, FNative>(
+    preview: FPreview,
+    catalog: FCatalog,
+    native: FNative,
+) -> Option<ReferenceFrames>
+where
+    FPreview: FnOnce() -> Option<ReferenceFrames>,
+    FCatalog: FnOnce() -> Option<ReferenceFrames>,
+    FNative: FnOnce() -> Option<ReferenceFrames>,
+{
+    preview().or_else(catalog).or_else(native)
+}
+
+/// Кэш эталона на время обработки одного трека: строится один раз (все три шага
+/// каскада — внутри замыкания `build`), дальше только переиспользуется при
+/// проверке 2–3 кандидатов каскада. `disabled` — сверка выключена настройкой:
+/// `build` не вызывается никогда.
+#[derive(Clone, Debug, Default)]
+pub struct ReferenceCache {
+    frames: Option<Option<ReferenceFrames>>,
+}
+
+impl ReferenceCache {
+    pub fn new() -> Self {
+        Self { frames: None }
+    }
+
+    /// Эталона нет и строить его не нужно (`music_verify` выключен).
+    pub fn disabled() -> Self {
+        Self { frames: Some(None) }
+    }
+
+    pub fn is_resolved(&self) -> bool {
+        self.frames.is_some()
+    }
+
+    pub fn set(&mut self, frames: Option<ReferenceFrames>) {
+        self.frames = Some(frames);
+    }
+
+    pub fn frames(&self) -> Option<&ReferenceFrames> {
+        self.frames.as_ref().and_then(|f| f.as_ref())
+    }
+
+    /// Эталон из кэша; ещё не построен — построить один раз через `build`.
+    pub fn get_or_build(
+        &mut self,
+        build: impl FnOnce() -> Option<ReferenceFrames>,
+    ) -> Option<&ReferenceFrames> {
+        if self.frames.is_none() {
+            self.frames = Some(build());
+        }
+        self.frames()
+    }
+
+    /// Сходство кандидата с закэшированным эталоном. Эталона нет (или он ещё
+    /// не построен) — `None`: сверять нечем, скачивание это не роняет.
+    pub fn compare_candidate(&self, candidate: &Path) -> Option<f32> {
+        let reference = self.frames()?;
+        let b = fingerprint(&decode(candidate, 1800)?);
+        best_match(reference, &b)
+    }
 }
 
 /// Комплексное БПФ на месте (длина — степень двойки).
@@ -239,5 +403,150 @@ mod tests {
         // «sped up» — та же музыка в 1,25 раза быстрее.
         let fast = best_match(&fingerprint(&clip), &fingerprint(&tune(7, 90.0, 1.25))).unwrap();
         assert!(fast < SAME_MIN, "ускоренная: {fast}");
+    }
+
+    fn dummy_frames(fill: f32) -> ReferenceFrames {
+        vec![[fill; BANDS]; 120]
+    }
+
+    /// Порядок каскада эталона: превью сервиса → каталоги Deezer/iTunes →
+    /// ленивый нативный поток. Каждый следующий шаг — только если предыдущий
+    /// `None`; нативный резолвер не вызывается при сработавшем превью/каталоге.
+    #[test]
+    fn reference_cascade_is_lazy_and_ordered() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1) Сработало превью самого трека — каталоги и нативный поток спят.
+        let (cat, nat) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (cat2, nat2) = (Arc::clone(&cat), Arc::clone(&nat));
+        let got = resolve_reference_frames(
+            || Some(dummy_frames(1.0)),
+            move || {
+                cat2.fetch_add(1, Ordering::SeqCst);
+                Some(dummy_frames(2.0))
+            },
+            move || {
+                nat2.fetch_add(1, Ordering::SeqCst);
+                Some(dummy_frames(3.0))
+            },
+        )
+        .unwrap();
+        assert_eq!(got[0][0], 1.0);
+        assert_eq!(
+            cat.load(Ordering::SeqCst),
+            0,
+            "каталоги при превью не нужны"
+        );
+        assert_eq!(
+            nat.load(Ordering::SeqCst),
+            0,
+            "нативный поток при превью не нужен"
+        );
+
+        // 2) Превью нет, каталог нашёлся — нативный поток всё ещё спит.
+        let (cat, nat) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (cat2, nat2) = (Arc::clone(&cat), Arc::clone(&nat));
+        let got = resolve_reference_frames(
+            || None,
+            move || {
+                cat2.fetch_add(1, Ordering::SeqCst);
+                Some(dummy_frames(2.0))
+            },
+            move || {
+                nat2.fetch_add(1, Ordering::SeqCst);
+                Some(dummy_frames(3.0))
+            },
+        )
+        .unwrap();
+        assert_eq!(got[0][0], 2.0);
+        assert_eq!(cat.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            nat.load(Ordering::SeqCst),
+            0,
+            "нативный поток при каталоге не нужен"
+        );
+
+        // 3) Ни превью, ни каталогов — нативный ровно один раз.
+        let nat = Arc::new(AtomicUsize::new(0));
+        let nat2 = Arc::clone(&nat);
+        let got = resolve_reference_frames(
+            || None,
+            || None,
+            move || {
+                nat2.fetch_add(1, Ordering::SeqCst);
+                Some(dummy_frames(3.0))
+            },
+        )
+        .unwrap();
+        assert_eq!(got[0][0], 3.0);
+        assert_eq!(nat.load(Ordering::SeqCst), 1);
+    }
+
+    /// Эталон строится один раз на трек: повторные кандидаты берут кэш, нативный
+    /// резолвер внутри `build` не вызывается второй раз (в т.ч. при `None`).
+    #[test]
+    fn reference_cache_builds_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let builds = Arc::new(AtomicUsize::new(0));
+        let mut cache = ReferenceCache::new();
+        for _ in 0..3 {
+            let builds = Arc::clone(&builds);
+            let frames = cache.get_or_build(move || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                // Каскад без превью и каталогов доходит до нативного шага.
+                resolve_reference_frames(|| None, || None, || Some(dummy_frames(3.0)))
+            });
+            assert_eq!(frames.map(|f| f[0][0]), Some(3.0));
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Неудачный эталон тоже кэшируется: второй кандидат не передёргивает сеть.
+        let builds = Arc::new(AtomicUsize::new(0));
+        let mut cache = ReferenceCache::new();
+        for _ in 0..2 {
+            let builds = Arc::clone(&builds);
+            assert!(cache
+                .get_or_build(move || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    None
+                })
+                .is_none());
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(cache.is_resolved());
+        assert!(cache.frames().is_none());
+
+        // Выключенная сверка: `build` не вызывается никогда.
+        let mut off = ReferenceCache::disabled();
+        assert!(off
+            .get_or_build(|| panic!("выключенная сверка не строится"))
+            .is_none());
+    }
+
+    /// Окно нативного потока: `-rw_timeout 8000000` и `-ss 10 -t 30` строго до
+    /// выхода, без seek — без `-ss`.
+    #[test]
+    fn remote_window_args_limit_read() {
+        let args = remote_window_args(
+            "https://example.invalid/a.m3u8",
+            REF_SEEK_SECS,
+            REF_WINDOW_SECS,
+        );
+        let pos = |a: &str| args.iter().position(|x| x == a).unwrap();
+        assert_eq!(args[pos("-rw_timeout") + 1], REF_RW_TIMEOUT);
+        assert!(
+            pos("-rw_timeout") < pos("-i"),
+            "таймаут — опция входа: {args:?}"
+        );
+        assert!(pos("-ss") < pos("-i"), "быстрый seek — до входа: {args:?}");
+        assert_eq!(args[pos("-ss") + 1], "10");
+        assert!(pos("-t") > pos("-i"), "-t — опция выхода: {args:?}");
+        assert_eq!(args[pos("-t") + 1], "30");
+
+        let no_seek = remote_window_args("https://example.invalid/p.mp3", 0, 60);
+        assert!(!no_seek.iter().any(|a| a == "-ss"), "{no_seek:?}");
     }
 }
