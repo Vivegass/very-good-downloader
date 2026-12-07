@@ -466,7 +466,9 @@ fn urls_from_body(body: &[u8]) -> Vec<String> {
     let mut urls: Vec<String> = urls
         .into_iter()
         .map(|u| u.trim().to_string())
-        .filter(|u| is_web_url(u))
+        // Окно входа в аккаунт (#vgd-login открывает программа для входа через браузер) — не загрузка:
+        // такая ссылка никогда не должна попасть в очередь.
+        .filter(|u| is_web_url(u) && !u.to_ascii_lowercase().contains("#vgd-login"))
         .collect();
     if let Some(tracks) = v
         .get("tracks")
@@ -990,6 +992,25 @@ mod tests {
         assert!(body(r#"{}"#).is_empty());
         assert!(body(r#"{"url":"file://C:/x"}"#).is_empty());
         assert!(body(r#"{"url":""}"#).is_empty());
+    }
+
+    /// Окно входа в аккаунт (программа открывает сайт с меткой #vgd-login) — не загрузка:
+    /// никогда не попадает в очередь, по какому бы пути её ни прислали.
+    #[test]
+    fn login_windows_are_not_queued() {
+        let body = |j: &str| urls_from_body(j.as_bytes());
+        assert!(body(r#"{"url":"https://bandcamp.com/#vgd-login"}"#).is_empty());
+        assert!(body(r#"{"url":"https://music.youtube.com/#vgd-login"}"#).is_empty());
+        assert!(body(r#"{"url":"https://soundcloud.com/#VGD-LOGIN"}"#).is_empty());
+        assert!(
+            body(r#"{"urls":["https://ok.example/a","https://bandcamp.com/#vgd-login"]}"#)
+                .eq(&vec!["https://ok.example/a".to_string()])
+        );
+        // Легитимные ссылки bandcamp (трек/альбом/скачивание) — как раньше.
+        assert_eq!(
+            body(r#"{"url":"https://doctorturtle.bandcamp.com/track/jolenta-clears-the-table"}"#),
+            vec!["https://doctorturtle.bandcamp.com/track/jolenta-clears-the-table".to_string()]
+        );
     }
 
     /// HTTP-поток пары: с loopback можно спариться и попасть на /lan/sync-bundle без токена,
