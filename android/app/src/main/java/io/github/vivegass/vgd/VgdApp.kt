@@ -7,6 +7,7 @@ class VgdApp : Application() {
         super.onCreate()
         Vgd.attach(this)
         VkAgent.attach(this)
+        KhinsiderAgent.attach(this)
         SpotifyAgent.attach(this)
         Notifications.ensureChannels(this)
         Shortcuts.publish(this)

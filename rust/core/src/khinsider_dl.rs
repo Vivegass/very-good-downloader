@@ -14,7 +14,8 @@
 //! Ссылки проверяются: файлы — только http(s) с публичного хоста и путём `/soundtracks/`
 //! или `/ost/`, обложки — только с хостов `vgmsite.com` / `vgmtreasurechest.com`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 /// Домен KHInsider: страницы альбомов и треков живут только здесь.
 pub const HOST: &str = "downloads.khinsider.com";
@@ -27,16 +28,12 @@ fn req(url: &str) -> crate::http::Request {
     crate::http::get(url).ua(UA).timeout(40).retries(2)
 }
 
-/// HTML страницы (альбома, трека или поиска).
+/// HTML страницы (альбома, трека или поиска): через агента (куки пользователя), когда он
+/// зарегистрирован и проверка cloudflare пройдена, иначе — обычный HTTP.
 /// Cloudflare вместо страницы — явная ошибка с подсказкой про расширение VGD,
 /// а не «страница не похожа на альбом».
 pub fn fetch(url: &str) -> Result<String, String> {
-    let r = req(url).send()?;
-    let body = r.text();
-    if let Some(reason) = cloudflare_block(r.status, &body) {
-        return Err(reason.to_string());
-    }
-    Ok(body)
+    page_html(url)
 }
 
 /// Признаки защиты Cloudflare: код 403/503, страница «Just a moment…», заголовок
@@ -49,6 +46,120 @@ pub fn cloudflare_block(status: u16, body: &str) -> Option<&'static str> {
         || lower.contains("cf-mitigated")
         || lower.contains("cf-chl");
     blocked.then_some("Cloudflare блокирует прямой запрос — используйте расширение VGD в браузере")
+}
+
+// ---------- агент: «невидимый браузер» с khinsider.com ----------
+
+/// Код, который выполняется на странице khinsider.com (отдаёт HTML страниц с куками
+/// пользователя). Общий для WebView2 на ПК (`desktop/src/khinsider_web.rs`) и скрытого
+/// WebView на Android (`KhinsiderAgent.kt`). Разбор страниц делает ядро — один парсер.
+pub const KHINSIDER_AGENT_JS: &str = include_str!("khinsider_agent.js");
+
+/// «Невидимый браузер» с khinsider.com: отдаёт HTML страниц khinsider с куками пользователя.
+pub trait KhinsiderBackend: Send + Sync {
+    /// HTML страницы (fetch в контексте сайта). Err("cloudflare_expired: …") — проверка истекла.
+    fn direct_fetch(&self, url: &str) -> Result<String, String>;
+}
+
+static BACKEND: RwLock<Option<Arc<dyn KhinsiderBackend>>> = RwLock::new(None);
+
+/// Поставить реализацию (один раз при запуске программы; повторный вызов заменяет прежнюю).
+pub fn set_backend(b: Arc<dyn KhinsiderBackend>) {
+    *BACKEND.write().unwrap_or_else(|e| e.into_inner()) = Some(b);
+}
+
+fn backend() -> Option<Arc<dyn KhinsiderBackend>> {
+    BACKEND.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+// ---------- состояние проверки cloudflare ----------
+
+/// Проверка пройдена и сессия жива.
+pub const STATE_READY: &str = "ready";
+/// Проверка была пройдена, но cloudflare снова требует её (сессия истекла).
+pub const STATE_EXPIRED: &str = "expired";
+/// Проверка ещё не проходили (нет файла или он не читается).
+pub const STATE_NONE: &str = "none";
+
+/// Файл с состоянием проверки: пишут окно входа (ПК, `--khinsider-login`) и
+/// `LoginActivity` (Android, через UniFFI `khinsider_set_state`).
+pub fn state_file() -> PathBuf {
+    crate::appinfo::data_dir().join("khinsider_state.json")
+}
+
+/// Состояние проверки: `ready` | `expired` | `none`. Файл маленький — кэш не нужен.
+pub fn read_state() -> String {
+    read_state_at(&state_file())
+}
+
+fn read_state_at(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| {
+            serde_json::from_str::<serde_json::Value>(&t)
+                .ok()
+                .and_then(|v| v["state"].as_str().map(String::from))
+        })
+        .unwrap_or_else(|| STATE_NONE.to_string())
+}
+
+/// Записать состояние проверки (атомарно: временный файл + переименование).
+pub fn write_state(state: &str) {
+    write_state_at(&state_file(), state);
+}
+
+fn write_state_at(path: &Path, state: &str) {
+    let checked = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let v = serde_json::json!({ "state": state, "checked": checked });
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Проверка cloudflare пройдена и не устарела: khinsider участвует в каскаде и страницы
+/// идут через агента.
+pub fn state_ready() -> bool {
+    read_state() == STATE_READY
+}
+
+/// Маршрутизация страниц: единый вход для `fetch` и `search_albums`.
+/// 1) агент зарегистрирован и `state == ready` → `direct_fetch` (куки пользователя);
+///    Err с `cloudflare_expired` → пометить проверку устаревшей и вернуть понятную ошибку,
+///    остальные ошибки агента (не запустился, таймаут) → обычный HTTP.
+/// 2) иначе обычный HTTP; cloudflare-блок при готовом состоянии — проверка устарела.
+fn page_html(url: &str) -> Result<String, String> {
+    let ready = state_ready();
+    if ready {
+        if let Some(b) = backend() {
+            match b.direct_fetch(url) {
+                Ok(html) => return Ok(html),
+                Err(e) => {
+                    if e.contains("cloudflare_expired") {
+                        write_state(STATE_EXPIRED);
+                        return Err(
+                            "проверка Cloudflare устарела — пройдите её заново в настройках".into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let r = req(url).send()?;
+    let body = r.text();
+    if let Some(reason) = cloudflare_block(r.status, &body) {
+        if ready {
+            write_state(STATE_EXPIRED);
+        }
+        return Err(reason.to_string());
+    }
+    Ok(body)
 }
 
 // ---------- ссылки ----------
@@ -508,13 +619,12 @@ pub fn search_albums(q: &str) -> Result<Vec<(String, String)>, String> {
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    let r = req(&format!("{BASE}/search?search={}", urlencode(q))).send()?;
-    if let Some((album, _)) = album_path(&r.url) {
-        if r.url.contains("/game-soundtracks/") {
-            return Ok(vec![(album, String::new())]);
-        }
+    let html = page_html(&format!("{BASE}/search?search={}", urlencode(q)))?;
+    // Страница альбома вместо списка (поиск с единственным совпадением переадресует) —
+    // единственный точный ответ.
+    if let Some(album) = redirected_album(&html) {
+        return Ok(vec![(album, String::new())]);
     }
-    let html = r.text();
     if html.contains("No such album") {
         return Ok(Vec::new());
     }
@@ -553,6 +663,17 @@ pub fn search_albums(q: &str) -> Result<Vec<(String, String)>, String> {
         }
     }
     Ok(out)
+}
+
+/// Поиск с единственным совпадением переадресует прямо на страницу альбома: слаг её
+/// берём из первой ссылки на страницу трека (ссылки с треком живут только в альбоме).
+fn redirected_album(html: &str) -> Option<String> {
+    if !html.contains("songlist") {
+        return None;
+    }
+    anchors(html)
+        .into_iter()
+        .find_map(|(href, _)| album_path(href).and_then(|(a, t)| t.map(|_| a)))
 }
 
 // ---------- скачивание ----------
@@ -748,6 +869,20 @@ mod tests {
         );
     }
 
+    /// Поиск с единственным совпадением переадресует на страницу альбома: слаг берётся
+    /// из её ссылок на страницы треков (то же делает search_albums через page_html).
+    #[test]
+    fn search_redirect_gives_single_album() {
+        assert_eq!(
+            redirected_album(ALBUM_HTML).as_deref(),
+            Some("alfheim-2021")
+        );
+        // страница списка альбомов — не переадресация
+        assert_eq!(redirected_album(SEARCH_HTML), None);
+        // страница трека — тоже не переадресация поиска (в ней нет songlist)
+        assert_eq!(redirected_album(TRACK_HTML), None);
+    }
+
     /// Таблицы поиска из текста страницы (без сети — то же, что делает search_albums).
     fn search_html_albums(html: &str) -> Vec<(String, String)> {
         let mut out = Vec::new();
@@ -895,5 +1030,54 @@ mod tests {
         assert_eq!(percent_decode("Let%27s+Begin"), "Let's Begin");
         assert_eq!(percent_decode("01%2520Jdun"), "01%20Jdun");
         assert_eq!(urlencode("Jdun! Test"), "Jdun%21+Test");
+    }
+
+    /// Временная папка для state-файла (без сети и без чужих файлов).
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vgd-khi-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn state_file_roundtrip() {
+        let dir = temp_dir("roundtrip");
+        let f = dir.join("khinsider_state.json");
+        // нет файла — "none"
+        assert_eq!(read_state_at(&f), STATE_NONE);
+        assert!(!state_file_ready_at(&f));
+        // записали ready — прочитали ready
+        write_state_at(&f, STATE_READY);
+        assert_eq!(read_state_at(&f), STATE_READY);
+        assert!(state_file_ready_at(&f));
+        // устарела
+        write_state_at(&f, STATE_EXPIRED);
+        assert_eq!(read_state_at(&f), STATE_EXPIRED);
+        assert!(!state_file_ready_at(&f));
+        // запись атомарная: временный файл после rename не остался
+        assert!(!dir.join("khinsider_state.json.tmp").exists());
+    }
+
+    #[test]
+    fn state_file_parses_json_value() {
+        let dir = temp_dir("parse");
+        let f = dir.join("khinsider_state.json");
+        // готовый файл в формате {"state":"…","checked":<unix>}
+        std::fs::write(&f, r#"{"state":"ready","checked":123}"#).unwrap();
+        assert!(state_file_ready_at(&f));
+        // мусор и непонятное значение — "none", не ready
+        std::fs::write(&f, "не json").unwrap();
+        assert_eq!(read_state_at(&f), STATE_NONE);
+        std::fs::write(&f, r#"{"state":"что-то другое"}"#).unwrap();
+        assert_eq!(read_state_at(&f), "что-то другое");
+        assert!(!state_file_ready_at(&f));
+        std::fs::write(&f, r#"{"checked":5}"#).unwrap();
+        assert_eq!(read_state_at(&f), STATE_NONE);
+    }
+
+    /// готов ли state-файл (та же проверка, что в state_ready, но по заданному пути).
+    fn state_file_ready_at(path: &Path) -> bool {
+        read_state_at(path) == STATE_READY
     }
 }

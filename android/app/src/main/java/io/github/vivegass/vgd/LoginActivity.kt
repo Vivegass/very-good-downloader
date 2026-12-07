@@ -55,6 +55,8 @@ import java.io.File
  *   Google может не пустить во встроенный браузер — тогда `cookies.txt` с ПК.
  * - SoundCloud: куки → `accounts/soundcloud.txt` (с Go+ — AAC 256 и полные треки Go+).
  * - Bandcamp: куки → `accounts/bandcamp.txt` (кука identity — прямой FLAC бесплатных ($0) и купленных релизов).
+ * - KHInsider: пользователь решает проверку cloudflare сам; чистый DOM → состояние «ready»
+ *   (куки остаются в WebView, ими пользуется скрытый агент `KhinsiderAgent`).
  */
 class LoginActivity : ComponentActivity() {
     private var web: WebView? = null
@@ -72,6 +74,7 @@ class LoginActivity : ComponentActivity() {
             VK -> "Вход в VK"
             SOUNDCLOUD -> "Вход в SoundCloud"
             BANDCAMP -> "Вход в Bandcamp"
+            KHINSIDER -> "Проверка KHInsider"
             else -> "Вход в YouTube"
         }
         val start = when (site) {
@@ -82,6 +85,7 @@ class LoginActivity : ComponentActivity() {
             }
             SOUNDCLOUD -> "https://soundcloud.com/"
             BANDCAMP -> "https://bandcamp.com/"
+            KHINSIDER -> "https://khinsider.com/"
             else -> "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F"
         }
         setContent {
@@ -143,7 +147,12 @@ class LoginActivity : ComponentActivity() {
                                 w.settings.javaScriptCanOpenWindowsAutomatically = true
                                 w.settings.setSupportMultipleWindows(true)
                                 w.settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                                w.settings.userAgentString = if (site == VK) MOBILE_CHROME_UA else cleanMobileUa
+                                // KHInsider — десктопный UA: cloudflare строг к мобильному WebView
+                                w.settings.userAgentString = when (site) {
+                                    VK -> MOBILE_CHROME_UA
+                                    KHINSIDER -> KhinsiderAgent.DESKTOP_UA
+                                    else -> cleanMobileUa
+                                }
                                 CookieManager.getInstance().setAcceptCookie(true)
                                 CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
                             }
@@ -299,6 +308,10 @@ class LoginActivity : ComponentActivity() {
             BANDCAMP -> {
                 if (cm.getCookie("https://bandcamp.com")?.contains("identity=") == true) done(BANDCAMP)
             }
+            KHINSIDER -> {
+                // только страница khinsider (не пустой экран до начала загрузки)
+                if (url.contains("khinsider")) checkKhiDom()
+            }
             YOUTUBE -> {
                 val logged = url.contains("youtube.com") && listOf(
                     "https://www.youtube.com",
@@ -339,6 +352,25 @@ class LoginActivity : ComponentActivity() {
     private fun hasSession(cookies: String?): Boolean =
         cookies?.contains("remixsid=") == true || cookies?.contains("remixnsid=") == true
 
+    /**
+     * KHInsider: чистый DOM (нет «Just a moment» и cf-скриптов) → куки в WebView и состояние
+     * «ready» в ядре, окно закрывается. Челлендж на экране — ничего не делать: пользователь
+     * решает капчу сам, после решения страница перезагрузится и проверка повторится.
+     */
+    private fun checkKhiDom() {
+        web?.evaluateJavascript(KHI_CLEAN_JS) { dirty ->
+            if (dirty == "\"0\"" && !finishedOnce) {
+                CookieManager.getInstance().flush()
+                try {
+                    io.github.vivegass.vgd.core.khinsiderSetState("ready")
+                } catch (_: Throwable) {
+                    // ядро может быть ещё не готово — состояние запишет следующий вход
+                }
+                done(KHINSIDER)
+            }
+        }
+    }
+
     /** Сообщения vk_agent.js в окне входа: только «вошёл / не вошёл». */
     private class StateBridge {
         @android.webkit.JavascriptInterface
@@ -370,6 +402,12 @@ class LoginActivity : ComponentActivity() {
                 ), "Bandcamp")
                 Vgd.addLog(if (text != null && saveAccount("bandcamp", text)) "Bandcamp: вход выполнен" else "Bandcamp: вход не найден — куки не сохранены")
             }
+            KHINSIDER -> {
+                // куки остаются в WebView (общий CookieManager) — их возьмёт скрытый агент;
+                // агент перезагрузит страницу уже с чистой сессией
+                KhinsiderAgent.reset()
+                Vgd.addLog("KHInsider: проверка cloudflare пройдена")
+            }
             else -> {
                 val n = saveYoutubeCookies(this)
                 Vgd.addLog(if (n > 0) "YouTube: сохранено кук — $n (cookies.txt)" else "YouTube: вход не найден — куки не сохранены")
@@ -390,11 +428,18 @@ class LoginActivity : ComponentActivity() {
         const val EXTRA_MODE = "mode"
         const val MODE_DEFAULT = "default"
         const val MODE_VK_APP = "vk_app"
+        const val MODE_KHINSIDER = "khinsider"
         const val MOBILE_CHROME_UA = "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
         const val VK = "vk"
         const val YOUTUBE = "youtube"
         const val SOUNDCLOUD = "soundcloud"
         const val BANDCAMP = "bandcamp"
+        const val KHINSIDER = "khinsider"
+
+        /** чистый dom у khinsider: «1» — на экране челлендж cloudflare, «0» — страница чистая. */
+        private const val KHI_CLEAN_JS =
+            "(function(){var t=(document.title||'')+' '+(document.documentElement?document.documentElement.innerHTML:'');" +
+                "return /just a moment/i.test(t)||t.indexOf('cf-chl')>=0?'1':'0';})()"
 
         fun intent(ctx: Context, site: String, mode: String = MODE_DEFAULT) = Intent(ctx, LoginActivity::class.java)
             .putExtra(EXTRA_SITE, site)
