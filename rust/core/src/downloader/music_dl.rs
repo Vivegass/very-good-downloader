@@ -1007,12 +1007,6 @@ impl Downloader {    /// Копия загрузчика для параллел
                 self.cascade(kind, "skipped", "участвует только в flac/«как есть»");
                 continue;
             }
-            // Без MUSIC_U/шлюзов (и без явного выбора) NetEase тратит время впустую:
-            // анонимные шлюзы отдают только MP3-превью.
-            if kind == "netease" && !crate::accounts::netease_ready(&self.s) {
-                self.cascade(kind, "skipped", "нет MUSIC_U или шлюзов NetEase");
-                continue;
-            }
             // Звук качает напрямую только по своему токену и только lossless (FLAC).
             if kind == "zvuk"
                 && (!crate::accounts::lossless(&self.s)
