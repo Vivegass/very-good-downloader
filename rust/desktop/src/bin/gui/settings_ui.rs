@@ -882,14 +882,18 @@ impl App {
                                 // Звук активен только со своим токеном; NetEase работает без входа.
                                 "zvuk" => !self.s.zvuk_token.trim().is_empty(),
                                 "netease" => true,
+                                // Bandcamp готов и без входа ($0 релизы — FLAC);
+                                // купленные подключаются галочкой bc_acc в аккаунтах.
+                                "bandcamp" => true,
                                 _ => true,
                             };
                             let requires_login = matches!(
                                 key.as_str(),
                                 "vk" | "yandex" | "ytmusic" | "soundcloud" | "soulseek"
                             );
-                            let lossless_only = matches!(key.as_str(), "hires" | "ia" | "netease")
-                                && !vgd::accounts::lossless(&self.s);
+                            let lossless_only =
+                                matches!(key.as_str(), "hires" | "ia" | "netease" | "bandcamp")
+                                    && !vgd::accounts::lossless(&self.s);
                             let inactive_token = key == "zvuk" && !logged;
                             let badge = if excluded {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "отключён")

@@ -97,6 +97,7 @@ fn source_label(kind: &str) -> &'static str {
         "ia" => "Internet Archive",
         "netease" => "NetEase",
         "zvuk" => "Звук",
+        "bandcamp" => "Bandcamp",
         _ => "YouTube",
     }
 }
@@ -137,6 +138,18 @@ fn yandex_candidate_ok(want: &Track, title: &str, artist: &str, dur: Option<f64>
         (Some(a), Some(b)) => (a - b).abs() <= 4.0,
         _ => true,
     }
+}
+
+/// Сколько осталось от общего бюджета поиска Bandcamp в каскаде (секунды, ≤6):
+/// один запрос — не дольше этого, а вся проверка (поиск + до двух страниц
+/// кандидатов) укладывается в бюджет целиком — платный релиз отваливается
+/// за секунды и каскад идёт дальше.
+fn bandcamp_timeout_left(deadline: std::time::Instant) -> Option<u64> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    (left > std::time::Duration::from_millis(300)).then(|| {
+        left.as_secs()
+            .clamp(1, crate::bandcamp_dl::SEARCH_TIMEOUT_SECS)
+    })
 }
 
 /// Годится ли кодек Яндекса для формата: «как есть» берёт нативный поток как отдал сервис
@@ -1154,6 +1167,20 @@ impl Downloader {
                 );
                 continue;
             }
+            // Bandcamp-трек из прямой ссылки уже пробовали привилегированным путём
+            // выше — второй поиск того же релиза в каскаде не нужен.
+            if kind == "bandcamp"
+                && !self.s.custom_source_priority
+                && t.key.starts_with("bandcamp:")
+            {
+                continue;
+            }
+            // Bandcamp в каскаде отдаёт только FLAC ($0/купленные) — в lossy-формате
+            // пропускается, как hires/ia/netease/zvuk.
+            if kind == "bandcamp" && !crate::accounts::lossless(&self.s) {
+                self.cascade(kind, "skipped", "участвует только в flac/«как есть»");
+                continue;
+            }
             match kind {
                 // В обычном режиме исходный VK/Яндекс уже пробовали выше. В строгом — ищем на его позиции.
                 "vk" if !self.s.custom_source_priority && t.key.starts_with("vk:") => {}
@@ -1164,9 +1191,9 @@ impl Downloader {
                 "soulseek" | "trackers" if !base.is_empty() => {
                     queries.push((kind, label, base.clone()))
                 }
-                // Deezer, Hi-Res шлюз, KHInsider, Internet Archive, NetEase и Звук качают
-                // напрямую через свои страницы/API — строка поиска им нужна только внутри.
-                "deezer" | "hires" | "khinsider" | "ia" | "netease" | "zvuk" => {
+                // Deezer, Hi-Res шлюз, KHInsider, Internet Archive, NetEase, Звук и Bandcamp
+                // качают напрямую через свои страницы/API — строка поиска им нужна только внутри.
+                "deezer" | "hires" | "khinsider" | "ia" | "netease" | "zvuk" | "bandcamp" => {
                     queries.push((kind, label, base.clone()))
                 }
                 _ => {
@@ -1404,6 +1431,55 @@ impl Downloader {
                             }
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m)) => {
+                            self.log(format!("{label}: {}", first_line(&m)));
+                            self.cascade(kind, "failed", first_line(&m));
+                            last_err = m;
+                        }
+                    }
+                    continue;
+                }
+                // Bandcamp: быстрый поиск/$0-куплен проверка в общем бюджете ~8 с;
+                // платный релиз — мгновенный `skipped`, превью не качается никогда.
+                if kind == "bandcamp" {
+                    self.p.message = format!("Ищу на {label}: {}", want.display());
+                    self.emit();
+                    match self.music_bandcamp_track(&want, num, dir, name) {
+                        Ok(g) => {
+                            if !self.anti_fake_ok(&g.path, &want, label) {
+                                self.cascade(kind, "failed", "flac пережат из lossy (спектр)");
+                                last_err = "нашёлся flac, но пережат из lossy".into();
+                            } else {
+                                match self.sample_check(&mut sample, &want, &g.path, label) {
+                                    Ok(_) => {
+                                        self.cascade(kind, "ok", format!("взял с {label}"));
+                                        break 'search Ok(g);
+                                    }
+                                    Err(reason) => {
+                                        self.cascade(kind, "failed", reason.clone());
+                                        last_err = reason;
+                                    }
+                                }
+                            }
+                        }
+                        Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m))
+                            if m.contains(crate::bandcamp_dl::PAID_SKIP_REASON) =>
+                        {
+                            self.log(format!(
+                                "«{}»: Bandcamp — {} — ищу дальше.",
+                                want.display(),
+                                crate::bandcamp_dl::PAID_SKIP_REASON
+                            ));
+                            self.cascade(kind, "skipped", crate::bandcamp_dl::PAID_SKIP_REASON);
+                            last_err = m;
+                        }
+                        Err(DlError::Failed(m)) if is_network_error(&m) => {
+                            if !self.net_source_down(kind, label, &m) {
+                                break 'search fail(m);
+                            }
+                            last_err = m;
+                        }
                         Err(DlError::Failed(m)) => {
                             self.log(format!("{label}: {}", first_line(&m)));
                             self.cascade(kind, "failed", first_line(&m));
@@ -2389,17 +2465,58 @@ impl Downloader {
         // Вход активен: кука identity есть и включена галочка «Bandcamp от аккаунта».
         let logged =
             crate::accounts::logged_in("bandcamp") && crate::accounts::wanted(&self.s, "bandcamp");
-        let got = crate::bandcamp_dl::fetch_tralbum(page, &|m| self.log(m));
-        let tr = match got.map_err(DlError::Failed) {
-            Ok(tr) => tr,
-            Err(e) => return Err(e),
-        };
+        let tr =
+            crate::bandcamp_dl::fetch_tralbum(page, &|m| self.log(m)).map_err(DlError::Failed)?;
+        // Прямой путь: обычный (не быстрый) фетчер страницы скачивания и куки,
+        // как было до каскадного поиска; доступность релиза решает общий хелпер.
+        self.music_bandcamp_tralbum(
+            &tr,
+            page,
+            want,
+            num,
+            dir,
+            name,
+            logged,
+            true,
+            false,
+            Some(&want.title),
+        )
+    }
+
+    /// FLAC уже разобранного релиза Bandcamp: доступность ($0/куплен/аккаунт),
+    /// скачивание (+WAV→FLAC), теги, перенос под именем трека в `dir`.
+    /// `fast` — страница скачивания быстрым запросом каскада (≤6 с, без ретраев);
+    /// `use_cookies` — куки identity только когда вход включён (`bc_acc`).
+    #[allow(clippy::too_many_arguments)]
+    fn music_bandcamp_tralbum(
+        &mut self,
+        tr: &crate::bandcamp_dl::Tralbum,
+        page: &str,
+        want: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+        account_active: bool,
+        use_cookies: bool,
+        fast: bool,
+        pick_title: Option<&str>,
+    ) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
         // Есть страница скачивания и (вход активен или релиз $0/куплен) — качаем FLAC.
-        let allowed = logged || tr.free_download_page.is_some() || tr.purchased;
-        if !tr.downloadable() || !allowed {
+        if !tr.downloadable_for(account_active) {
             return fail("нет прямого скачивания (не $0 и не куплен)");
         }
-        let got = crate::bandcamp_dl::download_flac(&tr, dir, Some(&want.title), &|m| self.log(m));
+        let got = if fast {
+            crate::bandcamp_dl::download_flac_fast(
+                tr,
+                dir,
+                pick_title,
+                &|m| self.log(m),
+                use_cookies,
+            )
+        } else {
+            crate::bandcamp_dl::download_flac(tr, dir, pick_title, &|m| self.log(m))
+        };
         let raw = got.map_err(DlError::Failed)?;
         // WAV (резервный lossless-формат) при формате «flac» перекодируется в FLAC.
         let path = self.wav_to_flac(&raw)?;
@@ -2426,6 +2543,128 @@ impl Downloader {
             from: "Bandcamp".into(),
             url: page.to_string(),
         })
+    }
+
+    /// Bandcamp для каскада: поиск `/search` (≤6 с/запрос, 0 ретраев, общий бюджет
+    /// ~8 с на поиск и проверку ТОП-2 кандидатов), мгновенный отсев платных
+    /// некуюпленных релизов без скачивания превью. Доступный $0/`redownload`
+    /// качается `music_bandcamp_tralbum`; спектр (`media.rs`) и сверку по звуку
+    /// (`fingerprint.rs`) делает вызывающий — как у остальных прямых источников.
+    fn music_bandcamp_track(
+        &mut self,
+        want: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+    ) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
+        let artist = want.artist.split(',').next().unwrap_or("").trim();
+        let base = format!("{artist} {}", want.title).trim().to_string();
+        if base.is_empty() {
+            return fail("на Bandcamp похожего не нашлось");
+        }
+        // Вход активен: кука identity есть и включена галочка «Bandcamp от аккаунта» —
+        // только тогда запросы уходят с куками и видны купленные релизы.
+        let account_active =
+            crate::accounts::logged_in("bandcamp") && crate::accounts::wanted(&self.s, "bandcamp");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let Some(t0) = bandcamp_timeout_left(deadline) else {
+            return fail("сеть: Bandcamp не ответил вовремя");
+        };
+        let raw =
+            crate::bandcamp_dl::search_candidates(&base, account_active, t0, &|m| self.log(m))
+                .map_err(DlError::Failed)?;
+        let mut want_q = want.clone();
+        let mut picked = crate::bandcamp_dl::pick_search_candidates(want, &raw);
+        // Запрос на CJK/кириллице дал ноль результатов — один быстрый фолбэк по
+        // латинскому алиасу из query.rs в том же бюджете; сверка тогда по алиасу.
+        if raw.is_empty()
+            && (crate::query::has_native_script(artist)
+                || crate::query::has_native_script(&want.title))
+        {
+            if let Some(alias) = crate::query::latin_variants(artist, &want.title, deadline)
+                .into_iter()
+                .next()
+                .filter(|a| !a.trim().is_empty())
+            {
+                if let Some(t1) = bandcamp_timeout_left(deadline) {
+                    let mut aw = want.clone();
+                    aw.title = alias.clone();
+                    aw.artist = String::new();
+                    match crate::bandcamp_dl::search_candidates(&alias, account_active, t1, &|m| {
+                        self.log(m)
+                    }) {
+                        Ok(raw2) => {
+                            picked = crate::bandcamp_dl::pick_search_candidates(&aw, &raw2);
+                            want_q = aw;
+                        }
+                        Err(e) if is_network_error(&e) => return fail(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        if picked.is_empty() {
+            return fail("на Bandcamp похожего не нашлось");
+        }
+        let mut last = "на Bandcamp похожего не нашлось".to_string();
+        let mut paid_seen = false;
+        for cand in picked {
+            self.check_cancel()?;
+            let Some(timeout) = bandcamp_timeout_left(deadline) else {
+                break;
+            };
+            self.p.message = format!("Bandcamp: проверяю «{}»…", cand.title);
+            self.emit();
+            let tr = match crate::bandcamp_dl::fetch_tralbum_fast(
+                &cand.url,
+                account_active,
+                timeout,
+                &|m| self.log(m),
+            ) {
+                Ok(t) => t,
+                Err(e) if is_network_error(&e) => return fail(e),
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            let matched = crate::bandcamp_dl::matching_track(&tr, &want_q);
+            if tr.tracks.len() > 1 && matched.is_none() {
+                last = format!("на Bandcamp нет трека «{}»", want.title);
+                continue;
+            }
+            if let Some(m) = matched {
+                if !crate::bandcamp_dl::duration_ok(want.duration, m.duration) {
+                    last = "на Bandcamp длительность не совпала".into();
+                    continue;
+                }
+            }
+            // Платный и не куплен — мгновенный пропуск: ни превью, ни файла.
+            if !tr.downloadable_for(account_active) {
+                paid_seen = true;
+                continue;
+            }
+            let pick = matched
+                .map(|m| m.title.clone())
+                .unwrap_or_else(|| want.title.clone());
+            return self.music_bandcamp_tralbum(
+                &tr,
+                &cand.url,
+                want,
+                num,
+                dir,
+                name,
+                account_active,
+                account_active,
+                true,
+                Some(&pick),
+            );
+        }
+        if paid_seen {
+            return fail(crate::bandcamp_dl::PAID_SKIP_REASON);
+        }
+        fail(last)
     }
 
     /// NetEase: пул публичных шлюзов (Meting/NCMA) качает настоящий FLAC; после пула —

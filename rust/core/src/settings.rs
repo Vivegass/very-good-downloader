@@ -395,7 +395,7 @@ impl Settings {
     }
 
     /// Дописать в сохранённый music_order источники, которых там нет (новые версии
-    /// добавили khinsider/ia/netease/zvuk). Строгий `custom_source_priority` не
+    /// добавили khinsider/ia/netease/zvuk/bandcamp). Строгий `custom_source_priority` не
     /// выключается, порядок пользователя не меняется, новые ключи идут в конец.
     /// Пустой список не трогается: в строгом режиме пусто значит «ничего».
     /// true — список изменился (миграцию нужно сохранить).
@@ -552,6 +552,9 @@ mod tests {
         };
         assert!(s.migrate_music_order());
         assert!(s.custom_source_priority, "строгий режим не выключается");
+        // Новый 15-й источник bandcamp дописан миграцией в конец, порядок свой сохранён.
+        assert_eq!(s.music_order.last().map(String::as_str), Some("bandcamp"));
+        assert_eq!(crate::accounts::SOURCES.len(), 15);
         assert_eq!(s.music_order[0], "youtube");
         assert_eq!(s.music_order[1], "khinsider");
         assert_eq!(s.music_order[2], "bogus", "неизвестное не удаляется");

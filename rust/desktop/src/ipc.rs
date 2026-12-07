@@ -86,6 +86,28 @@ fn save_lan_token(token: &str) {
     s.save();
 }
 
+/// Загрузка настроек для эндпоинта `/cookies` (одна точка): в проде — реальный
+/// settings.json, в тестах — явные дефолтные настройки. Иначе тест `unwanted`
+/// зависит от живого `%APPDATA%` разработчика: включённый там `bc_acc: true`
+/// ломает ожидание `unwanted` на чистой машине/CI наоборот.
+static SETTINGS_LOADER: std::sync::Mutex<fn() -> crate::settings::Settings> =
+    std::sync::Mutex::new(load_real_settings);
+
+fn load_real_settings() -> crate::settings::Settings {
+    crate::settings::Settings::load()
+}
+
+/// Дефолтные настройки для тестов кук: все галочки аккаунтов выключены.
+#[cfg(test)]
+fn default_settings() -> crate::settings::Settings {
+    crate::settings::Settings::default()
+}
+
+fn load_settings() -> crate::settings::Settings {
+    let loader = *SETTINGS_LOADER.lock().unwrap_or_else(|e| e.into_inner());
+    loader()
+}
+
 /// Телефон прислал код из QR: проверить, сжечь, выдать новый paired token (одноразовый код
 /// больше нельзя использовать). `device_name` — имя телефона для журнала.
 pub fn pair_with_code(one_time_code: &str, device_name: &str) -> Result<String, &'static str> {
@@ -570,7 +592,7 @@ fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Opti
                 .split_once("service=")
                 .map(|(_, v)| v.split('&').next().unwrap_or(""))
                 .unwrap_or("");
-            let wanted = crate::accounts::wanted(&crate::settings::Settings::load(), service);
+            let wanted = crate::accounts::wanted(&load_settings(), service);
             respond_to(
                 &mut conn,
                 cors,
@@ -588,7 +610,7 @@ fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Opti
         {
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
             let service = v.get("service").and_then(|s| s.as_str()).unwrap_or("");
-            let s = crate::settings::Settings::load();
+            let s = load_settings();
             let body = if !crate::accounts::wanted(&s, service) {
                 serde_json::json!({ "ok": true, "state": "unwanted" })
             } else {
@@ -813,8 +835,15 @@ mod tests {
     /// Куки нового сервиса (`service=bandcamp`): без включённой галочки в настройках эндпоинт
     /// отвечает `unwanted` — и на чтение (GET), и на запись (POST). Эндпоинт generic: он сам
     /// понимает новый ключ, как только ядро добавит его в `accounts::wanted`.
+    /// Настройки подменены дефолтными (`SETTINGS_LOADER`): тест не читает живой
+    /// `%APPDATA%` разработчика, где `bc_acc` может быть включён — иначе ожидание
+    /// `unwanted` падало ровно на тех машинах, где вход в Bandcamp уже настроен.
     #[test]
     fn cookies_bandcamp_unwanted_without_switch() {
+        {
+            let mut loader = SETTINGS_LOADER.lock().unwrap_or_else(|e| e.into_inner());
+            *loader = default_settings;
+        }
         let ask = |req: String| -> String {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let a = l.local_addr().unwrap();
@@ -839,6 +868,10 @@ mod tests {
             "POST /cookies HTTP/1.1\r\nX-VGD: 1\r\nOrigin: chrome-extension://vgd-test\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         ));
+        {
+            let mut loader = SETTINGS_LOADER.lock().unwrap_or_else(|e| e.into_inner());
+            *loader = load_real_settings;
+        }
         assert!(
             post.starts_with("HTTP/1.1 200") && post.contains(r#""state":"unwanted""#),
             "{post}"
