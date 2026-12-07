@@ -268,11 +268,7 @@ impl IaItem {
 
 /// Расширение файла в нижнем регистре, без точки.
 fn file_ext(f: &IaFile) -> String {
-    f.name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
+    f.name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()
 }
 
 /// Исходники, из которых производный FLAC считается честным lossless.
