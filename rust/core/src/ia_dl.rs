@@ -15,6 +15,7 @@
 
 use serde_json::Value;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Домен Internet Archive.
 pub const HOST: &str = "archive.org";
@@ -156,8 +157,10 @@ pub fn text_of(v: &Value) -> String {
 
 /// Запрос для поиска «исполнитель + название» в FLAC-раздачах.
 /// Автор и название в кавычках — точная фраза, не слова по отдельности.
+/// Хвостовые пометки года/издания (`- 2017`, `(Remastered)`) отбрасываются:
+/// они есть у релиза, но не в названии трека.
 pub fn build_query(artist: &str, title: &str) -> String {
-    let clean = |s: &str| s.replace('"', " ").trim().to_string();
+    let clean = |s: &str| crate::query::strip_edition_suffix(&s.replace('"', " "));
     let artist = clean(artist);
     let title = clean(title);
     let mut parts = Vec::new();
@@ -174,6 +177,48 @@ pub fn build_query(artist: &str, title: &str) -> String {
         "({}) AND mediatype:(audio) AND format:(FLAC)",
         parts.join(" OR ")
     )
+}
+
+/// Точный запрос только по названию трека: у популярных артистов совпадение
+/// тонет под их сборниками в выдаче `(creator OR title)`, поэтому поиск
+/// начинается с фразы по названию.
+pub fn build_title_query(title: &str) -> String {
+    let title = crate::query::strip_edition_suffix(&title.replace('"', " "));
+    if title.is_empty() {
+        return String::new();
+    }
+    format!("title:(\"{title}\") AND mediatype:(audio) AND format:(FLAC)")
+}
+
+/// Латинские алиасы (ромадзи/английское написание) для нелатинского запроса:
+/// («残酷な天使のテーゼ» → «A Cruel Angel's Thesis»). MusicBrainz, а если он
+/// недоступен или не дал латинских имён — iTunes Search API. Пусто, если запрос
+/// уже латинский или оба сервиса не ответили.
+pub fn alias_variants(artist: &str, title: &str) -> Vec<String> {
+    let text = format!("{} {}", artist.trim(), title.trim())
+        .trim()
+        .to_string();
+    if text.is_empty() || !crate::query::has_native_script(&text) {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut out: Vec<String> = Vec::new();
+    for variant in crate::query::latin_variants(artist, title, deadline) {
+        let variant = crate::query::clean_outgoing_query(&variant);
+        if variant.is_empty()
+            || crate::query::has_native_script(&variant)
+            || !variant.chars().any(|c| c.is_alphabetic())
+        {
+            continue;
+        }
+        if !out.contains(&variant) {
+            out.push(variant);
+        }
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    out
 }
 
 // ---------- метаданные раздачи ----------
@@ -194,6 +239,9 @@ pub struct IaFile {
     pub track: Option<u32>,
     /// «original» — оригинал, «derivative» — производная копия
     pub source: String,
+    /// у производных файлов — имя исходника («01 Track.wav»), как его отдаёт archive.org.
+    /// Разбирается вручную в `parse_item` (пусто, если archive.org его не отдал).
+    pub original: Option<String>,
 }
 
 /// Раздача: заголовок, автор и файлы.
@@ -215,6 +263,46 @@ impl IaItem {
                     && f.name.to_ascii_lowercase().ends_with(".flac")
             })
             .collect()
+    }
+}
+
+/// Расширение файла в нижнем регистре, без точки.
+fn file_ext(f: &IaFile) -> String {
+    f.name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Исходники, из которых производный FLAC считается честным lossless.
+const LOSSLESS_SOURCE_EXTS: &[&str] = &["wav", "aif", "aiff", "wv", "ape", "flac"];
+
+/// Честный ли это lossless-файл. Оригинальный FLAC — да. Производный FLAC —
+/// только если его `original` указывает на оригинальный lossless-файл раздачи
+/// (.wav/.aif/.aiff/.wv/.ape/.flac): производная копия от MP3 — тот же lossy,
+/// просто переупакованный. Сравнение имени — без учёта регистра и ведущего `/`.
+pub fn is_trusted_lossless_file(file: &IaFile, all_files: &[IaFile]) -> bool {
+    if !file.name.to_ascii_lowercase().ends_with(".flac") {
+        return false;
+    }
+    match file.source.as_str() {
+        "original" => true,
+        "derivative" => {
+            let Some(original) = file.original.as_deref() else {
+                return false;
+            };
+            let original = original.trim_start_matches('/').to_ascii_lowercase();
+            if original.is_empty() {
+                return false;
+            }
+            all_files.iter().any(|f| {
+                f.name.trim_start_matches('/').to_ascii_lowercase() == original
+                    && f.source == "original"
+                    && LOSSLESS_SOURCE_EXTS.contains(&file_ext(f).as_str())
+            })
+        }
+        _ => false,
     }
 }
 
@@ -253,6 +341,10 @@ pub fn parse_item(id: &str, v: &Value) -> Result<IaItem, String> {
                 length: parse_length(&f["length"]),
                 track: crate::music::s(f, "track").trim().parse().ok(),
                 source: crate::music::s(f, "source"),
+                original: f["original"]
+                    .as_str()
+                    .map(|o| o.trim().trim_start_matches('/').to_string())
+                    .filter(|o| !o.is_empty()),
                 name,
             })
         })
@@ -289,6 +381,7 @@ pub fn file_title(f: &IaFile) -> String {
     let stem = f.name.rsplit('/').next().unwrap_or(&f.name);
     let stem = crate::music::percent_decode_str(stem);
     let stem = stem.strip_suffix(".flac").unwrap_or(&stem);
+    let stem = stem.strip_suffix(".wav").unwrap_or(stem);
     let stem = stem.strip_suffix(".mp3").unwrap_or(stem);
     strip_track_number(stem.trim())
 }
@@ -316,22 +409,55 @@ fn strip_track_number(title: &str) -> String {
 }
 
 /// Жёсткая проверка файла: название, автор и длительность раздачи против искомого трека.
-/// Оригиналы (`source == "original"`) предпочтительнее производных; сверяется и `title`
-/// из метаданных, и имя файла — у части раздач их заголовки разные.
+///
+/// Приоритет 1 — честный FLAC (`source == "original"` или доверенный `derivative`
+/// от lossless-оригинала, см. [`is_trusted_lossless_file`]): производный FLAC мог
+/// быть пережат из lossy, поэтому производные без подтверждённого lossless-исходника
+/// не берутся. Приоритет 2 (резерв) — оригинальный WAV (`source == "original"`),
+/// когда подходящего FLAC в раздаче нет: его потом программа перекодирует в FLAC.
+/// music::matches сверяет слова названия (2/3), автора и длительность (±8 с).
 pub fn find_file<'a>(item: &'a IaItem, want: &crate::music::Track) -> Option<&'a IaFile> {
-    let flacs = item.flac_files();
-    for f in flacs.iter().copied().filter(|f| f.source == "original") {
-        // Только source=original: производный FLAC мог быть пережат из lossy.
-        // music::matches сверяет слова названия (2/3), автора и длительность (±8 с).
+    // Сверяются и `title` из метаданных, и имя файла — у части раздач их заголовки разные.
+    let title_hit = |f: &'a IaFile| -> bool {
         let mut candidates = Vec::new();
         if !f.title.trim().is_empty() {
             candidates.push(f.title.trim().to_string());
         }
         candidates.push(file_title(f));
-        if candidates
+        candidates
             .iter()
             .any(|t| !t.is_empty() && crate::music::matches(want, t, &item.creator, f.length))
-        {
+    };
+    // Приоритет 1: честный FLAC.
+    for f in item.flac_files() {
+        if is_trusted_lossless_file(f, &item.files) && title_hit(f) {
+            return Some(f);
+        }
+    }
+    // Приоритет 2: оригинальный WAV — резерв, если честного FLAC в раздаче нет.
+    item.files.iter().find(|f| {
+        f.source == "original" && f.name.to_ascii_lowercase().ends_with(".wav") && title_hit(f)
+    })
+}
+
+/// Как [`find_file`], но если название не совпало, пробует латинские алиасы
+/// (ромадзи/английское написание из MusicBrainz/iTunes) как название искомого трека.
+pub fn find_file_with_aliases<'a>(
+    item: &'a IaItem,
+    want: &crate::music::Track,
+    aliases: &[String],
+) -> Option<&'a IaFile> {
+    if let Some(f) = find_file(item, want) {
+        return Some(f);
+    }
+    for alias in aliases {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            continue;
+        }
+        let mut alt = want.clone();
+        alt.title = alias.to_string();
+        if let Some(f) = find_file(item, &alt) {
             return Some(f);
         }
     }
@@ -377,7 +503,8 @@ pub fn item_list(item: &IaItem) -> Result<crate::music::MusicList, String> {
 }
 
 // ---------- скачивание ----------
-/// Скачать FLAC-файл раздачи и проверить магию `fLaC`.
+/// Скачать FLAC/WAV-файл раздачи и проверить магию формата (по расширению адресата:
+/// у .wav это «RIFF», у остальных — «fLaC»).
 pub fn download(url: &str, dst: &Path) -> Result<(), String> {
     let status = crate::http::get(url)
         .ua(UA)
@@ -388,15 +515,20 @@ pub fn download(url: &str, dst: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(dst);
         return Err(format!("Internet Archive: файл отдал код {status}"));
     }
+    let expect_wav = dst.to_string_lossy().to_ascii_lowercase().ends_with(".wav");
+    let magic: &[u8; 4] = if expect_wav { b"RIFF" } else { b"fLaC" };
     let mut head = [0u8; 4];
     let n = std::fs::File::open(dst)
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
         .unwrap_or(0);
-    if n >= 4 && &head[..4] == b"fLaC" {
+    if n >= 4 && &head[..4] == magic {
         Ok(())
     } else {
         let _ = std::fs::remove_file(dst);
-        Err("Internet Archive: файл не похож на FLAC".into())
+        Err(format!(
+            "Internet Archive: файл не похож на {}",
+            if expect_wav { "WAV" } else { "FLAC" }
+        ))
     }
 }
 
@@ -569,7 +701,130 @@ mod tests {
                 .collect(),
             ..it.clone()
         };
+        // Производный FLAC без подтверждённого lossless-исходника не берётся.
         assert!(find_file(&derivative_only, &want("Connecticut Air", Some(251.0))).is_none());
+    }
+
+    /// Раздача с оригинальным WAV и производными FLAC от него и от MP3:
+    /// честный производный FLAC принимается, переупакованный из MP3 — нет.
+    #[test]
+    fn derivative_flac_is_trusted_only_from_lossless_original() {
+        let it = IaItem {
+            id: "exp_wav".into(),
+            title: "WAV Release".into(),
+            creator: "Artist".into(),
+            files: vec![
+                IaFile {
+                    name: "01 Track.wav".into(),
+                    title: "Track".into(),
+                    format: "Wave".into(),
+                    size: 40_000_000,
+                    length: Some(200.0),
+                    track: Some(1),
+                    source: "original".into(),
+                    original: None,
+                },
+                IaFile {
+                    name: "01 Track.flac".into(),
+                    title: "Track".into(),
+                    format: "Flac".into(),
+                    size: 20_000_000,
+                    length: Some(200.0),
+                    track: Some(1),
+                    source: "derivative".into(),
+                    original: Some("01 Track.wav".into()),
+                },
+                IaFile {
+                    name: "02 Fake.flac".into(),
+                    title: "Fake".into(),
+                    format: "Flac".into(),
+                    size: 20_000_000,
+                    length: Some(200.0),
+                    track: Some(2),
+                    source: "derivative".into(),
+                    original: Some("02 Fake.mp3".into()),
+                },
+                IaFile {
+                    name: "02 Fake.mp3".into(),
+                    title: "Fake".into(),
+                    format: "VBR MP3".into(),
+                    size: 5_000_000,
+                    length: Some(200.0),
+                    track: Some(2),
+                    source: "original".into(),
+                    original: None,
+                },
+                // Производный FLAC от lossy, у которого исходник не найден или не указан.
+                IaFile {
+                    name: "03 Lost.flac".into(),
+                    title: "Lost".into(),
+                    format: "Flac".into(),
+                    size: 20_000_000,
+                    length: Some(200.0),
+                    track: Some(3),
+                    source: "derivative".into(),
+                    original: None,
+                },
+            ],
+        };
+        // Производный от оригинального WAV — честный; от MP3 и без исходника — нет.
+        assert!(is_trusted_lossless_file(&it.files[1], &it.files));
+        assert!(!is_trusted_lossless_file(&it.files[2], &it.files));
+        assert!(!is_trusted_lossless_file(&it.files[4], &it.files));
+        // Сравнение имени исходника без учёта регистра и ведущего «/».
+        let mut slash = it.files[1].clone();
+        slash.original = Some("/01 TRACK.WAV".into());
+        assert!(is_trusted_lossless_file(&slash, &it.files));
+        // Трек находится в честном производном FLAC, а не в WAV и не в фейке.
+        assert_eq!(
+            find_file(&it, &want("Track", Some(200.0))).map(|f| f.name.as_str()),
+            Some("01 Track.flac")
+        );
+        // Названия других производных не соврут: «Fake» и «Lost» не матчатся из-за lossy-исходника.
+        assert_eq!(find_file(&it, &want("Fake", Some(200.0))), None);
+        assert_eq!(find_file(&it, &want("Lost", Some(200.0))), None);
+    }
+
+    /// Если подходящего FLAC в раздаче нет — резерв: оригинальный WAV.
+    #[test]
+    fn original_wav_is_fallback_when_no_flac() {
+        let it = IaItem {
+            id: "exp_wav_only".into(),
+            title: "WAV Only Release".into(),
+            creator: "Artist".into(),
+            files: vec![
+                IaFile {
+                    name: "01. Song.wav".into(),
+                    title: "Song".into(),
+                    format: "Wave".into(),
+                    size: 40_000_000,
+                    length: Some(200.0),
+                    track: Some(1),
+                    source: "original".into(),
+                    original: None,
+                },
+                // Производный MP3 не должен выиграть у WAV.
+                IaFile {
+                    name: "01. Song.mp3".into(),
+                    title: "Song".into(),
+                    format: "VBR MP3".into(),
+                    size: 5_000_000,
+                    length: Some(200.0),
+                    track: Some(1),
+                    source: "derivative".into(),
+                    original: Some("01. Song.wav".into()),
+                },
+            ],
+        };
+        let f = find_file(&it, &want("Song", Some(200.0))).unwrap();
+        assert_eq!(f.name, "01. Song.wav");
+        assert_eq!(f.source, "original");
+        // Название из имени файла без расширения: «01. Song.wav» → «Song».
+        assert_eq!(file_title(f), "Song");
+        // Производный WAV (не оригинал) резервом не считается.
+        let mut derivative_wav = it.clone();
+        derivative_wav.files[0].source = "derivative".into();
+        assert!(find_file(&derivative_wav, &want("Song", Some(200.0))).is_none());
     }
 
     #[test]
@@ -605,6 +860,49 @@ mod tests {
     }
 
     #[test]
+    fn query_drops_year_and_edition_suffix() {
+        assert_eq!(
+            build_query("Artist", "Song - 2017"),
+            "(creator:(\"Artist\") OR title:(\"Song\")) AND mediatype:(audio) AND format:(FLAC)"
+        );
+        assert_eq!(
+            build_query("", "残酷な天使のテーゼ (Remastered)"),
+            "(title:(\"残酷な天使のテーゼ\")) AND mediatype:(audio) AND format:(FLAC)"
+        );
+    }
+
+    #[test]
+    fn title_query_is_precise() {
+        assert_eq!(
+            build_title_query("残酷な天使のテーゼ"),
+            "title:(\"残酷な天使のテーゼ\") AND mediatype:(audio) AND format:(FLAC)"
+        );
+        assert_eq!(
+            build_title_query("Cruel Angel's Thesis - 2017"),
+            "title:(\"Cruel Angel's Thesis\") AND mediatype:(audio) AND format:(FLAC)"
+        );
+        assert_eq!(build_title_query("   "), "");
+    }
+
+    #[test]
+    fn alias_titles_match_cross_script_items() {
+        let it = item();
+        let want = crate::music::Track {
+            artist: "Mike Mainieri".into(),
+            title: "残酷な天使のテーゼ".into(),
+            duration: Some(251.0),
+            ..Default::default()
+        };
+        // Основное название не совпадает, алиас (ромадзи) — да.
+        assert_eq!(find_file(&it, &want), None);
+        assert_eq!(
+            find_file_with_aliases(&it, &want, &["Connecticut Air".into()])
+                .map(|f| f.name.as_str()),
+            Some("03. Connecticut Air.flac")
+        );
+    }
+
+    #[test]
     fn item_list_turns_flac_files_into_tracks() {
         let it = item();
         let list = item_list(&it).unwrap();
@@ -637,6 +935,7 @@ mod tests {
                 length: None,
                 track: None,
                 source: "derivative".into(),
+                original: None,
             }],
         };
         assert!(item_list(&no_flac).is_err());

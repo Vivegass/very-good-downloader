@@ -1938,6 +1938,11 @@ pub fn matches(
         "8d",
         "instrumental",
         "remix",
+        // Одиночный «mix» — тоже вариант, а не оригинал: «(Ambivalence Mix)»,
+        // «(Club Mix)», «(Extended Mix)». Проверяется по границам слов: «Phoenix»
+        // и «Remix» слово «mix» не содержат. Если пользователь сам просил «mix»
+        // в названии — кандидат не отклоняется.
+        "mix",
     ] {
         let raw = cand_title.to_lowercase();
         let in_cand = raw.split(|c: char| !c.is_alphanumeric()).any(|w| w == bad);
@@ -2538,6 +2543,56 @@ mod tests {
         ));
         assert!(!matches(&t, "Creep", "Radiohead", Some(208.0)));
         assert_eq!(normalize("Song (Official Video) feat. X"), "song");
+    }
+
+    /// Одиночный «mix» в скобках — не оригинал: «残酷な天使のテーゼ (Ambivalence Mix)»
+    /// не выдаёт себя за «残酷な天使のテーゼ», если «mix» не было в запросе.
+    #[test]
+    fn single_mix_versions_are_rejected_unless_asked() {
+        let t = Track {
+            artist: "Yoko Takahashi".into(),
+            title: "残酷な天使のテーゼ".into(),
+            duration: Some(258.0),
+            ..Default::default()
+        };
+        assert!(!matches(
+            &t,
+            "残酷な天使のテーゼ (Ambivalence Mix)",
+            "Yoko Takahashi",
+            Some(258.0)
+        ));
+        assert!(!matches(
+            &t,
+            "残酷な天使のテーゼ (Club Mix)",
+            "Yoko Takahashi",
+            Some(258.0)
+        ));
+        assert!(!matches(
+            &t,
+            "残酷な天使のテーゼ (Extended Mix)",
+            "Yoko Takahashi",
+            Some(258.0)
+        ));
+        // mix как часть слова фильтр не задевает.
+        assert!(matches(
+            &t,
+            "残酷な天使のテーゼ",
+            "Yoko Takahashi",
+            Some(258.0)
+        ));
+        // Пользователь сам просил «mix» в названии — вариант не отклоняется.
+        let want_mix = Track {
+            artist: "Yoko Takahashi".into(),
+            title: "残酷な天使のテーゼ (Ambivalence Mix)".into(),
+            duration: Some(258.0),
+            ..Default::default()
+        };
+        assert!(matches(
+            &want_mix,
+            "残酷な天使のテーゼ (Ambivalence Mix)",
+            "Yoko Takahashi",
+            Some(258.0)
+        ));
     }
 }
 

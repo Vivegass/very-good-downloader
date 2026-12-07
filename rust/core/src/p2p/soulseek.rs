@@ -1,4 +1,4 @@
-//! Soulseek: подключение один раз на процесс, поиск FLAC и докачиваемые передачи.
+//! Soulseek: подключение один раз на процесс, поиск FLAC (WAV — резерв) и докачиваемые передачи.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -55,7 +55,7 @@ const PREFETCH_WAIT: Duration = Duration::from_secs(30);
 pub struct SearchStats {
     /// Пиров, приславших ответ.
     pub responses: usize,
-    /// Подходящих FLAC-кандидатов после дедупликации по пир.
+    /// Подходящих FLAC/WAV-кандидатов после дедупликации по пир.
     pub found: usize,
     /// Быстрых пиров (free_slot + скорость) среди ответивших.
     pub peers: usize,
@@ -166,7 +166,10 @@ impl SoulseekProvider {
     }
 
     fn candidate(response: &SearchResponse, file: &SlskFile) -> Option<AudioCandidate> {
-        if file.derived_extension() != "flac" || file.size == 0 {
+        // FLAC — основной формат; WAV в lossless-режиме — резерв, когда у пира
+        // только он (сортировка всегда ставит FLAC выше WAV).
+        let ext = file.derived_extension();
+        if (ext != "flac" && ext != "wav") || file.size == 0 {
             return None;
         }
         let remote_path = file.filename.as_str().to_string();
@@ -309,7 +312,7 @@ impl SoulseekProvider {
         let (server, controller) = serve_prefix_stream(
             path.clone(),
             size,
-            "audio/flac",
+            stream_mime(&remote_filename),
             remote_filename.clone(),
             ProviderKind::Soulseek,
             cancel.clone(),
@@ -324,6 +327,9 @@ impl SoulseekProvider {
         // Один writer на файл; второй stream того же файла ждёт первого на download mutex.
         let download_lock = stream_download_lock(path.clone()).await;
         let guard = download_lock.lock_owned().await;
+        // Сигнатура и MIME считаются до move удалённого пути в writer-задачу.
+        let expected = lossless_signature(&remote_filename);
+        let mime = stream_mime(&remote_filename);
         if tokio::fs::metadata(&path)
             .await
             .map(|m| m.len())
@@ -360,11 +366,11 @@ impl SoulseekProvider {
                 }
             });
         }
-        wait_for_prefix(&path, size, &controller, &cancel).await?;
+        wait_for_prefix(&path, size, expected, &controller, &cancel).await?;
         Ok(AudioStream {
             url,
             size,
-            mime: "audio/flac",
+            mime,
             provider: ProviderKind::Soulseek,
             title,
             server,
@@ -388,6 +394,29 @@ fn controller_failed(controller: &super::PrefixController) -> bool {
     controller.is_failed()
 }
 
+/// Сигнатура lossless-файла по расширению: у WAV в начале RIFF, у FLAC — fLaC.
+fn lossless_signature(remote_filename: &str) -> &'static [u8; 4] {
+    if remote_filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .eq_ignore_ascii_case("wav")
+    {
+        b"RIFF"
+    } else {
+        b"fLaC"
+    }
+}
+
+/// MIME потока по расширению удалённого файла.
+fn stream_mime(remote_filename: &str) -> &'static str {
+    if lossless_signature(remote_filename) == b"RIFF" {
+        "audio/wav"
+    } else {
+        "audio/flac"
+    }
+}
+
 async fn read_signature(path: &PathBuf) -> Option<[u8; 4]> {
     let mut file = tokio::fs::File::open(path).await.ok()?;
     let mut signature = [0u8; 4];
@@ -397,11 +426,12 @@ async fn read_signature(path: &PathBuf) -> Option<[u8; 4]> {
     Some(signature)
 }
 
-/// Прогреть префикс FLAC и проверить сигнатуру ДО возврата URL в ffmpeg:
+/// Прогреть префикс FLAC/WAV и проверить сигнатуру ДО возврата URL в ffmpeg:
 /// иначе ffmpeg стартует на пустом файле и падает «Error opening input files».
 async fn wait_for_prefix(
     path: &PathBuf,
     size: u64,
+    expected: &[u8; 4],
     controller: &super::PrefixController,
     cancel: &CancellationToken,
 ) -> Result<(), P2pError> {
@@ -427,10 +457,10 @@ async fn wait_for_prefix(
         // отсекается сразу, а не после минуты осциллограмм.
         if available >= 4 {
             if let Some(signature) = read_signature(path).await {
-                if &signature != b"fLaC" {
+                if &signature != expected {
                     let _ = tokio::fs::remove_file(path).await;
                     return Err(P2pError::Unavailable(
-                        "Soulseek: файл имеет расширение .flac, но не FLAC-сигнатуру".into(),
+                        "Soulseek: файл не имеет ожидаемой lossless-сигнатуры".into(),
                     ));
                 }
             }
@@ -582,14 +612,15 @@ impl AudioSourceProvider for SoulseekProvider {
                 "Soulseek: получено {actual} из {size} байт"
             )));
         }
-        // Не просто расширение: FLAC должен начинаться с сигнатуры fLaC.
+        // Не просто расширение: файл должен начинаться с сигнатуры своего формата
+        // (fLaC или RIFF у WAV) — апконверт из lossy отсекается здесь.
         let mut file = tokio::fs::File::open(&cache).await?;
         let mut signature = [0; 4];
         tokio::io::AsyncReadExt::read_exact(&mut file, &mut signature).await?;
-        if &signature != b"fLaC" {
+        if &signature != lossless_signature(remote_filename) {
             let _ = tokio::fs::remove_file(&cache).await;
             return Err(P2pError::Unavailable(
-                "Soulseek: файл имеет расширение .flac, но не FLAC-сигнатуру".into(),
+                "Soulseek: файл не имеет ожидаемой lossless-сигнатуры".into(),
             ));
         }
         // Проверено: переносим на место (rename, при неудаче — копирование).
@@ -650,6 +681,21 @@ fn matches_query(candidate: &AudioCandidate, query: &SearchQuery) -> bool {
     }
 }
 
+/// Ранг формата: FLAC (0) всегда впереди WAV (1) — WAV берётся,
+/// только если подходящего FLAC у пиров нет.
+fn format_rank(remote_path: &str) -> u8 {
+    if remote_path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .eq_ignore_ascii_case("flac")
+    {
+        0
+    } else {
+        1
+    }
+}
+
 fn compare_candidates(a: &AudioCandidate, b: &AudioCandidate, query: &SearchQuery) -> Ordering {
     let score = |c: &AudioCandidate| {
         let mut score = 0i64;
@@ -681,8 +727,9 @@ fn compare_candidates(a: &AudioCandidate, b: &AudioCandidate, query: &SearchQuer
         }
         score
     };
-    score(b)
-        .cmp(&score(a))
+    format_rank(&a.remote_path)
+        .cmp(&format_rank(&b.remote_path))
+        .then_with(|| score(b).cmp(&score(a)))
         .then_with(|| a.remote_path.cmp(&b.remote_path))
 }
 
@@ -823,6 +870,46 @@ mod tests {
     }
 
     #[test]
+    fn flac_ranks_above_wav_even_when_wav_has_better_peer() {
+        let c = |path: &str, depth: u32| AudioCandidate {
+            id: "x".into(),
+            provider: ProviderKind::Soulseek,
+            title: "t".into(),
+            remote_path: path.into(),
+            size: 100,
+            duration: None,
+            bit_rate: None,
+            sample_rate: Some(44_100),
+            bit_depth: Some(depth),
+            free_slot: true,
+            queue_length: None,
+            upload_speed: Some(5_000_000),
+            locator: SourceLocator::Soulseek {
+                username: "u".into(),
+                remote_filename: "f".into(),
+                size: 100,
+            },
+        };
+        let q = SearchQuery {
+            artist: "a".into(),
+            title: "t".into(),
+            album: None,
+            duration: None,
+            limit: 4,
+        };
+        // У WAV 24-bit, у FLAC 16-bit: формат важнее битности.
+        let wav = c("Artist\\Album\\Song.wav", 24);
+        let flac = c("Artist\\Album\\Song.flac", 16);
+        assert_eq!(compare_candidates(&wav, &flac, &q), Ordering::Greater);
+        assert_eq!(format_rank("a\\t.flac"), 0);
+        assert_eq!(format_rank("a\\t.wav"), 1);
+        assert_eq!(stream_mime("a\\t.wav"), "audio/wav");
+        assert_eq!(stream_mime("a\\t.flac"), "audio/flac");
+        assert_eq!(lossless_signature("a\\t.wav"), b"RIFF");
+        assert_eq!(lossless_signature("a\\t.flac"), b"fLaC");
+    }
+
+    #[test]
     fn album_image_ranks_below_exact_track() {
         let image = AudioCandidate {
             id: "x".into(),
@@ -893,7 +980,10 @@ impl SoulseekProvider {
         cancel: CancellationToken,
     ) -> Result<(Vec<AudioCandidate>, SearchStats), P2pError> {
         self.ensure_connected(&cancel).await?;
-        let text = format!("{} flac", query.text());
+        // Без ключевого слова «flac»: формат фильтруется по расширению у кандидатов
+        // (FLAC и WAV), а жёсткое слово в запросе отсекало бы WAV-папки и уменьшало
+        // выдачу. Токен «flac» в запросе — ограничение сверху, а не помощь.
+        let text = query.text().to_string();
         debug!(query = %text, "Soulseek search");
         let responses = self
             .client
@@ -982,7 +1072,7 @@ impl SoulseekProvider {
             responses = responses_seen,
             found = primary.len(),
             peers = good_peers.len(),
-            "Soulseek FLAC search finished"
+            "Soulseek lossless search finished"
         );
         let stats = SearchStats {
             responses: responses_seen,

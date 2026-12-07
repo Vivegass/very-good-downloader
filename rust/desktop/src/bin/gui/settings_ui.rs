@@ -1231,6 +1231,13 @@ impl App {
             .map(|(j, at)| (j.clone(), *at))
             .unwrap_or_default();
         let left = (ttl - (now - at)).max(0.0);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+        let ips: Vec<String> = value["ips"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|i| i.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+
+        // Заголовок настройки остаётся стандартным и регистрирует строку в поиске.
         indexed_row(
             ui,
             "qr для телефона",
@@ -1239,49 +1246,109 @@ impl App {
                 ui_kit::StatusKind::Neutral,
                 "одноразовый",
             )),
-            |ui| {
-                ui.label(ui_kit::caption(
-                    format!("код ещё {} с — потом сам сменится", left as u64),
-                    ui_kit::CaptionTone::Muted,
-                ));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    lan_qr_painter(ui, &json, 168.0);
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-                        let ips: Vec<String> = v["ips"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(|i| i.as_str().map(String::from)).collect())
-                            .unwrap_or_default();
-                        if ips.is_empty() {
-                            ui.label(ui_kit::caption(
-                                "адрес пк не определился — телефон и пк в одной сети?",
-                                ui_kit::CaptionTone::Muted,
-                            ));
-                        } else {
-                            for ip in ips {
-                                ui.label(ui_kit::text(
-                                    format!("{}:{}", ip, vgd::lan::PORT),
-                                    ui_kit::TextRole::Body,
-                                ));
-                            }
-                        }
-                        ui.add_space(4.0);
-                        if small_button("новый код").show(ui).clicked() {
-                            self.settings_ui.lan_qr = None;
-                        }
-                        if small_button("копировать код").show(ui).clicked() {
-                            if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                                let _ = clipboard.set_text(
-                                    v["one_time_code"].as_str().unwrap_or("").to_string(),
-                                );
-                            }
-                        }
-                    });
-                });
-            },
+            |_| {},
         );
+
+        // QR живёт в отдельном контейнере с реальной высотой, а не в
+        // стандартной однострочной SettingRow.
+        let spacing = ui_kit::Spacing::current();
+        let body_font = ui_kit::font(ui_kit::TextRole::Body);
+        let caption_font = ui_kit::font(ui_kit::TextRole::Caption);
+        let body_h = ui.fonts_mut(|fonts| fonts.row_height(&body_font));
+        let small_h = ui_kit::Heights::current().small;
+        let ip_lines = ips.len().max(1) as f32;
+        let left_h = ip_lines * (body_h + spacing.xs)
+            + spacing.sm
+            + small_h
+            + spacing.xs
+            + small_h;
+
+        let avail_w = ui.available_width();
+        let pad_x = spacing.md;
+        let pad_y = spacing.sm;
+        let inner_w = (avail_w - 2.0 * pad_x).max(0.0);
+        let gap = spacing.lg;
+        let min_left = dens(120.0);
+        let qr_side = dens(168.0);
+        let qr_w = qr_side.min((inner_w - gap - min_left).max(0.0));
+        let show_qr = qr_w >= dens(48.0);
+        let left_w = if show_qr {
+            (inner_w - qr_w - gap).max(0.0)
+        } else {
+            inner_w
+        };
+        let timer_text = format!("код ещё {} с — потом сам сменится", left as u64);
+        let timer_h = if show_qr {
+            ui.fonts_mut(|fonts| {
+                fonts
+                    .layout(timer_text.clone(), caption_font.clone(), pal().muted, qr_w)
+                    .rect
+                    .height()
+            })
+        } else {
+            0.0
+        };
+        let right_h = qr_w + spacing.xs + timer_h;
+        let content_h = left_h.max(right_h).ceil();
+        let (block, _) = ui.allocate_exact_size(
+            Vec2::new(avail_w, content_h + 2.0 * pad_y),
+            Sense::hover(),
+        );
+        let inner = egui::Rect::from_min_size(
+            block.min + Vec2::new(pad_x, pad_y),
+            Vec2::new(inner_w, content_h),
+        );
+
+        let left_rect = egui::Rect::from_min_size(inner.min, Vec2::new(left_w, content_h));
+        let mut left_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        left_ui.spacing_mut().item_spacing.y = 0.0;
+        if ips.is_empty() {
+            left_ui.label(ui_kit::caption(
+                "адрес пк не определился — телефон и пк в одной сети?",
+                ui_kit::CaptionTone::Muted,
+            ));
+            left_ui.add_space(spacing.xs);
+        } else {
+            for ip in &ips {
+                left_ui.label(ui_kit::text(
+                    format!("{}:{}", ip, vgd::lan::PORT),
+                    ui_kit::TextRole::Body,
+                ));
+                left_ui.add_space(spacing.xs);
+            }
+        }
+        left_ui.add_space(spacing.sm);
+        if small_button("новый код").show(&mut left_ui).clicked() {
+            self.settings_ui.lan_qr = None;
+        }
+        left_ui.add_space(spacing.xs);
+        if small_button("копировать код").show(&mut left_ui).clicked() {
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                let _ = clipboard.set_text(
+                    value["one_time_code"].as_str().unwrap_or("").to_string(),
+                );
+            }
+        }
+
+        if show_qr {
+            let qr_rect = egui::Rect::from_min_size(
+                egui::pos2(left_rect.right() + gap, inner.top()),
+                Vec2::new(qr_w, content_h),
+            );
+            let mut qr_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(qr_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            qr_ui.spacing_mut().item_spacing.y = 0.0;
+            lan_qr_painter(&mut qr_ui, &json, qr_w);
+            qr_ui.add_space(spacing.xs);
+            qr_ui.label(ui_kit::caption(timer_text, ui_kit::CaptionTone::Muted));
+        }
     }
 
     fn ui_soulseek_row(&mut self, ui: &mut egui::Ui) {
@@ -1337,12 +1404,10 @@ impl App {
         let filled = !self.s.torznab_url.trim().is_empty() || env_override;
         indexed_row(
             ui,
-            "torznab (prowlarr / jackett)",
-            "адреса api индексаторов для поиска flac на приватных трекерах, несколько — через запятую или с новой строки. ключ — общий apikey, пусто — если ключ уже внутри адреса. переменные окружения vgd_torznab_url / vgd_torznab_key переопределяют эти поля",
+            "torznab url",
+            "адреса api индексаторов (prowlarr / jackett) для поиска flac на приватных трекерах; несколько — через запятую или с новой строки. переменная окружения vgd_torznab_url переопределяет поле",
             Some(ui_kit::StatusBadge::new(
-                if env_override {
-                    ui_kit::StatusKind::Ok
-                } else if filled {
+                if filled {
                     ui_kit::StatusKind::Ok
                 } else {
                     ui_kit::StatusKind::Neutral
@@ -1356,17 +1421,6 @@ impl App {
                 },
             )),
             |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.s.torznab_url)
-                        .hint_text("http://127.0.0.1:9117/api/v1/search")
-                        .desired_width(190.0),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.s.torznab_api_key)
-                        .password(true)
-                        .hint_text("apikey")
-                        .desired_width(90.0),
-                );
                 if small_button("проверить")
                     .enabled(!self.side_task)
                     .show(ui)
@@ -1389,6 +1443,38 @@ impl App {
                         });
                     }
                 }
+                let spacing = ui_kit::Spacing::current();
+                let input_points = (ui.max_rect().width()
+                    - dens(90.0)
+                    - spacing.sm
+                    - dens(120.0)
+                    - spacing.lg)
+                    .clamp(dens(70.0), dens(150.0));
+                let input_width = input_points / pal().lay.density.max(0.01);
+                ui_kit::CompactInput::new(
+                    egui::Id::unique("torznab-url"),
+                    &mut self.s.torznab_url,
+                    "http://127.0.0",
+                )
+                .width(input_width)
+                .show(ui);
+            },
+        );
+        ui_kit::SettingCard::divider(ui);
+        indexed_row(
+            ui,
+            "torznab api key",
+            "общий apikey для всех адресов; пусто — если ключ уже внутри адреса. переменная окружения vgd_torznab_key переопределяет поле",
+            None,
+            |ui| {
+                ui_kit::CompactInput::new(
+                    egui::Id::unique("torznab-key"),
+                    &mut self.s.torznab_api_key,
+                    "apikey",
+                )
+                .width(150.0)
+                .password(true)
+                .show(ui);
             },
         );
     }

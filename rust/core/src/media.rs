@@ -424,10 +424,21 @@ mod tests {
     fn lossless_detection_uses_codec_before_container() {
         assert!(is_lossless_codec("flac"));
         assert!(is_lossless_codec("alac"));
+        // PCM/WAV распознаётся как lossless во всех битностях: скачанный .wav
+        // проходит и спектральную проверку, и перекодирование в FLAC.
+        assert!(is_lossless_codec("pcm_s16le"));
         assert!(is_lossless_codec("pcm_s24le"));
+        assert!(is_lossless_codec("pcm_s32le"));
+        assert!(is_lossless_codec("pcm_f32le"));
+        assert!(is_lossless_codec("wav"));
+        assert!(is_lossless_codec("aiff"));
         assert!(is_lossless_codec("wv"));
         assert!(!is_lossless_codec("mp4a.40.2"));
         assert!(!is_lossless_codec("vorbis"));
+        assert!(is_lossless_extension("wav"));
+        assert!(info_has_lossless_audio(
+            &serde_json::json!({"acodec": "pcm_s16le", "ext": "wav"})
+        ));
         assert!(info_has_lossless_audio(
             &serde_json::json!({"acodec": "alac", "ext": "m4a"})
         ));

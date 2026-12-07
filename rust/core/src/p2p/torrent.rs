@@ -552,9 +552,9 @@ impl AudioSourceProvider for TorrentProvider {
         locator: &SourceLocator,
         cancel: CancellationToken,
     ) -> Result<AudioStream, P2pError> {
-        // Образы CUE-раздач бывают и WV/APE: только FLAC недостаточно.
+        // Образы CUE-раздач бывают и WV/APE, а трек без FLAC в раздаче — оригинальный WAV.
         let (handle, file) = self
-            .select_file(locator, &cancel, &["flac", "wv", "ape"])
+            .select_file(locator, &cancel, &["flac", "wv", "ape", "wav"])
             .await?;
         self.choose_only(&handle, file.index, &cancel).await?;
         // Для HTTP используется уже заполненный torrent-файл; stream.rs может
@@ -583,7 +583,7 @@ impl AudioSourceProvider for TorrentProvider {
     }
 }
 
-/// Content-Type по расширению образа: у WV/APE свой MIME, а не audio/flac.
+/// Content-Type по расширению образа: у WV/APE и WAV свой MIME, а не audio/flac.
 fn audio_mime(path: &Path) -> &'static str {
     match path
         .extension()
@@ -593,7 +593,23 @@ fn audio_mime(path: &Path) -> &'static str {
     {
         Some("wv") => "audio/x-wavpack",
         Some("ape") => "audio/x-ape",
+        Some("wav") => "audio/wav",
         _ => "audio/flac",
+    }
+}
+
+/// Ожидаемая магия файла по расширению: у WV/APE/WAV сигнатуры fLaC нет и быть не должно.
+pub(crate) fn expected_signature(path: &Path) -> &'static [u8; 4] {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wv") => b"wvpk",  // WavPack
+        Some("ape") => b"MAC ", // Monkey's Audio
+        Some("wav") => b"RIFF", // WAV в контейнере RIFF
+        _ => b"fLaC",
     }
 }
 
@@ -608,7 +624,7 @@ async fn serve_torrent_stream(
 ) -> Result<Arc<super::StreamServer>, P2pError> {
     // Probe: librqbit реально выкачивает нулевой кусок выбранного файла
     // до запуска ffmpeg. Ни Soulseek, ни BitTorrent больше не стартуют
-    // ffmpeg вслепую на мёртвом пире. Сигнатура — по расширению: у WV/APE
+    // ffmpeg вслепую на мёртвом пире. Сигнатура — по расширению: у WV/APE/WAV
     // магии fLaC нет и быть не должно.
     let mut probe = handle
         .clone()
@@ -621,17 +637,7 @@ async fn serve_torrent_stream(
         cancellable(probe.read_exact(&mut signature), &cancel),
     )
     .await;
-    let expected: &[u8; 4] = match file
-        .path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("wv") => b"wvpk",  // WavPack
-        Some("ape") => b"MAC ", // Monkey's Audio
-        _ => b"fLaC",
-    };
+    let expected = expected_signature(&file.path);
     match probe_result {
         Ok(Ok(Ok(_))) if &signature == expected => {}
         Ok(Ok(Ok(_))) => {
@@ -770,9 +776,23 @@ mod tests {
         let flac = Path::new("Album/Artist - Album.flac");
         let wv = Path::new("Album/Artist - Album.wv");
         let ape = Path::new("Album/Artist - Album.ape");
+        let wav = Path::new("Album/Artist - Album.wav");
         assert_eq!(audio_mime(flac), "audio/flac");
         assert_eq!(audio_mime(wv), "audio/x-wavpack");
         assert_eq!(audio_mime(ape), "audio/x-ape");
+        assert_eq!(audio_mime(wav), "audio/wav");
         assert_eq!(audio_mime(Path::new("noext")), "audio/flac");
+    }
+
+    #[test]
+    fn signature_matches_extension() {
+        let flac = Path::new("Album/Artist - Album.flac");
+        let wv = Path::new("Album/Artist - Album.wv");
+        let ape = Path::new("Album/Artist - Album.ape");
+        let wav = Path::new("Album/01 Track.wav");
+        assert_eq!(expected_signature(flac), b"fLaC");
+        assert_eq!(expected_signature(wv), b"wvpk");
+        assert_eq!(expected_signature(ape), b"MAC ");
+        assert_eq!(expected_signature(wav), b"RIFF");
     }
 }

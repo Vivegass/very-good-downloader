@@ -220,8 +220,14 @@ fn reconcile_archive(
     let _ = std::fs::write(path, contents);
 }
 
-impl Downloader {
-    /// Копия загрузчика для параллельной работы: те же настройки, отмена и вывод.
+/// Состояние перебора запросов Internet Archive в каскаде: уже проверенные раздачи
+/// (не проверять повторно в следующем запросе) и последняя причина отказа.
+struct IaSearchState {
+    checked: std::collections::HashSet<String>,
+    last: String,
+}
+
+impl Downloader {    /// Копия загрузчика для параллельной работы: те же настройки, отмена и вывод.
     fn fork(&self) -> Downloader {
         Downloader {
             s: self.s.clone(),
@@ -1757,14 +1763,84 @@ impl Downloader {
 
     /// Internet Archive для каскада: поиск FLAC-раздач → файл с совпадающими
     /// названием, автором и длительностью → прямое скачивание.
+    ///
+    /// Порядок запросов: точный по названию (совпадение тонет под популярными
+    /// сборниками артиста) → алиасы ромадзи/английского написания — всегда, когда
+    /// в первичной выдаче не нашлось подходящего FLAC (даже если раздач было 10) →
+    /// широкий запрос «исполнитель ИЛИ название» (сборники в нём идут первыми).
     fn music_ia_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let artist = want.artist.split(',').next().unwrap_or("").trim();
-        let q = crate::ia_dl::build_query(artist, &want.title);
-        let cands = crate::ia_dl::search_items(&q, 4).map_err(DlError::Failed)?;
-        let dst = dir.join(format!("{}.flac", track_stem(want, name)));
-        let mut last = String::from("в Internet Archive похожего FLAC нет");
+        // Расширение выбирается по найденному файлу раздачи: FLAC или резервный WAV.
+        let stem = track_stem(want, name);
+        let mut state = IaSearchState {
+            checked: std::collections::HashSet::new(),
+            last: String::from("в Internet Archive похожего FLAC нет"),
+        };
+        let mut got: Option<Got> = None;
+        // 1) Точный запрос по названию трека.
+        let title_q = crate::ia_dl::build_title_query(&want.title);
+        if !title_q.is_empty() {
+            got = self.music_ia_search(&title_q, &[], want, dir, &stem, &mut state)?;
+        }
+        // 2) Алиасы (ромадзи/английское написание, MusicBrainz → iTunes): названия
+        // на другом языке есть у части раздач, и без алиасов они не находятся.
+        let mut aliases = Vec::new();
+        if got.is_none() {
+            aliases = crate::ia_dl::alias_variants(artist, &want.title);
+            for alias in &aliases {
+                let q = crate::ia_dl::build_query(alias, alias);
+                if q.is_empty() {
+                    continue;
+                }
+                got = self.music_ia_search(&q, &aliases, want, dir, &stem, &mut state)?;
+                if got.is_some() {
+                    break;
+                }
+            }
+        }
+        // 3) Широкий запрос «исполнитель ИЛИ название»: в нём сверху популярные
+        // сборники артиста, поэтому он последний.
+        if got.is_none() {
+            let base = crate::ia_dl::build_query(artist, &want.title);
+            if !base.is_empty() {
+                got = self.music_ia_search(&base, &aliases, want, dir, &stem, &mut state)?;
+            }
+        }
+        match got {
+            Some(g) => Ok(g),
+            None => fail(std::mem::take(&mut state.last)),
+        }
+    }
+
+    /// Один запрос к поиску Internet Archive: перебор раздач выдачи (10 строк),
+    /// подходящий оригинальный FLAC (или резервный WAV) — скачивание. `Ok(None)` —
+    /// подходящего нет (причина — в `state.last`); раздачи из `checked` пропускаются,
+    /// они уже проверялись в предыдущем запросе. Обрыв связи — `Err`: загрузчик
+    /// дождётся сети и повторит трек целиком.
+    fn music_ia_search(
+        &mut self,
+        q: &str,
+        aliases: &[String],
+        want: &Track,
+        dir: &Path,
+        stem: &str,
+        state: &mut IaSearchState,
+    ) -> R<Option<Got>> {
+        let cands = match crate::ia_dl::search_items(q, 10) {
+            Ok(c) => c,
+            Err(e) => {
+                if crate::net::is_network_error(&e) {
+                    return Err(DlError::Failed(e));
+                }
+                state.last = e;
+                return Ok(None);
+            }
+        };
         for cand in cands {
+            if !state.checked.insert(cand.id.clone()) {
+                continue; // уже проверяли в предыдущем запросе
+            }
             self.p.message = format!(
                 "Internet Archive: «{}» — проверяю раздачу…",
                 if cand.title.is_empty() {
@@ -1777,38 +1853,47 @@ impl Downloader {
             let item = match crate::ia_dl::fetch_item(&cand.id) {
                 Ok(i) => i,
                 Err(e) => {
-                    last = e;
+                    state.last = e;
                     continue;
                 }
             };
-            let Some(f) = crate::ia_dl::find_file(&item, want) else {
+            let Some(f) = crate::ia_dl::find_file_with_aliases(&item, want, aliases) else {
                 continue;
             };
+            // Резервный WAV скачивается в .wav и перекодируется в FLAC; FLAC — сразу в .flac.
+            let is_wav = f.name.to_ascii_lowercase().ends_with(".wav");
+            let dst = dir.join(format!("{stem}.{}", if is_wav { "wav" } else { "flac" }));
             let url = crate::ia_dl::download_url(&item.id, &f.name);
             self.log(format!(
-                "Internet Archive: «{}» — файл «{}»",
+                "Internet Archive: «{}» — файл «{}»{}",
                 item.title,
-                crate::ia_dl::file_title(f)
+                crate::ia_dl::file_title(f),
+                if is_wav {
+                    " (WAV — перекодирую в FLAC)"
+                } else {
+                    ""
+                }
             ));
             self.p.message = format!("Скачиваю с Internet Archive: {}", want.display());
             self.emit();
             match crate::ia_dl::download(&url, &dst) {
                 Ok(()) => {
+                    let path = self.wav_to_flac(&dst)?;
                     self.log(format!(
                         "«{}» — взял с Internet Archive («{}»).",
                         want.display(),
                         item.title
                     ));
-                    return Ok(Got {
-                        path: dst,
+                    return Ok(Some(Got {
+                        path,
                         from: "Internet Archive".into(),
                         url: crate::ia_dl::details_url(&item.id),
-                    });
+                    }));
                 }
-                Err(e) => last = e,
+                Err(e) => state.last = e,
             }
         }
-        fail(last)
+        Ok(None)
     }
 
     /// Файл Internet Archive по ключу списка (`ia:identifier:путь`) — напрямую.
@@ -2026,17 +2111,35 @@ impl Downloader {
             "-y".into(),
         ];
         match section {
-            // Целый FLAC — побайтовая копия, как раньше.
-            None => args.extend([
-                "-i".into(),
-                stream.url.clone(),
-                "-map".into(),
-                "0:a:0".into(),
-                "-c:a".into(),
-                "copy".into(),
-                "-f".into(),
-                "flac".into(),
-            ]),
+            // Целый файл: FLAC копируется побайтово; WAV перекодируется в FLAC
+            // (музыкальный загрузчик всегда ждёт .flac) — без смены частоты и битности.
+            None => {
+                if stream.mime == "audio/wav" {
+                    args.extend([
+                        "-i".into(),
+                        stream.url.clone(),
+                        "-map".into(),
+                        "0:a:0".into(),
+                        "-c:a".into(),
+                        "flac".into(),
+                        "-compression_level".into(),
+                        "5".into(),
+                        "-f".into(),
+                        "flac".into(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-i".into(),
+                        stream.url.clone(),
+                        "-map".into(),
+                        "0:a:0".into(),
+                        "-c:a".into(),
+                        "copy".into(),
+                        "-f".into(),
+                        "flac".into(),
+                    ]);
+                }
+            }
             // Трек из CUE+образа: секция вырезается декодированием и
             // перекодируется в FLAC — слепой copy отрезал бы произвольные
             // байты, а не аудио. FLAC encoder сохраняет входные sample rate
@@ -2236,6 +2339,61 @@ impl Downloader {
                 true
             }
         }
+    }
+
+    /// Скачанный `.wav` при формате «flac» перекодируется через ffmpeg в чистый FLAC —
+    /// без изменения частоты дискретизации и битности (`-c:a flac`). Возвращает путь
+    /// к `.flac` (или исходный путь, если перекодировать не нужно). Временный `.wav`
+    /// удаляется только после успешного ffmpeg и непустого результата; обложки в
+    /// результат не вшиваются — дальше файл идёт по обычному пути каскада.
+    fn wav_to_flac(&mut self, src: &Path) -> R<PathBuf> {
+        let ext = src
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "wav" || self.s.music_format != "flac" {
+            return Ok(src.to_path_buf());
+        }
+        self.check_cancel()?;
+        let dst = src.with_extension("flac");
+        self.p.message = format!("Перекодирую WAV → FLAC: {}", src.display());
+        self.emit();
+        let out = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-i",
+            ])
+            .arg(src)
+            .args(["-c:a", "flac", "-compression_level", "5"])
+            .arg(&dst)
+            .output()
+            .map_err(|e| DlError::Failed(format!("ffmpeg не запустился: {e}")))?;
+        let size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+        if !out.status.success() || size == 0 {
+            let _ = std::fs::remove_file(&dst);
+            let err = String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            return fail(format!(
+                "WAV → FLAC: ffmpeg не перекодировал{}",
+                if err.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {err}")
+                }
+            ));
+        }
+        let _ = std::fs::remove_file(src);
+        self.log(format!("Перекодировал WAV → FLAC: {}", dst.display()));
+        Ok(dst)
     }
 
     /// Поиск: (ссылка, название) лучших совпадений.
