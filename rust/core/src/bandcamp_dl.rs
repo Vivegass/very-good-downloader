@@ -116,7 +116,9 @@ fn meta_content(html: &str, prop: &str) -> Option<String> {
 /// «1:23» и «1:02:03» → секунды (в trackinfo длительность бывает и строкой).
 pub fn parse_mmss(s: &str) -> Option<f64> {
     let s = s.trim();
-    if !s.chars().all(|c| c.is_ascii_digit() || c == ':' || c == '.')
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ':' || c == '.')
         || !s.contains(':')
     {
         return None;
@@ -258,9 +260,7 @@ fn tralbum_from_json(v: &Value, html: &str) -> Tralbum {
     let free_download_page = (!free_download_page.is_empty()).then_some(free_download_page);
     let purchased = v["is_purchased"].as_bool() == Some(true) || html.contains("from=redownload");
     // Ссылка redownload (купленное) — резерв, когда freeDownloadPage нет.
-    let download_page = free_download_page
-        .clone()
-        .or_else(|| download_link(html));
+    let download_page = free_download_page.clone().or_else(|| download_link(html));
     let base = ld_str(v, "url");
     let tracks = v["trackinfo"]
         .as_array()
@@ -367,11 +367,7 @@ fn fetch(url: &str, log: &dyn Fn(String)) -> Result<String, String> {
 /// Список треков по ссылке Bandcamp (трек, альбом или страница скачивания).
 /// Страница скачивания сама треков не содержит — список берём со страницы релиза
 /// (`page_url` внутри data-blob).
-pub fn resolve_list(
-    url: &str,
-    _s: &Settings,
-    log: &dyn Fn(String),
-) -> Result<MusicList, String> {
+pub fn resolve_list(url: &str, _s: &Settings, log: &dyn Fn(String)) -> Result<MusicList, String> {
     let u = url.to_ascii_lowercase();
     let page = if u.contains("bandcamp.com/download") {
         let html = fetch(url, log)?;
@@ -400,8 +396,9 @@ pub fn resolve_list(
 /// Загрузить страницу релиза и разобрать tralbum.
 pub fn fetch_tralbum(url: &str, log: &dyn Fn(String)) -> Result<Tralbum, String> {
     let html = fetch(url, log)?;
-    parse_tralbum(&html)
-        .ok_or_else(|| "Bandcamp: страница не похожа на трек или альбом (удалён, закрыт или не тот адрес)".into())
+    parse_tralbum(&html).ok_or_else(|| {
+        "Bandcamp: страница не похожа на трек или альбом (удалён, закрыт или не тот адрес)".into()
+    })
 }
 
 /// MusicList из разобранного tralbum: альбом — все треки, трек — один.
@@ -428,7 +425,10 @@ fn list_from(page: &str, t: &Tralbum) -> Result<MusicList, String> {
                 } else {
                     tt.url.clone()
                 }),
-                key: format!("bandcamp:{}", if tt.url.is_empty() { page } else { &tt.url }),
+                key: format!(
+                    "bandcamp:{}",
+                    if tt.url.is_empty() { page } else { &tt.url }
+                ),
                 ..Default::default()
             })
             .collect();
@@ -568,9 +568,11 @@ pub fn download_flac(
         crate::http::host(&file_url),
         if zip { " (ZIP альбома)" } else { "" }
     ));
-    let status =
-        with_cookies(crate::http::get(&file_url).ua(UA).timeout(1800).retries(2), log)
-            .download(&dst)?;
+    let status = with_cookies(
+        crate::http::get(&file_url).ua(UA).timeout(1800).retries(2),
+        log,
+    )
+    .download(&dst)?;
     if status != 200 {
         let _ = std::fs::remove_file(&dst);
         return Err(format!("Bandcamp: файл отдал код {status}"));
@@ -606,11 +608,14 @@ fn strip_number(stem: &str) -> &str {
 /// Распаковать .flac из ZIP-архива Bandcamp в `dir` и вернуть путь к нужному файлу:
 /// по названию трека (`pick_title`, без номера и расширения), иначе первый.
 /// Запись архива выходит только именем файла — пути внутри ZIP не применяются.
-pub fn unzip_flacs(zip_path: &Path, dir: &Path, pick_title: Option<&str>) -> Result<std::path::PathBuf, String> {
-    let f = std::fs::File::open(zip_path)
-        .map_err(|e| format!("Bandcamp: не открыть архив: {e}"))?;
-    let mut a = zip::ZipArchive::new(f)
-        .map_err(|e| format!("Bandcamp: архив не читается: {e}"))?;
+pub fn unzip_flacs(
+    zip_path: &Path,
+    dir: &Path,
+    pick_title: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let f =
+        std::fs::File::open(zip_path).map_err(|e| format!("Bandcamp: не открыть архив: {e}"))?;
+    let mut a = zip::ZipArchive::new(f).map_err(|e| format!("Bandcamp: архив не читается: {e}"))?;
     let mut flacs: Vec<(String, usize)> = Vec::new();
     for i in 0..a.len() {
         let Ok(entry) = a.by_index(i) else {
@@ -624,7 +629,10 @@ pub fn unzip_flacs(zip_path: &Path, dir: &Path, pick_title: Option<&str>) -> Res
         return Err("Bandcamp: в архиве нет FLAC-файлов".into());
     }
     let mut choice = &flacs[0];
-    if let Some(want) = pick_title.map(crate::music::normalize).filter(|w| !w.is_empty()) {
+    if let Some(want) = pick_title
+        .map(crate::music::normalize)
+        .filter(|w| !w.is_empty())
+    {
         if let Some(found) = flacs.iter().find(|(name, _)| {
             let stem = name.rsplit('/').next().unwrap_or(name);
             // «01 - Название.flac» → «Название»: номер уже в имени файла.
@@ -754,10 +762,9 @@ mod tests {
         // Строка «6:44» → 404 с; отсутствующая длительность — None.
         assert_eq!(t.tracks[1].duration, Some(404.0));
         assert_eq!(t.tracks[2].duration, None);
-        assert!(t
-            .tracks
-            .iter()
-            .all(|tr| tr.url.starts_with("https://projektrecords.bandcamp.com/track/")));
+        assert!(t.tracks.iter().all(|tr| tr
+            .url
+            .starts_with("https://projektrecords.bandcamp.com/track/")));
         // Экранированный апостроф в названии разэкранирован.
         assert_eq!(t.tracks[1].title, "Don't Drink Lemonade Formaldehyde");
     }
@@ -768,7 +775,10 @@ mod tests {
         assert_eq!(t.artist, "Fallback Artist");
         assert_eq!(t.title, "Fallback Album");
         // Обложка — og:image (art_id в данных нет, большая не построить).
-        assert_eq!(t.cover.as_deref(), Some("https://f4.bcbits.com/img/a777_5.jpg"));
+        assert_eq!(
+            t.cover.as_deref(),
+            Some("https://f4.bcbits.com/img/a777_5.jpg")
+        );
         assert!(t.tracks.is_empty());
         assert!(t.download_page.is_none());
         // Совсем посторонняя страница — None.
@@ -837,15 +847,24 @@ mod tests {
         let zip_path = dir.join("album.zip");
         let f = std::fs::File::create(&zip_path).unwrap();
         let mut w = zip::ZipWriter::new(f);
-        w.start_file("01 - Jolenta Clears The Table.flac", zip::write::SimpleFileOptions::default())
-            .unwrap();
+        w.start_file(
+            "01 - Jolenta Clears The Table.flac",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
         std::io::Write::write_all(&mut w, b"fLaC-fake-bytes").unwrap();
-        w.start_file("01 - Jolenta Clears The Table.mp3", zip::write::SimpleFileOptions::default())
-            .unwrap();
+        w.start_file(
+            "01 - Jolenta Clears The Table.mp3",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
         std::io::Write::write_all(&mut w, b"ID3-fake").unwrap();
         w.finish().unwrap();
         let out = unzip_flacs(&zip_path, &dir, None).unwrap();
-        assert_eq!(out.file_name().unwrap(), "01 - Jolenta Clears The Table.flac");
+        assert_eq!(
+            out.file_name().unwrap(),
+            "01 - Jolenta Clears The Table.flac"
+        );
         assert!(out.exists());
         assert_eq!(std::fs::read(&out).unwrap(), b"fLaC-fake-bytes");
         let _ = std::fs::remove_dir_all(&dir);
@@ -862,7 +881,8 @@ mod tests {
         let f = std::fs::File::create(&zip_path).unwrap();
         let mut w = zip::ZipWriter::new(f);
         for name in ["01 - Jolenta Clears The Table.flac", "02 - Bonus.flac"] {
-            w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            w.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
             std::io::Write::write_all(&mut w, name.as_bytes()).unwrap();
         }
         w.finish().unwrap();

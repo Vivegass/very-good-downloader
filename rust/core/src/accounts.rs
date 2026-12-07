@@ -674,7 +674,7 @@ mod tests {
     fn urls() {
         let s = Settings::default();
         assert!(for_url(&s, "https://music.youtube.com/watch?v=x").is_none()); // выключено
-        // Bandcamp: без галочки — None; с галочкой, но без входа — тоже None.
+                                                                               // Bandcamp: без галочки — None; с галочкой, но без входа — тоже None.
         assert!(for_url(&s, "https://artist.bandcamp.com/track/x").is_none());
         assert!(!wanted(&s, "bandcamp"));
         let bc = Settings {

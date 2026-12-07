@@ -292,10 +292,7 @@ pub fn latin_variants(artist: &str, title: &str, deadline: Instant) -> Vec<Strin
 /// (без CJK/кириллицы), не пустое и отличается от исходного названия.
 pub(crate) fn latin_alias(alias: &str, original: &str) -> Option<String> {
     let alias = clean_itunes_title(alias);
-    if alias.is_empty()
-        || has_native_script(&alias)
-        || !alias.chars().any(|c| c.is_alphabetic())
-    {
+    if alias.is_empty() || has_native_script(&alias) || !alias.chars().any(|c| c.is_alphabetic()) {
         return None;
     }
     (normalize_query(&alias) != normalize_query(original)).then_some(alias)
@@ -514,10 +511,7 @@ mod tests {
             clean_itunes_title("Zankoku Na Tenshi No Te-Ze (OP)"),
             "Zankoku Na Tenshi No Te-Ze"
         );
-        assert_eq!(
-            clean_itunes_title("Lemon [2018 Remaster]"),
-            "Lemon"
-        );
+        assert_eq!(clean_itunes_title("Lemon [2018 Remaster]"), "Lemon");
         assert_eq!(clean_itunes_title("Song (Live)"), "Song");
         // Непарная скобка — не хвостовая пометка, содержимое сохраняется.
         assert_eq!(clean_itunes_title("Smile :)"), "Smile :)");
@@ -537,10 +531,19 @@ mod tests {
             Some("Zankoku Na Tenshi No Te-Ze")
         );
         // …а кана/CJK и повтор исходного названия — нет.
-        assert_eq!(latin_alias("残酷な天使のテーゼ", "残酷な天使のテーゼ"), None);
-        assert_eq!(latin_alias("残酷な天使のテーゼ 2009", "残酷な天使のテーゼ"), None);
+        assert_eq!(
+            latin_alias("残酷な天使のテーゼ", "残酷な天使のテーゼ"),
+            None
+        );
+        assert_eq!(
+            latin_alias("残酷な天使のテーゼ 2009", "残酷な天使のテーゼ"),
+            None
+        );
         // Для кириллицы: латиница отличается — берём, кириллица — нет.
-        assert_eq!(latin_alias("Viktor Tsoi", "Кино").as_deref(), Some("Viktor Tsoi"));
+        assert_eq!(
+            latin_alias("Viktor Tsoi", "Кино").as_deref(),
+            Some("Viktor Tsoi")
+        );
         assert_eq!(latin_alias("Кровь", "Кино"), None);
     }
 }
