@@ -46,7 +46,7 @@ object Lan {
     )
 
     /** Файлы в папке данных пк, которые переселяются. */
-    val SYNC_FILES = setOf("accounts/youtube.txt", "accounts/soundcloud.txt", "yandex_token.json")
+    val SYNC_FILES = setOf("accounts/youtube.txt", "accounts/soundcloud.txt", "accounts/bandcamp.txt", "yandex_token.json")
 
     /** QR с пк: адреса, порт, одноразовый код, имя пк. */
     data class Qr(val ips: List<String>, val port: Int, val oneTimeCode: String, val deviceName: String) {
