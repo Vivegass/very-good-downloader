@@ -1,12 +1,17 @@
-// Вход в аккаунт для программы (YouTube / YouTube Music, SoundCloud).
+// Вход в аккаунт для программы (YouTube / YouTube Music, SoundCloud, Bandcamp).
 // Если в программе включено «брать звук от аккаунта», расширение передаёт ей куки этого сайта —
 // только в программу на этом компьютере (127.0.0.1), больше никуда. С ними YouTube Music Premium
-// отдаёт AAC 256 kbps, а SoundCloud Go+ — полные треки в 256 kbps.
+// отдаёт AAC 256 kbps, SoundCloud Go+ — полные треки в 256 kbps, а Bandcamp — прямые FLAC
+// бесплатных ($0) и купленных релизов.
 // Программа открывает сайт с меткой #vgd-login — тогда передаём сразу и говорим, получилось ли.
 // Без метки — тихо, не чаще раза в полчаса (куки входа время от времени меняются).
 
 (() => {
-  const service = /(^|\.)soundcloud\.com$/.test(location.hostname) ? "soundcloud" : "youtube";
+  const service = /(^|\.)soundcloud\.com$/.test(location.hostname)
+    ? "soundcloud"
+    : /(^|\.)bandcamp\.com$/.test(location.hostname)
+      ? "bandcamp"
+      : "youtube";
   const force = location.hash.includes("vgd-login");
 
   function say(text, ok) {
@@ -27,7 +32,7 @@
   try {
     chrome.runtime.sendMessage({ type: "vgd-cookies", service, force }, (res) => {
       if (chrome.runtime.lastError || !force || !res) return;
-      const site = service === "soundcloud" ? "SoundCloud" : "YouTube";
+      const site = service === "youtube" ? "YouTube" : service === "soundcloud" ? "SoundCloud" : "Bandcamp";
       if (res.state === "saved" && res.logged) say(`Вход в ${site} передан в Very Good Downloader ✓`, true);
       else if (res.state === "saved") say(`Вы не вошли в ${site} в этом браузере — войдите и обновите страницу.`, false);
       else if (res.state === "unwanted") say(`В программе вход в ${site} выключен — включите в «Настройки → аккаунты».`, false);
