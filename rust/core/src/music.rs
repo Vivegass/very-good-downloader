@@ -104,11 +104,14 @@ pub fn is_music_url(url: &str) -> bool {
         || u.contains("tidal.com/")
         || u.contains("splice.com/")
         || other_service(&u).is_some()
-        // KHInsider: страницы альбомов и треков; Internet Archive: страницы раздач.
+        // KHInsider: страницы альбомов и треков; Internet Archive: страницы раздач;
+        // Bandcamp: страницы треков и альбомов и страница скачивания ($0/купленное).
         || (u.contains("downloads.khinsider.com/") && u.contains("/album/"))
         || (u.contains("archive.org/") && u.contains("/details/"))
         || ((u.contains("vk.com/") || u.contains("vk.ru/"))
             && (u.contains("/music") || u.contains("/audio")))
+        || (u.contains("bandcamp.com/")
+            && (u.contains("/track/") || u.contains("/album/") || u.contains("/download")))
 }
 
 /// Небольшая музыка (трек, альбом или список до 20 треков) — её можно качать параллельно
@@ -150,6 +153,10 @@ pub fn is_small_music(url: &str) -> bool {
         return segs.last().is_some_and(|s| {
             s.starts_with("audio") && !s.starts_with("audio_playlist") && s.contains('_')
         });
+    }
+    if u.contains("bandcamp.com/") {
+        // /track/ и /album/ — трек или альбом; /download и прочее — нет.
+        return segs.iter().any(|s| matches!(*s, "track" | "album"));
     }
     // Spotify, Яндекс, Apple, Deezer: трек или альбом.
     segs.iter()
@@ -200,6 +207,13 @@ pub fn resolve(url: &str, s: &Settings, log: &dyn Fn(String)) -> Option<Result<M
     // Internet Archive: страница раздачи — все FLAC-файлы раздачи.
     if u.contains("archive.org/") && u.contains("/details/") {
         return Some(ia(url));
+    }
+    // Bandcamp: страница трека или альбома — сведения из data-tralbum (bandcamp_dl.rs),
+    // страница скачивания — список берём со страницы релиза, на которую она ссылается.
+    if u.contains("bandcamp.com/")
+        && (u.contains("/track/") || u.contains("/album/") || u.contains("/download"))
+    {
+        return Some(crate::bandcamp_dl::resolve_list(url, s, log));
     }
     if let Some(service) = other_service(&u) {
         return Some(other_music(service));
@@ -2451,6 +2465,33 @@ mod tests {
         ));
         assert!(!is_music_url("https://vk.com/video-77521_162222515"));
         assert!(!is_music_url("https://www.youtube.com/watch?v=x"));
+    }
+
+    /// Bandcamp: трек, альбом и страница скачивания — музыка; вход, главная и
+    /// обложка с bcbits — нет. Трек и альбом — «маленькая музыка», /download — нет.
+    #[test]
+    fn bandcamp_links() {
+        assert!(is_music_url(
+            "https://doctorturtle.bandcamp.com/track/jolenta-clears-the-table"
+        ));
+        assert!(is_music_url(
+            "https://projektrecords.bandcamp.com/album/ghost-tracks-name-your-price"
+        ));
+        assert!(is_music_url(
+            "https://bandcamp.com/download?fsig=x&id=3171998007&type=track"
+        ));
+        assert!(!is_music_url("https://bandcamp.com/login"));
+        assert!(!is_music_url("https://bandcamp.com/"));
+        assert!(!is_music_url("https://f4.bcbits.com/img/a3130122900_10.jpg"));
+        assert!(is_small_music(
+            "https://doctorturtle.bandcamp.com/track/jolenta-clears-the-table"
+        ));
+        assert!(is_small_music(
+            "https://projektrecords.bandcamp.com/album/ghost-tracks-name-your-price"
+        ));
+        assert!(!is_small_music(
+            "https://bandcamp.com/download?fsig=x&id=3171998007"
+        ));
     }
 
     #[test]

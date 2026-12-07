@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod appinfo;
+pub mod bandcamp_dl;
 pub mod catalog;
 pub mod deezer_dl;
 pub mod downloader;

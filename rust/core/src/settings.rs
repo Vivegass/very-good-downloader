@@ -139,6 +139,9 @@ pub struct Settings {
     pub ytm_acc: bool,
     /// SoundCloud от аккаунта (куки браузера): с Go+ — AAC 256 kbps и полные треки Go+
     pub sc_acc: bool,
+    /// Bandcamp от аккаунта: прямой FLAC бесплатных ($0) и купленных релизов (кука identity)
+    #[serde(default)]
+    pub bc_acc: bool,
     /// Строго следовать составу и порядку music_order, без автоматического подъёма аккаунтов и P2P.
     pub custom_source_priority: bool,
     /// Порядок источников звука (ключи accounts::SOURCES). В строгом режиме отсутствующие источники отключены.
@@ -325,6 +328,7 @@ impl Default for Settings {
             yandex_acc: false,
             ytm_acc: false,
             sc_acc: false,
+            bc_acc: false,
             custom_source_priority: false,
             music_order: Vec::new(),
             slsk_username: String::new(),
