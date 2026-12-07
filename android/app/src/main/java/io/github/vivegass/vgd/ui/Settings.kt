@@ -154,9 +154,10 @@ data class SettingsEnv(
     val yaLogged: Boolean = false,
     val yaCode: String? = null,
     val hasCookies: Boolean = false,
-    /** вход в YouTube / SoundCloud для музыки (accounts/<сервис>.txt в ядре) */
+    /** вход в YouTube / SoundCloud / Bandcamp (accounts/<сервис>.txt в ядре) */
     val ytLogged: Boolean = false,
     val scLogged: Boolean = false,
+    val bcLogged: Boolean = false,
     val battery: Boolean = false,
     /** темы с ПК: ключ, название, цвет акцента */
     val themes: List<Triple<String, String, Color>> = emptyList(),
@@ -175,6 +176,7 @@ interface SettingsHandler {
     fun yandex() {}
     fun youtubeLogin() {}
     fun soundcloud() {}
+    fun bandcamp() {}
     fun openSite(url: String) {}
     fun pickCookies() {}
     fun clearCookies() {}
@@ -422,6 +424,13 @@ fun SettingsContent(
                     if (env.scLogged) {
                         toggle("Музыка от аккаунта SoundCloud", o.optBoolean("sc_acc"), "Поиск там первым") { v -> save { it.put("sc_acc", v) } }
                     }
+                    nav(
+                        "Bandcamp",
+                        value = if (env.bcLogged) "Выйти" else "Войти",
+                        subtitle = "Прямой FLAC бесплатных ($0) и купленных релизов",
+                        icon = Icons.Rounded.Album,
+                        tint = Tint.TEAL,
+                    ) { h.bandcamp() }
                     nav(
                         "Soulseek",
                         value = if (o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()) "Настроен" else "Нужен вход",
@@ -1204,7 +1213,7 @@ private fun LanSheet(
                         "Пк: ${io.github.vivegass.vgd.Lan.base(o)}\nКуки аккаунтов и секретные настройки пк можно забрать на телефон, телефон может отправлять ему ссылки из «Поделиться».",
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    KitRow("Забрать аккаунты с пк", subtitle = "YouTube, SoundCloud, Яндекс, ARL, Soulseek, прокси", icon = Icons.Rounded.CloudDownload, tint = Tint.BLUE, nav = true, onClick = onSync)
+                    KitRow("Забрать аккаунты с пк", subtitle = "YouTube, SoundCloud, Bandcamp, Яндекс, ARL, Soulseek, прокси", icon = Icons.Rounded.CloudDownload, tint = Tint.BLUE, nav = true, onClick = onSync)
                     KitRow("Подключить другой пк", icon = Icons.Rounded.QrCodeScanner, tint = Tint.GRAY, nav = true, onClick = { manual = true })
                     KitRow("Отключить", icon = Icons.Rounded.LinkOff, tint = Tint.RED, nav = true, onClick = onUnpair)
                 } else {
@@ -1260,6 +1269,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
                     yaLogged = runCatching { yandexLoggedIn() }.getOrDefault(false),
                     ytLogged = runCatching { accountLoggedIn("youtube") }.getOrDefault(false),
                     scLogged = runCatching { accountLoggedIn("soundcloud") }.getOrDefault(false),
+                    bcLogged = runCatching { accountLoggedIn("bandcamp") }.getOrDefault(false),
                     themes = themes,
                     version = "Very Good Downloader для Android ${BuildConfig.VERSION_NAME} · ядро ${io.github.vivegass.vgd.core.version()}\n${ctx.packageName}",
                 )
@@ -1301,6 +1311,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
         hasCookies = cookies.isFile,
         ytLogged = runCatching { accountLoggedIn("youtube") }.getOrDefault(false),
         scLogged = runCatching { accountLoggedIn("soundcloud") }.getOrDefault(false),
+        bcLogged = runCatching { accountLoggedIn("bandcamp") }.getOrDefault(false),
     )
     val ytLogin = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         env = accounts()
@@ -1311,6 +1322,10 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
     val scLogin = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         env = accounts()
         if (env.scLogged) saveNow { it.put("sc_acc", true) }
+    }
+    val bcLogin = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        env = accounts()
+        if (env.bcLogged) saveNow { it.put("bc_acc", true) }
     }
     val pickCookies = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
@@ -1369,6 +1384,16 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
                 saveNow { it.put("sc_acc", false) }
             } else {
                 scLogin.launch(LoginActivity.intent(ctx, LoginActivity.SOUNDCLOUD))
+            }
+        }
+        override fun bandcamp() {
+            if (env.bcLogged) {
+                runCatching { accountLogout("bandcamp") }
+                LoginActivity.logoutBandcamp()
+                env = accounts()
+                saveNow { it.put("bc_acc", false) }
+            } else {
+                bcLogin.launch(LoginActivity.intent(ctx, LoginActivity.BANDCAMP))
             }
         }
         override fun openSite(url: String) {
