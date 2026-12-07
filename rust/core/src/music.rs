@@ -2482,7 +2482,9 @@ mod tests {
         ));
         assert!(!is_music_url("https://bandcamp.com/login"));
         assert!(!is_music_url("https://bandcamp.com/"));
-        assert!(!is_music_url("https://f4.bcbits.com/img/a3130122900_10.jpg"));
+        assert!(!is_music_url(
+            "https://f4.bcbits.com/img/a3130122900_10.jpg"
+        ));
         assert!(is_small_music(
             "https://doctorturtle.bandcamp.com/track/jolenta-clears-the-table"
         ));
