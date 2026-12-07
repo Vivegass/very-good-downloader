@@ -39,7 +39,7 @@ fn gui_exe() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
-/// Открыть окно проверки cloudflare (пользователь решает её сам, на странице khinsider.com).
+/// Открыть окно проверки cloudflare (пользователь решает её сам, на странице downloads.khinsider.com).
 pub fn open_login() -> Result<(), String> {
     let exe = gui_exe().ok_or("не найдено окно программы")?;
     std::process::Command::new(exe)
@@ -241,11 +241,9 @@ pub fn run_window(login: bool) -> Result<(), String> {
             let _ = out.flush();
         }
     };
-    let url = if login {
-        "https://khinsider.com/"
-    } else {
-        "https://downloads.khinsider.com/"
-    };
+    // Оба окна на downloads.khinsider.com: куку cloudflare выдаёт именно этот
+    // поддомен, на нём же работают и агент, и все страницы сайта.
+    let url = "https://downloads.khinsider.com/";
     let webview = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_url(url)
         .with_initialization_script(KHINSIDER_AGENT_JS)

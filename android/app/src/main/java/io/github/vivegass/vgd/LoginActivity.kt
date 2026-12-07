@@ -85,7 +85,7 @@ class LoginActivity : ComponentActivity() {
             }
             SOUNDCLOUD -> "https://soundcloud.com/"
             BANDCAMP -> "https://bandcamp.com/"
-            KHINSIDER -> "https://khinsider.com/"
+            KHINSIDER -> "https://downloads.khinsider.com/"
             else -> "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F"
         }
         setContent {
