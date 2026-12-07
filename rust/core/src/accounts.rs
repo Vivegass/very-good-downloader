@@ -253,8 +253,8 @@ impl MusicSource {
 /// режиме при lossless-формате поднимаются наверх (см. `source_order`).
 /// `deezer` — прямое скачивание с Deezer через пул публичных ARL (без входа);
 /// `hires` — Hi-Res шлюз (Tidal/Qobuz), отдаёт только настоящий lossless,
-/// в mp3-формате пропускается; `khinsider` — осты игр с KHInsider (FLAC в lossless,
-/// MP3 в lossy); `ia` — оригинальные FLAC-раздачи Internet Archive (только lossless);
+/// в mp3-формате пропускается; `khinsider` — осты игр с KHInsider (FLAC в lossless, MP3 в lossy),
+/// активен после проверки Cloudflare; `ia` — оригинальные FLAC-раздачи Internet Archive (только lossless);
 /// netease — GD Studio Music API (бесплатный шлюз, lossless только настоящий FLAC), MUSIC_U и VGD_NETEASE_GATEWAYS — резерв/override;
 /// `zvuk` — прямой FLAC «Звука», активен только при заданном `zvuk_token`.
 pub const SOURCES: [(&str, &str); 14] = [
@@ -294,6 +294,8 @@ pub fn active(s: &Settings, kind: &str) -> bool {
         // NetEase активен всегда (GD Studio работает бесплатно): живой шлюз сам решает,
         // нашёлся ли настоящий lossless.
         "netease" => netease_ready(s),
+        // KHInsider работает только с куками пользователя: проверка cloudflare пройдена.
+        "khinsider" => crate::khinsider_dl::state_ready(),
         _ => false,
     }
 }
@@ -342,10 +344,8 @@ pub fn source_order(s: &Settings) -> Vec<&'static str> {
             .collect();
     }
     let mut order = order_with(&user_order(s), |k| active(s, k));
-    // KHInsider в авто-каскаде всегда упирается в Cloudflare 403 и даёт пустой
-    // прогон: по умолчанию его пропускаем. Прямые ссылки и расширение браузера
-    // работают через отдельные страницы, а явный строгий список выше не трогаем.
-    order.retain(|k| *k != "khinsider");
+    // khinsider участвует в авто-каскаде только когда проверка cloudflare пройдена
+    // (khinsider_state == ready): активность решает accounts::active.
     if lossless(s) && cfg!(feature = "p2p") {
         // Вырезаем P2P-источники и ставим их в начало, в порядке soulseek → trackers.
         let mut p2p: Vec<&'static str> = order
@@ -629,8 +629,10 @@ mod tests {
         };
         assert_eq!(source_order(&s), vec!["youtube", "deezer"]);
         // В обычном режиме недостающее (все новые источники) добавляется в конец,
-        // в порядке SOURCES: ia, zvuk. KHInsider из авто-каскада исключён
-        // (Cloudflare 403), но явный строгий список его по-прежнему уважает.
+        // В обычном режиме недостающее (все новые источники) добавляются в конец
+        // в порядке SOURCES; KHInsider участвует в авто-каскаде (активность решает
+        // пройденная проверка cloudflare — в тестах она не пройдена, поэтому
+        // источник остаётся на своей позиции), явный строгий список его уважает.
         // NetEase активен по умолчанию (GD Studio работает бесплатно) и потому
         // поднимается наверх авто-каскада как активный источник.
         let s = Settings {
@@ -645,8 +647,13 @@ mod tests {
         assert!(order.contains(&"netease"));
         let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
         assert!(pos("netease") < pos("ia"));
-        assert_eq!(&order[order.len() - 2..], &["ia", "zvuk"]);
-        assert!(!order.contains(&"khinsider"));
+        assert!(
+            order.contains(&"khinsider"),
+            "khinsider вернулся в авто-каскад: позицию даёт SOURCES, активность решает проверка cloudflare"
+        );
+        // хвост в обеих сборках (с p2p и без): khinsider на своей позиции,
+        // затем ia и zvuk.
+        assert_eq!(&order[order.len() - 3..], &["khinsider", "ia", "zvuk"]);
         let strict = Settings {
             custom_source_priority: true,
             music_order: vec!["khinsider".into(), "ia".into()],
