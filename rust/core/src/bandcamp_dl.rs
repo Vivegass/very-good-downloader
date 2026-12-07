@@ -1,6 +1,8 @@
 //! Bandcamp (bandcamp.com): треки и альбомы. Бесплатные ($0) и купленные релизы отдают
 //! настоящий FLAC прямо со страницы скачивания; у остальных звук ищут обычные источники.
-//! Подключён к резолверу ссылок (music.rs) и к прямому пути треков (downloader/music_dl.rs).
+//! Подключён к резолверу ссылок (music.rs), к прямому пути треков (downloader/music_dl.rs)
+//! и — быстрым поиском `/search` без ретраев — к авто-каскаду замены (`bandcamp` в SOURCES):
+//! платный некуюпленный релиз отсекается по странице кандидата за секунды, превью не качается.
 //!
 //! Как это работает:
 //! 1. Страница трека или альбома — атрибут `data-tralbum` (HTML-экранированный JSON):
@@ -19,6 +21,13 @@ use std::path::Path;
 
 use crate::music::{MusicList, Track};
 use crate::settings::Settings;
+
+/// Потолок одного поискового HTTP-запроса Bandcamp в каскаде, секунды: без ретраев,
+/// чтобы платный релиз отваливался за 2–4 с, а не висел на повторах.
+pub const SEARCH_TIMEOUT_SECS: u64 = 6;
+/// Причина мгновенного пропуска в каскаде: релиз платный, не куплен и не $0.
+/// Записывается в `CascadeAttempt` как есть (статус `skipped`).
+pub const PAID_SKIP_REASON: &str = "релиз платный (не куплен и не $0)";
 
 /// Домен Bandcamp: страницы треков, альбомов и скачивания.
 pub const HOST: &str = "bandcamp.com";
@@ -160,6 +169,8 @@ pub struct Tralbum {
     pub download_page: Option<String>,
     /// релиз куплен (is_purchased или ссылка redownload)
     pub purchased: bool,
+    /// `current.minimum_price` из data-tralbum: 0.0 — релиз за пожертвование ($0).
+    pub minimum_price: Option<f64>,
     pub tracks: Vec<TralbumTrack>,
 }
 
@@ -168,6 +179,30 @@ impl Tralbum {
     pub fn downloadable(&self) -> bool {
         self.download_page.is_some()
     }
+
+    /// Релиз $0 или куплен на текущем аккаунте: страница бесплатного скачивания,
+    /// ссылка `redownload` купленного релиза либо `minimum_price == 0.0`
+    /// с разрешённой загрузкой. По этим признакам каскад решает за секунды,
+    /// не качая превью платного релиза.
+    pub fn free_or_purchased(&self) -> bool {
+        self.free_download_page.is_some()
+            || (self.purchased && self.download_page.is_some())
+            || (self.minimum_price == Some(0.0) && self.download_page.is_some())
+    }
+
+    /// Скачивание разрешено в заданном контексте аккаунта: есть страница
+    /// скачивания и либо аккаунт активен (`bc_acc` + кука `identity` —
+    /// купленные релизы), либо релиз $0/куплен сам по себе.
+    pub fn downloadable_for(&self, account_active: bool) -> bool {
+        self.downloadable() && (account_active || self.free_or_purchased())
+    }
+}
+
+/// Цена из JSON (`current.minimum_price`): число или строка; пусто — `None`.
+fn price_of(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|p| p.is_finite() && *p >= 0.0)
 }
 
 /// Разобрать страницу релиза Bandcamp (трека или альбома) без сети.
@@ -295,6 +330,8 @@ fn tralbum_from_json(v: &Value, html: &str) -> Tralbum {
         free_download_page,
         download_page,
         purchased,
+        minimum_price: price_of(&v["current"]["minimum_price"])
+            .or_else(|| price_of(&v["minimum_price"])),
         tracks,
     }
 }
@@ -321,6 +358,15 @@ fn req(url: &str) -> crate::http::Request {
     crate::http::get(url).ua(UA).timeout(40).retries(2)
 }
 
+/// Быстрый запрос каскада: таймаут не дольше `SEARCH_TIMEOUT_SECS`, 0 ретраев —
+/// мёртвый/медленный Bandcamp не должен задерживать остальные источники.
+fn req_fast(url: &str, timeout_secs: u64) -> crate::http::Request {
+    crate::http::get(url)
+        .ua(UA)
+        .timeout(timeout_secs.clamp(1, SEARCH_TIMEOUT_SECS))
+        .retries(0)
+}
+
 /// Заголовок Cookie из Netscape-файла аккаунта: `name=value; …`. Комментарии (`#`)
 /// пропускаются, кроме строк `#HttpOnly_` — это настоящие куки.
 pub fn cookie_header(path: &Path) -> Option<String> {
@@ -342,6 +388,19 @@ pub fn cookie_header(path: &Path) -> Option<String> {
 /// Запрос с куками входа Bandcamp, если пользователь вошёл (кука identity и прочие);
 /// вход есть, а кук прочитать не удалось — предупреждение в журнал.
 fn with_cookies(r: crate::http::Request, log: &dyn Fn(String)) -> crate::http::Request {
+    with_cookies_flag(r, true, log)
+}
+
+/// Тот же запрос, но куки — только когда вход включён в настройках (`bc_acc`):
+/// выключенный переключатель не должен подмешивать identity в запросы.
+fn with_cookies_flag(
+    r: crate::http::Request,
+    use_cookies: bool,
+    log: &dyn Fn(String),
+) -> crate::http::Request {
+    if !use_cookies {
+        return r;
+    }
     match crate::accounts::cookies_file("bandcamp").and_then(|f| cookie_header(&f)) {
         Some(c) => r.header("Cookie", &c),
         None => {
@@ -353,13 +412,322 @@ fn with_cookies(r: crate::http::Request, log: &dyn Fn(String)) -> crate::http::R
     }
 }
 
-/// HTML страницы Bandcamp; со входом — куки аккаунта.
-fn fetch(url: &str, log: &dyn Fn(String)) -> Result<String, String> {
-    let resp = with_cookies(req(url), log).send()?;
+/// Тело ответа готового запроса; 404 — релиза нет.
+fn fetch_req(r: crate::http::Request) -> Result<String, String> {
+    let resp = r.send()?;
     if resp.status == 404 {
         return Err("Bandcamp: страница не найдена (релиз удалён или ссылка неверная)".into());
     }
     Ok(resp.text())
+}
+
+/// HTML страницы Bandcamp; со входом — куки аккаунта.
+fn fetch(url: &str, log: &dyn Fn(String)) -> Result<String, String> {
+    fetch_req(with_cookies(req(url), log))
+}
+
+/// Быстрый HTML каскада: таймаут/ретраи из `req_fast`, куки — по `use_cookies`.
+fn fetch_fast(
+    url: &str,
+    use_cookies: bool,
+    timeout_secs: u64,
+    log: &dyn Fn(String),
+) -> Result<String, String> {
+    fetch_req(with_cookies_flag(
+        req_fast(url, timeout_secs),
+        use_cookies,
+        log,
+    ))
+}
+
+// ---------- поиск в каскаде (/search) ----------
+
+/// Карточка выдачи `/search`: ссылка на трек или альбом, название, исполнитель
+/// и длительность, если карточка её показала.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchCandidate {
+    pub url: String,
+    pub title: String,
+    pub artist: String,
+    pub duration: Option<f64>,
+}
+
+/// Поисковый URL Bandcamp: `https://bandcamp.com/search?q=…&item_type=t`
+/// (query — исполнитель и название одной строкой, закодирован).
+pub fn search_url(query: &str) -> String {
+    format!(
+        "https://{HOST}/search?q={}&item_type=t",
+        crate::query::encode_query_component(query.trim())
+    )
+}
+
+/// Быстрый поиск кандидатов в каскаде: один запрос без ретраев и с таймаутом
+/// не дольше `SEARCH_TIMEOUT_SECS`; куки — только по `use_cookies` (`bc_acc`).
+pub fn search_candidates(
+    query: &str,
+    use_cookies: bool,
+    timeout_secs: u64,
+    log: &dyn Fn(String),
+) -> Result<Vec<SearchCandidate>, String> {
+    let html = fetch_fast(&search_url(query), use_cookies, timeout_secs, log)?;
+    Ok(parse_search_results(&html))
+}
+
+/// Текст без тегов и HTML-сущностей (для заголовка и автора карточки выдачи).
+fn strip_tags(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    attr_unescape(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Все `(href, текст ссылки)` фрагмента — в порядке следования.
+fn hrefs_in(html: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(i) = rest.find("href=") {
+        let after = &rest[i + 5..];
+        let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            rest = after;
+            continue;
+        };
+        let Some(endq) = after[1..].find(q) else {
+            break;
+        };
+        let url = attr_unescape(&after[1..=endq]);
+        let tail = &after[endq + 2..];
+        let text = match tail.find('>') {
+            Some(gt) => {
+                let t = &tail[gt + 1..];
+                let stop = t.find("</a>").unwrap_or_else(|| t.len().min(200));
+                strip_tags(&t[..stop])
+            }
+            None => String::new(),
+        };
+        out.push((url, text));
+        rest = tail;
+    }
+    out
+}
+
+/// Длительность «м:сс» из карточки выдачи (блок времени), если там есть.
+fn duration_in(chunk: &str) -> Option<f64> {
+    let chars: Vec<char> = chunk.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == ':') {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            let token = token.trim_matches(':');
+            if token.contains(':') {
+                if let Some(d) = parse_mmss(token).filter(|d| *d > 0.0) {
+                    return Some(d);
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Ссылка ведёт на трек или альбом Bandcamp (абсолютная или относительная).
+fn is_release_url(u: &str) -> bool {
+    let u = u.trim();
+    (u.contains("/track/") || u.contains("/album/"))
+        && (u.starts_with('/') || u.contains("bandcamp.com"))
+}
+
+/// Ссылка карточки → чистая абсолютная (без фрагмента).
+fn clean_release_url(u: &str) -> String {
+    let abs = absolute_url(&format!("https://{HOST}"), u.trim());
+    abs.split('#').next().unwrap_or(&abs).to_string()
+}
+
+/// Человекочитаемое название из последнего сегмента ссылки (резерв заголовка).
+fn slug_title(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .replace(['-', '_'], " ")
+}
+
+/// Исполнитель по поддомену ссылки (`artist.bandcamp.com` → «artist»).
+fn host_artist(url: &str) -> String {
+    let host = url
+        .split("://")
+        .nth(1)
+        .and_then(|r| r.split(['/', '?', '#']).next())
+        .unwrap_or("");
+    host.strip_suffix(".bandcamp.com")
+        .unwrap_or("")
+        .replace('-', " ")
+}
+
+/// Исполнитель карточки: ссылка автора в блоке `subhead` или после «by»;
+/// нет такой — поддомен ссылки релиза.
+fn artist_in_chunk(chunk: &str, url: &str) -> String {
+    let first_text = |s: &str| {
+        hrefs_in(s)
+            .into_iter()
+            .find(|(_, t)| !t.is_empty())
+            .map(|(_, t)| t)
+    };
+    for marker in ["subhead", "byartist"] {
+        if let Some(i) = chunk.find(marker) {
+            if let Some(a) = first_text(&chunk[i..]).filter(|a| !a.is_empty()) {
+                return a;
+            }
+        }
+    }
+    for marker in ["by <a", "by<a"] {
+        if let Some(i) = chunk.find(marker) {
+            if let Some(a) = first_text(&chunk[i..]).filter(|a| !a.is_empty()) {
+                return a;
+            }
+        }
+    }
+    host_artist(url)
+}
+
+/// Один кандидат из карточки выдачи (фрагмент вокруг `.searchresult`).
+fn candidate_from_chunk(chunk: &str) -> Option<SearchCandidate> {
+    let links: Vec<(String, String)> = hrefs_in(chunk)
+        .into_iter()
+        .filter(|(u, _)| is_release_url(u))
+        .collect();
+    let (url, title) = links
+        .iter()
+        .find(|(_, t)| !t.is_empty())
+        .cloned()
+        .or_else(|| links.into_iter().next())?;
+    let url = clean_release_url(&url);
+    let title = if title.is_empty() {
+        slug_title(&url)
+    } else {
+        title
+    };
+    Some(SearchCandidate {
+        artist: artist_in_chunk(chunk, &url),
+        title,
+        duration: duration_in(chunk),
+        url,
+    })
+}
+
+/// Разобрать выдачу `/search?q=…&item_type=t`: карточки `.searchresult` со
+/// ссылками на `/track/` или `/album/`, без дублей по ссылке (обложка и заголовок
+/// карточки ведут на один адрес). Нет разметки карточек — общий проход по всем
+/// ссылкам страницы.
+pub fn parse_search_results(html: &str) -> Vec<SearchCandidate> {
+    let mut out: Vec<SearchCandidate> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let add = |cand: SearchCandidate,
+               out: &mut Vec<SearchCandidate>,
+               seen: &mut std::collections::HashSet<String>| {
+        if !cand.url.is_empty() && seen.insert(cand.url.trim_end_matches('/').to_string()) {
+            out.push(cand);
+        }
+    };
+    if html.contains("searchresult") {
+        let mut rest = html;
+        while let Some(pos) = rest.find("searchresult") {
+            let from = pos + "searchresult".len();
+            let next = rest[from..]
+                .find("searchresult")
+                .map(|i| from + i)
+                .unwrap_or(rest.len());
+            let end = next.min(pos.saturating_add(8000)).max(from);
+            if let Some(cand) = candidate_from_chunk(&rest[pos..end]) {
+                add(cand, &mut out, &mut seen);
+            }
+            if end <= pos {
+                break;
+            }
+            rest = &rest[end..];
+        }
+    }
+    if out.is_empty() {
+        for (u, title) in hrefs_in(html) {
+            if !is_release_url(&u) {
+                continue;
+            }
+            let url = clean_release_url(&u);
+            let title = if title.is_empty() {
+                slug_title(&url)
+            } else {
+                title
+            };
+            add(
+                SearchCandidate {
+                    artist: host_artist(&url),
+                    title,
+                    duration: None,
+                    url,
+                },
+                &mut out,
+                &mut seen,
+            );
+        }
+    }
+    out
+}
+
+/// Длительность совпала в пределах `±4` с (обе известны); неизвестная — не судим.
+pub fn duration_ok(want: Option<f64>, cand: Option<f64>) -> bool {
+    match (want, cand) {
+        (Some(a), Some(b)) => a > 0.0 && b > 0.0 && (a - b).abs() <= 4.0,
+        _ => true,
+    }
+}
+
+/// Лучшие кандидаты выдачи под нужный трек: фильтр `music::matches`, без дублей,
+/// максимум ТОП-2 — дальше каскад проверяет страницы именно этих (платные
+/// отсекаются мгновенно, см. `PAID_SKIP_REASON`).
+pub fn pick_search_candidates(want: &Track, cands: &[SearchCandidate]) -> Vec<SearchCandidate> {
+    let mut seen = std::collections::HashSet::new();
+    cands
+        .iter()
+        .filter(|c| {
+            !c.url.is_empty()
+                && seen.insert(c.url.trim_end_matches('/').to_string())
+                && crate::music::matches(want, &c.title, &c.artist, c.duration)
+        })
+        .take(2)
+        .cloned()
+        .collect()
+}
+
+/// Трек релиза-кандидата под нужный: одиночный трек — он сам; в альбоме — по
+/// `music::matches` (исполнитель релиза), затем по точному названию.
+pub fn matching_track<'a>(t: &'a Tralbum, want: &Track) -> Option<&'a TralbumTrack> {
+    if t.tracks.len() <= 1 {
+        return t.tracks.first();
+    }
+    t.tracks
+        .iter()
+        .find(|tr| crate::music::matches(want, &tr.title, &t.artist, tr.duration))
+        .or_else(|| {
+            t.tracks.iter().find(|tr| {
+                !tr.title.is_empty()
+                    && crate::music::normalize(&tr.title) == crate::music::normalize(&want.title)
+            })
+        })
 }
 
 // ---------- резолвер списков (music.rs) ----------
@@ -396,6 +764,20 @@ pub fn resolve_list(url: &str, _s: &Settings, log: &dyn Fn(String)) -> Result<Mu
 /// Загрузить страницу релиза и разобрать tralbum.
 pub fn fetch_tralbum(url: &str, log: &dyn Fn(String)) -> Result<Tralbum, String> {
     let html = fetch(url, log)?;
+    parse_tralbum(&html).ok_or_else(|| {
+        "Bandcamp: страница не похожа на трек или альбом (удалён, закрыт или не тот адрес)".into()
+    })
+}
+
+/// Быстрая загрузка страницы кандидата каскада: не дольше 6 с и без ретраев,
+/// куки входа — только если `use_cookies` (галочка `bc_acc` и вход есть).
+pub fn fetch_tralbum_fast(
+    url: &str,
+    use_cookies: bool,
+    timeout_secs: u64,
+    log: &dyn Fn(String),
+) -> Result<Tralbum, String> {
+    let html = fetch_fast(url, use_cookies, timeout_secs, log)?;
     parse_tralbum(&html).ok_or_else(|| {
         "Bandcamp: страница не похожа на трек или альбом (удалён, закрыт или не тот адрес)".into()
     })
@@ -551,10 +933,39 @@ pub fn download_flac(
     pick_title: Option<&str>,
     log: &dyn Fn(String),
 ) -> Result<std::path::PathBuf, String> {
+    download_flac_inner(t, dir, pick_title, log, true, false)
+}
+
+/// Скачивание каскада: страница скачивания — быстрым запросом (≤6 с, без ретраев),
+/// куки входа — только по `use_cookies` (галочка `bc_acc`).
+pub fn download_flac_fast(
+    t: &Tralbum,
+    dir: &Path,
+    pick_title: Option<&str>,
+    log: &dyn Fn(String),
+    use_cookies: bool,
+) -> Result<std::path::PathBuf, String> {
+    download_flac_inner(t, dir, pick_title, log, use_cookies, true)
+}
+
+fn download_flac_inner(
+    t: &Tralbum,
+    dir: &Path,
+    pick_title: Option<&str>,
+    log: &dyn Fn(String),
+    use_cookies: bool,
+    fast: bool,
+) -> Result<std::path::PathBuf, String> {
     let Some(page) = &t.download_page else {
         return Err("Bandcamp: у релиза нет страницы скачивания (не $0 и не куплен)".into());
     };
-    let html = fetch(page, log)?;
+    let html = if fast {
+        fetch_fast(page, use_cookies, SEARCH_TIMEOUT_SECS, log)?
+    } else if use_cookies {
+        fetch(page, log)?
+    } else {
+        fetch_req(req(page))?
+    };
     let file_url = parse_download_url(&html)
         .ok_or("Bandcamp: на странице скачивания нет lossless-формата (только mp3)")?;
     let ext = ext_of(&file_url);
@@ -568,8 +979,9 @@ pub fn download_flac(
         crate::http::host(&file_url),
         if zip { " (ZIP альбома)" } else { "" }
     ));
-    let status = with_cookies(
+    let status = with_cookies_flag(
         crate::http::get(&file_url).ua(UA).timeout(1800).retries(2),
+        use_cookies,
         log,
     )
     .download(&dst)?;
@@ -718,6 +1130,45 @@ mod tests {
     const DOWNLOAD_NO_FLAC_HTML: &str = r#"<html><body>
 <script type="text/javascript" data-blob="{&quot;digital_items&quot;:[{&quot;type&quot;:&quot;album&quot;,&quot;downloads&quot;:{&quot;mp3-320&quot;:{&quot;url&quot;:&quot;https://popplers5.bandcamp.com/download/album?enc=mp3-320&amp;id=2&quot;},&quot;wav&quot;:{&quot;url&quot;:&quot;https://popplers5.bandcamp.com/download/album?enc=wav&amp;id=2&quot;}}}]}">
 </script></body></html>"#;
+
+    /// Выдача `/search?q=…&item_type=t`: карточки `.searchresult`; у первой
+    /// трека ссылка повторяется (обложка + заголовок), обложечная — без текста.
+    const SEARCH_HTML: &str = r#"<html><body><ul id="search-results">
+<li class="searchresult track">
+<div class="art"><a href="https://doctorturtle.bandcamp.com/track/jolenta-clears-the-table"><img src="https://f4.bcbits.com/img/a3130122900_5.jpg"></a></div>
+<div class="heading"><a href="https://doctorturtle.bandcamp.com/track/jolenta-clears-the-table">Jolenta Clears The Table</a></div>
+<div class="subhead">by <a href="https://doctorturtle.bandcamp.com">Doctor Turtle</a></div>
+<div class="time">5:51</div>
+</li>
+<li class="searchresult track">
+<div class="heading"><a href="https://someoneelse.bandcamp.com/track/jolenta">Jolenta</a></div>
+<div class="subhead">by <a href="https://someoneelse.bandcamp.com">Someone Else</a></div>
+<div class="time">5:50</div>
+</li>
+<li class="searchresult album">
+<div class="heading"><a href="https://projektrecords.bandcamp.com/album/ghost-tracks-name-your-price">Ghost Tracks (Name Your Price)</a></div>
+<div class="subhead">by <a href="https://projektrecords.bandcamp.com">Amber Route</a></div>
+</li>
+</ul></body></html>"#;
+
+    /// Платный трек: minimum_price > 0, freeDownloadPage нет, redownload нет.
+    const PAID_HTML: &str = r#"<html><head>
+<meta property="og:title" content="Paid Song, by Paid Artist">
+</head><body>
+<script type="text/javascript" data-tralbum="{&quot;artist&quot;:&quot;Paid Artist&quot;,&quot;current&quot;:{&quot;title&quot;:&quot;Paid Song&quot;,&quot;minimum_price&quot;:2.99},&quot;art_id&quot;:111,&quot;item_type&quot;:&quot;track&quot;,&quot;url&quot;:&quot;https://paidartist.bandcamp.com/track/paid-song&quot;,&quot;trackinfo&quot;:[{&quot;title&quot;:&quot;Paid Song&quot;,&quot;duration&quot;:214.2,&quot;title_link&quot;:&quot;/track/paid-song&quot;,&quot;track_num&quot;:1}]}">
+</script><div class="buy"><a href="https://paidartist.bandcamp.com/track/paid-song">Buy</a></div></body></html>"#;
+
+    /// Name-your-price $0: minimum_price == 0 и страница скачивания есть,
+    /// freeDownloadPage при этом отсутствует.
+    const NAME_YOUR_PRICE_HTML: &str = r#"<html><body>
+<script type="text/javascript" data-tralbum="{&quot;artist&quot;:&quot;Free Artist&quot;,&quot;current&quot;:{&quot;title&quot;:&quot;Free Song&quot;,&quot;minimum_price&quot;:0},&quot;item_type&quot;:&quot;track&quot;,&quot;url&quot;:&quot;https://freeartist.bandcamp.com/track/free-song&quot;,&quot;trackinfo&quot;:[{&quot;title&quot;:&quot;Free Song&quot;,&quot;duration&quot;:100.0,&quot;title_link&quot;:&quot;/track/free-song&quot;}]}">
+</script><a href="https://bandcamp.com/download?id=42&amp;type=track">Download</a></body></html>"#;
+
+    /// Купленный релиз: свободная страница отсутствует, есть ссылка redownload
+    /// и minimum_price > 0 — пропускать нельзя, качаем с аккаунта.
+    const REDOWNLOAD_HTML: &str = r#"<html><body>
+<script type="text/javascript" data-tralbum="{&quot;artist&quot;:&quot;Bought Artist&quot;,&quot;current&quot;:{&quot;title&quot;:&quot;Bought Song&quot;,&quot;minimum_price&quot;:5.0},&quot;item_type&quot;:&quot;track&quot;,&quot;url&quot;:&quot;https://boughtartist.bandcamp.com/track/bought-song&quot;,&quot;trackinfo&quot;:[{&quot;title&quot;:&quot;Bought Song&quot;,&quot;duration&quot;:180.0,&quot;title_link&quot;:&quot;/track/bought-song&quot;}]}">
+</script><a href="https://bandcamp.com/download?from=redownload&amp;id=42&amp;type=track">Download again</a></body></html>"#;
 
     #[test]
     fn tralbum_track_parses() {
@@ -900,5 +1351,108 @@ mod tests {
             .to_string_lossy()
             .contains("01 -"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_results_parse_cards() {
+        let cands = parse_search_results(SEARCH_HTML);
+        assert_eq!(cands.len(), 3, "{cands:?}");
+        assert_eq!(
+            cands[0].url,
+            "https://doctorturtle.bandcamp.com/track/jolenta-clears-the-table"
+        );
+        assert_eq!(cands[0].title, "Jolenta Clears The Table");
+        assert_eq!(cands[0].artist, "Doctor Turtle");
+        assert_eq!(cands[0].duration, Some(351.0));
+        assert!(cands[1].url.contains("/track/jolenta"));
+        assert!(cands[2].url.contains("/album/ghost-tracks"));
+        // Пустая выдача — пустой список, а не мусорные ссылки со всей страницы.
+        assert!(parse_search_results("<html><body>ничего</body></html>").is_empty());
+    }
+
+    #[test]
+    fn search_url_and_pick_top2() {
+        let u = search_url("Doctor Turtle Jolenta Clears The Table");
+        assert!(u.starts_with("https://bandcamp.com/search?q="), "{u}");
+        assert!(u.contains("&item_type=t"), "{u}");
+        assert!(u.contains("Doctor%20Turtle"), "{u}");
+
+        let want = Track {
+            artist: "Doctor Turtle".into(),
+            title: "Jolenta Clears The Table".into(),
+            duration: Some(351.655),
+            ..Default::default()
+        };
+        let cands = parse_search_results(SEARCH_HTML);
+        let picked = pick_search_candidates(&want, &cands);
+        assert_eq!(picked.len(), 1, "{picked:?}");
+        assert_eq!(picked[0].artist, "Doctor Turtle");
+        // ТОП-2: три подходящих кандидата урезаются до двух первых.
+        let many: Vec<SearchCandidate> = (0..3)
+            .map(|i| SearchCandidate {
+                url: format!("https://a.bandcamp.com/track/t{i}"),
+                title: "Jolenta Clears The Table".into(),
+                artist: "Doctor Turtle".into(),
+                duration: None,
+            })
+            .collect();
+        assert_eq!(pick_search_candidates(&want, &many).len(), 2);
+    }
+
+    /// Платный релиз без входа и даже со входом (не куплен): мгновенный skip —
+    /// нет страницы скачивания, `free_or_purchased` ложен в обоих контекстах.
+    #[test]
+    fn paid_track_is_skipped_instantly() {
+        let t = parse_tralbum(PAID_HTML).unwrap();
+        assert_eq!(t.minimum_price, Some(2.99));
+        assert!(t.free_download_page.is_none());
+        assert!(!t.purchased);
+        assert!(!t.downloadable());
+        assert!(!t.free_or_purchased());
+        assert!(!t.downloadable_for(false));
+        assert!(!t.downloadable_for(true));
+        assert_eq!(PAID_SKIP_REASON, "релиз платный (не куплен и не $0)");
+    }
+
+    /// $0 во всех проявлениях: freeDownloadPage, minimum_price == 0 со ссылкой
+    /// скачивания и redownload купленного релиза — FLAC разрешён без аккаунта,
+    /// а купленному достаточно самой ссылки redownload со страницы.
+    #[test]
+    fn free_and_redownload_pass() {
+        let free = parse_tralbum(TRACK_HTML).unwrap();
+        assert!(free.free_or_purchased());
+        assert!(free.downloadable_for(false));
+
+        let nyp = parse_tralbum(NAME_YOUR_PRICE_HTML).unwrap();
+        assert_eq!(nyp.minimum_price, Some(0.0));
+        assert!(nyp.free_download_page.is_none());
+        assert!(nyp.free_or_purchased(), "{nyp:?}");
+        assert!(nyp.downloadable_for(false));
+
+        let bought = parse_tralbum(REDOWNLOAD_HTML).unwrap();
+        assert_eq!(bought.minimum_price, Some(5.0));
+        assert!(bought.purchased);
+        assert!(bought.free_or_purchased(), "{bought:?}");
+        assert!(bought.downloadable_for(false));
+        assert!(bought.downloadable_for(true));
+    }
+
+    #[test]
+    fn duration_window_and_album_track_match() {
+        assert!(duration_ok(Some(100.0), Some(104.0)));
+        assert!(!duration_ok(Some(100.0), Some(104.1)));
+        assert!(duration_ok(None, Some(104.0)));
+        assert!(duration_ok(Some(100.0), None));
+
+        let t = parse_tralbum(ALBUM_HTML).unwrap();
+        let want = Track {
+            artist: "Amber Route".into(),
+            title: "Dont Drink Lemonade Formaldehyde".into(),
+            duration: Some(404.0),
+            ..Default::default()
+        };
+        let tr = matching_track(&t, &want).unwrap();
+        assert_eq!(tr.duration, Some(404.0));
+        assert!(duration_ok(want.duration, tr.duration));
     }
 }

@@ -29,6 +29,7 @@
     "http://127.0.0.1:38517/*",
     "https://*.youtube.com/*",
     "https://*.soundcloud.com/*",
+    "https://bandcamp.com/*",
     "https://*.bandcamp.com/*"
   ],
   "content_scripts": [

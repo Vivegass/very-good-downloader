@@ -218,6 +218,7 @@ private val SOURCES = listOf(
     "ia" to "Internet Archive",
     "netease" to "NetEase",
     "zvuk" to "Звук",
+    "bandcamp" to "Bandcamp",
 )
 
 /** Сервисы, у которых программа берёт только список треков (звук защищён): название, что даёт, сайт. */
@@ -831,6 +832,9 @@ private fun SourcePriorityCard(
         "netease" to lossless,
         // Звук качает FLAC напрямую только по своему токену (x-auth-token).
         "zvuk" to (zvukToken && lossless),
+        // Bandcamp: $0 релизы отдают FLAC и без входа, купленные — с bc_acc;
+        // платные отсекаются поиском за секунды. Только lossless, как ia/netease.
+        "bandcamp" to lossless,
     )
 
     fun commitToCore(order: List<String> = workingOrder, enabled: Set<String> = enabledSet) {
@@ -874,7 +878,7 @@ private fun SourcePriorityCard(
                             !sourceEnabled -> "Отключён"
                             key == "soulseek" && !soulseek -> "Без логина пропускается"
                             p2p && !lossless -> "Только «Как есть» и FLAC"
-                            (key == "hires" || key == "ia" || key == "netease") && !lossless -> "Только lossless"
+                            (key == "hires" || key == "ia" || key == "netease" || key == "bandcamp") && !lossless -> "Только lossless"
                             key == "zvuk" && !lossless -> "Только lossless"
                             key == "zvuk" && !zvukToken -> "Нужен токен"
                             active[key] == true -> "Доступен"

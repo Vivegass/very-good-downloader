@@ -185,17 +185,32 @@ async function syncCookies(service, force) {
     return res;
   }
   const cookies = [];
+  const seenCookies = new Set();
+  const collect = (c) => {
+    // Одна кука Chrome может отдать под разными запросами — дублей программе не шлём.
+    const key = `${c.domain}|${c.path}|${c.name}`;
+    if (seenCookies.has(key)) return;
+    seenCookies.add(key);
+    cookies.push({
+      domain: c.domain,
+      path: c.path,
+      secure: c.secure,
+      hostOnly: c.hostOnly,
+      expirationDate: c.expirationDate || 0,
+      name: c.name,
+      value: c.value,
+    });
+  };
   for (const domain of domains) {
-    for (const c of await chrome.cookies.getAll({ domain })) {
-      cookies.push({
-        domain: c.domain,
-        path: c.path,
-        secure: c.secure,
-        hostOnly: c.hostOnly,
-        expirationDate: c.expirationDate || 0,
-        name: c.name,
-        value: c.value,
-      });
+    // Bandcamp: кука identity живёт на голом bandcamp.com, куда редиректит
+    // страница после логина; одного запроса по домену для неё мало — спрашиваем
+    // и по URL корня, и по домену, объединяя без дублей.
+    const queries =
+      service === "bandcamp"
+        ? [{ url: "https://bandcamp.com" }, { domain: "bandcamp.com" }]
+        : [{ domain }];
+    for (const q of queries) {
+      for (const c of await chrome.cookies.getAll(q)) collect(c);
     }
   }
   const res = (await askApp("POST", "/cookies", { service, cookies })) || { state: "offline" };

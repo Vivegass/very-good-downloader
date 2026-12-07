@@ -203,6 +203,8 @@ pub enum MusicSource {
     Netease,
     /// Звук: прямой FLAC по своему токену (настройка `zvuk_token`).
     Zvuk,
+    /// Bandcamp: $0/`Free Download` и купленные (с `bc_acc` и кукой `identity`) релизы — настоящий FLAC.
+    Bandcamp,
 }
 
 impl MusicSource {
@@ -222,6 +224,7 @@ impl MusicSource {
             Self::Ia => "ia",
             Self::Netease => "netease",
             Self::Zvuk => "zvuk",
+            Self::Bandcamp => "bandcamp",
         }
     }
 
@@ -243,6 +246,7 @@ impl MusicSource {
             "ia" => Self::Ia,
             "netease" => Self::Netease,
             "zvuk" => Self::Zvuk,
+            "bandcamp" => Self::Bandcamp,
             _ => return None,
         })
     }
@@ -256,8 +260,10 @@ impl MusicSource {
 /// в mp3-формате пропускается; `khinsider` — осты игр с KHInsider (FLAC в lossless, MP3 в lossy),
 /// активен после проверки Cloudflare; `ia` — оригинальные FLAC-раздачи Internet Archive (только lossless);
 /// netease — GD Studio Music API (бесплатный шлюз, lossless только настоящий FLAC), MUSIC_U и VGD_NETEASE_GATEWAYS — резерв/override;
-/// `zvuk` — прямой FLAC «Звука», активен только при заданном `zvuk_token`.
-pub const SOURCES: [(&str, &str); 14] = [
+/// `zvuk` — прямой FLAC «Звука», активен только при заданном `zvuk_token`;
+/// `bandcamp` — $0 и купленные релизы Bandcamp (настоящий FLAC), активен всегда:
+/// бесплатные отдают FLAC и без входа, платные без входа отсекаются за секунды.
+pub const SOURCES: [(&str, &str); 15] = [
     ("vk", "VK"),
     ("yandex", "Яндекс Музыка"),
     ("ytmusic", "YouTube Music"),
@@ -272,6 +278,7 @@ pub const SOURCES: [(&str, &str); 14] = [
     ("ia", "Internet Archive"),
     ("netease", "NetEase"),
     ("zvuk", "Звук"),
+    ("bandcamp", "Bandcamp"),
 ];
 
 /// P2P-источники доступны в сборках ПК и Android с фичей `p2p`.
@@ -296,6 +303,11 @@ pub fn active(s: &Settings, kind: &str) -> bool {
         "netease" => netease_ready(s),
         // KHInsider работает только с куками пользователя: проверка cloudflare пройдена.
         "khinsider" => crate::khinsider_dl::state_ready(),
+        // Bandcamp активен всегда: $0/`Free Download` релизы отдают FLAC даже без
+        // входа, а с `accounts/bandcamp.txt` (identity) и `bc_acc: true` — ещё и
+        // купленные. Платный некуюпленный релиз поиск отсекает мгновенно (см.
+        // `bandcamp_dl`), не качая превью.
+        "bandcamp" => true,
         _ => false,
     }
 }
@@ -463,7 +475,8 @@ mod tests {
                 "khinsider",
                 "ia",
                 "netease",
-                "zvuk"
+                "zvuk",
+                "bandcamp"
             ]
         );
     }
@@ -502,19 +515,28 @@ mod tests {
             MusicSource::parse("zvuk").map(MusicSource::key),
             Some("zvuk")
         );
+        // Bandcamp — 15-й источник, в конце списка после zvuk.
+        assert_eq!(MusicSource::parse("bandcamp"), Some(MusicSource::Bandcamp));
+        assert_eq!(
+            MusicSource::parse("bandcamp").map(MusicSource::key),
+            Some("bandcamp")
+        );
         // Разбор не зависит от порядка в SOURCES: явный match по ключу.
         assert_eq!(MusicSource::parse("vk"), Some(MusicSource::Vk));
         assert_eq!(MusicSource::parse("hires"), Some(MusicSource::Hires));
         assert_eq!(MusicSource::parse("bogus"), None);
         assert_eq!(MusicSource::parse(""), None);
         assert_eq!(MusicSource::parse("неизвестный"), None);
-        // Новые ключи — в конце SOURCES, после hires.
+        // Новые ключи — в конце SOURCES, после hires; Bandcamp — 15-й и последний.
         let keys: Vec<&str> = SOURCES.iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys.last(), Some(&"zvuk"));
+        assert_eq!(keys.len(), 15);
+        assert_eq!(keys.last(), Some(&"bandcamp"));
         assert_eq!(
-            &keys[keys.len() - 5..],
-            &["hires", "khinsider", "ia", "netease", "zvuk"]
+            &keys[keys.len() - 6..],
+            &["hires", "khinsider", "ia", "netease", "zvuk", "bandcamp"]
         );
+        // Bandcamp активен всегда (и без входа: $0 релизы), в отличие от zvuk.
+        assert!(active(&Settings::default(), "bandcamp"));
         // zvuk активен только с токеном; netease работает без входа.
         let s = Settings::default();
         assert!(!active(&s, "zvuk"));
@@ -551,9 +573,11 @@ mod tests {
         };
         assert_eq!(source_order(&s)[0], "soulseek");
         assert_eq!(source_order(&s)[1], "trackers");
-        // NetEase активен по умолчанию (GD Studio) — идёт сразу после P2P.
+        // NetEase и Bandcamp активны по умолчанию (GD Studio и $0 Bandcamp) —
+        // идут сразу после P2P, перед пассивными источниками.
         assert_eq!(source_order(&s)[2], "netease");
-        assert_eq!(source_order(&s)[3], "ytmusic");
+        assert_eq!(source_order(&s)[3], "bandcamp");
+        assert_eq!(source_order(&s)[4], "ytmusic");
 
         // В сжатом формате автоподъёма нет; сам P2P-запрос пропускается загрузчиком.
         let s = Settings {
@@ -564,7 +588,9 @@ mod tests {
         let order = source_order(&s);
         assert_eq!(order[0], "trackers");
         assert_eq!(order[1], "netease");
-        assert_eq!(order.iter().position(|k| *k == "soulseek"), Some(3));
+        assert_eq!(order[2], "bandcamp");
+        let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
+        assert_eq!(pos("soulseek"), pos("ytmusic") + 1);
     }
 
     #[test]
@@ -647,6 +673,13 @@ mod tests {
         assert!(order.contains(&"netease"));
         let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
         assert!(pos("netease") < pos("ia"));
+        // Bandcamp — 15-й источник и активен всегда ($0 без входа): в авто-каскаде
+        // он тоже наверху, рядом с netease, а не в хвосте списка SOURCES.
+        assert!(
+            order.contains(&"bandcamp"),
+            "bandcamp в авто-каскаде: позиция в SOURCES, активность — всегда"
+        );
+        assert!(pos("netease") < pos("bandcamp") && pos("bandcamp") < pos("ia"));
         assert!(
             order.contains(&"khinsider"),
             "khinsider вернулся в авто-каскад: позицию даёт SOURCES, активность решает проверка cloudflare"
