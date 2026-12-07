@@ -183,6 +183,7 @@ impl App {
             "yandex" => "яндекс музыка",
             "ytmusic" => "youtube и youtube music",
             "soundcloud" => "soundcloud",
+            "bandcamp" => "bandcamp",
             "zvuk" => "звук (токен)",
             "netease" => "netease (music_u)",
             _ => "soulseek",
@@ -1066,6 +1067,11 @@ impl App {
                     "soundcloud",
                     "https://soundcloud.com/#vgd-login",
                 ),
+                (
+                    "bandcamp",
+                    "bandcamp",
+                    "https://bandcamp.com/#vgd-login",
+                ),
             ] {
                 ui_kit::SettingCard::divider(ui);
                 let logged = vgd::accounts::logged_in(key);
@@ -1078,8 +1084,10 @@ impl App {
                     |ui| {
                         let enabled = if key == "youtube" {
                             &mut self.s.ytm_acc
-                        } else {
+                        } else if key == "soundcloud" {
                             &mut self.s.sc_acc
+                        } else {
+                            &mut self.s.bc_acc
                         };
                         let mut start = ui_kit::Switch::show(ui, enabled) && *enabled && !logged;
                         if logged {
