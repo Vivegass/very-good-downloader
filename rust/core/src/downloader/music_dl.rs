@@ -115,6 +115,96 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+/// Строгая проверка кандидата Яндекса ДО скачивания файла: мусор из поиска («2», пусто)
+/// отсеивается, не тратя трафик. `music::matches` в одиночку пропускает всё подряд, когда
+/// у нужного трека пустое название, — для Яндекса кандидат-огрызок совпадением не считается,
+/// а длительность сверяется окном ±4 с (в выдаче точные `durationMs`).
+fn yandex_candidate_ok(want: &Track, title: &str, artist: &str, dur: Option<f64>) -> bool {
+    // Кандидат без осмысленного названия («2», «—», пусто) — не трек, а мусор выдачи.
+    let cand = music::normalize(&format!("{artist} {title}"));
+    if cand.split_whitespace().all(|w| w.chars().count() < 2) {
+        return false;
+    }
+    // Название/исполнитель: обычное мягкое совпадение (у пустого названия — не судим по словам).
+    if !music::normalize(&want.title).is_empty()
+        && !music::matches(want, title, artist, None)
+        && !music::matches(want, &format!("{} {}", want.artist, title), artist, None)
+    {
+        return false;
+    }
+    // Длительность ±4 с — строже общего окна matches (максимум 5% + 8 с).
+    match (want.duration, dur) {
+        (Some(a), Some(b)) => (a - b).abs() <= 4.0,
+        _ => true,
+    }
+}
+
+/// Годится ли кодек Яндекса для формата: «как есть» берёт нативный поток как отдал сервис
+/// (FLAC, а если lossless у трека нет — mp3/aac), строгий «flac» — только lossless.
+fn yandex_codec_ok(format: &str, codec: &str) -> bool {
+    if format == "flac" {
+        crate::yandex_acc::is_flac_codec(codec)
+    } else {
+        true
+    }
+}
+
+/// FLAC, спрятанный в контейнере MP4/M4A, надо пересобрать в обычный .flac: Яндекс отдаёт
+/// такой контейнер кодеком «flac-mp4», а если кодек не назван — FLAC видно по ffmpeg-пробе.
+fn is_flac_in_mp4(ext: &str, codec: &str, probed_codec: Option<&str>) -> bool {
+    matches!(ext, "mp4" | "m4a")
+        && (codec.eq_ignore_ascii_case("flac-mp4") || probed_codec == Some("flac"))
+}
+
+/// Пересобрать FLAC из MP4/M4A в обычный .flac без перекодирования (`-c:a copy`):
+/// у готового файла валидный заголовок `fLaC`. Вшитая в MP4 обложка переносится потоком
+/// с attached_pic. `Ok` — путь к .flac (исходный удалён); `Err` — ничего не вышло,
+/// исходный файл не тронут, временный убран.
+fn flac_mp4_remux_file(ffmpeg: &Path, src: &Path) -> Result<PathBuf, String> {
+    let probe = crate::media::probe(src);
+    if probe.audio_codec != "flac" {
+        // Не FLAC (aac/без аудио) — пересобирать нечего, файл не тронут.
+        return Ok(src.to_path_buf());
+    }
+    let dst = src.with_extension("flac");
+    let mut cmd = crate::appinfo::command(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+        .arg(src)
+        .args(["-map", "0:a", "-c:a", "copy", "-map_metadata", "0"]);
+    if probe.has_video {
+        // Обложка в MP4 — отдельный поток: переносим её в FLAC как attached_pic.
+        cmd.args([
+            "-map",
+            "0:v",
+            "-c:v",
+            "copy",
+            "-disposition:v:0",
+            "attached_pic",
+        ]);
+    }
+    let out = cmd.arg(&dst).output().map_err(|e| e.to_string())?;
+    let head = std::fs::read(&dst)
+        .map(|b| b.len() > 4 && &b[..4] == b"fLaC")
+        .unwrap_or(false);
+    if !out.status.success() || !head {
+        let _ = std::fs::remove_file(&dst);
+        let err = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        return Err(if err.is_empty() {
+            "ffmpeg не собрал FLAC".into()
+        } else {
+            err
+        });
+    }
+    let _ = std::fs::remove_file(src);
+    Ok(dst)
+}
+
 /// Стабильный ключ источника, откуда трек взяли сразу (по его ключу в архиве): «vk:…» → «vk».
 fn source_key(t: &Track) -> String {
     let prefix = t.key.split(':').next().unwrap_or("").to_string();
@@ -259,6 +349,22 @@ impl Downloader {
             reason: first_line(&reason.into()),
         });
         self.emit();
+    }
+
+    /// Сетевая ошибка одного источника: если интернет в целом жив, это мёртвый узел/шлюз
+    /// (strm-*.strm.yandex.net, tracks.monochrome.st, qobuz.squid.wtf), а не оффлайн —
+    /// источник помечается проваленным в каскаде, и перебор идёт дальше. `true` — каскад
+    /// продолжается; `false` — связи нет в целом: внешнему циклу надо ждать сеть и повторить.
+    fn net_source_down(&mut self, kind: &str, label: &str, m: &str) -> bool {
+        if !crate::net::online() {
+            return false;
+        }
+        let line = first_line(m);
+        self.log(format!(
+            "Связи с {label} нет ({line}) — интернет в целом жив, идём дальше по каскаду."
+        ));
+        self.cascade(kind, "failed", line.clone());
+        true
     }
 
     pub(super) fn run_music(&mut self, url: &str) -> R<Vec<String>> {
@@ -801,9 +907,16 @@ impl Downloader {
                             "«{}» не подошёл с Bandcamp — ищу замену.",
                             want.display()
                         ));
+                        self.cascade("bandcamp", "failed", "flac пережат из lossy (спектр)");
                     }
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
-                    Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
+                    Err(DlError::Failed(m)) if is_network_error(&m) => {
+                        // Мёртвый узел (bandcamp/CDN) — не оффлайн: если интернет жив, это
+                        // провал источника, а не глобальный сбой — каскад идёт дальше.
+                        if !self.net_source_down("bandcamp", "Bandcamp", &m) {
+                            return fail(m);
+                        }
+                    }
                     // Прямого скачивания нет (не $0 и не куплен) — это не ошибка,
                     // а штатный пропуск: дальше трек ищут обычные источники.
                     Err(DlError::Failed(m)) if m.contains("нет прямого скачивания") =>
@@ -844,7 +957,13 @@ impl Downloader {
                         self.cascade("yandex", "failed", "flac пережат из lossy (спектр)");
                     }
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
-                    Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
+                    Err(DlError::Failed(m)) if is_network_error(&m) => {
+                        // Мёртвый узел CDN (strm-*.strm.yandex.net) — не оффлайн: если интернет
+                        // в целом жив, это провал источника, каскад идёт дальше.
+                        if !self.net_source_down("yandex", "Яндекс Музыка", &m) {
+                            return fail(m);
+                        }
+                    }
                     Err(DlError::Failed(m)) => {
                         self.log(format!(
                             "«{}» не скачался с Яндекса ({}) — ищу замену.",
@@ -866,9 +985,14 @@ impl Downloader {
                             "«{}» не подошёл с KHInsider — ищу замену.",
                             want.display()
                         ));
+                        self.cascade("khinsider", "failed", "flac пережат из lossy (спектр)");
                     }
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
-                    Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
+                    Err(DlError::Failed(m)) if is_network_error(&m) => {
+                        if !self.net_source_down("khinsider", "KHInsider", &m) {
+                            return fail(m);
+                        }
+                    }
                     Err(DlError::Failed(m)) => self.log(format!(
                         "«{}» не скачался с KHInsider ({}) — ищу замену.",
                         want.display(),
@@ -887,9 +1011,14 @@ impl Downloader {
                             "«{}» не подошёл с Internet Archive — ищу замену.",
                             want.display()
                         ));
+                        self.cascade("ia", "failed", "flac пережат из lossy (спектр)");
                     }
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
-                    Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
+                    Err(DlError::Failed(m)) if is_network_error(&m) => {
+                        if !self.net_source_down("ia", "Internet Archive", &m) {
+                            return fail(m);
+                        }
+                    }
                     Err(DlError::Failed(m)) => self.log(format!(
                         "«{}» не скачался с Internet Archive ({}) — ищу замену.",
                         want.display(),
@@ -1113,7 +1242,13 @@ impl Downloader {
                             last_err = "нашёлся flac, но пережат из lossy".into();
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
-                        Err(DlError::Failed(m)) if is_network_error(&m) => break 'search fail(m),
+                        Err(DlError::Failed(m)) if is_network_error(&m) => {
+                            if !self.net_source_down(kind, label, &m) {
+                                break 'search fail(m);
+                            }
+                            last_err = m;
+                            continue;
+                        }
                         Err(DlError::Failed(m)) => {
                             let line = first_line(&m);
                             // Причина в журнал: «искал, не нашёл» без пояснения сбивает с толку.
@@ -1282,7 +1417,14 @@ impl Downloader {
                 let cands = match self.music_search(kind, &q) {
                     Ok(c) => c,
                     Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
-                    Err(DlError::Failed(m)) if is_network_error(&m) => break 'search fail(m),
+                    Err(DlError::Failed(m)) if is_network_error(&m) => {
+                        if !self.net_source_down(kind, label, &m) {
+                            break 'search fail(m);
+                        }
+                        pending = Some((kind, "failed".into(), first_line(&m)));
+                        last_err = m;
+                        continue;
+                    }
                     Err(DlError::Failed(m)) => {
                         pending = Some((kind, "failed".into(), first_line(&m)));
                         last_err = m;
@@ -1308,23 +1450,47 @@ impl Downloader {
                     }
                     // Трек Яндекса: ссылку на файл берём только для подходящего по названию кандидата.
                     let url = match url.strip_prefix("yandexid:") {
-                        Some(id) => match crate::yandex_acc::file_url(
-                            id,
-                            self.s.music_format == "flac" || self.s.music_format == "best",
-                        ) {
-                            Ok((u, _)) => u,
-                            Err(e) => {
-                                pending = Some((kind, "failed".into(), first_line(&e)));
-                                last_err = e;
+                        Some(id) => {
+                            // Строгая проверка ДО скачивания: у Яндекса в выдаче точные
+                            // длительности и бывают мусорные названия («2») — отсеиваем без трафика.
+                            if !yandex_candidate_ok(&want, &title, &uploader, dur) {
                                 continue;
                             }
-                        },
+                            match crate::yandex_acc::file_url(
+                                id,
+                                self.s.music_format == "flac" || self.s.music_format == "best",
+                            ) {
+                                Ok((u, codec)) => {
+                                    // Строгий «flac» не берёт сжатый поток: Яндекс отдал mp3/aac —
+                                    // lossless у трека нет, каскад ищет настоящий FLAC дальше.
+                                    if !yandex_codec_ok(&self.s.music_format, &codec) {
+                                        let m = format!("Яндекс отдал {codec}, а нужен lossless");
+                                        pending = Some((kind, "failed".into(), m.clone()));
+                                        last_err = m;
+                                        continue;
+                                    }
+                                    u
+                                }
+                                Err(e) => {
+                                    pending = Some((kind, "failed".into(), first_line(&e)));
+                                    last_err = e;
+                                    continue;
+                                }
+                            }
+                        }
                         None => url,
                     };
                     let info = match self.music_info(&url) {
                         Ok(i) => i,
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
-                        Err(DlError::Failed(m)) if is_network_error(&m) => break 'search fail(m),
+                        Err(DlError::Failed(m)) if is_network_error(&m) => {
+                            if !self.net_source_down(kind, label, &m) {
+                                break 'search fail(m);
+                            }
+                            pending = Some((kind, "failed".into(), first_line(&m)));
+                            last_err = m;
+                            continue;
+                        }
                         Err(DlError::Failed(m)) => {
                             pending = Some((kind, "failed".into(), first_line(&m)));
                             last_err = m;
@@ -1340,9 +1506,31 @@ impl Downloader {
                     {
                         continue;
                     }
+                    // У CDN-файла Яндекса название из имени файла (может быть «2»), а длительность
+                    // настоящая: не совпала — это не тот трек, тратить трафик не будем.
+                    if kind == "yandex" {
+                        if let (Some(a), Some(b)) = (want.duration, cd) {
+                            if (a - b).abs() > 4.0 {
+                                pending = Some((
+                                    kind,
+                                    "failed".into(),
+                                    "длительность файла не та".into(),
+                                ));
+                                last_err = "на Яндексе длительность файла не совпала".into();
+                                continue;
+                            }
+                        }
+                    }
                     let page = str_of(&info, &["webpage_url", "original_url"]).if_empty_else(&url);
                     match self.music_download(info, &want, num, dir, name, false) {
                         Ok(p) => {
+                            // flac-mp4 Яндекса (FLAC в контейнере MP4) — в чистый .flac
+                            // без перекодирования, чтобы спектр видел обычный FLAC.
+                            let p = if kind == "yandex" {
+                                self.flac_mp4_remux(&p)?
+                            } else {
+                                p
+                            };
                             // Апскейл из lossy в .flac — выбрасываем и идём к следующему источнику.
                             if !self.anti_fake_ok(&p, &want, label) {
                                 pending =
@@ -1411,7 +1599,13 @@ impl Downloader {
                             });
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
-                        Err(DlError::Failed(m)) if is_network_error(&m) => break 'search fail(m),
+                        Err(DlError::Failed(m)) if is_network_error(&m) => {
+                            if !self.net_source_down(kind, label, &m) {
+                                break 'search fail(m);
+                            }
+                            pending = Some((kind, "failed".into(), first_line(&m)));
+                            last_err = m;
+                        }
                         Err(DlError::Failed(m)) => {
                             pending = Some((kind, "failed".into(), first_line(&m)));
                             last_err = m;
@@ -1458,7 +1652,10 @@ impl Downloader {
                                     break 'search Err(DlError::Cancelled(m))
                                 }
                                 Err(DlError::Failed(m)) if is_network_error(&m) => {
-                                    break 'search fail(m)
+                                    if !self.net_source_down("bandcamp", "Bandcamp", &m) {
+                                        break 'search fail(m);
+                                    }
+                                    last_err = m;
                                 }
                                 Err(DlError::Failed(m)) => {
                                     let line = first_line(&m);
@@ -1469,7 +1666,12 @@ impl Downloader {
                             }
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
-                        Err(DlError::Failed(m)) if is_network_error(&m) => break 'search fail(m),
+                        Err(DlError::Failed(m)) if is_network_error(&m) => {
+                            if !self.net_source_down("bandcamp", "Bandcamp", &m) {
+                                break 'search fail(m);
+                            }
+                            last_err = m;
+                        }
                         Err(DlError::Failed(m)) => {
                             let line = first_line(&m);
                             self.log(format!("Bandcamp (yt-dlp): {line}"));
@@ -1482,6 +1684,16 @@ impl Downloader {
             // SoundCloud Go+ и лицензированные треки зашифрованы — yt-dlp их не скачивает.
             if last_err.contains("DRM") {
                 last_err = "нашлась только защищённая версия (DRM, обычно SoundCloud Go+) — её скачать нельзя, на других сайтах трека нет".into();
+            }
+            // Все источники перебраны. Если последний сбой сетевой, но интернет в целом жив
+            // (мёртвые отдельные шлюзы), это провал источников, а не оффлайн: иначе внешний
+            // цикл «Связь оборвалась — жду» будет крутиться при живой сети.
+            if is_network_error(&last_err) && crate::net::online() {
+                self.log(format!(
+                    "Последняя ошибка источников: {}",
+                    first_line(&last_err)
+                ));
+                last_err = "источники не отвечают (сеть в порядке)".into();
             }
             fail(last_err)
         };
@@ -2582,10 +2794,20 @@ impl Downloader {
     ) -> R<Got> {
         self.p.message = format!("Беру с Яндекса: {}", want.display());
         self.emit();
-        let lossless = self.s.music_format == "flac" || self.s.music_format == "best";
+        let strict_flac = self.s.music_format == "flac";
+        let lossless = strict_flac || self.s.music_format == "best";
         let (url, codec) = crate::yandex_acc::file_url(id, lossless).map_err(DlError::Failed)?;
+        // Строгий «flac» берёт только lossless-потоки; «как есть» берёт нативный поток как есть
+        // (FLAC, а если lossless у трека нет — mp3/aac).
+        if !yandex_codec_ok(&self.s.music_format, &codec) {
+            return fail(format!(
+                "Яндекс отдал {codec}, а формат «flac» — ищу настоящий lossless."
+            ));
+        }
         let info = self.music_info(&url)?;
         let p = self.music_download(info, want, num, dir, name, false)?;
+        // flac-mp4: FLAC в контейнере MP4 — пересобрать в обычный .flac без перекодирования.
+        let p = self.flac_mp4_remux(&p)?;
         self.log(format!(
             "«{}» — взял с Яндекс Музыки ({codec}).",
             want.display()
@@ -2595,6 +2817,40 @@ impl Downloader {
             from: format!("Яндекс Музыка ({codec})"),
             url: format!("https://music.yandex.ru/track/{id}"),
         })
+    }
+
+    /// FLAC в контейнере MP4/M4A (Яндекс отдаёт кодеком «flac-mp4») — пересобрать в обычный
+    /// .flac со стрим-копированием аудио (`-c:a copy`): звук не тронут, у файла валидный
+    /// заголовок `fLaC`, спектральная проверка видит его как обычный FLAC. Пересобирать не
+    /// нужно (или не удалось) — файл остаётся как есть, сбой только в журнал.
+    fn flac_mp4_remux(&mut self, src: &Path) -> R<PathBuf> {
+        let ext = src
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "mp4" | "m4a") || !src.is_file() {
+            return Ok(src.to_path_buf());
+        }
+        let probed = crate::media::probe(src);
+        let probed_codec = (!probed.audio_codec.is_empty()).then_some(probed.audio_codec.clone());
+        if !is_flac_in_mp4(&ext, "", probed_codec.as_deref()) {
+            return Ok(src.to_path_buf()); // обычный aac/m4a — не трогаем
+        }
+        self.check_cancel()?;
+        self.p.message = format!("Собираю FLAC из MP4: {}", src.display());
+        self.emit();
+        match flac_mp4_remux_file(&crate::appinfo::tool("ffmpeg"), src) {
+            Ok(dst) => {
+                self.log(format!("FLAC из MP4 собран: {}", dst.display()));
+                Ok(dst)
+            }
+            Err(m) => {
+                self.log(format!(
+                    "FLAC из MP4 собрать не удалось ({m}) — файл оставлен как есть."
+                ));
+                Ok(src.to_path_buf())
+            }
+        }
     }
 
     /// Спектральная проверка lossless-кандидата (настройка «отсеивать фейковый flac»).
@@ -3321,5 +3577,155 @@ mod tests {
             path.with_extension("lrc"),
             dir.0.join("01 - Artist - Title.lrc")
         );
+    }
+
+    /// Мусор из поиска Яндекса («2») не должен пройти проверку до скачивания файла:
+    /// у Video Days — Sometimes ни общих слов названия, ни окна ±4 с.
+    #[test]
+    fn yandex_junk_title_rejected_before_download() {
+        let want = Track {
+            artist: "Video Days".into(),
+            title: "Sometimes".into(),
+            duration: Some(214.0),
+            ..Default::default()
+        };
+        assert!(!yandex_candidate_ok(&want, "2", "", Some(210.0)));
+        assert!(!yandex_candidate_ok(&want, "2", "Someone", Some(214.0)));
+        // Настоящий кандидат проходит — в том числе с пометкой в скобках и ±4 с.
+        assert!(yandex_candidate_ok(
+            &want,
+            "Sometimes",
+            "Video Days",
+            Some(214.0)
+        ));
+        assert!(yandex_candidate_ok(
+            &want,
+            "Sometimes (Remastered)",
+            "Video Days",
+            Some(216.0)
+        ));
+        assert!(yandex_candidate_ok(
+            &want,
+            "Sometimes",
+            "Video Days",
+            Some(217.0)
+        ));
+        assert!(yandex_candidate_ok(&want, "Sometimes", "Video Days", None));
+        // Окно ±4 с строже общего (5% + 8 с): 5 с разницы Яндекса не считаются совпадением.
+        assert!(!yandex_candidate_ok(
+            &want,
+            "Sometimes",
+            "Video Days",
+            Some(219.0)
+        ));
+        // Мусорный кандидат с большим разрывом длительности — тоже нет.
+        assert!(!yandex_candidate_ok(
+            &want,
+            "Sometimes",
+            "Video Days",
+            Some(300.0)
+        ));
+    }
+
+    /// Пустое название у нужного трека — `music::matches` пропускает всё подряд,
+    /// а кандидат-огрызок («2») всё равно мусор.
+    #[test]
+    fn yandex_candidate_degenerate_title_rejected() {
+        let no_title = Track {
+            artist: "Video Days".into(),
+            title: String::new(),
+            ..Default::default()
+        };
+        assert!(!yandex_candidate_ok(&no_title, "2", "", None));
+        assert!(!yandex_candidate_ok(&no_title, "—", "", None));
+        // Осмысленный кандидат при пустом названии не отсеивается по словам.
+        assert!(yandex_candidate_ok(
+            &no_title,
+            "Sometimes",
+            "Video Days",
+            None
+        ));
+    }
+
+    /// «Как есть» берёт нативный поток Яндекса как есть (FLAC или mp3/aac, если lossless
+    /// у трека нет), строгий «flac» — только lossless.
+    #[test]
+    fn yandex_codec_policy_keeps_as_is_native_stream() {
+        for codec in ["flac", "flac-mp4", "mp3", "aac", "aac-mp4", "he-aac-mp4"] {
+            assert!(yandex_codec_ok("best", codec), "как есть: {codec}");
+            assert!(yandex_codec_ok("mp3", codec), "mp3-режим: {codec}");
+        }
+        assert!(yandex_codec_ok("flac", "flac"));
+        assert!(yandex_codec_ok("flac", "flac-mp4"));
+        assert!(!yandex_codec_ok("flac", "mp3"));
+        assert!(!yandex_codec_ok("flac", "aac-mp4"));
+        assert!(!yandex_codec_ok("flac", "he-aac"));
+        assert!(crate::yandex_acc::is_flac_codec("flac-mp4"));
+        assert!(crate::yandex_acc::is_flac_codec("FLAC"));
+        assert!(!crate::yandex_acc::is_flac_codec("aac-mp4"));
+        assert!(!crate::yandex_acc::is_flac_codec(""));
+    }
+
+    #[test]
+    fn flac_in_mp4_detected_by_codec_or_probe() {
+        assert!(is_flac_in_mp4("mp4", "flac-mp4", None));
+        assert!(is_flac_in_mp4("m4a", "", Some("flac")));
+        assert!(is_flac_in_mp4("m4a", "FLAC-MP4", Some("flac")));
+        assert!(!is_flac_in_mp4("m4a", "aac-mp4", Some("aac")));
+        assert!(!is_flac_in_mp4("m4a", "", Some("aac")));
+        assert!(!is_flac_in_mp4("flac", "flac", Some("flac")));
+        assert!(!is_flac_in_mp4("mp3", "flac-mp4", None));
+    }
+
+    /// Реальная пересборка (если ffmpeg есть в комплекте): flac в mp4 → .flac с заголовком
+    /// `fLaC`, звук на месте; обычный m4a/aac не трогается.
+    #[test]
+    fn flac_mp4_remux_produces_flac_header() {
+        let ffmpeg = crate::appinfo::tool("ffmpeg");
+        if !ffmpeg.is_file() {
+            return; // в среде нет ffmpeg — контейнерная логика проверена выше
+        }
+        let dir = TestDir::new("flacmp4");
+        let gen = |path: &Path, codec: &str| {
+            let out = crate::appinfo::command(&ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1",
+                    "-c:a",
+                    codec,
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            out.status.success()
+        };
+        let mp4 = dir.0.join("track.mp4");
+        if !gen(&mp4, "flac") {
+            return; // сборка flac-in-mp4 не поддержана этой сборкой ffmpeg
+        }
+        assert!(is_flac_in_mp4("mp4", "", Some("flac")));
+        let flac = flac_mp4_remux_file(&ffmpeg, &mp4).unwrap();
+        assert_eq!(flac.extension().and_then(|e| e.to_str()), Some("flac"));
+        let head = std::fs::read(&flac).unwrap();
+        assert_eq!(&head[..4], b"fLaC");
+        assert!(!mp4.exists(), "исходный mp4 убран после пересборки");
+        // Обычный m4a с AAC — не трогается.
+        let m4a = dir.0.join("song.m4a");
+        if gen(&m4a, "aac") {
+            let before = std::fs::read(&m4a).unwrap();
+            assert_eq!(
+                flac_mp4_remux_file(&ffmpeg, &m4a).unwrap(),
+                m4a,
+                "aac не пересобирается в flac"
+            );
+            assert_eq!(std::fs::read(&m4a).unwrap(), before);
+        }
     }
 }
