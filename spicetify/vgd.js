@@ -69,8 +69,8 @@
   };
 
   /** Трек в формате списка программы (как у расширения браузера). */
-  const track = (uri, title, artist, album, ms, cover, idx) =>
-    title ? { id: /^spotify:track:/i.test(uri || "") ? idOf(uri) : "", title, artist: artist || "", album: album || "", duration: ms ? Math.round(ms / 1000) : undefined, cover, idx } : null;
+  const track = (uri, title, artist, album, ms, cover, idx, preview) =>
+    title ? { id: /^spotify:track:/i.test(uri || "") ? idOf(uri) : "", title, artist: artist || "", album: album || "", duration: ms ? Math.round(ms / 1000) : undefined, cover, idx, preview_url: typeof preview === "string" && preview.startsWith("http") ? preview : undefined } : null;
 
   // ---------- связь с программой ----------
 
@@ -211,18 +211,20 @@
     if (it?.uri === uri) {
       const m = it.metadata || {};
       return track(uri, first(it.name, m.title), artistNames(it.artists).join(", ") || m.artist_name, first(it.album?.name, m.album_title),
-        it.duration?.milliseconds || num(m.duration), first(m.image_xlarge_url, m.image_large_url, m.image_url));
+        it.duration?.milliseconds || num(m.duration), first(m.image_xlarge_url, m.image_large_url, m.image_url), undefined,
+        first(m.preview_url, it.preview_url));
     }
     try {
       const r = await gql("getTrack", { uri });
       const t = r?.data?.trackUnion;
       if (t?.name) {
         return track(uri, t.name, artistNames(t.firstArtist?.items?.concat(t.otherArtists?.items || []) || t.artists?.items).join(", "),
-          t.albumOfTrack?.name, t.duration?.totalMilliseconds, bestImage(t.albumOfTrack?.coverArt?.sources));
+          t.albumOfTrack?.name, t.duration?.totalMilliseconds, bestImage(t.albumOfTrack?.coverArt?.sources), undefined,
+          first(t.previewUrl, t.preview_url));
       }
     } catch {}
     const t = await S.CosmosAsync.get("https://api.spotify.com/v1/tracks/" + idOf(uri));
-    return track(uri, t?.name, artistNames(t?.artists).join(", "), t?.album?.name, t?.duration_ms, bestImage(t?.album?.images));
+    return track(uri, t?.name, artistNames(t?.artists).join(", "), t?.album?.name, t?.duration_ms, bestImage(t?.album?.images), undefined, t?.preview_url);
   }
 
   async function tracksInfo(uris) {
@@ -233,7 +235,7 @@
       try {
         const r = await S.CosmosAsync.get("https://api.spotify.com/v1/tracks?ids=" + part.map(idOf).join(","));
         r.tracks.forEach((t, k) =>
-          out.push(t && track(part[k], t.name, artistNames(t.artists).join(", "), t.album?.name, t.duration_ms, bestImage(t.album?.images))));
+          out.push(t && track(part[k], t.name, artistNames(t.artists).join(", "), t.album?.name, t.duration_ms, bestImage(t.album?.images), undefined, t.preview_url)));
       } catch {
         for (const u of part) out.push(await trackInfo(u).catch(() => null));
       }
@@ -340,7 +342,7 @@
       const r = await S.CosmosAsync.get(url);
       for (const it of r?.items || []) {
         const t = it?.track;
-        if (t?.uri) tracks.push(track(t.uri, t.name, artistNames(t.artists).join(", "), t.album?.name, t.duration_ms, bestImage(t.album?.images), tracks.length + 1));
+        if (t?.uri) tracks.push(track(t.uri, t.name, artistNames(t.artists).join(", "), t.album?.name, t.duration_ms, bestImage(t.album?.images), tracks.length + 1, t.preview_url));
       }
       url = r?.next;
     }
@@ -502,6 +504,17 @@
     '[data-testid="tracklist-row"]:hover .vgd-track,.vgd-track-row:hover .vgd-track,.vgd-track:focus-visible{opacity:1}';
   document.head.appendChild(style);
 
+  /** Исполнитель со страницы (шапка альбома/сингла или заголовок страницы исполнителя).
+   *  На самой строке трека его нет — это нормально для страницы альбома и исполнителя. */
+  function pageArtist() {
+    const current = pageUri() || "";
+    if (isArtist(current)) return document.querySelector("main h1")?.textContent.trim() || "";
+    if (isAlbum(current)) {
+      return document.querySelector('[data-testid="creator-link"]')?.textContent.trim() || "";
+    }
+    return "";
+  }
+
   function domTrack(r) {
     const link = r.querySelector('a[href*="/track/"]');
     const href = link?.getAttribute("href") || "";
@@ -518,14 +531,15 @@
     const textArtists = texts.filter((x) => x !== title && !/^(E|EXPLICIT)$/i.test(x)).join(" ").replace(/\s+•\s+/g, ", ").trim();
     const albumLink = r.querySelector('a[href*="/album/"]');
     const current = pageUri() || "";
-    const headerArtist = document.querySelector('[data-testid="creator-link"]')?.textContent.trim() || "";
+    // У строки альбома/исполнителя ссылки на исполнителя нет (и это нормально):
+    // берём исполнителя из шапки страницы, иначе трек уйдёт без исполнителя.
     const albumName = albumLink?.textContent.trim() || (cells.length >= 4 ? cells[2]?.textContent.trim() : "") ||
       (isAlbum(current) ? document.querySelector("h1")?.textContent.trim() || "" : "");
     const duration = [...r.querySelectorAll("div, span")].map((e) => e.textContent.trim()).find((x) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(x));
     if (!duration) return null;
     const parts = duration.split(":").map(Number);
     const seconds = parts.length === 2 ? parts[0] * 60 + parts[1] : parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : undefined;
-    return track(id ? `spotify:track:${id}` : "", title, linkedArtists.join(", ") || textArtists || (isAlbum(current) ? headerArtist : ""),
+    return track(id ? `spotify:track:${id}` : "", title, linkedArtists.join(", ") || textArtists || pageArtist(),
       albumName, seconds ? seconds * 1000 : undefined, undefined, +(r.getAttribute("aria-rowindex") || 0));
   }
 

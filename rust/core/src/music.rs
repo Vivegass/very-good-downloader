@@ -172,7 +172,10 @@ pub fn resolve(url: &str, s: &Settings, log: &dyn Fn(String)) -> Option<Result<M
         return Some(Ok(search_track(url, log)));
     }
     if let Some(path) = url.strip_prefix("vgdlist:") {
-        return Some(read_list(Path::new(path)));
+        return Some(read_list(Path::new(path)).map(|mut l| {
+            spotify_list_backfill(&mut l.tracks);
+            l
+        }));
     }
     if u.contains("spotify") {
         return Some(spotify(url, s, log));
@@ -608,6 +611,44 @@ fn tracks_from_page(json: &str) -> Result<MusicList, String> {
     })
 }
 
+/// Трек из данных встраиваемого плеера (без ключей): точные исполнитель, название, длительность,
+/// обложка и 30-секундный отрывок (`audioPreview` — mp3 с p.scdn.co) той записи, что в Spotify.
+/// Чистая функция — чтобы проверять по фикстуре `__NEXT_DATA__` без сети.
+fn spotify_entity_track(e: &Value, id: &str) -> Option<Track> {
+    let title = s(e, "name");
+    if e.is_null() || title.is_empty() {
+        return None;
+    }
+    Some(Track {
+        artist: e["artists"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|x| s(x, "name"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+        title,
+        duration: e["duration"].as_f64().map(|ms| ms / 1000.0),
+        preview_url: e["audioPreview"]["url"]
+            .as_str()
+            .filter(|u| u.starts_with("http"))
+            .map(String::from),
+        cover: e["coverArt"]["sources"]
+            .as_array()
+            .and_then(|a| a.first())
+            .map(|c| s(c, "url")),
+        key: format!("spotify:{id}"),
+        ..Default::default()
+    })
+}
+
+/// Один трек по id из встраиваемого плеера: для допрашивания треков списка без исполнителя.
+fn spotify_embed_track(id: &str) -> Option<Track> {
+    spotify_embed("track", id).ok()?.tracks.into_iter().next()
+}
+
 /// Встраиваемый плеер: без ключей, но не больше 100 треков.
 fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
     let r = req(&format!("https://open.spotify.com/embed/{kind}/{id}"))
@@ -669,22 +710,7 @@ fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
         .map(|c| s(c, "url"));
     let mut tracks = Vec::new();
     if kind == "track" {
-        tracks.push(Track {
-            artist: e["artists"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|x| s(x, "name"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default(),
-            title: name.clone(),
-            duration: e["duration"].as_f64().map(|ms| ms / 1000.0),
-            cover: entity_cover.clone(),
-            key: format!("spotify:{id}"),
-            ..Default::default()
-        });
+        tracks.extend(spotify_entity_track(e, id));
     } else if let Some(list) = e["trackList"].as_array() {
         for t in list {
             let tid = s(t, "uri").rsplit(':').next().unwrap_or("").to_string();
@@ -697,6 +723,10 @@ fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
                     String::new()
                 },
                 duration: t["duration"].as_f64().map(|ms| ms / 1000.0),
+                preview_url: t["audioPreview"]["url"]
+                    .as_str()
+                    .filter(|u| u.starts_with("http"))
+                    .map(String::from),
                 cover: if kind == "album" {
                     entity_cover.clone()
                 } else {
@@ -1199,6 +1229,65 @@ fn yandex_playlist(r: &Value) -> Result<MusicList, String> {
 
 // ---------- список из расширения браузера (VK) ----------
 
+// ---------- дополнение треков Spotify из списка расширения ----------
+
+/// Сколько треков за один проход допрашиваем у встраиваемого плеера: страница плеера большая,
+/// на каждый трек плейлиста её тянуть нельзя.
+const SPOTIFY_BACKFILL_LIMIT: usize = 15;
+
+/// Заполнить пустые поля трека из сведений встраиваемого плеера (ничего не перетирать).
+/// Чистая функция — для теста без сети.
+fn backfill_track(t: &mut Track, fresh: &Track) {
+    if t.artist.is_empty() {
+        t.artist = fresh.artist.clone();
+    }
+    if t.title.is_empty() {
+        t.title = fresh.title.clone();
+    }
+    if t.album.is_empty() {
+        t.album = fresh.album.clone();
+    }
+    if t.duration.is_none() {
+        t.duration = fresh.duration;
+    }
+    if t.preview_url.is_none() {
+        t.preview_url = fresh.preview_url.clone();
+    }
+    if t.cover.is_none() {
+        t.cover = fresh.cover.clone();
+    }
+    if t.isrc.is_none() {
+        t.isrc = fresh.isrc.clone();
+    }
+}
+
+/// У трека Spotify из списка расширения может не быть исполнителя (страница альбома или исполнителя
+/// не показывает его в строке) — тогда звук ищется по одному названию и попадает не в ту песню.
+/// Дополняем у встраиваемого плеера (без ключей): точные исполнитель, длительность и 30-секундный
+/// отрывок. Ошибка сети ничего не ломает: трек остаётся как был.
+fn spotify_list_backfill(tracks: &mut [Track]) {
+    let need: Vec<usize> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.key.starts_with("spotify:")
+                && t.key.len() > "spotify:".len()
+                && (t.artist.is_empty() || t.preview_url.is_none() || t.duration.is_none())
+        })
+        .map(|(i, _)| i)
+        .take(SPOTIFY_BACKFILL_LIMIT)
+        .collect();
+    for (n, i) in need.iter().enumerate() {
+        let id = tracks[*i].key["spotify:".len()..].to_string();
+        if let Some(fresh) = spotify_embed_track(&id) {
+            backfill_track(&mut tracks[*i], &fresh);
+        }
+        if n + 1 < need.len() {
+            std::thread::sleep(std::time::Duration::from_millis(150)); // не долбим open.spotify.com
+        }
+    }
+}
+
 /// Сохранить список треков, присланный расширением, и вернуть ссылку `vgdlist:` для очереди.
 /// `diag` — что расширение смогло узнать на странице (для разбора, если звук не нашёлся).
 pub fn save_list(
@@ -1242,8 +1331,9 @@ fn read_list(path: &Path) -> Result<MusicList, String> {
                 album: s(t, "album"),
                 duration: t["duration"].as_f64(),
                 isrc: None,
-                preview_url: t["preview"]
+                preview_url: t["preview_url"]
                     .as_str()
+                    .or_else(|| t["preview"].as_str())
                     .filter(|u| u.starts_with("http"))
                     .map(String::from),
                 cover: t["cover"]
@@ -1413,10 +1503,14 @@ pub fn itunes_preview(t: &Track) -> Option<String> {
     None
 }
 
-/// Эталон для проверки по звуку: Deezer → Apple/iTunes → отрывок исходного сервиса
-/// (тот, что у трека уже записан в `preview_url`, например у Spotify или Apple).
+/// Эталон для проверки по звуку. Сначала отрывок самого Spotify (`p.scdn.co/mp3-preview`):
+/// это 100% оригинал той записи, что пользователь видит в плеере (тот же мастер, та же версия).
+/// Дальше каталог Deezer → Apple/iTunes → любой другой отрывок, записанный у трека.
 pub fn preview_url_for(t: &Track) -> Option<String> {
-    deezer_preview(t)
+    t.preview_url
+        .clone()
+        .filter(|u| u.contains("p.scdn.co/mp3-preview"))
+        .or_else(|| deezer_preview(t))
         .or_else(|| itunes_preview(t))
         .or_else(|| t.preview_url.clone().filter(|u| u.starts_with("http")))
 }
@@ -2636,6 +2730,99 @@ mod tests {
             "Yoko Takahashi",
             Some(258.0)
         ));
+    }
+
+    /// Схема vgdlist (Contract): `preview_url` и `duration` — опциональные поля,
+    /// старые payload-ы без них обязаны десериализоваться.
+    #[test]
+    fn vgdlist_with_preview_and_duration() {
+        let path = std::env::temp_dir().join(format!("vgd-test-sp-{}.json", std::process::id()));
+        let body = json!({ "name": "Holy Fawn", "service": "Spotify", "tracks": [
+            { "id": "5XuU9htN358NTMCcqRvfDV", "title": "Yawning", "artist": "Holy Fawn",
+              "album": "Dimensional Blend", "duration": 214,
+              "preview_url": "https://p.scdn.co/mp3-preview/abc123", "idx": 1 }
+        ]});
+        std::fs::write(&path, body.to_string()).unwrap();
+        let l = read_list(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(l.tracks.len(), 1);
+        let t = &l.tracks[0];
+        assert_eq!(t.key, "spotify:5XuU9htN358NTMCcqRvfDV");
+        assert_eq!(t.artist, "Holy Fawn");
+        assert_eq!(t.duration, Some(214.0));
+        assert_eq!(
+            t.preview_url.as_deref(),
+            Some("https://p.scdn.co/mp3-preview/abc123")
+        );
+        // Старый payload (VK-формат, поле `preview` без `_url`) — тоже читается.
+        let old = json!({ "name": "x", "service": "VK", "tracks": [
+            { "id": "1", "artist": "A", "title": "B", "preview": "https://p.vk/1.mp3" }
+        ]});
+        std::fs::write(&path, old.to_string()).unwrap();
+        let l = read_list(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            l.tracks[0].preview_url.as_deref(),
+            Some("https://p.vk/1.mp3")
+        );
+    }
+
+    /// Дополнение трека из данных встраиваемого плеера: пустые поля заполняются,
+    /// непустые не перетираются (фикстура `__NEXT_DATA__` без сети).
+    #[test]
+    fn spotify_entity_track_fills_artist_and_preview() {
+        // Фрагмент реального __NEXT_DATA__ страницы open.spotify.com/embed/track/…
+        let entity: Value = serde_json::from_str(
+            r#"{
+            "name": "Yawning",
+            "uri": "spotify:track:5XuU9htN358NTMCcqRvfDV",
+            "duration": 214240,
+            "audioPreview": { "url": "https://p.scdn.co/mp3-preview/deadbeef", "format": "mp3" },
+            "artists": [{ "name": "Holy Fawn" }, { "name": "someone else" }],
+            "coverArt": { "sources": [{ "url": "https://i.scdn.co/image/ab67616d" }] }
+        }"#,
+        )
+        .unwrap();
+        let t = spotify_entity_track(&entity, "5XuU9htN358NTMCcqRvfDV").unwrap();
+        assert_eq!(t.artist, "Holy Fawn, someone else");
+        assert_eq!(t.duration, Some(214.24));
+        assert_eq!(
+            t.preview_url.as_deref(),
+            Some("https://p.scdn.co/mp3-preview/deadbeef")
+        );
+        // У трека из строки альбома исполнителя не было — заполняем, свои данные не трогаем.
+        let mut from_list = Track {
+            title: "Yawning".into(),
+            album: "Dimensional Blend".into(),
+            key: "spotify:5XuU9htN358NTMCcqRvfDV".into(),
+            ..Default::default()
+        };
+        backfill_track(&mut from_list, &t);
+        assert_eq!(from_list.artist, "Holy Fawn, someone else");
+        assert_eq!(from_list.title, "Yawning");
+        assert_eq!(from_list.album, "Dimensional Blend");
+        assert_eq!(
+            from_list.preview_url.as_deref(),
+            Some("https://p.scdn.co/mp3-preview/deadbeef")
+        );
+        // Трек без названия — не трек.
+        assert!(spotify_entity_track(&json!({}), "x").is_none());
+    }
+
+    /// Эталон для сверки по звуку: отрывок Spotify (p.scdn.co/mp3-preview) — первый источник,
+    /// выше каталогов Deezer и iTunes (без сети: до них дело не доходит).
+    #[test]
+    fn spotify_preview_is_first_reference() {
+        let t = Track {
+            artist: "Holy Fawn".into(),
+            title: "Yawning".into(),
+            preview_url: Some("https://p.scdn.co/mp3-preview/deadbeef".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_url_for(&t).as_deref(),
+            Some("https://p.scdn.co/mp3-preview/deadbeef")
+        );
     }
 }
 
