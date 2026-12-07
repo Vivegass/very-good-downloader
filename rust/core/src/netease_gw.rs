@@ -2,8 +2,8 @@
 //! `netease` (см. `downloader/music_dl.rs`).
 //!
 //! Как это работает:
-//! 1. Основной бэкенд — GD Studio Music API (`gdstudio.xyz`): поиск и поток идут
-//!    через один бесплатный шлюз (`source=netease`, фоллбэк — `source=kuwo`).
+//! 1. Основной бэкенд — GD Studio Music API (`https://gdstudio.xyz`): поиск и поток идут
+//!    через один бесплатный шлюз (`source=netease`, фоллбэк — `source=joox`).
 //!    Кандидаты жёстко фильтруются по совпадению названия/исполнителя и
 //!    длительности (±4 с), поток принимается только настоящим FLAC: ответ
 //!    обязан заявить br ≥ 740, а скачанный файл — начаться магией `fLaC`.
@@ -84,8 +84,8 @@ pub const GD_SECS: u64 = 8;
 pub const GD_MIN_BR: f64 = 740.0;
 /// Запрашиваемые ступени GD по убыванию: сначала 24-битный, повтор — 16-битный.
 pub const GD_BR_STEPS: [&str; 2] = ["999", "740"];
-/// Источники GD по порядку: netease — основной, kuwo — фоллбэк на том же шлюзе.
-pub const GD_SOURCES: [&str; 2] = ["netease", "kuwo"];
+/// Источники GD по порядку: netease — основной, joox — фоллбэк на том же шлюзе.
+pub const GD_SOURCES: [&str; 2] = ["netease", "joox"];
 /// Сколько кандидатов запрашивается у поиска GD.
 pub const GD_SEARCH_COUNT: usize = 5;
 /// Псевдонимов исполнителя в поиске GD (CJK/ромадзи — как у официального поиска).
@@ -284,7 +284,7 @@ pub struct Candidate {
 /// Найти и скачать настоящий FLAC трека. Порядок попыток:
 /// 1. `VGD_NETEASE_GATEWAYS` (override): старый пул шлюзов Meting/NCMA с открытым
 ///    поиском NetEase — вся прежняя логика пула/диалектов сохранена;
-/// 2. GD Studio Music API: `source=netease`, фоллбэк `source=kuwo` на том же шлюзе;
+/// 2. GD Studio Music API: `source=netease`, фоллбэк `source=joox` на том же шлюзе;
 /// 3. резерв — прямые запросы с пользовательской cookie `MUSIC_U` (если задана).
 /// `Ok(true)` — файл готов и проверен; `Ok(false)` — lossless не нашёлся;
 /// `Err` — сеть/шлюзы недоступны (каскад уходит ниже).
@@ -309,7 +309,7 @@ pub fn download_lossless(
                 .map(|f| f.is_some())
         }
     } else {
-        // GD Studio: основной бесплатный бэкенд (netease → kuwo).
+        // GD Studio: основной бесплатный бэкенд (netease → joox).
         gd_download(q, dst)
     };
     // Резерв: VIP-cookie даёт прямой доступ к официальному API без шлюзов —
@@ -326,14 +326,14 @@ pub fn download_lossless(
 
 // ---------- GD Studio: основной бэкенд ----------
 
-/// GD Studio: `source=netease`, kuwo — фоллбэк, выбирается только после неудачи
+/// GD Studio: `source=netease`, joox — фоллбэк, выбирается только после неудачи
 /// netease. `Err` (сеть/шлюз) не ретраится и мгновенно уводит источник вниз каскада.
 fn gd_download(q: &TrackQuery, dst: &Path) -> Result<bool, String> {
     Ok(try_gd_sources(|source| gd_source_stream(source, q, dst))?.is_some())
 }
 
 /// Пройти источники GD по порядку: `Ok(Some)` — готово, `Ok(None)` — источник не
-/// дал lossless (следующий — kuwo-фоллбэк), `Err` — сеть/шлюз, сразу вниз каскада.
+/// дал lossless (следующий — joox-фоллбэк), `Err` — сеть/шлюз, сразу вниз каскада.
 fn try_gd_sources<T>(
     mut op: impl FnMut(&str) -> Result<Option<T>, String>,
 ) -> Result<Option<T>, String> {
@@ -427,7 +427,7 @@ fn gd_fetch_stream(source: &str, id: &str, dst: &Path) -> Result<Option<PathBuf>
             return Ok(Some(dst.to_path_buf()));
         }
     }
-    // ни 999, ни 740 не дали настоящего FLAC — netease/kuwo-ветка не удалась
+    // ни 999, ни 740 не дали настоящего FLAC — netease/joox-ветка не удалась
     Ok(None)
 }
 
@@ -744,8 +744,9 @@ fn has_variant(want: &str, cand: &str) -> bool {
 pub fn collect_candidates(v: &Value, q: &TrackQuery) -> Vec<Candidate> {
     let mut out = Vec::new();
     let push = |t: &Value, out: &mut Vec<Candidate>| {
-        // GD отдаёт идентификатор потока в `url_id`, остальные — в `id` (числом или строкой).
-        let id = s_of(t, &["url_id", "id", "trackId", "track_id"]).unwrap_or_default();
+        // Идентификатор потока — `id` (числом или строкой; устаревший `url_id` —
+        // только запасной вариант, когда `id` в ответе нет).
+        let id = s_of(t, &["id", "url_id", "trackId", "track_id"]).unwrap_or_default();
         let title = s_of(t, &["name", "title", "trackName"]).unwrap_or_default();
         if id.is_empty() || title.is_empty() {
             return;
@@ -1389,8 +1390,8 @@ mod tests {
     }
 
     #[test]
-    fn gd_kuwo_fallback_only_after_netease_fails() {
-        // netease удался — kuwo не трогается
+    fn gd_joox_fallback_only_after_netease_fails() {
+        // netease удался — joox не трогается
         let mut seen: Vec<String> = Vec::new();
         let r = try_gd_sources(|source| {
             seen.push(source.to_string());
@@ -1402,15 +1403,15 @@ mod tests {
         });
         assert_eq!(r, Ok(Some(1)));
         assert_eq!(seen, ["netease"]);
-        // netease не дал lossless — идёт kuwo-фоллбэк на том же шлюзе
+        // netease не дал lossless — идёт joox-фоллбэк на том же шлюзе
         seen.clear();
         let r = try_gd_sources(|source| {
             seen.push(source.to_string());
             Ok::<Option<u32>, String>(None)
         });
         assert_eq!(r, Ok(None));
-        assert_eq!(seen, ["netease", "kuwo"]);
-        // сеть/шлюз упали — сразу Err вниз каскада, kuwo не трогается
+        assert_eq!(seen, ["netease", "joox"]);
+        // сеть/шлюз упали — сразу Err вниз каскада, joox не трогается
         seen.clear();
         let r = try_gd_sources(|source| {
             seen.push(source.to_string());
@@ -1422,7 +1423,7 @@ mod tests {
         });
         assert_eq!(r, Err("сеть".to_string()));
         assert_eq!(seen, ["netease"]);
-        assert_eq!(GD_SOURCES, ["netease", "kuwo"]);
+        assert_eq!(GD_SOURCES, ["netease", "joox"]);
     }
 
     /// Запросы к GD короткие: 8 с на ответ, 5 с на соединение, без повторов —
@@ -1445,9 +1446,9 @@ mod tests {
         );
         assert!(u.contains("count=5") && u.contains("pages=1"), "{u}");
         assert!(u.contains("%E8%8A%B1"), "CJK кодируется: {u}");
-        // kuwo — тот же шлюз, другой source
-        let u = gd_search_url("kuwo", "test");
-        assert!(u.contains("source=kuwo"), "{u}");
+        // joox — тот же шлюз, другой source
+        let u = gd_search_url("joox", "test");
+        assert!(u.contains("source=joox"), "{u}");
         let u = gd_stream_url("netease", "3336542475", "999");
         assert_eq!(
             u,
