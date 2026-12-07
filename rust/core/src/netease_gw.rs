@@ -1,14 +1,21 @@
-//! NetEase Cloud Music без аккаунта: пул публичных шлюзов, совместимых с Meting API
-//! (metowolf/Meting v1/v2) и NeteaseCloudMusicApi (NCMA). Подключён к каскаду музыки
-//! как источник `netease` (см. `downloader/music_dl.rs`).
+//! NetEase Cloud Music без аккаунта. Подключён к каскаду музыки как источник
+//! `netease` (см. `downloader/music_dl.rs`).
 //!
 //! Как это работает:
-//! 1. Поиск song_id идёт через открытый JSON-поиск NetEase (`music.163.com/api/search/get`),
-//!    а поток и .lrc отдаёт `NeteaseGatewayPool`: переменная окружения
-//!    `VGD_NETEASE_GATEWAYS` через запятую (она — истина, списки не трогаем), иначе —
-//!    встроенный живой Meting-инстанс. Больной шлюз (403/429/5xx, сетевой сбой или
+//! 1. Основной бэкенд — GD Studio Music API (`gdstudio.xyz`): поиск и поток идут
+//!    через один бесплатный шлюз (`source=netease`, фоллбэк — `source=kuwo`).
+//!    Кандидаты жёстко фильтруются по совпадению названия/исполнителя и
+//!    длительности (±4 с), поток принимается только настоящим FLAC: ответ
+//!    обязан заявить br ≥ 740, а скачанный файл — начаться магией `fLaC`.
+//!    Все запросы к GD короткие (8 с, без повторов): ответ или ошибка мгновенно
+//!    уводит источник вниз каскада.
+//! 2. Override: переменная окружения `VGD_NETEASE_GATEWAYS` (через запятую, она —
+//!    истина, списки не трогаем) включает старый пул шлюзов, совместимых с Meting API
+//!    (metowolf/Meting v1/v2) и NeteaseCloudMusicApi (NCMA). Поиск song_id тогда идёт
+//!    через открытый JSON-поиск NetEase (`music.163.com/api/search/get`), а поток и
+//!    .lrc отдаёт `NeteaseGatewayPool`. Больной шлюз (403/429/5xx, сетевой сбой или
 //!    таймаут) уходит на кулдаун с ростом при повторах, запрос мгновенно идёт к следующему.
-//! 2. Поддержаны реальные диалекты обоих поколений, без выдуманных полей:
+//! 3. Поддержаны реальные диалекты обоих поколений, без выдуманных полей:
 //!    * NCMA: `search?keywords=…` / `cloudsearch?keywords=…` (ответ `{result:{songs:[…]}}`),
 //!      `song/url/v1?id=…&level=…` (ответ `{data:[{url,type,level,encodeType,…}]}`),
 //!      `lyric?id=…` (ответ `{lrc:{lyric}}`);
@@ -16,16 +23,16 @@
 //!      `?types=url&source=netease&id=…&br=999000` (объект `{url,br,size,md5,codec?}`);
 //!      старые инстанты принимают и единственное число `type=`.
 //!    Неизвестный диалект — «здесь нет», без кулдауна.
-//! 3. Поиск начинается с «исполнитель + название»; у трека часто есть несколько написаний
+//! 4. Поиск начинается с «исполнитель + название»; у трека часто есть несколько написаний
 //!    исполнителя («ヨルシカ / Yorushika», «LUKE (卢克)») — из строки исполнителя собираются
 //!    псевдонимы, и ими поиск повторяется. Кандидаты жёстко фильтруются по совпадению
 //!    имени/названия и длительности (±4 с), чтобы не взять ремикс, кавер или sped-up.
 //!    Поиск делает открытый JSON NetEase; без cookie тоже работает, cookie лишь расширяет доступ.
-//! 4. Поток запрашивается по убыванию качества: `jymaster` → `sky` → `hires` → `lossless`.
+//! 5. Поток запрашивается по убыванию качества: `jymaster` → `sky` → `hires` → `lossless`.
 //!    Говорящий «mp3/aac» ответ отбрасывается сразу (подмена lossless MP3 не принимается),
 //!    после скачивания до `Ok` проверяется магия `fLaC` — html-страница шлюза, mp4 или
 //!    MP3, подменённый на FLAC-ссылку, не пройдут.
-//! 5. Резерв после пула: опциональная VIP-cookie `MUSIC_U` из Settings — прямые запросы
+//! 6. Резерв после GD/пула: опциональная VIP-cookie `MUSIC_U` из Settings — прямые запросы
 //!    к `music.163.com/api/…` с этой кукой. Пусто — резерва нет.
 
 use serde_json::Value;
@@ -36,7 +43,8 @@ use std::time::{Duration, Instant};
 use crate::http;
 use crate::net::is_network_error;
 
-/// Переменная окружения со списком шлюзов: через запятую или с новой строки.
+/// Переменная окружения со списком шлюзов (override старого пула Meting/NCMA):
+/// через запятую или с новой строки.
 pub const ENV_GATEWAYS: &str = "VGD_NETEASE_GATEWAYS";
 /// Ступени качества по убыванию: супермастер-лента, «пространственный» звук,
 /// Hi-Res и обычный FLAC.
@@ -60,12 +68,28 @@ const FLAC_MAGIC: &[u8; 4] = b"fLaC";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
 /// Прямые запросы с MUSIC_U — резерв после пула шлюзов.
 const OFFICIAL: &str = "https://music.163.com";
-/// Метка кода FLAC в ответах Meting (bitrate 999000) и NCMA (`encodeType`/`type`).
+/// Метка кода FLAC в ответах Meting-пула (bitrate 999000) и NCMA (`encodeType`/`type`).
+/// У GD Studio свои «килобиты» (999/740) — см. `GD_MIN_BR`.
 pub const FLAC_BR: f64 = 999_000.0;
 
-/// Встроенный шлюз: поиск идёт через открытый JSON NetEase, а поток/LRC отдаёт
-/// этот живой Meting-инстанс (проверен 2026-12). Свой список — `VGD_NETEASE_GATEWAYS`.
-const BUILTIN_GATEWAYS: &[&str] = &["https://api.injahow.cn/meting/"];
+// ---------- GD Studio Music API (основной бэкенд) ----------
+
+/// Основной бесплатный шлюз: поиск и поток на одном хосте.
+pub const GD_BASE: &str = "https://gdstudio.xyz";
+/// Все запросы к GD — короткие (8 с, соединение 5 с, без повторов): ответ или
+/// ошибка мгновенно уводит источник netease вниз каскада, каскад не подвисает.
+pub const GD_SECS: u64 = 8;
+/// Минимальный битрейт lossless у GD (пересчёт в «килобитах»): 740 — 16-битный
+/// FLAC, 999 — 24-битный. Меньше (128/192/320) — mp3, подмена не принимается.
+pub const GD_MIN_BR: f64 = 740.0;
+/// Запрашиваемые ступени GD по убыванию: сначала 24-битный, повтор — 16-битный.
+pub const GD_BR_STEPS: [&str; 2] = ["999", "740"];
+/// Источники GD по порядку: netease — основной, kuwo — фоллбэк на том же шлюзе.
+pub const GD_SOURCES: [&str; 2] = ["netease", "kuwo"];
+/// Сколько кандидатов запрашивается у поиска GD.
+pub const GD_SEARCH_COUNT: usize = 5;
+/// Псевдонимов исполнителя в поиске GD (CJK/ромадзи — как у официального поиска).
+const GD_SEARCH_TRIES: usize = 3;
 
 // ---------- шлюзы ----------
 
@@ -95,15 +119,14 @@ pub struct NeteaseGatewayPool {
 }
 
 impl NeteaseGatewayPool {
-    /// Пул из переменной окружения или встроенного списка.
+    /// Пул из переменной окружения; без неё пул пустой — основной бэкенд GD Studio
+    /// работает без пула, а переменная включают старый Meting/NCMA-пул (override).
     pub fn from_env() -> Self {
-        match std::env::var(ENV_GATEWAYS).ok().and_then(|s| {
-            let v = parse_gateways(&s);
-            (!v.is_empty()).then_some(v)
-        }) {
-            Some(bases) => Self::new(bases),
-            None => Self::new(BUILTIN_GATEWAYS.iter().map(|s| s.to_string()).collect()),
-        }
+        let bases = std::env::var(ENV_GATEWAYS)
+            .ok()
+            .map(|s| parse_gateways(&s))
+            .unwrap_or_default();
+        Self::new(bases)
     }
 
     /// Пул из адресов.
@@ -258,28 +281,39 @@ pub struct Candidate {
     pub duration: Option<f64>,
 }
 
-/// Найти и скачать настоящий FLAC трека через общий пул шлюзов, а после неудачи
-/// — прямые запросы с пользовательской cookie `MUSIC_U` (если задана).
+/// Найти и скачать настоящий FLAC трека. Порядок попыток:
+/// 1. `VGD_NETEASE_GATEWAYS` (override): старый пул шлюзов Meting/NCMA с открытым
+///    поиском NetEase — вся прежняя логика пула/диалектов сохранена;
+/// 2. GD Studio Music API: `source=netease`, фоллбэк `source=kuwo` на том же шлюзе;
+/// 3. резерв — прямые запросы с пользовательской cookie `MUSIC_U` (если задана).
 /// `Ok(true)` — файл готов и проверен; `Ok(false)` — lossless не нашёлся;
-/// `Err` — все точки недоступны (сеть, кулдауны).
+/// `Err` — сеть/шлюзы недоступны (каскад уходит ниже).
 pub fn download_lossless(
     q: &TrackQuery,
     dst: &Path,
     music_u: Option<&str>,
 ) -> Result<bool, String> {
     let cookie = music_u.map(str::trim).filter(|c| !c.is_empty());
-    // Поиск song_id — открытый JSON NetEase (163.com), без шлюзов.
-    let cands = resolve_candidates(q, cookie)?;
-    let mut result = Ok(false);
-    if !cands.is_empty() {
-        // Поток отдаёт живой шлюз (пул с кулдаунами).
-        let pool = NeteaseGatewayPool::global();
-        result = pool
-            .try_each(|base| attempt(base, &cands, dst))
-            .map(|f| f.is_some());
-    }
+    let override_gw = std::env::var(ENV_GATEWAYS)
+        .map(|g| !g.trim().is_empty())
+        .unwrap_or(false);
+    let result = if override_gw {
+        // Свой список — истина: поиск song_id через открытый JSON NetEase (163.com),
+        // поток отдаёт пул шлюзов с кулдаунами.
+        let cands = resolve_candidates(q, cookie)?;
+        if cands.is_empty() {
+            Ok(false)
+        } else {
+            NeteaseGatewayPool::global()
+                .try_each(|base| attempt(base, &cands, dst))
+                .map(|f| f.is_some())
+        }
+    } else {
+        // GD Studio: основной бесплатный бэкенд (netease → kuwo).
+        gd_download(q, dst)
+    };
     // Резерв: VIP-cookie даёт прямой доступ к официальному API без шлюзов —
-    // и когда пул ничего не нашёл, и когда все шлюзы упали/на кулдауне.
+    // и когда GD/пул ничего не нашёл, и когда всё упало/на кулдауне.
     if result != Ok(true) {
         if let Some(cookie) = cookie {
             if attempt_music_u(cookie, q, dst)? == Some(dst.to_path_buf()) {
@@ -288,6 +322,149 @@ pub fn download_lossless(
         }
     }
     result
+}
+
+// ---------- GD Studio: основной бэкенд ----------
+
+/// GD Studio: `source=netease`, kuwo — фоллбэк, выбирается только после неудачи
+/// netease. `Err` (сеть/шлюз) не ретраится и мгновенно уводит источник вниз каскада.
+fn gd_download(q: &TrackQuery, dst: &Path) -> Result<bool, String> {
+    Ok(try_gd_sources(|source| gd_source_stream(source, q, dst))?.is_some())
+}
+
+/// Пройти источники GD по порядку: `Ok(Some)` — готово, `Ok(None)` — источник не
+/// дал lossless (следующий — kuwo-фоллбэк), `Err` — сеть/шлюз, сразу вниз каскада.
+fn try_gd_sources<T>(
+    mut op: impl FnMut(&str) -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
+    for source in GD_SOURCES {
+        match op(source)? {
+            Some(v) => return Ok(Some(v)),
+            None => continue,
+        }
+    }
+    Ok(None)
+}
+
+/// Один источник GD: поиск «исполнитель + название» (псевдонимами, как у
+/// официального поиска) и поток первого подходящего кандидата.
+fn gd_source_stream(source: &str, q: &TrackQuery, dst: &Path) -> Result<Option<PathBuf>, String> {
+    for query in alias_queries(q.artist, q.title)
+        .into_iter()
+        .take(GD_SEARCH_TRIES)
+    {
+        let v = gd_json(&gd_search_url(source, &query))?;
+        let cands = collect_candidates(&v, q);
+        for cand in cands.iter().take(GD_SEARCH_COUNT) {
+            if let Some(p) = gd_fetch_stream(source, &cand.id, dst)? {
+                return Ok(Some(p));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Адрес поиска GD (чистая функция для тестов).
+fn gd_search_url(source: &str, query: &str) -> String {
+    format!(
+        "{GD_BASE}/?types=search&source={source}&name={}&count={GD_SEARCH_COUNT}&pages=1",
+        urlencode(query)
+    )
+}
+
+/// Адрес потока GD (чистая функция для тестов).
+fn gd_stream_url(source: &str, id: &str, br: &str) -> String {
+    format!(
+        "{GD_BASE}/?types=url&source={source}&id={}&br={br}",
+        safe_id(id)
+    )
+}
+
+/// Адрес синхронного текста GD.
+fn gd_lyric_url(id: &str) -> String {
+    format!("{GD_BASE}/?types=lyric&source=netease&id={}", safe_id(id))
+}
+
+/// GET JSON у GD: короткий таймаут, без повторов; html вместо json — ошибка шлюза.
+fn gd_json(url: &str) -> Result<Value, String> {
+    let r = http::get(url)
+        .ua(UA)
+        .header("Accept", "application/json, text/json, */*")
+        .timeout(GD_SECS)
+        .connect_timeout(CONNECT_SECS)
+        .retries(0)
+        .send()?;
+    if !(200..300).contains(&r.status) {
+        return Err(format!("gdstudio ответил кодом {}", r.status));
+    }
+    let text = r.text();
+    if text.trim_start().starts_with('<') {
+        return Err("gdstudio отдал html вместо json".into());
+    }
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("не json: {e}"))
+}
+
+/// Ответ GD обещает lossless: br не ниже 740 («килобиты» GD, не метки Meting).
+fn gd_br_is_lossless(v: &Value) -> bool {
+    f_of(v, &["br"]).unwrap_or(0.0) >= GD_MIN_BR
+}
+
+/// Поток кандидата у GD: `br=999` (24-бит), при `br < 740` или без ссылки —
+/// повтор с `br=740` (16-бит). br в ответе GD — «килобиты» (999/740/320), не
+/// метки Meting (999000). Файл валиден только с magic `fLaC` до `Ok`.
+fn gd_fetch_stream(source: &str, id: &str, dst: &Path) -> Result<Option<PathBuf>, String> {
+    let id = safe_id(id);
+    for br in GD_BR_STEPS {
+        let v = gd_json(&gd_stream_url(source, &id, br))?;
+        let url = s_of(&v, &["url"]).filter(|u| u.starts_with("http"));
+        let Some(url) = url else {
+            continue; // нет ссылки — повтор со следующей ступенью
+        };
+        if !gd_br_is_lossless(&v) {
+            continue; // заявили mp3 (br < 740) — повтор с br=740
+        }
+        if gd_download_file(&url, dst).is_ok() {
+            return Ok(Some(dst.to_path_buf()));
+        }
+    }
+    // ни 999, ни 740 не дали настоящего FLAC — netease/kuwo-ветка не удалась
+    Ok(None)
+}
+
+/// Скачивание файла потока GD (обычно CDN-ссылка, не сам gdstudio): без повторов,
+/// до `Ok` — строгая проверка magic `fLaC` (validate_file). Частичный файл убирается.
+fn gd_download_file(url: &str, dst: &Path) -> Result<(), String> {
+    let result = (|| -> Result<(), String> {
+        let code = http::get(url)
+            .ua(UA)
+            .timeout(READ_SECS)
+            .connect_timeout(CONNECT_SECS)
+            .retries(0)
+            .download(dst)?;
+        if !(200..300).contains(&code) {
+            return Err(format!("код {code}"));
+        }
+        validate_file(dst).map_err(|e| match e {
+            TryError::Cooldown(m) | TryError::Skip(m) => m,
+        })
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(dst);
+    }
+    result
+}
+
+/// Синхронный текст GD: `?types=lyric&source=netease&id={id}` (поле `lyric`).
+fn gd_lyric(id: &str) -> Option<String> {
+    let v = gd_json(&gd_lyric_url(id)).ok()?;
+    let text = s_of(&v, &["lyric"]).or_else(|| {
+        v.get("lrc")
+            .and_then(|l| l.get("lyric"))
+            .and_then(Value::as_str)
+            .map(String::from)
+    })?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// Один шлюз: скачать первый подходящий поток для уже найденных кандидатов.
@@ -567,7 +744,8 @@ fn has_variant(want: &str, cand: &str) -> bool {
 pub fn collect_candidates(v: &Value, q: &TrackQuery) -> Vec<Candidate> {
     let mut out = Vec::new();
     let push = |t: &Value, out: &mut Vec<Candidate>| {
-        let id = s_of(t, &["id", "trackId", "track_id"]).unwrap_or_default();
+        // GD отдаёт идентификатор потока в `url_id`, остальные — в `id` (числом или строкой).
+        let id = s_of(t, &["url_id", "id", "trackId", "track_id"]).unwrap_or_default();
         let title = s_of(t, &["name", "title", "trackName"]).unwrap_or_default();
         if id.is_empty() || title.is_empty() {
             return;
@@ -632,7 +810,7 @@ fn f_of(v: &Value, keys: &[&str]) -> Option<f64> {
     None
 }
 
-/// Исполнитель из любых форм: строка, `{name}`, массив [{name}] / [{title}],
+/// Исполнитель из любых форм: строка, `{name}`, массив [{name}] / [{title}] / ["имя"],
 /// NCMA-ключи `ar`/`artists`.
 fn artist_of(v: &Value) -> String {
     for k in ["artist", "ar", "artists", "artistName", "singer"] {
@@ -642,6 +820,18 @@ fn artist_of(v: &Value) -> String {
                 return s.to_string();
             }
             continue;
+        }
+        if let Some(list) = n.as_array() {
+            // GD отдаёт массив имён-строк — склеиваем, чтобы совпал любой из артистов.
+            let names: Vec<&str> = list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !names.is_empty() {
+                return names.join(", ");
+            }
         }
         if let Some(s) = n.get("name").and_then(Value::as_str) {
             if !s.trim().is_empty() {
@@ -1026,7 +1216,8 @@ fn safe_id(id: &str) -> String {
 
 /// Синхронный текст песни NetEase — запасной источник `.lrc` (метки времени в
 /// миллисекундах), когда LRCLIB ничего не нашёл. Идёт поиском по исполнителю и
-/// названию; cookie `MUSIC_U` используется как резерв пулу шлюзов.
+/// названию; порядок текста: GD → шлюзы (если заданы `VGD_NETEASE_GATEWAYS`) →
+/// cookie `MUSIC_U` как резерв.
 /// `Ok(None)`-случай — «не нашлось»: у вызывающего просто нет .lrc.
 pub fn lyrics_lrc(t: &crate::music::Track, music_u: Option<&str>) -> Option<String> {
     let q = TrackQuery {
@@ -1036,13 +1227,18 @@ pub fn lyrics_lrc(t: &crate::music::Track, music_u: Option<&str>) -> Option<Stri
         isrc: None,
     };
     let cookie = music_u.map(str::trim).filter(|c| !c.is_empty());
-    // song_id ищется тем же открытым JSON-поиском NetEase, текст отдаёт шлюз.
+    // song_id ищется тем же открытым JSON-поиском NetEase; текст отдаёт GD,
+    // затем шлюзы (если заданы), затем официальный API с cookie.
     let id = resolve_candidates(&q, cookie).ok()?.first()?.id.clone();
     fetch_lyric(&id, music_u)
 }
 
-/// Текст по id: сначала шлюзы, потом официальный API с cookie.
+/// Текст по id: сначала GD (быстрый бесплатный шлюз), затем шлюзы (если заданы),
+/// потом официальный API с cookie MUSIC_U.
 fn fetch_lyric(id: &str, music_u: Option<&str>) -> Option<String> {
+    if let Some(text) = gd_lyric(id) {
+        return Some(text);
+    }
     let pool = NeteaseGatewayPool::global();
     if let Ok(text) = pool.try_each(|base| {
         let urls = lyric_urls(base, id);
@@ -1123,6 +1319,142 @@ mod tests {
         // длительности нет — фильтр не судит, но ремикс отсекается по названию
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].id, "976924");
+    }
+
+    // ---------- GD Studio: ответы поиска ----------
+
+    const GD_Q: TrackQuery<'static> = TrackQuery {
+        artist: "Chanmina",
+        title: "TEST ME",
+        duration: None,
+        isrc: None,
+    };
+
+    #[test]
+    fn gd_search_shapes_url_id_and_id() {
+        // GD: `url_id` строкой и `id` числом, исполнитель массивом строк
+        let v = json!([
+            {"url_id":"3336542475","id":3336542475i64,"name":"TEST ME","artist":["ちゃんみな"],"album":"TEST ME"},
+            {"id":"2","name":"TEST ME (sped up)","artist":["ちゃんみな"]}
+        ]);
+        let c = collect_candidates(&v, &GD_Q);
+        // письменность исполнителя разная с запросом — длительности у GD нет,
+        // но вариант записи (sped up) отсекается по слову-метке
+        assert_eq!(c.len(), 1, "спед-ап отсекается по названию");
+        assert_eq!(c[0].id, "3336542475");
+        assert_eq!(c[0].artist, "ちゃんみな");
+        // `id` без `url_id` (другой источник GD) — берётся id
+        let v = json!([{"id":"777","name":"TEST ME","artist":"Chanmina"}]);
+        let c = collect_candidates(&v, &GD_Q);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].id, "777");
+        // несколько артистов массивом — все попадают в строку исполнителя
+        let v = json!([{"url_id":"9","name":"TEST ME","artist":["Chanmina","AKLO"]}]);
+        let c = collect_candidates(&v, &GD_Q);
+        assert_eq!(c[0].artist, "Chanmina, AKLO");
+        // запись без id — мимо
+        let v = json!([{"name":"TEST ME","artist":"Chanmina"}]);
+        assert!(collect_candidates(&v, &GD_Q).is_empty());
+    }
+
+    // ---------- GD Studio: gate по br и источники ----------
+
+    #[test]
+    fn gd_br_gate_rejects_mp3_and_accepts_flac() {
+        // «килобиты» GD: 999 (24-бит) и 740 (16-бит) — lossless; 320/128 — mp3
+        assert!(gd_br_is_lossless(
+            &json!({"url":"https://cdn/x.flac","br":999,"size":1})
+        ));
+        assert!(gd_br_is_lossless(
+            &json!({"url":"https://cdn/x.flac","br":740,"size":1})
+        ));
+        assert!(!gd_br_is_lossless(
+            &json!({"url":"https://cdn/x.mp3","br":320,"size":1})
+        ));
+        assert!(!gd_br_is_lossless(
+            &json!({"url":"https://cdn/x.mp3","br":128})
+        ));
+        // нет br в ответе — не lossless
+        assert!(!gd_br_is_lossless(&json!({"url":"https://cdn/x","size":1})));
+    }
+
+    #[test]
+    fn gd_stream_url_missing_means_no() {
+        // url есть — годится; нет url (или не http) — «здесь нет», повтор с br=740
+        assert_eq!(
+            urls_from_value(&json!({"url":"https://cdn/x.flac","br":999})),
+            ["https://cdn/x.flac"]
+        );
+        assert!(urls_from_value(&json!({"br":999,"size":100})).is_empty());
+    }
+
+    #[test]
+    fn gd_kuwo_fallback_only_after_netease_fails() {
+        // netease удался — kuwo не трогается
+        let mut seen: Vec<String> = Vec::new();
+        let r = try_gd_sources(|source| {
+            seen.push(source.to_string());
+            if source == "netease" {
+                Ok(Some(1u32))
+            } else {
+                Ok(None)
+            }
+        });
+        assert_eq!(r, Ok(Some(1)));
+        assert_eq!(seen, ["netease"]);
+        // netease не дал lossless — идёт kuwo-фоллбэк на том же шлюзе
+        seen.clear();
+        let r = try_gd_sources(|source| {
+            seen.push(source.to_string());
+            Ok::<Option<u32>, String>(None)
+        });
+        assert_eq!(r, Ok(None));
+        assert_eq!(seen, ["netease", "kuwo"]);
+        // сеть/шлюз упали — сразу Err вниз каскада, kuwo не трогается
+        seen.clear();
+        let r = try_gd_sources(|source| {
+            seen.push(source.to_string());
+            if source == "netease" {
+                Err("сеть".into())
+            } else {
+                Ok::<Option<u32>, String>(None)
+            }
+        });
+        assert_eq!(r, Err("сеть".to_string()));
+        assert_eq!(seen, ["netease"]);
+        assert_eq!(GD_SOURCES, ["netease", "kuwo"]);
+    }
+
+    /// Запросы к GD короткие: 8 с на ответ, 5 с на соединение, без повторов —
+    /// каскад не подвисает, источник мгновенно уводится вниз.
+    #[test]
+    fn gd_timeout_constants() {
+        assert_eq!(GD_SECS, 8);
+        assert_eq!(CONNECT_SECS, 5);
+        assert_eq!(GD_BR_STEPS, ["999", "740"]);
+        assert!((GD_MIN_BR - 740.0).abs() < f64::EPSILON);
+        assert_eq!(GD_SEARCH_COUNT, 5);
+    }
+
+    #[test]
+    fn gd_urls_shapes() {
+        let u = gd_search_url("netease", "Yorushika 花に亡霊");
+        assert!(
+            u.starts_with("https://gdstudio.xyz/?types=search&source=netease&name="),
+            "{u}"
+        );
+        assert!(u.contains("count=5") && u.contains("pages=1"), "{u}");
+        assert!(u.contains("%E8%8A%B1"), "CJK кодируется: {u}");
+        // kuwo — тот же шлюз, другой source
+        let u = gd_search_url("kuwo", "test");
+        assert!(u.contains("source=kuwo"), "{u}");
+        let u = gd_stream_url("netease", "3336542475", "999");
+        assert_eq!(
+            u,
+            "https://gdstudio.xyz/?types=url&source=netease&id=3336542475&br=999"
+        );
+        let u = gd_lyric_url("123");
+        assert_eq!(u, "https://gdstudio.xyz/?types=lyric&source=netease&id=123");
     }
 
     #[test]
@@ -1367,9 +1699,11 @@ mod tests {
             normalize_base("api.example.com/"),
             "https://api.example.com"
         );
-        // встроенный список непустой и нормализованный
-        assert!(!NeteaseGatewayPool::from_env().bases().is_empty());
-        assert_eq!(BUILTIN_GATEWAYS, ["https://api.injahow.cn/meting/"]);
+        // Встроенного списка больше нет: без VGD_NETEASE_GATEWAYS пул пустой,
+        // основной бэкенд — GD Studio, а переменная включают старый Meting/NCMA-пул.
+        assert!(NeteaseGatewayPool::new(Vec::new()).bases().is_empty());
+        let r: Result<u32, String> = NeteaseGatewayPool::new(Vec::new()).try_each(|_| Ok(1));
+        assert_eq!(r, Err("шлюзы netease не заданы".to_string()));
     }
 
     /// Поиск song_id идёт через открытый JSON NetEase (163.com), а не через шлюзы.
