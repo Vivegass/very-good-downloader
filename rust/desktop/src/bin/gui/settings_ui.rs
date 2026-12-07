@@ -52,7 +52,7 @@ impl SettingsUi {
     pub(crate) fn new(extension: bool) -> Self {
         Self {
             active: Some(if extension {
-                SettingsTab::Accounts
+                SettingsTab::Appearance
             } else {
                 SettingsTab::General
             }),
@@ -205,12 +205,12 @@ impl App {
         let before = self.s.clone();
         if std::mem::take(&mut self.settings_ui.extension_jump_pending) {
             self.set_search.clear();
-            self.settings_ui.active = Some(SettingsTab::Accounts);
+            self.settings_ui.active = Some(SettingsTab::Appearance);
             let now = ctx.input(|i| i.time);
             SET_JUMP.with(|jump| {
                 *jump.borrow_mut() = Some((
-                    "аккаунты и доступ / интеграции".into(),
-                    "расширение для браузера".into(),
+                    "вид и обновления / интеграции".into(),
+                    "расширение браузера".into(),
                     now,
                     false,
                 ));
@@ -1146,7 +1146,6 @@ impl App {
                 }
             });
         });
-        self.ui_integrations(ui);
         self.ui_lan(ui);
         self.ui_list_accounts(ui, extension);
     }
@@ -1592,10 +1591,14 @@ impl App {
     }
 
     fn ui_integrations(&mut self, ui: &mut egui::Ui) {
-        section(ui, SettingsTab::Accounts, "интеграции");
-        self.ui_extension(ui);
-        ui.add_space(ui_kit::Spacing::current().sm);
-        self.ui_spotify_app(ui);
+        section(ui, SettingsTab::Appearance, "интеграции");
+        self.ui_extension_wizard(ui);
+        ui_kit::SettingCard::show(ui, |ui| {
+            self.ui_extension_row(ui);
+            ui_kit::SettingCard::divider(ui);
+            self.ui_spotify_row(ui);
+        });
+        self.ui_extension_steps(ui);
     }
 
     fn browser_buttons(&mut self, ui: &mut egui::Ui) {
@@ -1613,17 +1616,21 @@ impl App {
             }
         }
         for (name, exe, page) in browsers.iter().rev() {
-            if small_button(name).show(ui).clicked() {
+            let label: &str = if *name == "Яндекс.Браузер" {
+                "Яндекс"
+            } else {
+                name
+            };
+            if small_button(label).show(ui).clicked() {
                 self.install_extension(name, &exe.clone(), page);
             }
         }
     }
 
-    fn ui_extension(&mut self, ui: &mut egui::Ui) {
+    /// Мастер первого запуска: выбор браузера до появления строки в настройках.
+    fn ui_extension_wizard(&mut self, ui: &mut egui::Ui) {
         let seen = ipc::extension_version()
             .or_else(|| (!self.s.ext_version.is_empty()).then(|| self.s.ext_version.clone()));
-        let browsers_available =
-            !vgd::appinfo::browsers().is_empty() || vgd::appinfo::firefox().is_some();
         if self.ext_wizard && seen.is_none() {
             egui::Frame::new()
                 .fill(pal().ok_bg)
@@ -1643,19 +1650,36 @@ impl App {
                 });
             ui.add_space(6.0);
         }
-        ui_kit::SettingCard::show(ui, |ui| {
-            indexed_row(ui, "расширение для браузера", "кнопки ↓ на youtube, spotify, soundcloud, яндекс музыке, apple music, vk и других сайтах", Some(ui_kit::StatusBadge::new(if seen.is_some() { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if seen.is_some() { "подключено" } else { "не подключено" })), |_| {});
-            if seen.is_none() || browsers_available {
-                ui_kit::SettingCard::divider(ui);
-                indexed_row(
-                    ui,
-                    "установить в браузер",
-                    "программа подготовит расширение и откроет страницу установки",
-                    None,
-                    |ui| self.browser_buttons(ui),
-                );
-            }
-        });
+    }
+
+    /// Одна строка: название + статус слева, компактные кнопки установки справа.
+    fn ui_extension_row(&mut self, ui: &mut egui::Ui) {
+        let seen = ipc::extension_version()
+            .or_else(|| (!self.s.ext_version.is_empty()).then(|| self.s.ext_version.clone()));
+        let browsers_available =
+            !vgd::appinfo::browsers().is_empty() || vgd::appinfo::firefox().is_some();
+        indexed_row(
+            ui,
+            "расширение браузера",
+            "кнопки ↓ на youtube, spotify, soundcloud, яндекс музыке, apple music, vk и других сайтах; установка в chrome, edge, яндекс браузер и firefox",
+            Some(ui_kit::StatusBadge::new(
+                if seen.is_some() { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
+                if seen.is_some() { "подключено" } else { "не подключено" },
+            )),
+            |ui| {
+                if browsers_available {
+                    self.browser_buttons(ui);
+                } else {
+                    ui.label(ui_kit::caption(
+                        "браузеры не найдены",
+                        ui_kit::CaptionTone::Muted,
+                    ));
+                }
+            },
+        );
+    }
+
+    fn ui_extension_steps(&mut self, ui: &mut egui::Ui) {
         if let Some(name) = self.ext_steps {
             ui.add_space(6.0);
             egui::Frame::new()
@@ -1694,7 +1718,7 @@ impl App {
         }
     }
 
-    fn ui_spotify_app(&mut self, ui: &mut egui::Ui) {
+    fn ui_spotify_row(&mut self, ui: &mut egui::Ui) {
         use vgd::spotify_app::Status;
         let now = ui.input(|i| i.time);
         let id = egui::Id::unique("spotify-status");
@@ -1720,29 +1744,27 @@ impl App {
             ),
             Status::NoSpotify => ("spotify не найден", ui_kit::StatusKind::Neutral),
         };
-        ui_kit::SettingCard::show(ui, |ui| {
-            indexed_row(ui, "приложение spotify", "кнопки скачивания в интерфейсе spotify через spicetify; автоматическое восстановление после обновлений", Some(ui_kit::StatusBadge::new(kind, text)), |ui| {
-                if self.s.spotify_app && small_button("не следить").show(ui).clicked() {
-                    self.s.spotify_app = false;
-                    if let Ok(exe) = std::env::current_exe() {
-                        vgd::spotify_app::set_autorepair(false, &exe);
-                    }
+        indexed_row(ui, "приложение spotify", "кнопки скачивания в интерфейсе spotify через spicetify; автоматическое восстановление после обновлений", Some(ui_kit::StatusBadge::new(kind, text)), |ui| {
+            if self.s.spotify_app && small_button("не следить").show(ui).clicked() {
+                self.s.spotify_app = false;
+                if let Ok(exe) = std::env::current_exe() {
+                    vgd::spotify_app::set_autorepair(false, &exe);
                 }
-                let can = matches!(status, Status::On | Status::Off) && !self.side_task;
-                if small_button(if status == Status::On { "переустановить" } else { "установить" }).enabled(can).show(ui).clicked() && can {
-                    self.side_task = true;
-                    self.status = "ставлю кнопки в spotify (spotify перезапустится)…".into();
-                    let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                    std::thread::spawn(move || {
-                        let log_tx = tx.clone();
-                        let result = vgd::spotify_app::install(true, &|message| {
-                            let _ = log_tx.send(Event::Log(message));
-                        });
-                        let _ = tx.send(Event::SpotifyDone(result));
-                        ctx.request_repaint();
+            }
+            let can = matches!(status, Status::On | Status::Off) && !self.side_task;
+            if small_button(if status == Status::On { "переустановить" } else { "установить" }).enabled(can).show(ui).clicked() && can {
+                self.side_task = true;
+                self.status = "ставлю кнопки в spotify (spotify перезапустится)…".into();
+                let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let log_tx = tx.clone();
+                    let result = vgd::spotify_app::install(true, &|message| {
+                        let _ = log_tx.send(Event::Log(message));
                     });
-                }
-            });
+                    let _ = tx.send(Event::SpotifyDone(result));
+                    ctx.request_repaint();
+                });
+            }
         });
     }
 
@@ -1834,6 +1856,7 @@ impl App {
         });
         section(ui, SettingsTab::Appearance, "оформление");
         self.ui_appearance(ui);
+        self.ui_integrations(ui);
         section(ui, SettingsTab::Appearance, "обновления");
         ui_kit::SettingCard::show(ui, |ui| {
             let version = format!("yt-dlp {}", self.ytdlp);
