@@ -78,6 +78,13 @@ async function ticketStatus(ticket) {
 async function download(rawUrl, tabId) {
   const url = cleanUrl(rawUrl);
   if (!/^https?:\/\//i.test(url)) return { ok: false, error: "это не ссылка на страницу" };
+  // Окно входа в аккаунт (программа открывает сайт с меткой #vgd-login, чтобы взять куки) —
+  // не загрузка: никогда не идёт в очередь.
+  if (url.includes("#vgd-login")) return { ok: false, error: "это окно входа, а не загрузка" };
+  // Главная bandcamp.com без трека/альбома — тоже не загрузка (иначе «Unsupported URL» в очереди).
+  if (/^https?:\/\/(www\.)?bandcamp\.com\/?([?#].*)?$/i.test(url)) {
+    return { ok: false, error: "откройте на Bandcamp трек или альбом" };
+  }
   const res = await postJson({ url });
   if (res) {
     flash(tabId, "✓", "#2e7d32");

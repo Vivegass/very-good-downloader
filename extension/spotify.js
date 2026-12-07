@@ -31,6 +31,53 @@
     return header?.querySelector('a[href*="/artist/"]')?.textContent.trim() || "";
   }
 
+  /** Исполнитель со страницы: заголовок страницы исполнителя или шапка альбома,
+   *  у трека — og:description («… on Spotify. Artist · Track»). В строках альбома и страницы
+   *  исполнителя ссылки на исполнителя нет — без этого треки уходили без исполнителя.
+   *  На плейлисте фолбэка нет: там у каждого трека свой исполнитель. */
+  function pageArtist() {
+    if (isArtist()) {
+      return document.querySelector('[data-testid="entityTitle"], main h1')?.textContent.trim() || "";
+    }
+    if (isTrack()) {
+      const d = document.querySelector('meta[property="og:description"]')?.content || "";
+      if (/Spotify\.\s*(.+?)\s*·/.test(d)) return /Spotify\.\s*(.+?)\s*·/.exec(d)[1].trim();
+    }
+    return albumArtist();
+  }
+
+  /** Сведения трека из встраиваемого плеера open.spotify.com (страница открыта — тот же
+   *  источник, без ключей): точные исполнитель, длительность и 30-секундный отрывок
+   *  (p.scdn.co/mp3-preview) — эталон для сверки по звуку в программе. */
+  async function embedMeta(id) {
+    try {
+      const r = await fetch("/embed/track/" + id, { credentials: "omit" });
+      if (!r.ok) return null;
+      const m = /<script id="__NEXT_DATA__"[^>]*>([^<]+)<\/script>/.exec(await r.text());
+      if (!m) return null;
+      const e = JSON.parse(m[1])?.props?.pageProps?.state?.data?.entity;
+      if (!e?.name) return null;
+      return {
+        title: e.name,
+        artist: (e.artists || []).map((a) => a.name).filter(Boolean).join(", "),
+        duration: e.duration ? Math.round(e.duration / 1000) : undefined,
+        preview_url: e.audioPreview?.url?.startsWith("http") ? e.audioPreview.url : undefined,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Дополнить трек из встраиваемого плеера, если исполнителя или отрывка не хватает. */
+  async function enrich(t) {
+    if (t?.id && (!t.artist || !t.preview_url)) {
+      try {
+        Object.assign(t, Object.fromEntries(Object.entries((await embedMeta(t.id)) || {}).filter(([, v]) => v !== undefined)));
+      } catch {}
+    }
+    return t;
+  }
+
   function rowCells(r) {
     return [...r.querySelectorAll('[role="gridcell"]')];
   }
@@ -71,7 +118,7 @@
       idx: row ? +row.getAttribute("aria-rowindex") : 0,
       id,
       title,
-      artist: linkedArtists.join(", ") || textArtists || albumArtist(),
+      artist: linkedArtists.join(", ") || textArtists || pageArtist(),
       album: albumText,
       duration: VGD.toSeconds(rowDuration(r)?.textContent),
     };
@@ -205,7 +252,7 @@
   function placePlayer() {
     const w = document.querySelector('[data-testid="now-playing-widget"]');
     if (!w || w.querySelector(".vgd-sp-player")) return;
-    const b = VGD.button("vgd-sp-row vgd-sp-player", "Скачать этот трек в Very Good Downloader", (btn) => {
+    const b = VGD.button("vgd-sp-row vgd-sp-player", "Скачать этот трек в Very Good Downloader", async (btn) => {
       const title = w.querySelector('[data-testid="context-item-link"]')?.textContent.trim();
       const artist = [...w.querySelectorAll('[data-testid="context-item-info-artist"]')]
         .map((a) => a.textContent.trim())
@@ -214,7 +261,8 @@
       const href = w.querySelector('a[href*="/track/"]')?.getAttribute("href") || "";
       const id = href.split("/track/")[1]?.split(/[?#]/)[0];
       if (!title) return VGD.toast("не понял, какой трек играет", "err");
-      VGD.sendTracks(BADGES.test(title) ? artist : title, "Spotify", [{ id, title, artist }], btn);
+      const t = await enrich({ id, title, artist });
+      VGD.sendTracks(BADGES.test(title) ? t.artist : title, "Spotify", [t], btn);
     });
     putAfterAdd(w, b);
   }
@@ -246,9 +294,9 @@
       if (r.querySelector('[data-vgd-btn="1"]')) return;
       const duration = rowDuration(r);
       if (!duration || !rowTrack(r)) return;
-      const b = VGD.button("vgd-sp-row", "Скачать трек в Very Good Downloader", (btn) => {
+      const b = VGD.button("vgd-sp-row", "Скачать трек в Very Good Downloader", async (btn) => {
         const t = rowTrack(r);
-        if (t) VGD.sendTracks(t.title, "Spotify", [t], btn);
+        if (t) VGD.sendTracks(t.title, "Spotify", [await enrich(t)], btn);
       });
       b.dataset.vgdBtn = "1";
       b.style.pointerEvents = "auto";
