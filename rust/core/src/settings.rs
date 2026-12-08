@@ -377,6 +377,9 @@ pub struct JobOpts {
     /// своя папка музыки на эту задачу; `None` — из настроек, пустая строка — `<out_dir>\Музыка`
     #[serde(default)]
     pub music_out_dir: Option<String>,
+    /// «оригинал без цензуры» на эту задачу (`None` — значение из настроек)
+    #[serde(default)]
+    pub prefer_uncensored: Option<bool>,
 }
 
 impl JobOpts {
