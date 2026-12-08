@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::appinfo::{command, data_dir};
-use vgd_core::khinsider_dl::{KhinsiderBackend, KHINSIDER_AGENT_JS};
+use vgd_core::khinsider_dl::{KhinsiderBackend, UA, KHINSIDER_AGENT_JS};
 
 fn webview_dir() -> PathBuf {
     data_dir().join("webview2")
@@ -90,18 +90,24 @@ fn start_agent() -> Result<Agent, String> {
         next: 1,
     };
     // Ждём, пока страница загрузится и скажет, пройдена ли проверка cloudflare.
-    let end = Instant::now() + Duration::from_secs(40);
-    let mut expired = false;
+    // Промежуточные состояния («челлендж автопроходится») — не фатально: агент сам
+    // пришлёт ready. На expired даём запас — фоновая проверка может автопройтись
+    // сразу после опроса и перезагрузить страницу в готовую.
+    let start = Instant::now();
+    let end = start + Duration::from_secs(40);
+    let mut expired_at: Option<Instant> = None;
     loop {
-        let left = end.saturating_duration_since(Instant::now());
+        let hard_end = expired_at.map_or(end, |t| t + Duration::from_secs(15));
+        let left = hard_end.saturating_duration_since(Instant::now());
         match a.rx.recv_timeout(left) {
             Ok(v) if v["type"] == "state" => {
                 if v["state"].as_str() == Some(vgd_core::khinsider_dl::STATE_READY) {
                     return Ok(a);
                 }
-                if v["state"].as_str() == Some(vgd_core::khinsider_dl::STATE_EXPIRED) {
-                    expired = true;
-                    break;
+                if v["state"].as_str() == Some(vgd_core::khinsider_dl::STATE_EXPIRED)
+                    && expired_at.is_none()
+                {
+                    expired_at = Some(Instant::now());
                 }
             }
             Ok(_) => {}
@@ -109,7 +115,7 @@ fn start_agent() -> Result<Agent, String> {
         }
     }
     let _ = a.child.kill();
-    Err(if expired {
+    Err(if expired_at.is_some() {
         "cloudflare_expired: проверка cloudflare в окне агента не пройдена".to_string()
     } else {
         "страница khinsider не загрузилась (нет связи или нужен webview2)".to_string()
@@ -168,7 +174,8 @@ fn call(url: &str) -> Result<String, String> {
         *guard = None;
         return Err("запрос khinsider прервался".into());
     }
-    let end = Instant::now() + Duration::from_secs(30);
+    // Челлендж сам проходится навигацией: челлендж (до 8 с) + навигация + fetch.
+    let end = Instant::now() + Duration::from_secs(45);
     loop {
         match a
             .rx
@@ -189,7 +196,7 @@ fn call(url: &str) -> Result<String, String> {
             Err(_) => {
                 let _ = a.child.kill();
                 *guard = None;
-                return Err("khinsider не ответил за 30 с".into());
+                return Err("khinsider не ответил за 45 с".into());
             }
         }
     }
@@ -207,13 +214,16 @@ pub fn run_window(login: bool) -> Result<(), String> {
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::window::WindowBuilder;
-    use wry::{WebContext, WebViewBuilder};
+    use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    // Скрытому агенту — реальный размер виртуального окна: Cloudflare Turnstile палит
+    // нулевые/крошечные innerWidth и innerHeight. Окну входа хватало 960×760.
+    let (w, h) = if login { (960.0, 760.0) } else { (1280.0, 800.0) };
     let window = WindowBuilder::new()
         .with_title("Проверка KHInsider — Very Good Downloader")
-        .with_inner_size(tao::dpi::LogicalSize::new(960.0, 760.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(w, h))
         .with_visible(login)
         .build(&event_loop)
         .map_err(|e| e.to_string())?;
@@ -224,13 +234,23 @@ pub fn run_window(login: bool) -> Result<(), String> {
         if let Ok(v) = serde_json::from_str::<Value>(body) {
             if v["type"] == "state" && login {
                 // окно проверки: состояние страницы (ready/expired) — в файл состояния;
-                // чистая страница — проверка пройдена, окно закрывается само
+                // чистая страница — проверка пройдена, окно закрывается само.
+                // Промежуточные состояния (челлендж автопроходится) в файл не пишем —
+                // только итог: ready | expired | none.
                 let state = v["state"]
                     .as_str()
                     .unwrap_or(vgd_core::khinsider_dl::STATE_NONE);
-                let _ = vgd_core::khinsider_dl::write_state(state);
-                if state == vgd_core::khinsider_dl::STATE_READY {
-                    let _ = proxy_state.send_event(UserEvent::Quit);
+                let final_state = matches!(
+                    state,
+                    vgd_core::khinsider_dl::STATE_READY
+                        | vgd_core::khinsider_dl::STATE_EXPIRED
+                        | vgd_core::khinsider_dl::STATE_NONE
+                );
+                if final_state {
+                    let _ = vgd_core::khinsider_dl::write_state(state);
+                    if state == vgd_core::khinsider_dl::STATE_READY {
+                        let _ = proxy_state.send_event(UserEvent::Quit);
+                    }
                 }
             }
         }
@@ -244,8 +264,19 @@ pub fn run_window(login: bool) -> Result<(), String> {
     // Оба окна на downloads.khinsider.com: куку cloudflare выдаёт именно этот
     // поддомен, на нём же работают и агент, и все страницы сайта.
     let url = "https://downloads.khinsider.com/";
+    // Stealth против палева автоматизации: без флагов управления браузером
+    // (navigator.webdriver) и с тем же свежим UA, что у запросов ядра
+    // (`khinsider_dl::UA`) — Cloudflare сверяет заголовки и JS-окружение между
+    // собой. Аргументы заменяют дефолтные wry, поэтому msWebOOUI-набор возвращаем.
+    // UA дублируем и свойством WebView2 (SetUserAgent): оно надёжнее командной строки.
+    let stealth = format!(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+         --disable-blink-features=AutomationControlled --user-agent=\"{UA}\""
+    );
     let webview = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_url(url)
+        .with_user_agent(UA)
+        .with_additional_browser_args(&stealth)
         .with_initialization_script(KHINSIDER_AGENT_JS)
         .with_ipc_handler(ipc)
         .build(&window)

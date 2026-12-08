@@ -14,14 +14,18 @@
 //! Ссылки проверяются: файлы — только http(s) с публичного хоста и путём `/soundtracks/`
 //! или `/ost/`, обложки — только с хостов `vgmsite.com` / `vgmtreasurechest.com`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
 
 /// Домен KHInsider: страницы альбомов и треков живут только здесь.
 pub const HOST: &str = "downloads.khinsider.com";
 const BASE: &str = "https://downloads.khinsider.com";
-/// Заголовок как у браузера: пустой KHInsider встречает 403.
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
+/// Заголовок как у свежего Edge/Chrome: пустой KHInsider встречает 403, устаревший —
+/// палится Cloudflare. Константа одна на всё: и обычные запросы ядра, и скрытый
+/// WebView2-агент (`desktop/src/khinsider_web.rs`) — UA не должен различаться.
+pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
 /// Запрос с браузерным User-Agent, общим лимитом и повторами при сбоях.
 fn req(url: &str) -> crate::http::Request {
@@ -37,15 +41,102 @@ pub fn fetch(url: &str) -> Result<String, String> {
 }
 
 /// Признаки защиты Cloudflare: код 403/503, страница «Just a moment…», заголовок
-/// `cf-mitigated` (его ставит сам Cloudflare). Браузер пользователя эту проверку
-/// уже прошёл — оттуда список забирает расширение VGD.
+/// `cf-mitigated` (его ставит сам Cloudflare), скрипты `cf-chl` и виджет `cf-turnstile`.
+/// Браузер пользователя эту проверку уже прошёл — оттуда список забирает расширение VGD.
 pub fn cloudflare_block(status: u16, body: &str) -> Option<&'static str> {
     let lower = body.to_ascii_lowercase();
     let blocked = matches!(status, 403 | 503)
         || lower.contains("just a moment")
         || lower.contains("cf-mitigated")
-        || lower.contains("cf-chl");
+        || lower.contains("cf-chl")
+        || lower.contains("cf-turnstile");
     blocked.then_some("Cloudflare блокирует прямой запрос — используйте расширение VGD в браузере")
+}
+
+// ---------- кэш и человеческий темп (анти-бурст против Cloudflare) ----------
+
+/// Кэш страниц (альбомы, поиск) — память процесса, без диска. Альбом из плейлиста
+/// на 15 треков качает свою страницу ровно 1 раз: остальные треки берут её из кэша,
+/// и Cloudflare не видит очередей одинаковых запросов.
+static PAGE_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// Кэш поисковых запросов: текст запроса → `[(слаг альбома, название)]`.
+static SEARCH_CACHE: Mutex<Option<HashMap<String, Vec<(String, String)>>>> = Mutex::new(None);
+
+/// Кэш страниц (None — пустая): static не умеет const `HashMap::new`.
+fn page_map() -> MutexGuard<'static, Option<HashMap<String, String>>> {
+    PAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Кэш поиска (None — пустая).
+fn search_map() -> MutexGuard<'static, Option<HashMap<String, Vec<(String, String)>>>> {
+    SEARCH_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Предел кэша: при переполнении удаляем произвольную старую запись (каждая —
+/// страница альбома или поиска, больше пары сотен килобайт и не бывает).
+const CACHE_MAX: usize = 128;
+
+fn cache_get(url: &str) -> Option<String> {
+    page_map()
+        .as_ref()
+        .and_then(|m| m.get(url).cloned())
+}
+
+fn cache_put(url: &str, html: &str) {
+    let mut g = page_map();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= CACHE_MAX && !m.contains_key(url) {
+        if let Some(old) = m.keys().next().cloned() {
+            m.remove(&old);
+        }
+    }
+    m.insert(url.to_string(), html.to_string());
+}
+
+fn search_cache_get(q: &str) -> Option<Vec<(String, String)>> {
+    search_map().as_ref().and_then(|m| m.get(q).cloned())
+}
+
+fn search_cache_put(q: &str, out: &[(String, String)]) {
+    let mut g = search_map();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= CACHE_MAX && !m.contains_key(q) {
+        if let Some(old) = m.keys().next().cloned() {
+            m.remove(&old);
+        }
+    }
+    m.insert(q.to_string(), out.to_vec());
+}
+
+/// Полная очистка обоих кэшей (для тестов: они идут параллельно и делят память).
+#[doc(hidden)]
+pub fn caches_clear_for_tests() {
+    *page_map() = None;
+    *search_map() = None;
+}
+
+/// Что имеет смысл кэшировать: страница альбома целиком (без страницы трека) и
+/// страницы поиска — контент статичный. Страницы треков каждый раз свои, файлы
+/// и так качаются по прямым ссылкам.
+fn cacheable(url: &str) -> bool {
+    if let Some((_, track)) = album_path(url) {
+        return track.is_none();
+    }
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case(HOST) && path.starts_with("search?")
+}
+
+/// Человеческая пауза перед каждым реальным запросом к сайту: 1.2–2.0 с случайного
+/// джиттера, чтобы не стрелять очередями по 4 запроса/с. Ретраи внутри
+/// `req().send()` паузу не размножают — она одна на запрос.
+fn jitter() {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let extra = u64::from(t.subsec_nanos()) % 800;
+    std::thread::sleep(Duration::from_millis(1200 + extra));
 }
 
 // ---------- агент: «невидимый браузер» с khinsider.com ----------
@@ -130,11 +221,37 @@ pub fn state_ready() -> bool {
 }
 
 /// Маршрутизация страниц: единый вход для `fetch` и `search_albums`.
+/// 0) кэш (альбомы, поиск) — без сети и без пауз; дальше по живому запросу:
 /// 1) агент зарегистрирован и `state == ready` → `direct_fetch` (куки пользователя);
 ///    Err с `cloudflare_expired` → пометить проверку устаревшей и вернуть понятную ошибку,
 ///    остальные ошибки агента (не запустился, таймаут) → обычный HTTP.
-/// 2) иначе обычный HTTP; cloudflare-блок при готовом состоянии — проверка устарела.
+/// 2) иначе обычный HTTP; перед ним человеческая пауза; cloudflare-блок при готовом
+///    состоянии — проверка устарела.
 fn page_html(url: &str) -> Result<String, String> {
+    let mut net = |u: &str| page_html_net(u);
+    page_html_cached(url, &mut net)
+}
+
+/// Кэширующая обёртка над подменяемой сетью — тесты кэша без сети и пауз.
+/// Пауза (джиттер) живёт в [`page_html_net`], поэтому здесь её не видно.
+fn page_html_cached(
+    url: &str,
+    net: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    if let Some(hit) = cache_get(url) {
+        return Ok(hit);
+    }
+    let html = net(url)?;
+    if cacheable(url) {
+        cache_put(url, &html);
+    }
+    Ok(html)
+}
+
+/// Реальная загрузка страницы (сеть): агент при готовой проверке, иначе обычный HTTP.
+/// Пауза — одна на живой запрос, до любой из веток.
+fn page_html_net(url: &str) -> Result<String, String> {
+    jitter();
     let ready = state_ready();
     if ready {
         if let Some(b) = backend() {
@@ -620,16 +737,38 @@ pub fn pick_file(files: &[(String, String)], lossless: bool) -> Option<(String, 
 /// названия альбомов. Страница альбома вместо списка (единственное совпадение
 /// переадресует) — единственный точный ответ.
 pub fn search_albums(q: &str) -> Result<Vec<(String, String)>, String> {
+    let mut fetch = |u: &str| page_html(u);
+    search_albums_cached(q, &mut fetch)
+}
+
+/// Поиск с кэшем запросов и подменяемым fetch страниц — общий код для сети и тестов.
+fn search_albums_cached(
+    q: &str,
+    fetch: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<Vec<(String, String)>, String> {
     let q = q.trim();
     if q.is_empty() {
         return Ok(Vec::new());
     }
+    if let Some(hit) = search_cache_get(q) {
+        return Ok(hit);
+    }
+    let out = search_pages(q, fetch)?;
+    search_cache_put(q, &out);
+    Ok(out)
+}
+
+/// Два запроса подряд (по названиям песен, затем по названиям альбомов) — сама сеть.
+fn search_pages(
+    q: &str,
+    fetch: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for path in [
         format!("/search?search={}&type=song&sort=name", urlencode(q)),
         format!("/search?search={}", urlencode(q)),
     ] {
-        let html = page_html(&format!("{BASE}{path}"))?;
+        let html = fetch(&format!("{BASE}{path}"))?;
         if let Some(album) = redirected_album(&html) {
             return Ok(vec![(album, String::new())]);
         }
@@ -1033,6 +1172,8 @@ mod tests {
         let hint = "Cloudflare блокирует прямой запрос — используйте расширение VGD в браузере";
         assert_eq!(cloudflare_block(403, "<html>Forbidden</html>"), Some(hint));
         assert_eq!(cloudflare_block(503, ""), Some(hint));
+        assert_eq!(cloudflare_block(403, "<title>Just a moment...</title>"), Some(hint));
+        assert_eq!(cloudflare_block(503, "<p>JUST A MOMENT…</p>"), Some(hint));
         assert_eq!(
             cloudflare_block(200, "<title>Just a moment...</title>"),
             Some(hint)
@@ -1043,6 +1184,10 @@ mod tests {
         );
         assert_eq!(
             cloudflare_block(200, "<html>cf-chl-widget</html>"),
+            Some(hint)
+        );
+        assert_eq!(
+            cloudflare_block(429, "<html>cf-turnstile интерактивная проверка</html>"),
             Some(hint)
         );
         // Обычная страница альбома не считается блокировкой.
@@ -1119,5 +1264,81 @@ mod tests {
     /// готов ли state-файл (та же проверка, что в state_ready, но по заданному пути).
     fn state_file_ready_at(path: &Path) -> bool {
         read_state_at(path) == STATE_READY
+    }
+
+    // ---------- кэш и джиттер ----------
+
+    /// Замок сериализации тестов, трогающих общий кэш (тесты идут параллельно).
+    static CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Повторный запрос той же страницы альбома — из кэша: сетевой вызов ровно один.
+    /// Страницы треков и чужие страницы не кэшируются.
+    #[test]
+    fn album_page_cached_no_second_network_call() {
+        let _g = CACHE_LOCK.lock().unwrap();
+        caches_clear_for_tests();
+        let url = album_url("cache-album");
+        let calls = std::cell::Cell::new(0);
+        let mut net = |u: &str| {
+            calls.set(calls.get() + 1);
+            Ok(format!(
+                "<h2>альбом</h2><table id=\"songlist\"></table> #{} из {u}",
+                calls.get()
+            ))
+        };
+        let first = page_html_cached(&url, &mut net).unwrap();
+        let second = page_html_cached(&url, &mut net).unwrap();
+        assert_eq!(calls.get(), 1, "второй запрос страницы альбома должен идти в кэш");
+        assert_eq!(first, second, "кэш-попадание отдаёт тот же html");
+        // страница трека каждый раз своя — в кэш не попадает
+        let track = track_page_url("cache-album", "01.%20Song.mp3");
+        page_html_cached(&track, &mut net).unwrap();
+        page_html_cached(&track, &mut net).unwrap();
+        assert_eq!(calls.get(), 3);
+    }
+
+    /// Повторный поиск по тому же запросу — из кэша запросов: fetch страниц один.
+    #[test]
+    fn search_query_cached_no_second_network_call() {
+        let _g = CACHE_LOCK.lock().unwrap();
+        caches_clear_for_tests();
+        let calls = std::cell::Cell::new(0);
+        let mut fetch = |_u: &str| {
+            calls.set(calls.get() + 1);
+            Ok(SEARCH_HTML.to_string())
+        };
+        let a = search_albums_cached("jdun", &mut fetch).unwrap();
+        let b = search_albums_cached("jdun", &mut fetch).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(calls.get(), 1, "повторный поиск — из кэша, без сети");
+        // другой запрос — снова сеть (первая страница поиска непустая, второй нет)
+        let _ = search_albums_cached("другой запрос", &mut fetch).unwrap();
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn cacheable_pages_only() {
+        assert!(cacheable(&album_url("a-2021")));
+        assert!(!cacheable(&track_page_url("a-2021", "01.%20Song.mp3")));
+        assert!(cacheable(
+            "https://downloads.khinsider.com/search?search=jdun&type=song&sort=name"
+        ));
+        assert!(!cacheable("https://example.com/search?search=jdun"));
+        assert!(!cacheable("https://downloads.khinsider.com/forums/index.php"));
+    }
+
+    /// Кэш ограничен: при переполнении старые записи вытесняются, размер не растёт.
+    #[test]
+    fn cache_is_bounded() {
+        let _g = CACHE_LOCK.lock().unwrap();
+        caches_clear_for_tests();
+        for i in 0..CACHE_MAX * 2 {
+            cache_put(&album_url(&format!("overflow-{i}")), "<h2>x</h2>");
+        }
+        assert!(page_map().as_ref().map_or(0, |m| m.len()) <= CACHE_MAX);
+        // последний записанный остался
+        assert!(
+            cache_get(&album_url(&format!("overflow-{}", CACHE_MAX * 2 - 1))).is_some()
+        );
     }
 }
