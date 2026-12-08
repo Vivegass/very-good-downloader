@@ -904,8 +904,30 @@ impl SegmentedControl {
         value: &mut T,
         options: &[(T, String)],
     ) -> bool {
-        segmented_renderer(ui, value, options, Heights::current().control, 13.5, false)
+        segmented_renderer(
+            ui,
+            value,
+            options,
+            Heights::current().control,
+            13.5,
+            false,
+            None,
+        )
     }
+}
+
+/// Подсказка на каждом пункте: те же размеры, что у `legacy_segmented`.
+pub(crate) fn legacy_segmented_tips<T: PartialEq + Clone>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: &[(T, String, &str)],
+) -> bool {
+    let pairs: Vec<(T, String)> = options
+        .iter()
+        .map(|(v, l, _)| (v.clone(), l.clone()))
+        .collect();
+    let tips: Vec<&str> = options.iter().map(|(_, _, t)| *t).collect();
+    segmented_renderer(ui, value, &pairs, dens(30.0), 13.0, true, Some(&tips))
 }
 
 fn segmented_renderer<T: PartialEq + Clone>(
@@ -915,6 +937,7 @@ fn segmented_renderer<T: PartialEq + Clone>(
     height: f32,
     font_size: f32,
     legacy_metrics: bool,
+    tips: Option<&[&str]>,
 ) -> bool {
     let mut changed = false;
     let font = FontId::monospace(font_size);
@@ -946,12 +969,23 @@ fn segmented_renderer<T: PartialEq + Clone>(
             ui.set_width((total - 6.0).max(0.0));
             ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
             ui.horizontal(|ui| {
-                let mut items: Vec<(&(T, String), f32)> =
-                    options.iter().zip(item_widths.iter().copied()).collect();
+                // Подсказка привязана к пункту, а не к позиции на экране: RTL меняет порядок отображения.
+                let mut items: Vec<(&(T, String), f32, Option<&str>)> = options
+                    .iter()
+                    .enumerate()
+                    .zip(item_widths.iter().copied())
+                    .map(|((i, option_label), item_width)| {
+                        (
+                            option_label,
+                            item_width,
+                            tips.and_then(|t| t.get(i).copied()),
+                        )
+                    })
+                    .collect();
                 if rtl {
                     items.reverse();
                 }
-                for ((option, label), item_width) in items {
+                for ((option, label), item_width, tip) in items {
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::new(item_width, height), Sense::click());
                     let selected = option == value;
@@ -983,6 +1017,11 @@ fn segmented_renderer<T: PartialEq + Clone>(
                         font.clone(),
                         color,
                     );
+                    let resp = if let Some(tip) = tip {
+                        resp.on_hover_text(tip)
+                    } else {
+                        resp
+                    };
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if resp.clicked() && !selected {
                         *value = option.clone();
@@ -999,7 +1038,7 @@ pub(crate) fn legacy_segmented<T: PartialEq + Clone>(
     value: &mut T,
     options: &[(T, String)],
 ) -> bool {
-    segmented_renderer(ui, value, options, dens(30.0), 13.0, true)
+    segmented_renderer(ui, value, options, dens(30.0), 13.0, true, None)
 }
 
 // ---------- фильтры ----------

@@ -16,7 +16,10 @@ use vgd::appinfo::{open_path, reveal, APP_NAME, APP_VERSION};
 use vgd::downloader::{plan_existing, update_ytdlp, ytdlp_version};
 use vgd::ipc;
 use vgd::queue::{Event as QEvent, Job, Outcome, Queue, State, TicketState};
-use vgd::settings::{JobOpts, Settings, Subscription, BROWSERS};
+use vgd::settings::{
+    JobOpts, MainMode, MusicFileFormat, MusicFolderLayout, MusicPreset, NoFlacAction, Settings,
+    Subscription, BROWSERS,
+};
 use vgd::sort::{apply_plan, default_topics, load_topics, save_topics, Topics};
 use vgd::theme::{self, Rgb, Theme};
 
@@ -530,6 +533,53 @@ enum Action {
     Open(Vec<String>),
 }
 
+/// Черновик музыкальных карточек «параметров»: значения для следующих ссылок,
+/// общие настройки не меняют (см. `.swarm-presets/CONTRACT.md`, раздел 3.3).
+/// Инициализируется из настроек, подгоняется под выбранный пресет.
+#[derive(Clone, Copy)]
+struct MusicDraft {
+    file_format: MusicFileFormat,
+    lyrics_lrc: bool,
+    no_flac_action: NoFlacAction,
+    verify_audio: bool,
+    folder_layout: MusicFolderLayout,
+}
+
+impl MusicDraft {
+    fn from_settings(s: &Settings) -> Self {
+        MusicDraft {
+            file_format: s.music_file_format,
+            lyrics_lrc: s.lyrics_lrc,
+            no_flac_action: s.no_flac_action,
+            verify_audio: s.verify_audio,
+            folder_layout: s.music_folder_layout,
+        }
+    }
+
+    /// Подогнать черновик под пресет: недоступные для пресета значения сбрасываются,
+    /// «если нет flac» фиксируется по умолчанию пресета (в hi-res — только «пропускать»).
+    fn clamp_to_preset(&mut self, preset: MusicPreset) {
+        match preset {
+            MusicPreset::HiRes => {
+                self.no_flac_action = NoFlacAction::Skip;
+                if matches!(
+                    self.file_format,
+                    MusicFileFormat::Mp3 | MusicFileFormat::Opus
+                ) {
+                    self.file_format = MusicFileFormat::Auto;
+                }
+            }
+            MusicPreset::Medium => {
+                self.no_flac_action = NoFlacAction::BestLossy;
+                if self.file_format == MusicFileFormat::Flac {
+                    self.file_format = MusicFileFormat::Auto;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct App {
     page: Page,
     s: Settings,
@@ -571,6 +621,11 @@ struct App {
     /// параметры для следующих ссылок: фрагмент, только звук
     next_opts: JobOpts,
     show_opts: bool,
+    /// шпаргалка по источникам: открытое модальное окно и скрытая навсегда плашка
+    guide_open: bool,
+    guide_banner_hidden: bool,
+    /// музыкальные карточки «параметров»: черновик на следующие ссылки
+    music_draft: MusicDraft,
     /// строка поиска на странице настроек
     set_search: String,
     /// выбранный раздел и временное состояние блоков настроек
@@ -712,6 +767,9 @@ impl App {
             Some("subs") => Page::Subs,
             _ => Page::Download,
         };
+        // Черновик музыкальных карточек — из настроек, с поправкой на выбранный пресет.
+        let mut music_draft = MusicDraft::from_settings(&s);
+        music_draft.clamp_to_preset(s.effective_music_preset());
         Self {
             page,
             q: {
@@ -755,6 +813,9 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             next_opts: JobOpts::default(),
             show_opts: opts_open,
+            guide_open: false,
+            guide_banner_hidden: false,
+            music_draft,
             // «--search=куки» вместе с «--page=settings» — открыть настройки с этим поиском
             set_search: std::env::args()
                 .find_map(|a| a.strip_prefix("--search=").map(String::from))
@@ -826,6 +887,51 @@ impl App {
         }
     }
 
+    /// Мягкое авто-переключение режима: музыкальная ссылка или текстовый запрос «артист — название»
+    /// включают «музыка». Обратно не переключаем: youtube-ссылка в режиме «музыка» качается
+    /// музыкальным каскадом, а не видеофайлом.
+    fn auto_music_mode(&mut self) {
+        if self.s.main_mode != MainMode::Video || self.urls.trim().is_empty() {
+            return;
+        }
+        let music = self.urls.lines().any(|l| {
+            let t = l.trim();
+            let u = t.to_ascii_lowercase();
+            // чистые музыкальные ссылки (spotify, яндекс музыка, deezer, bandcamp, звук, soundcloud, …);
+            // youtube-видео музыкальной ссылкой не считаем — за ним качается видеофайл
+            if u.starts_with("http") || u.starts_with("vgdlist:") {
+                return vgd::music::is_music_url(t) && !u.contains("youtube.com/");
+            }
+            // текстовый запрос — обычный текст со словами, не ссылка и не обрывок адреса
+            vgd::music::is_search(t) && t.contains(' ')
+        });
+        if music {
+            self.s.main_mode = MainMode::Music;
+            self.save_settings();
+        }
+    }
+
+    /// Параметры следующей загрузки. В режиме музыки — выбранный пресет и черновик карточек
+    /// (пер-загрузка, `Some(..)` в `JobOpts`); в режиме видео — как раньше.
+    /// Глобальные настройки карточки не меняют.
+    fn job_opts_for_mode(&self) -> JobOpts {
+        let mut o = self.next_opts.clone();
+        if self.s.main_mode == MainMode::Music {
+            let preset = self.s.effective_music_preset();
+            o.music_preset = Some(preset);
+            o.music_file_format = Some(self.music_draft.file_format);
+            // «средний» и hi-res сами знают, что делать без FLAC, — не переопределяем
+            o.no_flac_action = match preset {
+                MusicPreset::Medium | MusicPreset::HiRes => None,
+                _ => Some(self.music_draft.no_flac_action),
+            };
+            o.verify_audio = Some(self.music_draft.verify_audio);
+            o.music_folder_layout = Some(self.music_draft.folder_layout);
+            o.lyrics_lrc = Some(self.music_draft.lyrics_lrc);
+        }
+        o
+    }
+
     fn add_and_start(&mut self, ctx: &egui::Context) {
         let mut lines: Vec<String> = self
             .urls
@@ -871,7 +977,7 @@ impl App {
             }
         }
         self.save_settings();
-        let opts = self.next_opts.clone();
+        let opts = self.job_opts_for_mode();
         for url in lines {
             self.enqueue(url, opts.clone(), None);
         }
@@ -932,7 +1038,7 @@ impl App {
     /// Скачать выбранное в выборе по названию / окне дискографии.
     fn enqueue_now(&mut self, ctx: &egui::Context, url: String) {
         self.save_settings();
-        let opts = self.next_opts.clone();
+        let opts = self.job_opts_for_mode();
         self.enqueue(url, opts, None);
         self.page = Page::Download;
         self.start_worker(ctx);
@@ -1490,6 +1596,20 @@ impl App {
         }
     }
 
+    /// Сменить папку музыки (общая настройка; пусто — подпапка «Музыка» в папке загрузок).
+    fn pick_music_dir(&mut self) {
+        let root = vgd::music::music_root(&self.s);
+        let start = if root.is_dir() {
+            root
+        } else {
+            PathBuf::from(vgd::settings::default_out())
+        };
+        if let Some(d) = rfd::FileDialog::new().set_directory(start).pick_folder() {
+            self.s.music_out_dir = d.display().to_string();
+            self.save_settings();
+        }
+    }
+
     fn open_topics(&mut self) {
         self.topics_edit = Some(
             load_topics()
@@ -1876,39 +1996,178 @@ downloader"
                 ui_kit::PageHeader::new("very good downloader").show(ui, |_| {});
                 ui.add_space(ui_kit::Spacing::current().lg);
 
-                // Поле ссылок использует тот же Omnibox, что поиск и песочница UI-кита.
-                ui_kit::SearchBar::omnibox(
-                    egui::Id::unique("urls"),
-                    &mut self.urls,
-                    "вставь ссылку или название трека — несколько можно с новой строки",
-                )
-                .show(ui);
-                ui.add_space(8.0);
-                self.ui_catalog(ui, &ctx);
+                // Умное переключение режима: музыкальная ссылка или запрос в поле — включаем «музыка».
+                self.auto_music_mode();
+                let mode_before = self.s.main_mode;
+                let hero = ui_kit::Heights::current().hero;
 
-                // Музыкальная ссылка в поле — вместо качества видео показываем формат звука.
-                let music_mode = self.urls.lines().any(|l| vgd::music::is_music_url(l.trim()));
-                let spotify = self.urls.to_lowercase().contains("spotify");
+                // Поле ссылок использует тот же Omnibox, что поиск и песочница UI-кита.
+                // Справа через Spacing::sm — переключатель «видео | музыка» строго той же
+                // высоты (Heights::hero), с той же заливкой field, рамкой и скруглением.
+                // Оба на одной горизонтальной оси: никаких vertical внутри строки.
                 ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), ui_kit::Heights::current().hero),
+                    Vec2::new(ui.available_width(), hero),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = ui_kit::Spacing::current().sm;
+                        let gap = ui.spacing().item_spacing.x;
+                        let switch_w = mode_switch_width(ui);
+                        let omni_w = (ui.available_width() - switch_w - gap).max(dens(120.0));
+                        ui.scope(|ui| {
+                            ui.set_max_width(omni_w);
+                            let hint: &str = if mode_before == MainMode::Music {
+                                "вставь ссылку, плейлист или название трека — несколько с новой строки"
+                            } else {
+                                "вставь ссылку на видео или плейлист — несколько можно с новой строки"
+                            };
+                            ui_kit::SearchBar::omnibox(
+                                egui::Id::unique("urls"),
+                                &mut self.urls,
+                                hint,
+                            )
+                            .show(ui);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            mode_switch(ui, &mut self.s.main_mode);
+                        });
+                    },
+                );
+                if self.s.main_mode != mode_before {
+                    self.save_settings();
+                }
+                // Режим мог измениться щелчком по свитчеру в этом же кадре — берём свежий.
+                let music = self.s.main_mode == MainMode::Music;
+                ui.add_space(8.0);
+                self.ui_catalog(ui, &ctx);
+
+                // Готовность базовых источников — для плашки и чипа «? гид» (только в музыке).
+                let summary = vgd::accounts::readiness_summary(&self.s);
+                let show_banner = music
+                    && !self.guide_banner_hidden
+                    && (!self.s.guide_dismissed || summary.ready < 2);
+                let spotify = self.urls.to_lowercase().contains("spotify");
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), hero),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = ui_kit::Spacing::current().sm;
+                        let gap = ui.spacing().item_spacing.x;
                         // Верхняя панель не меняется при раскрытии «параметров».
-                        let reserve = pill_width(ui, "скачать") + pill_width(ui, "вставить") + dens(34.0) + 3.0 * ui.spacing().item_spacing.x + 6.0;
-                        let seg_w = (ui.available_width() - reserve).max(120.0);
+                        // Ширины считаем заранее: при узком окне прячем второстепенное
+                        // (чип «? гид» → кнопка папки → подпись «вставить»), чтобы ничего не налезало.
+                        let dl_w = pill_width(ui, "скачать");
+                        let paste_w = pill_width(ui, "вставить");
+                        let paste_icon_w = dens(22.0) + pad(28.0);
+                        let folder_w = dens(34.0);
+                        // резерв под чип «? гид»: ширину рисует music_guide — считаем по подписи
+                        let chip_w =
+                            text_size(ui, "? гид", &FontId::monospace(12.0)).x + 2.0 * pad(10.0);
+                        let mut preset_labels: Vec<&str> = vec!["высокий", "средний", "hi-res"];
+                        if self.s.custom_source_priority || self.s.music_preset == MusicPreset::Custom
+                        {
+                            preset_labels.push("свой");
+                        }
+                        let presets_w = segmented_width(ui, &preset_labels, 13.0, true);
+                        let avail = ui.available_width();
+                        let mut chip_on = music && !show_banner;
+                        let mut folder_on = true;
+                        let mut paste_text = true;
+                        let mut right_w = buttons_row_width(
+                            dl_w,
+                            paste_w,
+                            paste_icon_w,
+                            folder_w,
+                            chip_w,
+                            gap,
+                            chip_on,
+                            folder_on,
+                            paste_text,
+                        );
+                        if presets_w + gap + right_w > avail {
+                            chip_on = false;
+                            right_w = buttons_row_width(
+                                dl_w,
+                                paste_w,
+                                paste_icon_w,
+                                folder_w,
+                                chip_w,
+                                gap,
+                                chip_on,
+                                folder_on,
+                                paste_text,
+                            );
+                        }
+                        if presets_w + gap + right_w > avail {
+                            folder_on = false;
+                            right_w = buttons_row_width(
+                                dl_w,
+                                paste_w,
+                                paste_icon_w,
+                                folder_w,
+                                chip_w,
+                                gap,
+                                chip_on,
+                                folder_on,
+                                paste_text,
+                            );
+                        }
+                        if presets_w + gap + right_w > avail {
+                            paste_text = false;
+                            right_w = buttons_row_width(
+                                dl_w,
+                                paste_w,
+                                paste_icon_w,
+                                folder_w,
+                                chip_w,
+                                gap,
+                                chip_on,
+                                folder_on,
+                                paste_text,
+                            );
+                        }
+                        let seg_w = (avail - right_w - gap).max(dens(120.0));
                         ui.scope(|ui| {
                             ui.set_max_width(seg_w);
-                            if music_mode {
-                                let mut f = self.s.music_format.clone();
-                                let opts = vec![
-                                    ("best".to_string(), "как есть".to_string()),
-                                    ("mp3".to_string(), "mp3 320".to_string()),
-                                    ("m4a".to_string(), "m4a".to_string()),
-                                    ("flac".to_string(), "flac".to_string()),
+                            if music {
+                                // Музыкальные пресеты качества с подсказкой на каждом пункте.
+                                let mut preset = self.s.effective_music_preset();
+                                let mut opts: Vec<(MusicPreset, String, &str)> = vec![
+                                    (
+                                        MusicPreset::High,
+                                        "высокий".into(),
+                                        "честный CD/Studio FLAC с быстрым фоллбэком",
+                                    ),
+                                    (
+                                        MusicPreset::Medium,
+                                        "средний".into(),
+                                        "быстрый MP3/AAC/Opus за ~5 сек",
+                                    ),
+                                    (
+                                        MusicPreset::HiRes,
+                                        "hi-res".into(),
+                                        "турнир всех FLAC-источников на 24-bit/96–192 кГц без lossy",
+                                    ),
                                 ];
-                                if segmented(ui, &mut f, &opts) {
-                                    self.s.music_format = f;
+                                if self.s.custom_source_priority
+                                    || self.s.music_preset == MusicPreset::Custom
+                                {
+                                    opts.push((
+                                        MusicPreset::Custom,
+                                        "свой".into(),
+                                        "свой порядок источников из «настройки → музыка и источники»",
+                                    ));
+                                }
+                                if segmented_tips(ui, &mut preset, &opts) {
+                                    match preset {
+                                        MusicPreset::Custom => {
+                                            self.s.custom_source_priority = true;
+                                        }
+                                        p => {
+                                            self.s.custom_source_priority = false;
+                                            self.s.music_preset = p;
+                                        }
+                                    }
+                                    self.music_draft.clamp_to_preset(self.s.effective_music_preset());
                                     self.save_settings();
                                 }
                             } else {
@@ -1922,34 +2181,59 @@ downloader"
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
                             if pill(ui, Some(I_DOWNLOAD), "скачать", true, true).on_hover_text("Ctrl+Enter").clicked() {
                                 self.add_and_start(&ctx);
                             }
-                            if pill(ui, Some(I_PASTE), "вставить", false, true).on_hover_text("вставить ссылку из буфера и сразу скачать").clicked() {
+                            let paste_r = if paste_text {
+                                pill(ui, Some(I_PASTE), "вставить", false, true)
+                            } else {
+                                // места мало: остаётся только значок
+                                pill(ui, Some(I_PASTE), "", false, true)
+                            };
+                            if paste_r.on_hover_text("вставить ссылку из буфера и сразу скачать").clicked() {
                                 self.paste();
                                 self.add_and_start(&ctx);
                             }
-                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(dens(34.0)), Sense::click());
-                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("открыть папку загрузок");
-                            let style = pal().lay.buttons;
-                            let fill = match style {
-                                4 => if resp.hovered() { hover_of(pal().pill) } else { pal().pill },
-                                _ if resp.hovered() => pal().surface_hi,
-                                2 => Color32::TRANSPARENT,
-                                _ => pal().surface,
-                            };
-                            ui.painter().rect_filled(r, btn_rad(11), fill);
-                            if style != 3 && style != 4 {
-                                ui.painter().rect_stroke(r, btn_rad(11), Stroke::new(1.0, pal().border), StrokeKind::Inside);
+                            if folder_on {
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(dens(34.0)), Sense::click());
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("открыть папку загрузок");
+                                let style = pal().lay.buttons;
+                                let fill = match style {
+                                    4 => if resp.hovered() { hover_of(pal().pill) } else { pal().pill },
+                                    _ if resp.hovered() => pal().surface_hi,
+                                    2 => Color32::TRANSPARENT,
+                                    _ => pal().surface,
+                                };
+                                ui.painter().rect_filled(r, btn_rad(11), fill);
+                                if style != 3 && style != 4 {
+                                    ui.painter().rect_stroke(r, btn_rad(11), Stroke::new(1.0, pal().border), StrokeKind::Inside);
+                                }
+                                paint_folder(ui.painter(), r.center(), pal().text);
+                                if resp.clicked() {
+                                    let _ = std::fs::create_dir_all(&self.s.out_dir);
+                                    open_path(Path::new(&self.s.out_dir));
+                                }
                             }
-                            paint_folder(ui.painter(), r.center(), pal().text);
-                            if resp.clicked() {
-                                let _ = std::fs::create_dir_all(&self.s.out_dir);
-                                open_path(Path::new(&self.s.out_dir));
+                            // Чип «? гид» — только в музыке и когда плашка скрыта.
+                            if chip_on && music_guide::guide_chip(ui) {
+                                self.guide_open = true;
                             }
                         });
                     },
                 );
+                // Плашка готовности источников — под строкой пресетов, только в режиме музыки.
+                if music && show_banner {
+                    match music_guide::readiness_banner(ui, &self.s, &summary) {
+                        music_guide::BannerEvent::Open => self.guide_open = true,
+                        music_guide::BannerEvent::Dismiss => {
+                            self.s.guide_dismissed = true;
+                            self.guide_banner_hidden = true;
+                            self.save_settings();
+                        }
+                        music_guide::BannerEvent::None => {}
+                    }
+                }
                 self.ui_update_banner(ui);
                 ui.add_space(6.0);
                 // кратко о текущих настройках — щелчок открывает настройки
@@ -2021,7 +2305,13 @@ downloader"
                     let r = ui
                         .add(egui::Label::new(RichText::new(head).size(13.5).strong().color(pal().text)).sense(Sense::click()))
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(if self.show_opts { "свернуть" } else { "фрагмент, только звук, микс → треки, качество и формат для следующих ссылок" });
+                        .on_hover_text(if self.show_opts {
+                            "свернуть"
+                        } else if music {
+                            "формат, тексты песен, микс → треки, папка и структура для следующих ссылок"
+                        } else {
+                            "фрагмент, только звук, микс → треки, качество и формат для следующих ссылок"
+                        });
                     if r.hovered() {
                         let y = r.rect.bottom();
                         ui.painter().line_segment([egui::pos2(r.rect.left(), y), egui::pos2(r.rect.right(), y)], Stroke::new(1.0, pal().text));
@@ -2043,6 +2333,10 @@ downloader"
                 });
                 if self.show_opts {
                     ui.add_space(4.0);
+                    if music {
+                        // В музыке — свои карточки: пресет и черновик пер-загрузки.
+                        self.ui_music_opts(ui);
+                    } else {
                     card(ui, |ui| {
                         row(ui, "фрагмент", "скачать только часть видео: время «с» и «до» — 1:30, 01:02:03 или секунды. пустое поле — с начала / до конца. края режутся точно по кадру.", |ui| {
                             ui_kit::CompactInput::new(
@@ -2073,7 +2367,8 @@ downloader"
                         });
                     });
                     ui.add_space(4.0);
-                    opts_editor(ui, &self.s, &mut self.next_opts, music_mode, true);
+                    opts_editor(ui, &self.s, &mut self.next_opts, false, true);
+                    }
                     ui.add_space(4.0);
                 }
                 // В развёрнутых параметрах папка уже показана в opts_editor.
@@ -2083,7 +2378,7 @@ downloader"
                             self.show_folders = !self.show_folders;
                         }
                         ui.label(RichText::new("·").size(11.5).color(pal().faint));
-                        let summary = if music_mode { self.music_summary() } else { self.summary() };
+                        let summary = if music { self.music_summary() } else { self.summary() };
                         let r = ui.add(egui::Label::new(RichText::new(summary).size(11.5).color(pal().faint)).sense(Sense::click()).truncate());
                         if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("открыть настройки").clicked() {
                             self.page = Page::Settings;
@@ -2205,13 +2500,135 @@ downloader"
     }
 
     fn music_summary(&self) -> String {
-        let fmt = match self.s.music_format.as_str() {
-            "mp3" => "mp3 320",
-            "m4a" => "m4a",
-            "flac" => "flac",
-            _ => "лучший звук без перекодирования",
+        let preset = match self.s.effective_music_preset() {
+            MusicPreset::High => "высокий",
+            MusicPreset::Medium => "средний",
+            MusicPreset::HiRes => "hi-res",
+            MusicPreset::Custom => "свой",
         };
-        format!(r"музыка  ·  {fmt}  ·  теги и обложки  ·  …\Музыка")
+        let root = vgd::music::music_root(&self.s);
+        format!(
+            r"музыка  ·  пресет {}  ·  теги и обложки  ·  {}",
+            preset,
+            short_dir(&root.display().to_string())
+        )
+    }
+
+    /// Музыкальные карточки «параметров»: ровно две, в том же стиле, что у видео.
+    /// Значения — черновик на следующие ссылки (`music_draft`), глобальные настройки не меняют.
+    fn ui_music_opts(&mut self, ui: &mut egui::Ui) {
+        let preset = self.s.effective_music_preset();
+        let mut draft = self.music_draft;
+        let mut pick_music = false;
+
+        // Карточка 1: формат файла, тексты песен, микс → треки.
+        card(ui, |ui| {
+            row(ui, "формат файла", "формат готового файла. «авто» — нативный поток источника без перекодирования; flac — честный lossless; mp3 320 и opus — если нужен маленький файл. набор зависит от пресета.", |ui| {
+                let opts: Vec<(MusicFileFormat, String)> = match preset {
+                    MusicPreset::HiRes => vec![
+                        (MusicFileFormat::Auto, "авто".into()),
+                        (MusicFileFormat::Flac, "flac".into()),
+                    ],
+                    MusicPreset::Medium => vec![
+                        (MusicFileFormat::Auto, "авто".into()),
+                        (MusicFileFormat::Mp3, "mp3".into()),
+                        (MusicFileFormat::Opus, "opus".into()),
+                    ],
+                    _ => vec![
+                        (MusicFileFormat::Auto, "авто".into()),
+                        (MusicFileFormat::Flac, "flac".into()),
+                        (MusicFileFormat::Mp3, "mp3".into()),
+                        (MusicFileFormat::Opus, "opus".into()),
+                    ],
+                };
+                segmented(ui, &mut draft.file_format, &opts);
+            });
+            divider(ui);
+            row(ui, "тексты песен (.lrc)", "найденный текст сохраняется рядом с треком (.lrc) и записывается внутрь файла, если формат это поддерживает.", |ui| {
+                toggle(ui, &mut draft.lyrics_lrc);
+            });
+            divider(ui);
+            row(ui, "микс → отдельные треки", "микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>».", |ui| {
+                toggle(ui, &mut self.next_opts.split_tracks);
+            });
+        });
+        ui.add_space(4.0);
+
+        // Карточка 2: если нет flac, проверка, структура папки, папка.
+        let music_dir = vgd::music::music_root(&self.s).display().to_string();
+        let dir_label = short_dir(&music_dir);
+        card(ui, |ui| {
+            match preset {
+                MusicPreset::Medium => {
+                    // В «средний» потери не ищутся: строка честно неактивна.
+                    row(ui, "если нет flac", "пресет «средний» всегда берёт лучший lossy без перекодирования — отдельно выбирать нечего.", |ui| {
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "как у пресета")
+                            .show(ui);
+                    });
+                }
+                MusicPreset::HiRes => {
+                    // Hi-res — строго без lossy, переопределять нельзя.
+                    row(ui, "если нет flac", "hi-res качает только честный FLAC: потеряшек нет, не найдётся — честный отказ «честный FLAC не найден».", |ui| {
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "пропускать")
+                            .show(ui);
+                    });
+                }
+                _ => {
+                    row(ui, "если нет flac", "честного FLAC нигде нет: «лучший lossy» — забрать лучший нативный mp3/aac без фейкового апконверта во FLAC; «пропускать» — не качать и написать об этом в журнале.", |ui| {
+                        segmented(
+                            ui,
+                            &mut draft.no_flac_action,
+                            &[
+                                (NoFlacAction::BestLossy, "лучший lossy".to_string()),
+                                (NoFlacAction::Skip, "пропускать".to_string()),
+                            ],
+                        );
+                    });
+                }
+            }
+            divider(ui);
+            row(ui, "проверка звука и спектра", "отпечаток (~0,7 с на трек) отсекает каверы и чужие записи, спектральная проверка — фейковые «FLAC», собранные из mp3.", |ui| {
+                toggle(ui, &mut draft.verify_audio);
+            });
+            divider(ui);
+            row(ui, "структура папки", "как раскладывать скачанные треки: «плейлист» — <музыка>/<плейлист>, «артист / альбом» — <музыка>/<артист>/<альбом>, «в одну» — всё прямо в папку музыки.", |ui| {
+                segmented(
+                    ui,
+                    &mut draft.folder_layout,
+                    &[
+                        (MusicFolderLayout::Playlist, "плейлист".to_string()),
+                        (MusicFolderLayout::ArtistAlbum, "артист / альбом".to_string()),
+                        (MusicFolderLayout::Flat, "в одну".to_string()),
+                    ],
+                );
+            });
+            divider(ui);
+            row(ui, "папка", "куда складывать музыку. общая настройка: «другая…» меняет её для всех загрузок, пусто — подпапка «Музыка» в папке загрузок.", |ui| {
+                if small_pill(ui, "другая…").clicked() {
+                    pick_music = true;
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&dir_label).size(12.0).color(pal().muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&music_dir);
+            });
+            ui.add_space(dens(6.0));
+            ui.label(
+                RichText::new(
+                    "эти настройки — только для ссылок, добавленных сейчас; общие не меняются.",
+                )
+                .size(11.0)
+                .color(pal().faint),
+            );
+        });
+
+        self.music_draft = draft;
+        if pick_music {
+            self.pick_music_dir();
+        }
     }
 
     fn summary(&self) -> String {
@@ -2997,6 +3414,16 @@ impl eframe::App for App {
         self.ui_topics(&ctx);
         self.ui_confirm_exit(&ctx);
         self.ui_update_ask(&ctx);
+        // Шпаргалка по источникам — модальное окно поверх всего (вызовы с главного экрана).
+        if self.guide_open {
+            if let music_guide::GuideIntent::GoAccounts(src) =
+                music_guide::show_modal(&ctx, &self.s, &mut self.guide_open)
+            {
+                self.guide_open = false;
+                self.page = Page::Settings;
+                self.open_account_source(src);
+            }
+        }
         self.watch_theme_file(&ctx);
         if self.busy() || self.side_task {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -3141,6 +3568,150 @@ fn text_size(ui: &egui::Ui, text: &str, font: &FontId) -> Vec2 {
 /// Сегментный переключатель: прежние размеры, спокойная раскраска ui_kit.
 fn segmented<T: PartialEq + Clone>(ui: &mut egui::Ui, value: &mut T, opts: &[(T, String)]) -> bool {
     ui_kit::legacy_segmented(ui, value, opts)
+}
+
+/// Сегментный переключатель с подсказкой на каждом пункте (музыкальные пресеты).
+fn segmented_tips<T: PartialEq + Clone>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    opts: &[(T, String, &str)],
+) -> bool {
+    ui_kit::legacy_segmented_tips(ui, value, opts)
+}
+
+/// Ширина сегментного переключателя (формула `ui_kit::segmented_renderer`) — для резервов
+/// под правые кнопки, чтобы сегменты и кнопки не налезали друг на друга при узком окне.
+fn segmented_width(ui: &egui::Ui, labels: &[&str], font_size: f32, legacy: bool) -> f32 {
+    let font = FontId::monospace(font_size);
+    let seg_pad_x = if legacy {
+        12.0 * pal().lay.padding
+    } else {
+        pad(10.0)
+    };
+    let sum: f32 = labels
+        .iter()
+        .map(|l| (text_size(ui, l, &font).x + 2.0 * seg_pad_x).max(48.0))
+        .sum();
+    sum + 2.0 * labels.len().saturating_sub(1) as f32 + 6.0
+}
+
+/// Суммарная ширина правого блока кнопок (пилюли + зазоры между ними).
+#[allow(clippy::too_many_arguments)]
+fn buttons_row_width(
+    dl_w: f32,
+    paste_w: f32,
+    paste_icon_w: f32,
+    folder_w: f32,
+    chip_w: f32,
+    gap: f32,
+    chip_on: bool,
+    folder_on: bool,
+    paste_text: bool,
+) -> f32 {
+    let mut ws = vec![dl_w, if paste_text { paste_w } else { paste_icon_w }];
+    if folder_on {
+        ws.push(folder_w);
+    }
+    if chip_on {
+        ws.push(chip_w);
+    }
+    ws.iter().sum::<f32>() + ws.len().saturating_sub(1) as f32 * gap
+}
+
+// ---------- переключатель режима «видео | музыка» ----------
+
+const MODE_OPTIONS: [(MainMode, &str); 2] =
+    [(MainMode::Video, "видео"), (MainMode::Music, "музыка")];
+
+/// Ширины пунктов переключателя режима и его полная ширина.
+fn mode_switch_item_widths(ui: &egui::Ui) -> (Vec<f32>, f32) {
+    let font = ui_kit::font(ui_kit::TextRole::Body);
+    let pad_x = pad(14.0);
+    let gap = ui_kit::Spacing::current().xs;
+    let margin = dens(3.0);
+    let items: Vec<f32> = MODE_OPTIONS
+        .iter()
+        .map(|(_, label)| text_size(ui, label, &font).x + 2.0 * pad_x)
+        .collect();
+    let total = items.iter().sum::<f32>() + gap + 2.0 * margin;
+    (items, total)
+}
+
+/// Ширина переключателя режима — резерв под Omnibox в общей горизонтальной строке.
+fn mode_switch_width(ui: &egui::Ui) -> f32 {
+    mode_switch_item_widths(ui).1
+}
+
+/// Переключатель «видео | музыка»: высота Omnibox (`Heights::hero`) и та же заливка `field`,
+/// рамка и скругление, что у поля ввода, — оба элемента на одной горизонтальной оси.
+/// Сегменты — как у SegmentedControl: выбран `surface_hi` c рамкой, покой — `muted`.
+fn mode_switch(ui: &mut egui::Ui, value: &mut MainMode) -> bool {
+    let hero = ui_kit::Heights::current().hero;
+    let (items, total) = mode_switch_item_widths(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total, hero), Sense::hover());
+    let field_r = if pal().lay.field_r >= 0.0 {
+        pal().lay.field_r.round().clamp(0.0, 255.0) as u8
+    } else {
+        rad(12)
+    };
+    let margin = dens(3.0);
+    let gap = ui_kit::Spacing::current().xs;
+    let inner_h = hero - 2.0 * margin;
+    let p = ui.painter();
+    p.rect_filled(rect, field_r, pal().field);
+    p.rect_stroke(
+        rect,
+        field_r,
+        Stroke::new(1.0, pal().border),
+        StrokeKind::Inside,
+    );
+    let body_font = ui_kit::font(ui_kit::TextRole::Body);
+    let mut changed = false;
+    let mut left = rect.left() + margin;
+    for (i, ((mode, label), w)) in MODE_OPTIONS.iter().zip(items.iter()).enumerate() {
+        let seg = egui::Rect::from_min_size(
+            egui::pos2(left, rect.center().y - inner_h / 2.0),
+            Vec2::new(*w, inner_h),
+        );
+        left += w + gap;
+        let selected = *mode == *value;
+        let tip = match mode {
+            MainMode::Video => "видео и плейлисты: качество до 4k",
+            MainMode::Music => "музыка: пресеты качества и каскад источников",
+        };
+        let resp = ui
+            .interact(seg, egui::Id::unique(("mode-switch", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        if selected {
+            ui.painter().rect_filled(seg, btn_rad(8), pal().surface_hi);
+            ui.painter().rect_stroke(
+                seg,
+                btn_rad(8),
+                Stroke::new(1.0, pal().border),
+                StrokeKind::Inside,
+            );
+        }
+        let color = if selected {
+            pal().text_hover
+        } else if resp.hovered() {
+            pal().text
+        } else {
+            pal().muted
+        };
+        ui.painter().text(
+            seg.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            body_font.clone(),
+            color,
+        );
+        if resp.clicked() && !selected {
+            *value = *mode;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Карточка с несколькими строками настроек.
