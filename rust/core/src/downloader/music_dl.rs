@@ -2401,7 +2401,7 @@ impl Downloader {
         }
         // Ленивый эталон Spotify: у трека из списка есть 22-символьный id, но нет
         // `preview_url` (vgdlist GraphQL плейлиста превью пачкой не отдаёт) — быстрый
-        // запрос родного audioPreview со страницы трека, до похода в каталоги.
+        // запрос родного audioPreview со встраиваемого плеера, до похода в каталоги.
         if let Some(u) = music::spotify_preview_lazy(want) {
             if let Some(f) = crate::fingerprint::frames_of_preview_url(&u) {
                 return (Some(f), "эталон Spotify");

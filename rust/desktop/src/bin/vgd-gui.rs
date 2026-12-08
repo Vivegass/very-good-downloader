@@ -2847,14 +2847,16 @@ downloader"
         if let Ok(exe) = std::env::current_exe() {
             ipc::register_protocol(&exe); // чтобы кнопка в браузере могла открыть закрытую программу
         }
+        // Chromium не открывает chrome://-страницы из внешних CLI-аргументов, поэтому
+        // адрес страницы расширений — в буфер обмена: пользователь вставит его сам.
         if let Ok(mut c) = arboard::Clipboard::new() {
-            let _ = c.set_text(dst.display().to_string());
+            let _ = c.set_text(page);
         }
         let _ = std::process::Command::new(browser).arg(page).spawn();
         // Проводник на уровень выше, с выделенной папкой extension — её сразу видно и можно перетащить.
         reveal(&dst);
         self.status = format!(
-            "открыл {page}: включите «режим разработчика» и перетащите папку extension (путь в буфере обмена)"
+            "адрес {page} в буфере обмена — вставьте его в адресную строку браузера, включите «режим разработчика» и перетащите папку extension (путь — кнопкой «папка»)"
         )
         .into();
         self.ext_steps = Some(name);
