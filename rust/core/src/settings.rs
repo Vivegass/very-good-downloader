@@ -304,7 +304,8 @@ pub struct Settings {
     /// PO Token для клиента mweb YouTube (анти-бот): пусто — без токена.
     #[serde(default)]
     pub yt_po_token: String,
-    /// Предпочитать «оригинал без цензуры» (P2P, ранние заливы) при поиске замены.
+    /// «оригинал без цензуры»: искать открытую версию трека — очищенные и
+    /// «радио»-версии отсекаются, на Soulseek открытые поднимаются в выдаче.
     #[serde(default)]
     pub prefer_uncensored: bool,
 }
@@ -432,6 +433,9 @@ pub struct JobOpts {
     /// режим прокси на эту задачу (`None` — значение из настроек)
     #[serde(default)]
     pub proxy_mode: Option<ProxyMode>,
+    /// «оригинал без цензуры» на эту задачу (`None` — значение из настроек)
+    #[serde(default)]
+    pub prefer_uncensored: Option<bool>,
 }
 
 impl JobOpts {

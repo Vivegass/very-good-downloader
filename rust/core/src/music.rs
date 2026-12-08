@@ -2258,6 +2258,119 @@ pub(crate) fn variant_penalty(cand: &str, want: &str) -> usize {
             .count()
 }
 
+// ---------- регион трека (кириллица / CJK / глобальный) ----------
+
+/// Регион трека по его тексту: от него зависит порядок источников в каскаде
+/// (например, для кириллицы — локальные каталоги раньше глобальных).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackRegion {
+    /// кириллица преобладает в тексте трека
+    Cyrillic,
+    /// CJK (японский/китайский/корейский) преобладает в тексте трека
+    Cjk,
+    /// ничья, латиница или пусто — «глобальный» порядок источников
+    Global,
+}
+
+/// Буква кириллицы (U+0400..=04FF: русская и родственные азбуки).
+fn is_cyrillic(c: char) -> bool {
+    ('\u{0400}'..='\u{04FF}').contains(&c)
+}
+
+/// Буква CJK: хирагана (3040..=309F), катакана (30A0..=30FF), китайские иероглифы
+/// (3400..=4DBF, 4E00..=9FFF), хангыль (AC00..=D7A3, 1100..=11FF, 3130..=318F).
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7A3}'
+            | '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}'
+    )
+}
+
+/// Регион трека по числу букв в исполнителе и названии: побеждает алфавит со
+/// СТРОГО большим числом букв; при ничьей (в том числе кириллица против CJK) и
+/// при нуле — `Global`: без явного перевеса двигать порядок источников нет
+/// оснований (латинское название у японского артиста — так же глобальный каскад).
+pub fn detect_track_region(artist: &str, title: &str) -> TrackRegion {
+    let cyr = artist
+        .chars()
+        .chain(title.chars())
+        .filter(|c| is_cyrillic(*c))
+        .count();
+    let cjk = artist
+        .chars()
+        .chain(title.chars())
+        .filter(|c| is_cjk(*c))
+        .count();
+    if cyr > cjk {
+        TrackRegion::Cyrillic
+    } else if cjk > cyr {
+        TrackRegion::Cjk
+    } else {
+        TrackRegion::Global
+    }
+}
+
+// ---------- «оригинал без цензуры» ----------
+
+/// Искать открытую (uncensored) версию трека: очищенные и «радио»-версии
+/// отсекаются по названию, на Soulseek открытые поднимаются в выдаче,
+/// поздние релизы YouTube/SoundCloud без пометки — пропускаются. Ставится
+/// загрузчиком на каждый трек из настройки «оригинал без цензуры».
+static UNCENSORED_PREFERRED: AtomicBool = AtomicBool::new(false);
+
+/// Включить/выключить поиск открытой версии (`prefer_uncensored_on()` задачи).
+pub fn set_uncensored_preferred(on: bool) {
+    UNCENSORED_PREFERRED.store(on, Ordering::Relaxed);
+}
+
+/// Ищется ли открытая (uncensored) версия трека.
+pub fn uncensored_preferred() -> bool {
+    UNCENSORED_PREFERRED.load(Ordering::Relaxed)
+}
+
+/// Метки «очищенной» версии в названии кандидата: «(Clean Version)»,
+/// «(censored)», «(Radio Edit)», «(Safe Version)». Маркеры открытой версии
+/// (`uncensored`, «без цензуры») сюда НЕ входят — они не отсеиваются.
+const CENSORED_MARKS: &[&str] = &["clean", "censored", "radio edit", "safe version"];
+
+/// Похоже ли название кандидата на очищенную версию: метка есть в названии
+/// кандидата и её не было в запросе пользователя. «uncensored» содержит
+/// «censored» как подстроку — хорошие пометки выкидываются из строки до
+/// проверки, чтобы открытая версия не была сче́на очищенной.
+fn censored_marked(cand_title: &str, want: &Track) -> bool {
+    // «Song (uncensored)» → «song ()» — метка «censored» исчезает вместе с ней.
+    let low = cand_title
+        .to_lowercase()
+        .replace("uncensored", "")
+        .replace("no censor", "");
+    let want_low = format!("{} {}", want.title, want.artist).to_lowercase();
+    CENSORED_MARKS
+        .iter()
+        .any(|m| low.contains(m) && !want_low.contains(m))
+}
+
+/// Название (и дата загрузки) — это открытая версия, которую можно качать при
+/// включённой настройке «оригинал без цензуры»? `None` (даты нет) и релизы до
+/// 2026-05-01 проходят всегда; у более поздних название должно само говорить,
+/// что версия открытая (uncensored / без цензуры) — с той даты платформы
+/// отдают очищенные версии по умолчанию, открытые попадают в выдачу реже.
+pub fn uncensored_upload_ok(title: &str, upload_date: Option<&str>) -> bool {
+    let Some(d) = upload_date.map(str::trim).filter(|d| !d.is_empty()) else {
+        return true;
+    };
+    if d < "20260501" {
+        return true;
+    }
+    let low = title.to_lowercase();
+    low.contains("uncensored") || low.contains("без цензуры")
+}
+
 /// Название кандидата содержит хотя бы 2/3 слов названия из запроса
 /// (та же мягкость, что у `matches`): «花に亡霊» против «Hana ni bourei» — нет.
 fn title_words_hit(cand_title: &str, hint: &str) -> bool {
@@ -2275,15 +2388,17 @@ fn title_words_hit(cand_title: &str, hint: &str) -> bool {
 }
 
 /// Подходит ли найденное: длительность (если известна) и слова названия.
-/// Режим вариантов берётся из настройки задачи («фиты, ремиксы и каверы»).
+/// Режимы («фиты, ремиксы и каверы», «оригинал без цензуры») берутся из
+/// настроек задачи.
 pub fn matches(
     want: &Track,
     cand_title: &str,
     cand_artist: &str,
     cand_duration: Option<f64>,
 ) -> bool {
-    matches_with(
+    matches_ex(
         variants_allowed(),
+        uncensored_preferred(),
         want,
         cand_title,
         cand_artist,
@@ -2293,6 +2408,7 @@ pub fn matches(
 
 /// То же с явным режимом вариантов: глобальный переключатель один на процесс,
 /// поэтому тесты сверяют оба режима здесь, не трогая его (иначе гонка).
+#[cfg(test)]
 pub(crate) fn matches_with(
     variants: bool,
     want: &Track,
@@ -2300,6 +2416,31 @@ pub(crate) fn matches_with(
     cand_artist: &str,
     cand_duration: Option<f64>,
 ) -> bool {
+    matches_ex(
+        variants,
+        false,
+        want,
+        cand_title,
+        cand_artist,
+        cand_duration,
+    )
+}
+
+/// Полная проверка с явными режимами вариантов и «без цензуры». При включённом
+/// поиске открытой версии очищенные и «радио»-версии (метка в названии
+/// кандидата, которой не было в запросе) отсекаются по названию, до скачивания;
+/// кандидаты с пометками `explicit`/`uncensored` НЕ отклоняются.
+pub(crate) fn matches_ex(
+    variants: bool,
+    uncensored: bool,
+    want: &Track,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_duration: Option<f64>,
+) -> bool {
+    if uncensored && censored_marked(cand_title, want) {
+        return false;
+    }
     if let (Some(a), Some(b)) = (want.duration, cand_duration) {
         if (a - b).abs() > (a * 0.05).max(8.0) {
             return false;
@@ -3420,6 +3561,94 @@ mod tests {
         assert!(is_variant_title("Stay With Me")); // «with» с хвостом «me» — форма гостя,
                                                    // но в `matches` хвост сверяется с запросом, поэтому совпадение не валится
         assert!(!is_variant_title("Song (Ambient)"));
+    }
+
+    /// Регион трека по тексту: кириллица, CJK, латиница и ничья.
+    #[test]
+    fn track_region_by_script() {
+        use TrackRegion::{Cjk, Cyrillic, Global};
+        // Русский текст — кириллица.
+        assert_eq!(detect_track_region("Увула", "Сёрф"), Cyrillic);
+        // Японский текст у латинского артиста — CJK.
+        assert_eq!(
+            detect_track_region("Yoko Takahashi", "残酷な天使のテーゼ"),
+            Cjk
+        );
+        // Латиница — глобальный каскад.
+        assert_eq!(detect_track_region("Tame Impala", "Dracula"), Global);
+        // Хангыль — тоже CJK.
+        assert_eq!(detect_track_region("방탄소년단", "피 땀 눈물"), Cjk);
+        // Ничья (по букве каждого алфавита) и пустота — Global: побеждает
+        // только СТРОГО большее число букв.
+        assert_eq!(detect_track_region("Я", "神"), Global);
+        assert_eq!(detect_track_region("", ""), Global);
+        // Пустой артист, только название.
+        assert_eq!(detect_track_region("", "Свидание"), Cyrillic);
+    }
+
+    /// «Оригинал без цензуры»: очищенные и «радио»-версии отсекаются по
+    /// названию, открытые (explicit/uncensored) — проходят. Оба режима
+    /// сверяются через `matches_ex`, глобальные переключатели не трогаем.
+    #[test]
+    fn uncensored_filters_cleans_but_keeps_explicit() {
+        let want = Track {
+            artist: "Tame Impala".into(),
+            title: "Dracula".into(),
+            duration: Some(213.0),
+            ..Default::default()
+        };
+        let m = |uncensored: bool, title: &str| {
+            matches_ex(false, uncensored, &want, title, "Tame Impala", Some(213.0))
+        };
+        // Без поиска открытой версии всё проходит как раньше.
+        assert!(m(false, "Dracula"));
+        assert!(m(false, "Dracula (Radio Edit)"));
+        // С поиском открытой: очищенные версии — мимо.
+        assert!(!m(true, "Dracula (Clean Version)"));
+        assert!(!m(true, "Dracula (censored)"));
+        assert!(!m(true, "Dracula (Radio Edit)"));
+        assert!(!m(true, "Dracula (Safe Version)"));
+        // Оригинал и открытые пометки — проходят.
+        assert!(m(true, "Dracula"));
+        assert!(m(true, "Dracula (uncensored)"));
+        assert!(m(true, "Dracula (Explicit)"));
+        // «uncensored» содержит «censored» — не счесть открытую очищенной.
+        assert!(m(true, "Dracula — без цензуры"));
+        // Метка, которую просили сами (в названии запроса), не отклоняется.
+        let radio = Track {
+            artist: "Tame Impala".into(),
+            title: "Dracula (Radio Edit)".into(),
+            duration: Some(213.0),
+            ..Default::default()
+        };
+        assert!(matches_ex(
+            false,
+            true,
+            &radio,
+            "Dracula (Radio Edit)",
+            "Tame Impala",
+            Some(213.0)
+        ));
+        // `matches_with` — это `matches_ex` с выключенным «без цензуры».
+        assert!(matches_with(false, &want, "Dracula", "Tame Impala", Some(213.0)));
+        assert!(matches_with(false, &want, "Dracula (Radio Edit)", "Tame Impala", Some(213.0)));
+    }
+
+    /// Дата загрузки против «оригинал без цензуры»: до 2026-05-01 — всё можно,
+    /// после — только помеченные открытые версии; без даты — можно.
+    #[test]
+    fn uncensored_upload_date_gate() {
+        // Даты нет — не отклоняем.
+        assert!(uncensored_upload_ok("Dracula", None));
+        assert!(uncensored_upload_ok("Dracula", Some("")));
+        // Ранние релизы — открытая версия и так была в выдаче.
+        assert!(uncensored_upload_ok("Dracula", Some("20260430")));
+        assert!(uncensored_upload_ok("Dracula", Some("20251231")));
+        // С 2026-05-01: без пометки — пропуск, с пометкой — берём.
+        assert!(!uncensored_upload_ok("Dracula", Some("20260501")));
+        assert!(!uncensored_upload_ok("Dracula", Some("20270101")));
+        assert!(uncensored_upload_ok("Dracula (uncensored)", Some("20260501")));
+        assert!(uncensored_upload_ok("Dracula — без цензуры", Some("20260501")));
     }
 }
 
