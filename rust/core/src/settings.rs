@@ -364,6 +364,9 @@ pub struct JobOpts {
     /// сохранять `.lrc` рядом с треком
     #[serde(default)]
     pub lyrics_lrc: Option<bool>,
+    /// своя папка музыки на эту задачу; `None` — из настроек, пустая строка — `<out_dir>\Музыка`
+    #[serde(default)]
+    pub music_out_dir: Option<String>,
 }
 
 impl JobOpts {

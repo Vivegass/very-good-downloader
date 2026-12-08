@@ -227,7 +227,6 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                         );
                     });
 
-                    ui.add_space(ui_kit::Spacing::current().lg);
                     guide_card(
                         ui,
                         "охота за честным flac, hi-res 24-bit и редкостями (высокий / hi-res)",
@@ -278,7 +277,6 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                         },
                     );
 
-                    ui.add_space(ui_kit::Spacing::current().lg);
                     guide_card(ui, "торрент-индексаторы (необязательно)", |ui| {
                         source_row(
                             ui,
@@ -371,11 +369,11 @@ fn source_row(
         });
 }
 
-/// Карточка шпаргалки: заголовок раздела и строки источников на `SettingCard`.
+/// Карточка шпаргалки: заголовок раздела над карточкой (как `section` в настройках)
+/// и строки источников на `SettingCard`.
 fn guide_card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui_kit::SettingCard::show(ui, |ui| {
-        ui.label(ui_kit::text(title, ui_kit::TextRole::SectionHeader));
-        ui.add_space(ui_kit::Spacing::current().xs);
-        add(ui);
-    });
+    ui.add_space(ui_kit::Spacing::current().md);
+    ui.label(ui_kit::text(title, ui_kit::TextRole::SectionHeader));
+    ui.add_space(ui_kit::Spacing::current().xs);
+    ui_kit::SettingCard::show(ui, add);
 }
