@@ -2317,6 +2317,7 @@ downloader"
                     let custom = self.next_opts.is_variant()
                         || !self.next_opts.preset.is_empty()
                         || !self.next_opts.over.is_empty()
+                        || self.next_opts.force_redownload
                         || music_custom;
                     let label = if custom {
                         let mut parts = Vec::new();
@@ -2334,6 +2335,9 @@ downloader"
                         }
                         if self.next_opts.split_tracks {
                             parts.push("микс → треки".into());
+                        }
+                        if self.next_opts.force_redownload {
+                            parts.push("скачивать заново".into());
                         }
                         if music_custom {
                             parts.push("свои настройки музыки".into());
@@ -2410,6 +2414,10 @@ downloader"
                         divider(ui);
                         row(ui, "микс → отдельные треки", "микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>», формат как в настройках музыки, теги: альбом — название видео, номер, название трека, обложка.", |ui| {
                             toggle(ui, &mut self.next_opts.split_tracks);
+                        });
+                        divider(ui);
+                        row(ui, "скачивать заново", "игнорирует историю скачанного и перезаписывает файл, даже если он уже есть в папке (удалённые файлы и другие форматы качаются сами и без этой галочки)", |ui| {
+                            toggle(ui, &mut self.next_opts.force_redownload);
                         });
                     });
                     ui.add_space(4.0);
@@ -2596,6 +2604,10 @@ downloader"
             divider(ui);
             row(ui, "микс → отдельные треки", "микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>».", |ui| {
                 toggle(ui, &mut self.next_opts.split_tracks);
+            });
+            divider(ui);
+            row(ui, "скачивать заново", "игнорирует историю скачанного и перезаписывает файл, даже если он уже есть в папке (удалённые файлы и другие форматы качаются сами и без этой галочки)", |ui| {
+                toggle(ui, &mut self.next_opts.force_redownload);
             });
         });
         ui.add_space(4.0);
@@ -2841,6 +2853,10 @@ downloader"
         let _ = std::process::Command::new(browser).arg(page).spawn();
         // Проводник на уровень выше, с выделенной папкой extension — её сразу видно и можно перетащить.
         reveal(&dst);
+        self.status = format!(
+            "открыл {page}: включите «режим разработчика» и перетащите папку extension (путь в буфере обмена)"
+        )
+        .into();
         self.ext_steps = Some(name);
     }
 
