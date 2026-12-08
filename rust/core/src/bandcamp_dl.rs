@@ -17,7 +17,7 @@
 //!    купленных релизов; бесплатным ($0) она не нужна.
 
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::music::{MusicList, Track};
 use crate::settings::Settings;
@@ -967,6 +967,35 @@ pub fn download_flac_fast(
     download_flac_inner(t, dir, pick_title, log, use_cookies, true)
 }
 
+/// Путь временной папки Bandcamp рядом с `dir`: там лежит скачанный файл и
+/// распакованный из ZIP трек. Создаётся внутри `download_flac*`, убирает её
+/// вызывающий — через `TmpGuard` (файл-результат сначала переносится в `dst`).
+pub fn tmp_dir(dir: &Path) -> PathBuf {
+    dir.join(".bandcamp_tmp")
+}
+
+/// RAII-уборка временной папки Bandcamp: пока guard жив, папка существует; как
+/// только уходит (успех, ошибка, скип или отмена) — `remove_dir_all`, ошибки
+/// молча игнорируются. Guard берёт ВЫЗЫВАЮЩИЙ (`music_bandcamp_tralbum`), не
+/// `download_flac_inner` — там файл-результат ещё возвращается вызывающему.
+pub struct TmpGuard {
+    dir: PathBuf,
+}
+
+impl TmpGuard {
+    /// Захватить временную папку у `dir` (существующий мусор прошлых запусков
+    /// подчистится в `Drop`).
+    pub fn take(dir: &Path) -> Self {
+        Self { dir: tmp_dir(dir) }
+    }
+}
+
+impl Drop for TmpGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 fn download_flac_inner(
     t: &Tralbum,
     dir: &Path,
@@ -989,7 +1018,7 @@ fn download_flac_inner(
         .ok_or("Bandcamp: на странице скачивания нет lossless-формата (только mp3)")?;
     let ext = ext_of(&file_url);
     let zip = file_url.contains("/download/album");
-    let tmp = dir.join(".bandcamp_tmp");
+    let tmp = tmp_dir(dir);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("Bandcamp: не создать папку: {e}"))?;
     let dst = tmp.join(format!("bandcamp-{}.{}", stamp(), ext));
     log(format!(
@@ -1525,5 +1554,37 @@ mod tests {
         let tr = matching_track(&t, &want).unwrap();
         assert_eq!(tr.duration, Some(404.0));
         assert!(duration_ok(want.duration, tr.duration));
+    }
+
+    /// RAII: guard убирает временную папку `.bandcamp_tmp` целиком, вместе с
+    /// файлами и мусором прошлых запусков, — мусорные папки не остаются.
+    #[test]
+    fn tmp_guard_removes_bandcamp_tmp() {
+        let dir = std::env::temp_dir().join(format!("vgd-test-bc-tmp-{}", std::process::id()));
+        let tmp = tmp_dir(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("bandcamp-1.flac"), b"x").unwrap();
+
+        {
+            let _guard = TmpGuard::take(&dir);
+            assert!(tmp.exists());
+        }
+        assert!(!tmp.exists(), "guard убрал .bandcamp_tmp");
+        // Второй guard с мусором «прошлых запусков» — тоже чистит.
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("old.flac"), b"x").unwrap();
+        drop(TmpGuard::take(&dir));
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Точка пути: `tmp_dir` — это ровно `.bandcamp_tmp` рядом с `dir`.
+    #[test]
+    fn tmp_dir_is_hidden_folder_near_dir() {
+        assert_eq!(
+            tmp_dir(Path::new(r"D:\Музыка")),
+            Path::new(r"D:\Музыка\.bandcamp_tmp")
+        );
     }
 }
