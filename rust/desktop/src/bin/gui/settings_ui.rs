@@ -77,6 +77,30 @@ fn section(ui: &mut egui::Ui, tab: SettingsTab, title: &str) {
     ui.add_space(ui_kit::Spacing::current().xs);
 }
 
+/// Секция с действием справа в той же строке: заголовок и кнопка — на одной
+/// горизонтальной линии фиксированной высоты `dens(26)` (24..28 px по контракту).
+/// Никакого `with_layout` на всю оставшуюся высоту: egui отдал бы ребёнку
+/// весь остаток вертикали, и карточка под шапкой уезжала бы за нижний край.
+/// Группа поиска задаётся тем же `set_group`, что и у `section`.
+fn section_action(
+    ui: &mut egui::Ui,
+    tab: SettingsTab,
+    title: &str,
+    action: impl FnOnce(&mut egui::Ui),
+) {
+    set_group(tab, title);
+    ui.add_space(ui_kit::Spacing::current().md);
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), dens(26.0)),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(ui_kit::text(title, ui_kit::TextRole::SectionHeader));
+            ui.with_layout(Layout::right_to_left(Align::Center), action);
+        },
+    );
+    ui.add_space(ui_kit::Spacing::current().xs);
+}
+
 fn paint_jump(ui: &mut egui::Ui, group: &str, label: &str, rect: egui::Rect) {
     let now = ui.input(|i| i.time);
     let hit = SET_JUMP.with(|j| {
@@ -975,13 +999,18 @@ impl App {
             None => None,
         };
         let extension = ipc::extension_version().is_some() || !self.s.ext_version.is_empty();
-        section(ui, SettingsTab::Accounts, "вход в сервисы");
-        // шпаргалка «какие аккаунты нужны» вверху вкладки
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if music_guide::accounts_button(ui) {
-                music_guide::request_open();
-            }
-        });
+        // Шапка «вход в сервисы» и кнопка шпаргалки — одной строкой высотой 26 px:
+        // раньше `with_layout` растягивался на всю оставшуюся высоту вкладки.
+        section_action(
+            ui,
+            SettingsTab::Accounts,
+            "вход в сервисы",
+            |ui| {
+                if music_guide::accounts_button(ui) {
+                    music_guide::request_open();
+                }
+            },
+        );
         ui_kit::SettingCard::show(ui, |ui| {
             let logged = vgd::vk_web::logged_in();
             indexed_row(
@@ -1019,33 +1048,65 @@ impl App {
             );
             ui_kit::SettingCard::divider(ui);
             let logged = vgd::yandex_acc::logged_in();
-            indexed_row(ui, "яндекс музыка", "вход кодом на странице яндекса; с подпиской плюс доступны прямые треки и поиск замены", Some(ui_kit::StatusBadge::new(if logged { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if logged { "вход выполнен" } else { "нет входа" })), |ui| {
-                ui_kit::Switch::show(ui, &mut self.s.yandex_acc);
-                if logged {
-                    if small_button("выйти").min_width(dens(156.0)).show(ui).clicked() {
-                        vgd::yandex_acc::logout();
-                    }
-                } else if small_button("войти в яндекс").min_width(dens(156.0)).enabled(!self.side_task).show(ui).clicked() && !self.side_task {
-                    self.side_task = true;
-                    let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                    std::thread::spawn(move || {
-                        let stx = tx.clone();
-                        let sctx = ctx.clone();
-                        let result = vgd::yandex_acc::login(&|code, url| {
-                            let _ = stx.send(Event::YandexCode(Some((code.to_string(), url.to_string()))));
-                            let _ = stx.send(Event::Log(format!("Вход в Яндекс Музыку: код {code} — {url}")));
-                            vgd::appinfo::open_url(url);
-                            sctx.request_repaint();
+            indexed_row(
+                ui,
+                "яндекс музыка",
+                "вход кодом на странице яндекса; с подпиской плюс доступны прямые треки и поиск замены",
+                Some(ui_kit::StatusBadge::new(
+                    if logged {
+                        ui_kit::StatusKind::Ok
+                    } else {
+                        ui_kit::StatusKind::Neutral
+                    },
+                    if logged {
+                        "вход выполнен"
+                    } else {
+                        "нет входа"
+                    },
+                )),
+                |ui| {
+                    ui_kit::Switch::show(ui, &mut self.s.yandex_acc);
+                    if logged {
+                        if small_button("выйти")
+                            .min_width(dens(156.0))
+                            .show(ui)
+                            .clicked()
+                        {
+                            vgd::yandex_acc::logout();
+                        }
+                    } else if small_button("войти в яндекс")
+                        .min_width(dens(156.0))
+                        .enabled(!self.side_task)
+                        .show(ui)
+                        .clicked()
+                        && !self.side_task
+                    {
+                        self.side_task = true;
+                        let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
+                        std::thread::spawn(move || {
+                            let stx = tx.clone();
+                            let sctx = ctx.clone();
+                            let result = vgd::yandex_acc::login(&|code, url| {
+                                let _ = stx.send(Event::YandexCode(Some((
+                                    code.to_string(),
+                                    url.to_string(),
+                                ))));
+                                let _ = stx.send(Event::Log(format!(
+                                    "Вход в Яндекс Музыку: код {code} — {url}"
+                                )));
+                                vgd::appinfo::open_url(url);
+                                sctx.request_repaint();
+                            });
+                            let _ = tx.send(Event::YandexCode(None));
+                            let _ = tx.send(Event::Status(match result {
+                                Ok(()) => "яндекс музыка: вход выполнен".into(),
+                                Err(error) => format!("яндекс музыка: {error}"),
+                            }));
+                            ctx.request_repaint();
                         });
-                        let _ = tx.send(Event::YandexCode(None));
-                        let _ = tx.send(Event::Status(match result {
-                            Ok(()) => "яндекс музыка: вход выполнен".into(),
-                            Err(error) => format!("яндекс музыка: {error}"),
-                        }));
-                        ctx.request_repaint();
-                    });
-                }
-            });
+                    }
+                },
+            );
             if let Some((code, url)) = self.ya_code.clone() {
                 egui::Frame::new()
                     .fill(pal().surface_hi)
@@ -1140,20 +1201,37 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             self.ui_zvuk_row(ui);
             ui_kit::SettingCard::divider(ui);
-            indexed_row(ui, "куки для 18+ и закрытых", "берутся только при необходимости; firefox или cookies.txt обычно удобнее зашифрованных кук chrome", None, |ui| {
-                let previous = self.s.cookies.clone();
-                egui::ComboBox::from_id_salt("cookies").width(120.0).selected_text(browser_name(&self.s.cookies)).show_ui(ui, |ui| {
-                    for browser in BROWSERS {
-                        ui.selectable_value(&mut self.s.cookies, browser.to_string(), browser_name(browser));
+            indexed_row(
+                ui,
+                "куки для 18+ и закрытых",
+                "берутся только при необходимости; firefox или cookies.txt обычно удобнее зашифрованных кук chrome",
+                None,
+                |ui| {
+                    let previous = self.s.cookies.clone();
+                    egui::ComboBox::from_id_salt("cookies")
+                        .width(120.0)
+                        .selected_text(browser_name(&self.s.cookies))
+                        .show_ui(ui, |ui| {
+                            for browser in BROWSERS {
+                                ui.selectable_value(
+                                    &mut self.s.cookies,
+                                    browser.to_string(),
+                                    browser_name(browser),
+                                );
+                            }
+                        });
+                    if self.s.cookies == "file" && previous != "file" {
+                        match rfd::FileDialog::new()
+                            .set_title("Файл cookies.txt (формат Netscape)")
+                            .add_filter("cookies.txt", &["txt"])
+                            .pick_file()
+                        {
+                            Some(file) => self.s.cookies_file = file.display().to_string(),
+                            None => self.s.cookies = previous,
+                        }
                     }
-                });
-                if self.s.cookies == "file" && previous != "file" {
-                    match rfd::FileDialog::new().set_title("Файл cookies.txt (формат Netscape)").add_filter("cookies.txt", &["txt"]).pick_file() {
-                        Some(file) => self.s.cookies_file = file.display().to_string(),
-                        None => self.s.cookies = previous,
-                    }
-                }
-            });
+                },
+            );
         });
         self.ui_lan(ui);
         self.ui_list_accounts(ui, extension);
@@ -1177,8 +1255,16 @@ impl App {
                 "приём с телефона",
                 "телефон отправляет ссылки на этот пк по wi-fi. С чужих адресов работает только токен пары: без него (и расширениям с других машин) всё отклоняется. Переключение действует сразу, без перезапуска",
                 Some(ui_kit::StatusBadge::new(
-                    if paired { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
-                    if paired { "телефон спарен" } else { "выключено" },
+                    if paired {
+                        ui_kit::StatusKind::Ok
+                    } else {
+                        ui_kit::StatusKind::Neutral
+                    },
+                    if paired {
+                        "телефон спарен"
+                    } else {
+                        "выключено"
+                    },
                 )),
                 |ui| {
                     if ui_kit::Switch::show(ui, &mut self.s.lan_bridge_enabled) {
@@ -1198,8 +1284,16 @@ impl App {
                     "токен пары",
                     "его знает только телефон, спаренный по qr. Сменится при следующем удачном паровании; в sync bundle не входит",
                     Some(ui_kit::StatusBadge::new(
-                        if paired { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Warn },
-                        if paired { "выдан" } else { "будет создан сам" },
+                        if paired {
+                            ui_kit::StatusKind::Ok
+                        } else {
+                            ui_kit::StatusKind::Warn
+                        },
+                        if paired {
+                            "выдан"
+                        } else {
+                            "будет создан сам"
+                        },
                     )),
                     |ui| {
                         ui.add(
@@ -1377,25 +1471,51 @@ impl App {
     fn ui_soulseek_row(&mut self, ui: &mut egui::Ui) {
         let filled = !self.s.slsk_username.is_empty() && !self.s.slsk_password.is_empty();
         let editing = !filled || self.settings_ui.slsk_edit;
-        indexed_row(ui, "soulseek", "логин и пароль для поиска отдельных flac-треков; после смены данных перезапустите программу", Some(ui_kit::StatusBadge::new(if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral }, if filled { "данные заданы" } else { "нет входа" })), |ui| {
-            if editing {
+        indexed_row(
+            ui,
+            "soulseek",
+            "логин и пароль для поиска отдельных flac-треков; после смены данных перезапустите программу",
+            Some(ui_kit::StatusBadge::new(
                 if filled {
-                    if small_button("готово").show(ui).clicked() {
-                        self.settings_ui.slsk_edit = false;
+                    ui_kit::StatusKind::Ok
+                } else {
+                    ui_kit::StatusKind::Neutral
+                },
+                if filled {
+                    "данные заданы"
+                } else {
+                    "нет входа"
+                },
+            )),
+            |ui| {
+                if editing {
+                    if filled {
+                        if small_button("готово").show(ui).clicked() {
+                            self.settings_ui.slsk_edit = false;
+                        }
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.s.slsk_password)
+                            .password(true)
+                            .hint_text("пароль")
+                            .desired_width(100.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.s.slsk_username)
+                            .hint_text("логин")
+                            .desired_width(100.0),
+                    );
+                } else {
+                    if small_button("очистить").show(ui).clicked() {
+                        self.s.slsk_username.clear();
+                        self.s.slsk_password.clear();
+                    }
+                    if small_button("изменить").show(ui).clicked() {
+                        self.settings_ui.slsk_edit = true;
                     }
                 }
-                ui.add(egui::TextEdit::singleline(&mut self.s.slsk_password).password(true).hint_text("пароль").desired_width(100.0));
-                ui.add(egui::TextEdit::singleline(&mut self.s.slsk_username).hint_text("логин").desired_width(100.0));
-            } else {
-                if small_button("очистить").show(ui).clicked() {
-                    self.s.slsk_username.clear();
-                    self.s.slsk_password.clear();
-                }
-                if small_button("изменить").show(ui).clicked() {
-                    self.settings_ui.slsk_edit = true;
-                }
-            }
-        });
+            },
+        );
     }
 
     fn ui_p2p_socks_row(&mut self, ui: &mut egui::Ui) {
@@ -1405,8 +1525,16 @@ impl App {
             "p2p через socks5",
             "прокси для P2P-трафика (Soulseek + BitTorrent): обходит резку peer-протокола провайдером. Пусто — найти локальный прокси автоматически (v2rayN, Clash, Nekoray…); можно задать свой адрес вида 127.0.0.1:10808. Применяется после перезапуска",
             Some(ui_kit::StatusBadge::new(
-                if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
-                if filled { "задан" } else { "напрямую" },
+                if filled {
+                    ui_kit::StatusKind::Ok
+                } else {
+                    ui_kit::StatusKind::Neutral
+                },
+                if filled {
+                    "задан"
+                } else {
+                    "напрямую"
+                },
             )),
             |ui| {
                 ui.add(
@@ -1457,22 +1585,20 @@ impl App {
                         self.status = "torznab: проверяю…".into();
                         let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
                         std::thread::spawn(move || {
-                            let _ = tx.send(Event::Status(match vgd::p2p::torznab_check_caps(&url, &key)
-                            {
-                                Ok(text) => format!("torznab: {text}"),
-                                Err(e) => format!("torznab: {e}"),
-                            }));
+                            let _ = tx.send(Event::Status(
+                                match vgd::p2p::torznab_check_caps(&url, &key) {
+                                    Ok(text) => format!("torznab: {text}"),
+                                    Err(e) => format!("torznab: {e}"),
+                                },
+                            ));
                             ctx.request_repaint();
                         });
                     }
                 }
                 let spacing = ui_kit::Spacing::current();
-                let input_points = (ui.max_rect().width()
-                    - dens(90.0)
-                    - spacing.sm
-                    - dens(120.0)
-                    - spacing.lg)
-                    .clamp(dens(70.0), dens(150.0));
+                let input_points =
+                    (ui.max_rect().width() - dens(90.0) - spacing.sm - dens(120.0) - spacing.lg)
+                        .clamp(dens(70.0), dens(150.0));
                 let input_width = input_points / pal().lay.density.max(0.01);
                 ui_kit::CompactInput::new(
                     egui::Id::unique("torznab-url"),
@@ -1522,8 +1648,16 @@ impl App {
             "deezer (arl)",
             "токен своего аккаунта: с ним Deezer отдаёт flac; без него — общедоступные токены, обычно mp3 320. Проверяется при первом скачивании, перезапуск не нужен",
             Some(ui_kit::StatusBadge::new(
-                if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
-                if filled { "задан" } else { "не задан" },
+                if filled {
+                    ui_kit::StatusKind::Ok
+                } else {
+                    ui_kit::StatusKind::Neutral
+                },
+                if filled {
+                    "задан"
+                } else {
+                    "не задан"
+                },
             )),
             |ui| {
                 ui.add(
@@ -1543,8 +1677,16 @@ impl App {
             "netease (music_u)",
             "необязательная vip-cookie netease cloud music: резерв после пула публичных шлюзов — с ней netease отдаёт flac, который шлюзы недодали. Взять: music.163.com → войти → f12 → application → cookies → music_u",
             Some(ui_kit::StatusBadge::new(
-                if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
-                if filled { "задана" } else { "не задана" },
+                if filled {
+                    ui_kit::StatusKind::Ok
+                } else {
+                    ui_kit::StatusKind::Neutral
+                },
+                if filled {
+                    "задана"
+                } else {
+                    "не задана"
+                },
             )),
             |ui| {
                 ui.add(
@@ -1590,8 +1732,16 @@ impl App {
             "звук (токен)",
             "x-auth-token своего аккаунта: без него источник «звук» пропускается, с ним — прямой flac без drm и свои плейлисты по ссылке. Взять: zvuk.com → войти → f12 → network → любой запрос → заголовок x-auth-token",
             Some(ui_kit::StatusBadge::new(
-                if filled { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
-                if filled { "задан" } else { "не задан" },
+                if filled {
+                    ui_kit::StatusKind::Ok
+                } else {
+                    ui_kit::StatusKind::Neutral
+                },
+                if filled {
+                    "задан"
+                } else {
+                    "не задан"
+                },
             )),
             |ui| {
                 ui.add(
@@ -1611,6 +1761,8 @@ impl App {
             self.ui_extension_row(ui);
             ui_kit::SettingCard::divider(ui);
             self.ui_spotify_row(ui);
+            ui_kit::SettingCard::divider(ui);
+            self.ui_spicetify_row(ui);
         });
         self.ui_extension_steps(ui);
     }
@@ -1677,8 +1829,16 @@ impl App {
             "расширение браузера",
             "кнопки ↓ на youtube, spotify, soundcloud, яндекс музыке, apple music, vk и других сайтах; установка в chrome, edge, яндекс браузер и firefox",
             Some(ui_kit::StatusBadge::new(
-                if seen.is_some() { ui_kit::StatusKind::Ok } else { ui_kit::StatusKind::Neutral },
-                if seen.is_some() { "подключено" } else { "не подключено" },
+                if seen.is_some() {
+                    ui_kit::StatusKind::Ok
+                } else {
+                    ui_kit::StatusKind::Neutral
+                },
+                if seen.is_some() {
+                    "подключено"
+                } else {
+                    "не подключено"
+                },
             )),
             |ui| {
                 if browsers_available {
@@ -1758,28 +1918,102 @@ impl App {
             ),
             Status::NoSpotify => ("spotify не найден", ui_kit::StatusKind::Neutral),
         };
-        indexed_row(ui, "приложение spotify", "кнопки скачивания в интерфейсе spotify через spicetify; автоматическое восстановление после обновлений", Some(ui_kit::StatusBadge::new(kind, text)), |ui| {
-            if self.s.spotify_app && small_button("не следить").show(ui).clicked() {
-                self.s.spotify_app = false;
-                if let Ok(exe) = std::env::current_exe() {
-                    vgd::spotify_app::set_autorepair(false, &exe);
+        indexed_row(
+            ui,
+            "приложение spotify",
+            "кнопки скачивания в интерфейсе spotify через spicetify; автоматическое восстановление после обновлений",
+            Some(ui_kit::StatusBadge::new(kind, text)),
+            |ui| {
+                if self.s.spotify_app && small_button("не следить").show(ui).clicked() {
+                    self.s.spotify_app = false;
+                    if let Ok(exe) = std::env::current_exe() {
+                        vgd::spotify_app::set_autorepair(false, &exe);
+                    }
                 }
-            }
-            let can = matches!(status, Status::On | Status::Off) && !self.side_task;
-            if small_button(if status == Status::On { "переустановить" } else { "установить" }).enabled(can).show(ui).clicked() && can {
-                self.side_task = true;
-                self.status = "ставлю кнопки в spotify (spotify перезапустится)…".into();
-                let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                std::thread::spawn(move || {
-                    let log_tx = tx.clone();
-                    let result = vgd::spotify_app::install(true, &|message| {
-                        let _ = log_tx.send(Event::Log(message));
+                let can = matches!(status, Status::On | Status::Off) && !self.side_task;
+                if small_button(if status == Status::On {
+                    "переустановить"
+                } else {
+                    "установить"
+                })
+                .enabled(can)
+                .show(ui)
+                .clicked()
+                    && can
+                {
+                    self.side_task = true;
+                    self.status = "ставлю кнопки в spotify (spotify перезапустится)…".into();
+                    let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let log_tx = tx.clone();
+                        let result = vgd::spotify_app::install(true, &|message| {
+                            let _ = log_tx.send(Event::Log(message));
+                        });
+                        let _ = tx.send(Event::SpotifyDone(result));
+                        ctx.request_repaint();
                     });
-                    let _ = tx.send(Event::SpotifyDone(result));
-                    ctx.request_repaint();
-                });
+                }
+            },
+        );
+    }
+
+    /// Строка «аддон spicetify»: сверяет `%APPDATA%\spicetify\Extensions\vgd.js`
+    /// с вшитым в программу `EXTENSION_JS` (без учёта `\r`) и предлагает
+    /// обновить/установить аддон без переустановки всего Spicetify.
+    fn ui_spicetify_row(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
+        // Файл маленький, но читаем не чаще раза в 3 с — как статус приложения spotify выше.
+        let id = egui::Id::unique("spicetify-addon");
+        let cached: Option<(f64, u8)> = ui.data(|data| data.get_temp(id));
+        let state = match cached {
+            Some((time, state)) if now - time < 3.0 => state,
+            _ => {
+                let state = match vgd::spotify_app::extension_match() {
+                    Some(true) => 1,
+                    Some(false) => 2,
+                    None => 0,
+                };
+                ui.data_mut(|data| data.insert_temp(id, (now, state)));
+                state
             }
-        });
+        };
+        let (text, kind) = match state {
+            1 => ("актуален", ui_kit::StatusKind::Ok),
+            2 => ("нужно обновить", ui_kit::StatusKind::Warn),
+            _ => ("не установлен", ui_kit::StatusKind::Neutral),
+        };
+        let label = if state == 1 {
+            "переустановить"
+        } else if state == 2 {
+            "обновить"
+        } else {
+            "установить"
+        };
+        indexed_row(
+            ui,
+            "аддон spicetify",
+            "аддон vgd.js в папке расширений spicetify: сверяется с версией, вшитой в программу; после обновления выполняется spicetify apply",
+            Some(ui_kit::StatusBadge::new(kind, text)),
+            |ui| {
+                let can = !self.side_task;
+                if small_button(label).enabled(can).show(ui).clicked() && can {
+                    self.side_task = true;
+                    self.status = "обновляю аддон spicetify…".into();
+                    let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let log_tx = tx.clone();
+                        let result = vgd::spotify_app::refresh_extension(&|message| {
+                            let _ = log_tx.send(Event::Log(message));
+                        });
+                        let _ = tx.send(Event::Status(match result {
+                            Ok(()) => "аддон spicetify обновлён".into(),
+                            Err(error) => format!("spicetify: {error}"),
+                        }));
+                        ctx.request_repaint();
+                    });
+                }
+            },
+        );
     }
 
     fn ui_list_accounts(&mut self, ui: &mut egui::Ui, extension: bool) {
