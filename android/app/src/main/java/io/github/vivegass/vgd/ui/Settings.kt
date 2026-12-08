@@ -279,9 +279,11 @@ fun SettingsContent(
     onStyle: (String) -> Unit,
     onColors: (String) -> Unit,
     nav: @Composable () -> Unit,
+    readiness: io.github.vivegass.vgd.core.ReadinessInfo? = null,
 ) {
     var rev by remember { mutableIntStateOf(0) }
     var sheet by remember { mutableStateOf<String?>(null) }
+    var guide by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var category by remember { mutableStateOf("all") }
     var listsOpen by remember { mutableStateOf(false) }
@@ -389,6 +391,11 @@ fun SettingsContent(
                     "Где вы вошли — оттуда звук берётся первым и в лучшем качестве (при формате «Как есть»). Пароли программа не видит: вход — на страницах самих сервисов."
                 }
                 Group("Аккаунты", footer = footer) {
+                    custom("? какие аккаунты нужны гид шпаргалка источники") {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = rowPad(), vertical = 10.dp)) {
+                            KitButton("? Какие аккаунты нужны", { guide = true }, kind = Btn.TONAL)
+                        }
+                    }
                     nav(
                         "VK",
                         value = if (env.vkLogged) "Вход выполнен" else "Войти",
@@ -772,6 +779,21 @@ fun SettingsContent(
                 }
             },
             onDismiss = { sheet = null },
+        )
+    }
+
+    if (guide) {
+        MusicGuideSheet(
+            readiness = readiness,
+            torznabConfigured = obj.optString("torznab_url").isNotBlank(),
+            onDismiss = { guide = false },
+            onVkLogin = { guide = false; h.vkLogin() },
+            onYandexLogin = { guide = false; h.yandex() },
+            onSoulseek = { guide = false; sheet = "soulseek" },
+            onKhinsider = { guide = false; h.khinsider() },
+            onBandcampZvuk = { guide = false },
+            onTorznab = { guide = false; sheet = "torznab" },
+            onScanQr = { guide = false; h.lanScan() },
         )
     }
 }
@@ -1272,6 +1294,8 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
     val scope = rememberCoroutineScope()
     var json by remember { mutableStateOf<JSONObject?>(null) }
     var env by remember { mutableStateOf(SettingsEnv(vkLogged = VkAgent.loggedIn(), hasCookies = LoginActivity.cookiesFile(ctx).isFile, battery = ignoresBattery(ctx))) }
+    // готовность источников для шпаргалки (UniFFI-символ из ядра)
+    var readiness by remember { mutableStateOf<io.github.vivegass.vgd.core.ReadinessInfo?>(null) }
     var plan by remember { mutableStateOf<List<MovePlan>?>(null) }
     var topicsOpen by remember { mutableStateOf(false) }
     val dark = MaterialTheme.colorScheme.isDark()
@@ -1304,6 +1328,9 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
     }
     LifecycleResumeEffect(Unit) {
         env = env.copy(battery = ignoresBattery(ctx), vkLogged = VkAgent.loggedIn(), hasCookies = LoginActivity.cookiesFile(ctx).isFile, khiState = khiStateNow())
+        scope.launch(Dispatchers.IO) {
+            readiness = runCatching { io.github.vivegass.vgd.core.sourcesReadiness() }.getOrNull()
+        }
         onPauseOrDispose { }
     }
     val cookies = LoginActivity.cookiesFile(ctx)
@@ -1559,7 +1586,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
             }
         }
     }
-    SettingsContent(json, env, handler, style, colors, onStyle, onColors, nav)
+    SettingsContent(json, env, handler, style, colors, onStyle, onColors, nav, readiness)
     plan?.let { p -> SortDialog(p, json?.optString("out_dir").orEmpty()) { plan = null } }
     if (topicsOpen) TopicsDialog { topicsOpen = false }
 }

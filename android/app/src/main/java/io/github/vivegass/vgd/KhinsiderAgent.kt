@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object KhinsiderAgent : KhinsiderSearcher {
     /** Тот же «настольный» браузер, что и в окне входа: cloudflare строг к мобильному WebView. */
-    const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
+    const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var app: Context
@@ -66,6 +66,8 @@ object KhinsiderAgent : KhinsiderSearcher {
         stateLatch = CountDownLatch(1)
         state = null
         val w = WebView(app)
+        // невиртуальный размер окна: Turnstile палит WebView 0×0 (на пк — виртуальное окно 1280×800)
+        w.layout(0, 0, 1280, 800)
         w.settings.javaScriptEnabled = true
         w.settings.domStorageEnabled = true
         w.settings.userAgentString = DESKTOP_UA
@@ -99,6 +101,30 @@ object KhinsiderAgent : KhinsiderSearcher {
         return latch ?: stateLatch
     }
 
+    /** Страница уже прислала готовность? */
+    private fun readyNow(): Boolean = state?.optString("state") == "ready"
+
+    /** Опрос флага состояния (шаг ~250 мс): true — страница снова готова. */
+    private fun awaitReady(timeoutMs: Long): Boolean {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (!readyNow()) {
+            if (System.currentTimeMillis() >= end) return false
+            try {
+                Thread.sleep(250)
+            } catch (_: InterruptedException) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /** Настоящая навигация: на новой загрузке страницы Turnstile решает челлендж сам. */
+    private fun recoverReady(): Boolean {
+        state = null
+        main.post { web?.loadUrl("https://downloads.khinsider.com/") }
+        return awaitReady(10_000)
+    }
+
     /** HTML страницы khinsider с куками пользователя; челлендж вместо страницы — проверка истекла. */
     override fun directFetch(url: String): String {
         // ждём, пока страница загрузится и скажет, пройдена ли проверка cloudflare
@@ -106,8 +132,8 @@ object KhinsiderAgent : KhinsiderSearcher {
             reset()
             throw VgdException.Failed("страница khinsider не загрузилась (нет связи)")
         }
-        val st = state
-        if (st == null || st.optString("state") != "ready") {
+        // проверка не готова — не падаем сразу: пробуем настоящую навигацию (авто-челлендж)
+        if (!readyNow() && !recoverReady()) {
             reset()
             throw VgdException.Failed("cloudflare_expired: проверка cloudflare устарела — пройдите её заново в настройках")
         }
@@ -118,7 +144,7 @@ object KhinsiderAgent : KhinsiderSearcher {
         val js = "window.__vgdKhiFetch && window.__vgdKhiFetch($rid, ${JSONObject.quote(url)})"
         main.post { web?.evaluateJavascript(js, null) }
         try {
-            if (!latch.await(30, TimeUnit.SECONDS)) throw VgdException.Failed("khinsider не ответил за 30 с")
+            if (!latch.await(45, TimeUnit.SECONDS)) throw VgdException.Failed("khinsider не ответил за 45 с")
         } finally {
             waiting.remove(rid)
         }
