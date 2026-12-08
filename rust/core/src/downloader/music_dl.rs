@@ -3789,6 +3789,307 @@ impl Downloader {
             ),
         }
     }
+
+    // ---------- бенчмарк (`vgd bench`, bench.rs): принудительно один источник ----------
+
+    /// Эталон звука для бенчмарка с подписью шага каскада: превью самого сервиса
+    /// (Spotify/Bandcamp/…) → каталоги Deezer → iTunes → ленивый нативный поток.
+    /// Та же семантика, что `build_reference_frames`, только с `ref_source` для отчёта.
+    pub(crate) fn bench_build_reference(
+        &self,
+        want: &Track,
+    ) -> (Option<crate::fingerprint::ReferenceFrames>, &'static str) {
+        if let Some(u) = music::own_preview_url(want) {
+            if let Some(f) = crate::fingerprint::frames_of_preview_url(&u) {
+                let label = if want.key.starts_with("bandcamp:") {
+                    "bandcamp_preview"
+                } else {
+                    "spotify_preview"
+                };
+                return (Some(f), label);
+            }
+        }
+        if let Some(u) = music::deezer_preview(want) {
+            if let Some(f) = crate::fingerprint::frames_of_preview_url(&u) {
+                return (Some(f), "deezer");
+            }
+        }
+        if let Some(u) = music::itunes_preview(want) {
+            if let Some(f) = crate::fingerprint::frames_of_preview_url(&u) {
+                return (Some(f), "itunes");
+            }
+        }
+        if let Some(f) = self.native_reference_frames(want) {
+            let vk = want.key.starts_with("vk:") || want.key.starts_with("vkname:");
+            return (Some(f), if vk { "native_vk" } else { "native" });
+        }
+        (None, "none")
+    }
+
+    /// Одна попытка одного источника в бенчмарке — мимо каскадного раннего выхода:
+    /// yt-dlp-источники повторяют ветку каскада (поиск/info отдельно от скачивания),
+    /// прямые зовут штатные `music_*_track` (граница поиск/скачивание — поллингом
+    /// каталога, см. `bench_direct`). Антифейк и сверку по звуку делает раннер
+    /// бенчмарка одинаково для всех источников уже после возврата.
+    pub(crate) fn bench_try_source(
+        &mut self,
+        want: &Track,
+        source: &str,
+        dir: &Path,
+        num: usize,
+        phases: &mut crate::bench::PhaseTimings,
+    ) -> Result<crate::bench::BenchAttempt, String> {
+        let _ = std::fs::create_dir_all(dir);
+        match source {
+            "vk" | "yandex" | "ytmusic" | "soundcloud" | "audius" | "youtube" => {
+                self.bench_ytdlp_source(want, source, dir, num, phases)
+            }
+            "deezer" => self.bench_direct(dir, phases, |me| {
+                me.music_deezer_track(want, dir, None).map_err(bench_dl_string)
+            }),
+            "hires" => self.bench_direct(dir, phases, |me| {
+                me.music_hires_track(want, dir, None).map_err(bench_dl_string)
+            }),
+            "netease" => self.bench_direct(dir, phases, |me| {
+                me.music_netease_track(want, dir, None).map_err(bench_dl_string)
+            }),
+            "zvuk" => self.bench_direct(dir, phases, |me| {
+                me.music_zvuk_track(want, dir, None).map_err(bench_dl_string)
+            }),
+            "khinsider" => self.bench_direct(dir, phases, |me| {
+                me.music_khinsider_track(want, num, dir, None).map_err(bench_dl_string)
+            }),
+            "ia" => self.bench_direct(dir, phases, |me| {
+                me.music_ia_track(want, num, dir, None).map_err(bench_dl_string)
+            }),
+            "bandcamp" => self.bench_direct(dir, phases, |me| {
+                me.music_bandcamp_track(want, num, dir, None).map_err(bench_dl_string)
+            }),
+            #[cfg(feature = "p2p")]
+            "soulseek" | "trackers" => {
+                let query = crate::p2p::SearchQuery {
+                    artist: want.artist.split(',').next().unwrap_or("").trim().to_string(),
+                    title: want.title.clone(),
+                    album: (!want.album.is_empty()).then(|| want.album.clone()),
+                    duration: want.duration.map(std::time::Duration::from_secs_f64),
+                    limit: 4,
+                };
+                self.bench_direct(dir, phases, |me| {
+                    me.music_p2p_track(&query, want, dir, None, source)
+                        .map_err(bench_dl_string)
+                })
+            }
+            #[cfg(not(feature = "p2p"))]
+            "soulseek" | "trackers" => Err("P2P нет в этой сборке".into()),
+            other => Err(format!("неизвестный источник «{other}»")),
+        }
+    }
+
+    /// Прямой источник одним вызовом: поиск+скачивание внутри `music_*_track` не
+    /// разделяются снаружи, поэтому поллинг-поток смотрит каталог попытки — первый
+    /// непустой файл ≈ конец поиска, остальное — скачивание (внутри него у ia/
+    /// khinsider/bandcamp остаются ремукс и теги, у P2P — ffmpeg-поток).
+    fn bench_direct<F>(
+        &mut self,
+        dir: &Path,
+        phases: &mut crate::bench::PhaseTimings,
+        call: F,
+    ) -> Result<crate::bench::BenchAttempt, String>
+    where
+        F: FnOnce(&mut Self) -> Result<Got, String>,
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let done = Arc::new(AtomicBool::new(false));
+        let first_seen: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+        let started = std::time::Instant::now();
+        let poll = {
+            let done = Arc::clone(&done);
+            let first_seen = Arc::clone(&first_seen);
+            let dir = dir.to_path_buf();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if bench_dir_has_file(&dir, 2) {
+                        *first_seen.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(std::time::Instant::now());
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            })
+        };
+        let result = call(self);
+        done.store(true, Ordering::SeqCst);
+        let _ = poll.join();
+        let total = started.elapsed();
+        let search = match *first_seen.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(t) => t.duration_since(started),
+            None => total,
+        };
+        phases.add_search(search);
+        phases.download_ms +=
+            total.as_millis().saturating_sub(search.as_millis()) as u64;
+        result.map(|g| crate::bench::BenchAttempt {
+            path: g.path,
+            from: g.from,
+            url: g.url,
+        })
+    }
+
+    /// yt-dlp-источник в бенчмарке: повтор ветки каскада `music_track`, но с фазами:
+    /// поиск+info → `t_search`, скачивание → `t_download`, ремукс flac-mp4 (Яндекс) →
+    /// `t_remux_encode`. Берётся первый кандидат, который скачался; его и судит раннер.
+    fn bench_ytdlp_source(
+        &mut self,
+        want: &Track,
+        kind: &str,
+        dir: &Path,
+        num: usize,
+        phases: &mut crate::bench::PhaseTimings,
+    ) -> Result<crate::bench::BenchAttempt, String> {
+        let label = source_label(kind);
+        let artist1 = want
+            .artist
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let base = format!("{artist1} {}", want.title).trim().to_string();
+        let mut queries: Vec<String> = Vec::new();
+        if kind == "ytmusic" {
+            if let Some(isrc) = &want.isrc {
+                queries.push(format!("\"{isrc}\""));
+            }
+        }
+        queries.push(base);
+        if !artist1.is_empty() && kind != "soundcloud" && kind != "audius" {
+            queries.push(format!("\"{artist1}\" {}", want.title));
+        }
+        let mut last_err = "ничего похожего не нашлось".to_string();
+        for q in &queries {
+            self.p.message = format!("Ищу на {label}: {}", want.display());
+            self.emit();
+            let t0 = std::time::Instant::now();
+            let cands = match self.music_search(kind, q) {
+                Ok(c) => c,
+                Err(e) => {
+                    phases.add_search(t0.elapsed());
+                    last_err = bench_dl_string(e);
+                    continue;
+                }
+            };
+            phases.add_search(t0.elapsed());
+            for (url, title, uploader, dur) in cands.into_iter().take(4) {
+                if !title.is_empty()
+                    && !music::matches(want, &title, &uploader, dur)
+                    && !music::matches(want, &format!("{} {}", want.artist, title), &uploader, dur)
+                {
+                    continue;
+                }
+                // Яндекс: кандидат — только id, прямую ссылку и кодек проверяем до трафика.
+                let url = match url.strip_prefix("yandexid:") {
+                    Some(id) => {
+                        if !yandex_candidate_ok(want, &title, &uploader, dur) {
+                            continue;
+                        }
+                        let t0 = std::time::Instant::now();
+                        let resolved =
+                            crate::yandex_acc::file_url(id, self.s.music_format == "flac" || self.s.music_format == "best");
+                        phases.add_search(t0.elapsed());
+                        match resolved {
+                            Ok((u, codec)) => {
+                                if !yandex_codec_ok(&self.s.music_format, &codec) {
+                                    last_err = format!("Яндекс отдал {codec}, а нужен lossless");
+                                    continue;
+                                }
+                                u
+                            }
+                            Err(e) => {
+                                last_err = e;
+                                continue;
+                            }
+                        }
+                    }
+                    None => url,
+                };
+                let t0 = std::time::Instant::now();
+                let info = match self.music_info(&url) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        phases.add_search(t0.elapsed());
+                        last_err = bench_dl_string(e);
+                        continue;
+                    }
+                };
+                phases.add_search(t0.elapsed());
+                let ct = str_of(&info, &["track", "title"]);
+                let ca = str_of(&info, &["artist", "creator", "uploader", "channel"]);
+                let cd = info.get("duration").and_then(Value::as_f64);
+                if !matches!(kind, "audius" | "vk" | "yandex") && !music::matches(want, &ct, &ca, cd) {
+                    continue;
+                }
+                if kind == "yandex" {
+                    if let (Some(a), Some(b)) = (want.duration, cd) {
+                        if (a - b).abs() > 4.0 {
+                            last_err = "на Яндексе длительность файла не совпала".into();
+                            continue;
+                        }
+                    }
+                }
+                let page = str_of(&info, &["webpage_url", "original_url"]).if_empty_else(&url);
+                let t0 = std::time::Instant::now();
+                match self.music_download(info, want, num, dir, None, false) {
+                    Ok(p) => {
+                        phases.add_download(t0.elapsed());
+                        let p = if kind == "yandex" {
+                            let t0 = std::time::Instant::now();
+                            let p = self.flac_mp4_remux(&p).map_err(bench_dl_string)?;
+                            phases.remux_ms += t0.elapsed().as_millis() as u64;
+                            p
+                        } else {
+                            p
+                        };
+                        return Ok(crate::bench::BenchAttempt {
+                            path: p,
+                            from: label.to_string(),
+                            url: page,
+                        });
+                    }
+                    Err(e) => {
+                        phases.add_download(t0.elapsed());
+                        last_err = bench_dl_string(e);
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+}
+
+fn bench_dl_string(e: DlError) -> String {
+    match e {
+        DlError::Failed(m) | DlError::Cancelled(m) => m,
+    }
+}
+
+/// Есть ли в каталоге (рекурсивно до глубины `depth`) непустой файл.
+fn bench_dir_has_file(dir: &Path, depth: u32) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && entry.metadata().map(|m| m.len()).unwrap_or(0) > 0
+        {
+            return true;
+        }
+        if depth > 0 && path.is_dir() && bench_dir_has_file(&path, depth - 1) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Выбор формата с аккаунтом: у YouTube Music Premium — AAC 256 kbps (141), иначе лучший звук.
