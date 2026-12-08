@@ -1817,6 +1817,15 @@ impl App {
                             let poll = Arc::new(Mutex::new(None));
                             let (device_code, interval, expires) =
                                 (prompt.device_code.clone(), prompt.interval, prompt.expires);
+                            // prompt.expires — длительность (сек); карточка ждёт абсолютный дедлайн
+                            let now_unix = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let prompt = YaPrompt {
+                                expires: now_unix + expires,
+                                ..prompt
+                            };
                             let (p2, o2, ctx2) = (poll.clone(), open.clone(), ctx.clone());
                             std::thread::spawn(move || {
                                 let end = std::time::Instant::now()
