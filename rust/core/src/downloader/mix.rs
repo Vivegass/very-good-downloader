@@ -278,8 +278,8 @@ impl Downloader {
             .map(|x| x.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         let src_codec = crate::media::probe(&audio).audio_codec;
-        let (ext, codec) = split_encoding(&self.s.music_format, &src_ext, &src_codec);
-        if self.s.music_format == "flac" && ext != "flac" {
+        let (ext, codec) = split_encoding(&self.audio_format(), &src_ext, &src_codec);
+        if self.audio_format() == "flac" && ext != "flac" {
             self.log(format!(
                 "«{title}»: исходная дорожка lossy ({src_codec}) — нарезаю без апконверта в FLAC."
             ));

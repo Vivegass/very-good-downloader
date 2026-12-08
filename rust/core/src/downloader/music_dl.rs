@@ -10,6 +10,7 @@ use super::{
 };
 use crate::music::{self, MusicList, Track};
 use crate::net::is_network_error;
+use crate::settings::{MusicFolderLayout, MusicPreset, NoFlacAction};
 use crate::sort::safe_name;
 
 const ARCHIVE: &str = ".music_archive.txt";
@@ -21,6 +22,11 @@ struct Got {
     path: PathBuf,
     from: String,
     url: String,
+}
+
+/// Первый исполнитель трека (до запятой) — для раскладки «артист / альбом».
+fn artist1_of(t: &Track) -> String {
+    t.artist.split(',').next().unwrap_or("").trim().to_string()
 }
 
 /// Скопировать уже скачанный трек в папку плейлиста под именем «NN - Исполнитель - Название» (и .lrc рядом).
@@ -490,13 +496,16 @@ impl Downloader {
             list.tracks.truncate(lim);
         }
         let root = music::music_root(&self.s);
-        let dir = if list.single {
-            root.join(safe_name(
+        // Структура папки (пресет/карточка задачи): «плейлист» — <музыка>/<плейлист>,
+        // «артист / альбом» — раскладка по трекам ниже, «в одну» — прямо в <музыка>.
+        let layout = self.folder_layout();
+        let dir = match layout {
+            MusicFolderLayout::Flat => root.clone(),
+            _ if list.single => root.join(safe_name(
                 list.tracks[0].artist.split(',').next().unwrap_or("").trim(),
                 80,
-            ))
-        } else {
-            root.join(safe_name(&list.name, 80))
+            )),
+            _ => root.join(safe_name(&list.name, 80)),
         };
         std::fs::create_dir_all(&dir)
             .map_err(|e| DlError::Failed(format!("Не удалось создать папку: {e}")))?;
@@ -574,10 +583,13 @@ impl Downloader {
                 continue;
             }
             if let Some(src) = have_all.get(&tk) {
-                let tdir = if list.by_album {
-                    dir.join(safe_name(&t.album, 100))
-                } else {
-                    dir.clone()
+                let tdir = match layout {
+                    // «артист / альбом»: своя папка у каждой пары исполнитель/альбом.
+                    MusicFolderLayout::ArtistAlbum => root
+                        .join(safe_name(&artist1_of(t), 80))
+                        .join(safe_name(&t.album, 100)),
+                    _ if list.by_album => dir.join(safe_name(&t.album, 100)),
+                    _ => dir.clone(),
                 };
                 let prefix = numbers
                     .then(|| format!("{:0w$}", num, w = if list.by_album { 2 } else { width }));
@@ -618,6 +630,8 @@ impl Downloader {
         let queue = std::sync::Arc::new(std::sync::Mutex::new(todo));
         let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Track, R<Got>)>();
+        // Раскладка «артист / альбом» идёт от корня музыки — копия для воркеров.
+        let track_root = root.clone();
         // Несколько треков сразу: поиск и скачивание идут параллельно (быстрее в 2–3 раза).
         let workers = if list.single { 1 } else { 4 }.min(total.max(1));
         let mut handles = Vec::new();
@@ -625,6 +639,7 @@ impl Downloader {
             let mut w = self.fork();
             let (queue, started, tx) = (queue.clone(), started.clone(), tx.clone());
             let (dir, single, by_album) = (dir.clone(), list.single, list.by_album);
+            let (layout, track_root) = (layout, track_root.clone());
             // Номер в имени файла — можно выключить в настройках музыки.
             let numbers = w.s.music_numbers && !single;
             handles.push(std::thread::spawn(move || loop {
@@ -652,10 +667,13 @@ impl Downloader {
                     ..Default::default()
                 };
                 w.emit();
-                let tdir = if by_album {
-                    dir.join(safe_name(&t.album, 100))
-                } else {
-                    dir.clone()
+                let tdir = match layout {
+                    // «артист / альбом»: раскладка по каждой паре — папки не сливаются.
+                    MusicFolderLayout::ArtistAlbum => track_root
+                        .join(safe_name(&artist1_of(&t), 80))
+                        .join(safe_name(&t.album, 100)),
+                    _ if by_album => dir.join(safe_name(&t.album, 100)),
+                    _ => dir.clone(),
                 };
                 let _ = std::fs::create_dir_all(&tdir);
                 let prefix = numbers
@@ -718,7 +736,7 @@ impl Downloader {
             return Err(c);
         }
         self.check_cancel()?;
-        if !list.single && !m3u.is_empty() {
+        if !list.single && !m3u.is_empty() && layout == MusicFolderLayout::Playlist {
             // Плейлист для плеера: дописываем новые треки к уже скачанным раньше.
             let p = dir.join(format!("{}.m3u8", safe_name(&list.name, 80)));
             let mut lines: Vec<String> = std::fs::read_to_string(&p)
@@ -860,13 +878,17 @@ impl Downloader {
         // попытки прошлого захода не должны прилипать к нему).
         self.p.cascade.clear();
         let mut want = t.clone();
+        // Ранний путь «как есть» с собственного сервиса трека: в lossless-пресетах
+        // (High/HiRes) сначала ищется честный FLAC — прямой lossy-источник берёт
+        // эшелон 3 каскада (если no_flac_action == BestLossy).
+        let early_direct = matches!(
+            self.music_preset(),
+            MusicPreset::Medium | MusicPreset::Custom
+        ) && !self.s.custom_source_priority
+            && !t.key.starts_with("bandcamp:");
         // Bandcamp: yt-dlp по source идёт фоллбэком после каскада (поток mp3-128 хуже
         // прямого FLAC со страницы релиза), поэтому в ранний путь не попадает.
-        if let Some(src) = t
-            .source
-            .clone()
-            .filter(|_| !self.s.custom_source_priority && !t.key.starts_with("bandcamp:"))
-        {
+        if let Some(src) = t.source.clone().filter(|_| early_direct) {
             // Сервер ответил 5xx / не дождались ответа (у VK бывает 504) — повторяем, а не ищем замену сразу.
             let mut info = self.music_info(&src);
             for wait in [3, 8] {
@@ -1029,7 +1051,8 @@ impl Downloader {
                 t.key.strip_prefix("yandex:"),
                 self.s.yandex_acc && crate::yandex_acc::logged_in(),
             ) {
-                match self.yandex_download(id, &want, num, dir, name) {
+                // lossless-пресеты берут с Яндекса сначала только FLAC; «средний» — нативный поток.
+                match self.yandex_download(id, &want, num, dir, name, self.yandex_strict()) {
                     Ok(g) => {
                         if self.anti_fake_ok(&g.path, &want, "Яндекс Музыка") {
                             self.cascade("yandex", "ok", "взял с Яндекс Музыки");
@@ -1150,6 +1173,73 @@ impl Downloader {
                 None => music::deezer_isrc(&want),
             };
         }
+        // Эталон для проверки по звуку: строится один раз при первом кандидате
+        // (preview сервиса → Deezer/iTunes → ленивый нативный поток), дальше — кэш.
+        // Сверка выключена настройкой — кэш сразу resolved-None, шагов каскада нет.
+        let mut sample = if self.fingerprint_on() {
+            crate::fingerprint::ReferenceCache::new()
+        } else {
+            crate::fingerprint::ReferenceCache::disabled()
+        };
+        // Маршрутизация пресетов (CONTRACT.md 2.1). «Свой» — прежний порядок
+        // источников из настроек; «средний» — нативный lossy без P2P и шлюзов;
+        // «высокий» — эшелоны честного FLAC с фоллбэком на lossy; «hi-res» — турнир.
+        match self.music_preset() {
+            MusicPreset::High => {
+                if !self.lossless_now() {
+                    // Явный lossy-формат («mp3»/«opus») при «высоком»: FLAC-эшелоны зря
+                    // скачали бы файл ради перекодирования — берём нативный lossy сразу.
+                    let order = lossy_order(&self.s);
+                    return self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample);
+                }
+                let order = high_order(&self.s);
+                match self.run_cascade(t, &want, num, dir, name, &order, true, &mut sample) {
+                    Ok(g) => Ok(g),
+                    Err(DlError::Cancelled(m)) => Err(DlError::Cancelled(m)),
+                    Err(DlError::Failed(m)) => match self.no_flac_action() {
+                        NoFlacAction::Skip => {
+                            self.log(format!("Честный FLAC не нашёлся: {}", first_line(&m)));
+                            fail("честный FLAC не найден")
+                        }
+                        NoFlacAction::BestLossy => {
+                            self.log(format!(
+                                "Честный FLAC не нашёлся ({}) — беру лучший lossy без апконверта.",
+                                first_line(&m)
+                            ));
+                            let order = lossy_order(&self.s);
+                            self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample)
+                        }
+                    },
+                }
+            }
+            MusicPreset::Medium => {
+                let order = lossy_order(&self.s);
+                self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample)
+            }
+            MusicPreset::HiRes => self.run_hires_tournament(t, &want, num, dir, name),
+            MusicPreset::Custom => {
+                let order = crate::accounts::source_order(&self.s);
+                self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample)
+            }
+        }
+    }
+
+    /// Каскад по заданному порядку источников (пресет или настройки): у каждого
+    /// источника — свой обработчик (yt-dlp-поиск или прямой), спектральная проверка
+    /// и сверка по звуку. `yandex_strict` — Яндекс участвует только lossless-потоком
+    /// (эшелон 1 «высокого»); в lossy-проходе он отдаёт нативный поток как есть.
+    #[allow(clippy::too_many_arguments)]
+    fn run_cascade(
+        &mut self,
+        t: &Track,
+        want: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+        order: &[&'static str],
+        yandex_strict: bool,
+        mut sample: &mut crate::fingerprint::ReferenceCache,
+    ) -> R<Got> {
         let mut queries: Vec<(&str, &str, String)> = Vec::new();
         let base = format!(
             "{} {}",
@@ -1165,12 +1255,11 @@ impl Downloader {
             .unwrap_or("")
             .trim()
             .to_string();
-        // Обычный режим поднимает активные аккаунты и lossless-P2P. Строгий режим использует
-        // только заданные источники в заданном порядке; недоступные безопасно пропускаются.
-        // P2P и hi-res не участвуют вне lossless-формата — молчаливый пропуск выглядел
-        // как «не качается», поэтому говорим в журнал одну строку на трек.
+        // Порядок задаёт вызывающий (пресет или source_order). P2P и hi-res не участвуют
+        // вне lossless — молчаливый пропуск выглядел как «не качается», поэтому одна
+        // строка в журнал на трек.
         let mut lossless_skip_said = false;
-        for kind in crate::accounts::source_order(&self.s) {
+        for kind in order.iter().copied() {
             let label = source_label(kind);
             #[cfg(not(feature = "p2p"))]
             if matches!(kind, "soulseek" | "trackers") {
@@ -1179,10 +1268,10 @@ impl Downloader {
             }
             #[cfg(feature = "p2p")]
             if matches!(kind, "soulseek" | "trackers")
-                && (!crate::accounts::lossless(&self.s) // P2P отдаёт только lossless
+                && (!self.lossless_now() // P2P отдаёт только lossless
                     || (kind == "soulseek" && (self.s.slsk_username.is_empty() || self.s.slsk_password.is_empty())))
             {
-                if !crate::accounts::lossless(&self.s) && !lossless_skip_said {
+                if !self.lossless_now() && !lossless_skip_said {
                     self.log(format!(
                         "soulseek, трекеры, hi-res и Internet Archive участвуют только в формате flac/«как есть» — «{}» ищу в lossy.",
                         want.display()
@@ -1203,12 +1292,12 @@ impl Downloader {
                 continue;
             }
             // Hi-Res шлюз и NetEase отдают только настоящий lossless — в mp3-формате пропускаются.
-            if kind == "hires" && !crate::accounts::lossless(&self.s) {
+            if kind == "hires" && !self.lossless_now() {
                 self.cascade(kind, "skipped", "участвует только в flac/«как есть»");
                 continue;
             }
             // Internet Archive отдаёт только FLAC (оригиналы) — в lossy-формате пропускается.
-            if kind == "ia" && !crate::accounts::lossless(&self.s) {
+            if kind == "ia" && !self.lossless_now() {
                 if !lossless_skip_said {
                     self.log(format!(
                         "soulseek, трекеры, hi-res и Internet Archive участвуют только в формате flac/«как есть» — «{}» ищу в lossy.",
@@ -1219,14 +1308,13 @@ impl Downloader {
                 self.cascade(kind, "skipped", "участвует только в flac/«как есть»");
                 continue;
             }
-            if kind == "netease" && !crate::accounts::lossless(&self.s) {
+            if kind == "netease" && !self.lossless_now() {
                 self.cascade(kind, "skipped", "участвует только в flac/«как есть»");
                 continue;
             }
             // Звук качает напрямую только по своему токену и только lossless (FLAC).
             if kind == "zvuk"
-                && (!crate::accounts::lossless(&self.s)
-                    || crate::zvuk_dl::token_of(&self.s).is_none())
+                && (!self.lossless_now() || crate::zvuk_dl::token_of(&self.s).is_none())
             {
                 self.cascade(
                     kind,
@@ -1249,7 +1337,7 @@ impl Downloader {
             }
             // Bandcamp в каскаде отдаёт только FLAC ($0/купленные) — в lossy-формате
             // пропускается, как hires/ia/netease/zvuk.
-            if kind == "bandcamp" && !crate::accounts::lossless(&self.s) {
+            if kind == "bandcamp" && !self.lossless_now() {
                 self.cascade(kind, "skipped", "участвует только в flac/«как есть»");
                 continue;
             }
@@ -1285,14 +1373,6 @@ impl Downloader {
             queries.retain(|(k, _, _)| *k == only.as_str());
         }
         let mut last_err = String::from("ничего похожего не нашлось");
-        // Эталон для проверки по звуку: строится один раз при первом кандидате
-        // (preview сервиса → Deezer/iTunes → ленивый нативный поток), дальше — кэш.
-        // Сверка выключена настройкой — кэш сразу resolved-None, шагов каскада нет.
-        let mut sample = if self.s.music_verify {
-            crate::fingerprint::ReferenceCache::new()
-        } else {
-            crate::fingerprint::ReferenceCache::disabled()
-        };
         let mut tried = std::collections::HashSet::new();
         // P2P-запрос: один на источник (Soulseek или трекеры) — качает напрямую,
         // минуя yt-dlp-цикл кандидатов. Жёсткий таймаут — в движке P2P.
@@ -1462,7 +1542,7 @@ impl Downloader {
                 if kind == "ia" {
                     self.p.message = format!("Ищу на {label}: {}", want.display());
                     self.emit();
-                    match self.music_ia_track(&want, num, dir, name) {
+                    match self.music_ia_track(&want, num, dir, name, 10) {
                         Ok(g) => {
                             if self.anti_fake_ok(&g.path, &want, "Internet Archive") {
                                 self.cascade(kind, "ok", format!("взял с {label}"));
@@ -1635,15 +1715,20 @@ impl Downloader {
                             if !yandex_candidate_ok(&want, &title, &uploader, dur) {
                                 continue;
                             }
-                            match crate::yandex_acc::file_url(
-                                id,
-                                self.s.music_format == "flac" || self.s.music_format == "best",
-                            ) {
+                            match crate::yandex_acc::file_url(id, self.lossless_now()) {
                                 Ok((u, codec)) => {
-                                    // Строгий «flac» не берёт сжатый поток: Яндекс отдал mp3/aac —
-                                    // lossless у трека нет, каскад ищет настоящий FLAC дальше.
-                                    if !yandex_codec_ok(&self.s.music_format, &codec) {
-                                        let m = format!("Яндекс отдал {codec}, а нужен lossless");
+                                    // Строгий проход (эшелон 1 «высокого»/«hi-res») не берёт
+                                    // сжатый поток: Яндекс отдал mp3/aac — lossless у трека
+                                    // нет, каскад ищет настоящий FLAC дальше.
+                                    let yformat = if yandex_strict {
+                                        "flac".to_string()
+                                    } else {
+                                        self.audio_format()
+                                    };
+                                    if !yandex_codec_ok(&yformat, &codec) {
+                                        let m = format!(
+                                            "Яндекс отдал {codec}, а нужен формат «{yformat}»"
+                                        );
                                         pending = Some((kind, "failed".into(), m.clone()));
                                         last_err = m;
                                         continue;
@@ -2026,9 +2111,13 @@ impl Downloader {
         let logged = std::cell::RefCell::new(Vec::new());
         let mut got = None;
         let mut err = String::new();
+        // Личный ARL breaker не открывает: у пользователя свой канал, его отказ —
+        // повод разобраться, а не молча пропустить источник.
+        let guarded = own.is_empty();
         for q in &queries {
             match dl(pool, q, &target, lossless, &logged) {
                 Ok(d) => {
+                    crate::pool_breaker::record_success("deezer");
                     got = Some(d);
                     break;
                 }
@@ -2039,6 +2128,9 @@ impl Downloader {
             self.log(m);
         }
         let Some(d) = got else {
+            // Публичный пул умер (нет токенов, сеть) — считаем провал; два подряд
+            // открывают breaker на 20 минут, и пул пропускается мгновенно.
+            crate::pool_breaker::record_pool_failure("deezer", !guarded, &err);
             return fail(err);
         };
         self.log(format!(
@@ -2069,8 +2161,13 @@ impl Downloader {
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
         };
+        // Кастомные шлюзы из окружения breaker не открывают: это свой канал пользователя.
+        let custom_gw = std::env::var(crate::lossless_gw::ENV_GATEWAYS)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
         match crate::lossless_gw::download_lossless_gateway(&q, &dst) {
             Ok(true) => {
+                crate::pool_breaker::record_success("hires");
                 self.log(format!(
                     "«{}» — взял с Hi-Res шлюза (Tidal/Qobuz).",
                     want.display()
@@ -2081,8 +2178,14 @@ impl Downloader {
                     url: format!("hires:{}", want.display()),
                 })
             }
-            Ok(false) => fail("на Hi-Res шлюзах lossless не нашлось"),
-            Err(e) => fail(e),
+            Ok(false) => {
+                // «Не нашлось» — штатная работа поиска, счётчик breaker'а не двигает.
+                fail("на Hi-Res шлюзах lossless не нашлось")
+            }
+            Err(e) => {
+                crate::pool_breaker::record_pool_failure("hires", custom_gw, &e);
+                fail(e)
+            }
         }
     }
 
@@ -2426,6 +2529,7 @@ impl Downloader {
         num: usize,
         dir: &Path,
         name: Option<&str>,
+        rows: usize,
     ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let artist = want.artist.split(',').next().unwrap_or("").trim();
@@ -2454,6 +2558,7 @@ impl Downloader {
                 &artist_aliases,
                 &mut sample,
                 &mut state,
+                rows,
             )?;
         }
         // 2) Алиасы (ромадзи/английское написание, MusicBrainz → iTunes): названия
@@ -2476,6 +2581,7 @@ impl Downloader {
                     &artist_aliases,
                     &mut sample,
                     &mut state,
+                    rows,
                 )?;
                 if got.is_some() {
                     break;
@@ -2497,6 +2603,7 @@ impl Downloader {
                     &artist_aliases,
                     &mut sample,
                     &mut state,
+                    rows,
                 )?;
             }
         }
@@ -2506,8 +2613,9 @@ impl Downloader {
         }
     }
 
-    /// Один запрос к поиску Internet Archive: перебор раздач выдачи (10 строк),
-    /// подходящий оригинальный FLAC (или резервный WAV) — скачивание. `Ok(None)` —
+    /// Один запрос к поиску Internet Archive: перебор раздач выдачи (`rows` строк;
+    /// турнир Hi-Res берёт 25 вместо базовых 10), подходящий оригинальный FLAC
+    /// (или резервный WAV) — скачивание. `Ok(None)` —
     /// подходящего нет (причина — в `state.last`); раздачи из `checked` пропускаются,
     /// они уже проверялись в предыдущем запросе. Обрыв связи — `Err`: загрузчик
     /// дождётся сети и повторит трек целиком.
@@ -2523,8 +2631,9 @@ impl Downloader {
         artist_aliases: &[String],
         sample: &mut crate::fingerprint::ReferenceCache,
         state: &mut IaSearchState,
+        rows: usize,
     ) -> R<Option<Got>> {
-        let cands = match crate::ia_dl::search_items(q, 10) {
+        let cands = match crate::ia_dl::search_items(q, rows) {
             Ok(c) => c,
             Err(e) => {
                 if crate::net::is_network_error(&e) {
@@ -3250,17 +3359,21 @@ impl Downloader {
         num: usize,
         dir: &Path,
         name: Option<&str>,
+        strict: bool,
     ) -> R<Got> {
         self.p.message = format!("Беру с Яндекса: {}", want.display());
         self.emit();
-        let strict_flac = self.s.music_format == "flac";
-        let lossless = strict_flac || self.s.music_format == "best";
+        // strict — lossless-пресет на первом проходе: Яндекс отдаёт FLAC или трек пропускается.
+        let fmt = self.audio_format();
+        let strict_flac = fmt == "flac" || (strict && fmt == "best");
+        let lossless = strict_flac || fmt == "best";
         let (url, codec) = crate::yandex_acc::file_url(id, lossless).map_err(DlError::Failed)?;
-        // Строгий «flac» берёт только lossless-потоки; «как есть» берёт нативный поток как есть
+        // Строгий проход («flac») берёт только lossless-потоки; «как есть» берёт нативный поток как есть
         // (FLAC, а если lossless у трека нет — mp3/aac).
-        if !yandex_codec_ok(&self.s.music_format, &codec) {
+        let codec_format = if strict_flac { "flac" } else { fmt.as_str() };
+        if !yandex_codec_ok(codec_format, &codec) {
             return fail(format!(
-                "Яндекс отдал {codec}, а формат «flac» — ищу настоящий lossless."
+                "Яндекс отдал {codec}, а нужен lossless — ищу настоящий FLAC дальше."
             ));
         }
         let info = self.music_info(&url)?;
@@ -3315,7 +3428,7 @@ impl Downloader {
     /// Спектральная проверка lossless-кандидата (настройка «отсеивать фейковый flac»).
     /// false — файл выброшен (удалён, причина в журнале); true — проверки не было или файл настоящий.
     fn anti_fake_ok(&mut self, p: &Path, want: &Track, source: &str) -> bool {
-        if !self.s.music_anti_fake_flac {
+        if !self.anti_fake_on() {
             return true;
         }
         // Формат «flac» — проверяем любой lossless-файл, «как есть» — только .flac;
@@ -3324,7 +3437,7 @@ impl Downloader {
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        let applies = match self.s.music_format.as_str() {
+        let applies = match self.audio_format().as_str() {
             "flac" => crate::media::is_lossless_extension(&ext),
             "best" => ext == "flac",
             _ => false,
@@ -3363,7 +3476,7 @@ impl Downloader {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if ext != "wav" || self.s.music_format != "flac" {
+        if ext != "wav" || self.audio_format() != "flac" {
             return Ok(src.to_path_buf());
         }
         self.check_cancel()?;
@@ -3481,7 +3594,7 @@ impl Downloader {
             let _ = std::fs::remove_file(c);
         }
         // Текст песни: сначала LRCLIB, иначе — NetEase (как в music_download).
-        if self.s.lyrics && !want.title.is_empty() {
+        if self.lyrics_on() && !want.title.is_empty() {
             let mut synced = music::lrclib(want).and_then(|(s, _)| s);
             if synced.is_none() {
                 synced = crate::netease_gw::lyrics_lrc(want, Some(&self.s.netease_music_u));
@@ -3663,7 +3776,7 @@ impl Downloader {
         info["track_number"] = json!(num);
         // Текст песни (LRCLIB): yt-dlp сам впишет поле meta_lyrics в тег файла (--embed-metadata).
         let mut synced_lyrics = None;
-        if self.s.lyrics {
+        if self.lyrics_on() {
             self.p.message = format!("Ищу текст: {}", t.display());
             self.emit();
             let found = music::lrclib(t);
@@ -3724,12 +3837,13 @@ impl Downloader {
         if keep_original {
             // Оригинальный поток без перекодирования (фоллбэк Bandcamp).
         } else {
-            match self.s.music_format.as_str() {
+            match self.audio_format().as_str() {
                 "mp3" => args
                     .extend(["--audio-format", "mp3", "--audio-quality", "320K"].map(String::from)),
                 "m4a" => {
                     args.extend(["--audio-format", "m4a", "--audio-quality", "0"].map(String::from))
                 }
+                "opus" => args.extend(["--audio-format", "opus"].map(String::from)),
                 "flac" if crate::media::info_has_lossless_audio(&info) => {
                     // Настоящий lossless можно привести к FLAC; yt-dlp не перекодирует уже готовый FLAC зря.
                     args.extend(["--audio-format", "flac"].map(String::from));
@@ -3845,30 +3959,43 @@ impl Downloader {
                 self.bench_ytdlp_source(want, source, dir, num, phases)
             }
             "deezer" => self.bench_direct(dir, phases, |me| {
-                me.music_deezer_track(want, dir, None).map_err(bench_dl_string)
+                me.music_deezer_track(want, dir, None)
+                    .map_err(bench_dl_string)
             }),
             "hires" => self.bench_direct(dir, phases, |me| {
-                me.music_hires_track(want, dir, None).map_err(bench_dl_string)
+                me.music_hires_track(want, dir, None)
+                    .map_err(bench_dl_string)
             }),
             "netease" => self.bench_direct(dir, phases, |me| {
-                me.music_netease_track(want, dir, None).map_err(bench_dl_string)
+                me.music_netease_track(want, dir, None)
+                    .map_err(bench_dl_string)
             }),
             "zvuk" => self.bench_direct(dir, phases, |me| {
-                me.music_zvuk_track(want, dir, None).map_err(bench_dl_string)
+                me.music_zvuk_track(want, dir, None)
+                    .map_err(bench_dl_string)
             }),
             "khinsider" => self.bench_direct(dir, phases, |me| {
-                me.music_khinsider_track(want, num, dir, None).map_err(bench_dl_string)
+                me.music_khinsider_track(want, num, dir, None)
+                    .map_err(bench_dl_string)
             }),
             "ia" => self.bench_direct(dir, phases, |me| {
-                me.music_ia_track(want, num, dir, None).map_err(bench_dl_string)
+                me.music_ia_track(want, num, dir, None, 10)
+                    .map_err(bench_dl_string)
             }),
             "bandcamp" => self.bench_direct(dir, phases, |me| {
-                me.music_bandcamp_track(want, num, dir, None).map_err(bench_dl_string)
+                me.music_bandcamp_track(want, num, dir, None)
+                    .map_err(bench_dl_string)
             }),
             #[cfg(feature = "p2p")]
             "soulseek" | "trackers" => {
                 let query = crate::p2p::SearchQuery {
-                    artist: want.artist.split(',').next().unwrap_or("").trim().to_string(),
+                    artist: want
+                        .artist
+                        .split(',')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
                     title: want.title.clone(),
                     album: (!want.album.is_empty()).then(|| want.album.clone()),
                     duration: want.duration.map(std::time::Duration::from_secs_f64),
@@ -3927,8 +4054,7 @@ impl Downloader {
             None => total,
         };
         phases.add_search(search);
-        phases.download_ms +=
-            total.as_millis().saturating_sub(search.as_millis()) as u64;
+        phases.download_ms += total.as_millis().saturating_sub(search.as_millis()) as u64;
         result.map(|g| crate::bench::BenchAttempt {
             path: g.path,
             from: g.from,
@@ -3994,12 +4120,11 @@ impl Downloader {
                             continue;
                         }
                         let t0 = std::time::Instant::now();
-                        let resolved =
-                            crate::yandex_acc::file_url(id, self.s.music_format == "flac" || self.s.music_format == "best");
+                        let resolved = crate::yandex_acc::file_url(id, self.lossless_now());
                         phases.add_search(t0.elapsed());
                         match resolved {
                             Ok((u, codec)) => {
-                                if !yandex_codec_ok(&self.s.music_format, &codec) {
+                                if !yandex_codec_ok(&self.audio_format(), &codec) {
                                     last_err = format!("Яндекс отдал {codec}, а нужен lossless");
                                     continue;
                                 }
@@ -4026,7 +4151,9 @@ impl Downloader {
                 let ct = str_of(&info, &["track", "title"]);
                 let ca = str_of(&info, &["artist", "creator", "uploader", "channel"]);
                 let cd = info.get("duration").and_then(Value::as_f64);
-                if !matches!(kind, "audius" | "vk" | "yandex") && !music::matches(want, &ct, &ca, cd) {
+                if !matches!(kind, "audius" | "vk" | "yandex")
+                    && !music::matches(want, &ct, &ca, cd)
+                {
                     continue;
                 }
                 if kind == "yandex" {
@@ -4065,6 +4192,266 @@ impl Downloader {
         }
         Err(last_err)
     }
+
+    // ---------- турнир Hi-Res (пресет «hi-res», CONTRACT.md 2.2) ----------
+
+    /// Двухфазный турнир 24-bit: источники опрашиваются по порядку вероятности
+    /// Hi-Res, каждый скачанный кандидат верифицируется (анти-фейк, сверка по
+    /// звуку, реальная разрядность и спектр). Побеждает лучший ранг; ранний выход —
+    /// найден честный 24-bit при >= 88,2 кГц (ранг 4). Временные кандидаты
+    /// удаляются, остаётся только победитель.
+    fn run_hires_tournament(
+        &mut self,
+        t: &Track,
+        want: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+    ) -> R<Got> {
+        let mut sample = if self.fingerprint_on() {
+            crate::fingerprint::ReferenceCache::new()
+        } else {
+            crate::fingerprint::ReferenceCache::disabled()
+        };
+        let mut best: Option<(u8, Got, String)> = None;
+        let drop_candidate = |g: &Got| {
+            let _ = std::fs::remove_file(&g.path);
+            let _ = std::fs::remove_file(g.path.with_extension("lrc"));
+        };
+        for kind in hires_order(&self.s) {
+            if best.as_ref().is_some_and(|(r, _, _)| *r >= 4) {
+                break; // ранний выход: честный 24-bit/96 уже есть и верифицирован
+            }
+            let label = source_label(kind);
+            // Ранг ≥2 уже есть: источники, которые почти всегда отдают 16/44.1,
+            // больше не тратим — остались только шансы на ранг 4.
+            if best.as_ref().is_some_and(|(r, _, _)| *r >= 2)
+                && matches!(kind, "deezer" | "yandex" | "bandcamp")
+            {
+                self.cascade(kind, "skipped", "у турнира уже есть кандидат не хуже");
+                continue;
+            }
+            self.p.message = format!("Турнир Hi-Res, {label}: {}", want.display());
+            self.emit();
+            match self.try_hires_source(kind, want, num, dir, name, &mut sample) {
+                Ok(g) => {
+                    let q = hires_quality(&g.path).unwrap_or(crate::media::AudioQuality {
+                        bit_depth: 0,
+                        sample_rate: 0,
+                        padded: false,
+                        upsampled: false,
+                    });
+                    let rank = crate::media::hires_rank(&q);
+                    let text = crate::media::hires_quality_text(&q);
+                    let beaten = best.as_ref().is_some_and(|(r, _, _)| *r >= rank);
+                    if beaten {
+                        let keep = best.as_ref().map(|(r, _, _)| *r).unwrap_or(0);
+                        self.log(format!(
+                            "«{}»: {label} — {text} (ранг {rank}), но уже есть кандидат ранга {keep} — удаляю.",
+                            want.display()
+                        ));
+                        self.cascade(kind, "failed", format!("качество ниже: {text}"));
+                        drop_candidate(&g);
+                        continue;
+                    }
+                    if let Some((_, old, _)) = best.take() {
+                        drop_candidate(&old);
+                    }
+                    self.log(format!(
+                        "«{}»: {label} — {text} (ранг {rank}) — лучший кандидат пока.",
+                        want.display()
+                    ));
+                    self.cascade(kind, "ok", format!("кандидат: {text}"));
+                    best = Some((rank, g, text));
+                }
+                Err(DlError::Cancelled(m)) => {
+                    if let Some((_, old, _)) = best.take() {
+                        drop_candidate(&old);
+                    }
+                    return Err(DlError::Cancelled(m));
+                }
+                Err(DlError::Failed(m)) => {
+                    if is_network_error(&m) && !self.net_source_down(kind, label, &m) {
+                        if let Some((_, old, _)) = best.take() {
+                            drop_candidate(&old);
+                        }
+                        return fail(m);
+                    }
+                    self.log(format!("{label}: {}", first_line(&m)));
+                    self.cascade(kind, "failed", first_line(&m));
+                }
+            }
+        }
+        match best {
+            Some((_, g, text)) => {
+                self.log(format!(
+                    "«{}» — победил в турнире Hi-Res: {} ({text}).",
+                    want.display(),
+                    g.from
+                ));
+                Ok(g)
+            }
+            // Турнир строгий: lossy не участвует. Только если пользователь сам
+            // переключил «лучший lossy» — забираем нативный lossy без апконверта.
+            None => match self.no_flac_action() {
+                NoFlacAction::Skip => fail("честный FLAC не найден"),
+                NoFlacAction::BestLossy => {
+                    self.log(
+                        "Турнир Hi-Res не нашёл честный FLAC — беру лучший lossy без апконверта.",
+                    );
+                    let order = lossy_order(&self.s);
+                    self.run_cascade(t, want, num, dir, name, &order, false, &mut sample)
+                }
+            },
+        }
+    }
+
+    /// Одна попытка источника турнира: поиск + скачивание + проверки. Для Яндекса
+    /// берутся только FLAC-кандидаты (кодек проверяется до скачивания); Soulseek
+    /// в турнире собирает до 20 кандидатов.
+    fn try_hires_source(
+        &mut self,
+        kind: &str,
+        want: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+        sample: &mut crate::fingerprint::ReferenceCache,
+    ) -> R<Got> {
+        let label = source_label(kind);
+        let _ = std::fs::create_dir_all(dir);
+        match kind {
+            // Яндекс: кандидаты с кодеком FLAC — остальные не турнирные.
+            "yandex" => {
+                let base = format!(
+                    "{} {}",
+                    want.artist.split(',').next().unwrap_or("").trim(),
+                    want.title
+                )
+                .trim()
+                .to_string();
+                let cands = self.music_search("yandex", &base)?;
+                for (url, title, uploader, dur) in cands.into_iter().take(4) {
+                    let Some(id) = url.strip_prefix("yandexid:") else {
+                        continue;
+                    };
+                    if !yandex_candidate_ok(want, &title, &uploader, dur) {
+                        continue;
+                    }
+                    let (u, codec) =
+                        crate::yandex_acc::file_url(id, true).map_err(DlError::Failed)?;
+                    if !yandex_codec_ok("flac", &codec) {
+                        continue; // mp3/aac — lossless у трека нет на Яндексе
+                    }
+                    let info = self.music_info(&u)?;
+                    let p = self.music_download(info, want, num, dir, name, false)?;
+                    let p = self.flac_mp4_remux(&p)?;
+                    if !self.anti_fake_ok(&p, want, label) {
+                        continue;
+                    }
+                    self.sample_check(sample, want, &p, label)
+                        .map_err(DlError::Failed)?;
+                    return Ok(Got {
+                        path: p,
+                        from: label.into(),
+                        url: u,
+                    });
+                }
+                fail("на Яндексе FLAC не нашёлся")
+            }
+            // P2P: один вызов движка; Soulseek — широкое окно и до 20 кандидатов.
+            #[cfg(feature = "p2p")]
+            "soulseek" | "trackers" => {
+                let query = crate::p2p::SearchQuery {
+                    artist: want
+                        .artist
+                        .split(',')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    title: want.title.clone(),
+                    album: (!want.album.is_empty()).then(|| want.album.clone()),
+                    duration: want.duration.map(std::time::Duration::from_secs_f64),
+                    limit: if kind == "soulseek" { 20 } else { 4 },
+                };
+                let g = self.music_p2p_track(&query, want, dir, name, kind)?;
+                if !self.anti_fake_ok(&g.path, want, label) {
+                    return fail("нашёлся flac, но пережат из lossy");
+                }
+                self.sample_check(sample, want, &g.path, label)
+                    .map_err(DlError::Failed)?;
+                Ok(g)
+            }
+            #[cfg(not(feature = "p2p"))]
+            "soulseek" | "trackers" => fail("P2P нет в этой сборке"),
+            // Прямые FLAC-источники: поиск и скачивание внутри своих функций.
+            "deezer" => {
+                let g = self.music_deezer_track(want, dir, name)?;
+                if !self.anti_fake_ok(&g.path, want, label) {
+                    return fail("нашёлся flac, но пережат из lossy");
+                }
+                self.sample_check(sample, want, &g.path, label)
+                    .map_err(DlError::Failed)?;
+                Ok(g)
+            }
+            "hires" => {
+                let g = self.music_hires_track(want, dir, name)?;
+                if !self.anti_fake_ok(&g.path, want, label) {
+                    return fail("нашёлся flac, но пережат из lossy");
+                }
+                self.sample_check(sample, want, &g.path, label)
+                    .map_err(DlError::Failed)?;
+                Ok(g)
+            }
+            "netease" => {
+                let g = self.music_netease_track(want, dir, name)?;
+                if !self.anti_fake_ok(&g.path, want, label) {
+                    return fail("нашёлся flac, но пережат из lossy");
+                }
+                self.sample_check(sample, want, &g.path, label)
+                    .map_err(DlError::Failed)?;
+                Ok(g)
+            }
+            "zvuk" => {
+                let g = self.music_zvuk_track(want, dir, name)?;
+                if !self.anti_fake_ok(&g.path, want, label) {
+                    return fail("нашёлся flac, но пережат из lossy");
+                }
+                self.sample_check(sample, want, &g.path, label)
+                    .map_err(DlError::Failed)?;
+                Ok(g)
+            }
+            "bandcamp" => {
+                let g = self.music_bandcamp_track(want, num, dir, name)?;
+                if !self.anti_fake_ok(&g.path, want, label) {
+                    return fail("нашёлся flac, но пережат из lossy");
+                }
+                self.sample_check(sample, want, &g.path, label)
+                    .map_err(DlError::Failed)?;
+                Ok(g)
+            }
+            "ia" => {
+                let g = self.music_ia_track(want, num, dir, name, 25)?;
+                if !self.anti_fake_ok(&g.path, want, label) {
+                    return fail("нашёлся flac, но пережат из lossy");
+                }
+                self.sample_check(sample, want, &g.path, label)
+                    .map_err(DlError::Failed)?;
+                Ok(g)
+            }
+            "khinsider" => {
+                let g = self.music_khinsider_track(want, num, dir, name)?;
+                if !self.anti_fake_ok(&g.path, want, label) {
+                    return fail("нашёлся flac, но пережат из lossy");
+                }
+                self.sample_check(sample, want, &g.path, label)
+                    .map_err(DlError::Failed)?;
+                Ok(g)
+            }
+            other => fail(format!("неизвестный источник турнира «{other}»")),
+        }
+    }
 }
 
 fn bench_dl_string(e: DlError) -> String {
@@ -4080,9 +4467,7 @@ fn bench_dir_has_file(dir: &Path, depth: u32) -> bool {
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        if path.is_file()
-            && entry.metadata().map(|m| m.len()).unwrap_or(0) > 0
-        {
+        if path.is_file() && entry.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
             return true;
         }
         if depth > 0 && path.is_dir() && bench_dir_has_file(&path, depth - 1) {
@@ -4173,6 +4558,110 @@ fn lrc_to_plain(lrc: &str) -> String {
         .join("\n")
 }
 
+// ---------- пресеты качества (CONTRACT.md 2.1) ----------
+
+/// Быстрые lossy-источники: yandex (as-is) → vk → soundcloud → youtube → ytmusic,
+/// без неактивных аккаунтов (у SoundCloud и YouTube поиск работает и без входа).
+/// Это и весь каскад «среднего», и эшелон 3 «высокого»/фоллбэк турнира.
+fn lossy_order(s: &crate::settings::Settings) -> Vec<&'static str> {
+    ["yandex", "vk", "soundcloud", "youtube", "ytmusic"]
+        .into_iter()
+        .filter(|k| crate::accounts::active(s, k) || matches!(*k, "soundcloud" | "youtube"))
+        .collect()
+}
+
+/// Каскад «высокого»: эшелон 1 (FLAC-спринтеры) + эшелон 2 (FLAC-тяжеловесы).
+/// Эшелон 3 (лучший lossy) строится отдельно — [`lossy_order`] — и запускается
+/// только при `no_flac_action == BestLossy`.
+fn high_order(s: &crate::settings::Settings) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    // Эшелон 1: спринтеры — дают честный FLAC за секунды.
+    if crate::accounts::active(s, "yandex") {
+        out.push("yandex");
+    }
+    if crate::zvuk_dl::token_of(s).is_some() {
+        out.push("zvuk");
+    }
+    // Свой ARL — свой канал (breaker не открыт по определению).
+    if !s.deezer_arl.trim().is_empty() || !crate::pool_breaker::is_open("deezer") {
+        out.push("deezer");
+    }
+    if crate::accounts::netease_ready(s) {
+        out.push("netease");
+    }
+    out.push("bandcamp"); // $0/купленное мгновенно, платное отсекается без трафика
+                          // Эшелон 2: тяжеловесы — медленнее, но находят редкости.
+    if !s.slsk_username.trim().is_empty() && !s.slsk_password.trim().is_empty() {
+        out.push("soulseek");
+    }
+    out.push("ia");
+    if crate::khinsider_dl::state_ready() {
+        out.push("khinsider");
+    }
+    // В «высоком» трекеры только с Torznab: публичные дают 1.7% хитов за 20–79 с.
+    if !s.torznab_url.trim().is_empty() {
+        out.push("trackers");
+    }
+    if !crate::pool_breaker::is_open("hires") {
+        out.push("hires");
+    }
+    out
+}
+
+/// Источники турнира «hi-res»: сначала вероятные носители 24-bit, затем тяжёлые
+/// P2P и архивы. Трекеры включены всегда (включая CUE+образ), даже без Torznab.
+fn hires_order(s: &crate::settings::Settings) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if !crate::pool_breaker::is_open("hires") {
+        out.push("hires"); // Tidal/Qobuz master — самый вероятный 24-bit
+    }
+    if crate::zvuk_dl::token_of(s).is_some() {
+        out.push("zvuk");
+    }
+    if crate::accounts::netease_ready(s) {
+        out.push("netease"); // br=999: Hi-Res там, где он есть
+    }
+    out.push("bandcamp");
+    if !s.deezer_arl.trim().is_empty() || !crate::pool_breaker::is_open("deezer") {
+        out.push("deezer");
+    }
+    if crate::accounts::active(s, "yandex") {
+        out.push("yandex"); // только FLAC-кандидаты
+    }
+    if !s.slsk_username.trim().is_empty() && !s.slsk_password.trim().is_empty() {
+        out.push("soulseek"); // широкое окно сбора, до 20 кандидатов
+    }
+    out.push("ia"); // rows = 25
+    if crate::khinsider_dl::state_ready() {
+        out.push("khinsider");
+    }
+    out.push("trackers"); // всегда, включая CUE+образ
+    out
+}
+
+/// Реальное качество скачанного кандидата: разрядность после отсева пустого
+/// padding'а (фейковый «24-bit» NetEase), частота, апсэмпл. `None` — файл не читается.
+fn hires_quality(path: &Path) -> Option<crate::media::AudioQuality> {
+    let probe = crate::bench::probe_downloaded(path);
+    // lossy (без заявленной разрядности) — турниру не участник.
+    if probe.declared_bit_depth == 0 {
+        return None;
+    }
+    let dur = probe.actual_duration_s;
+    let (bit_depth, padded) = crate::media::decode_s32_middle(path, dur)
+        .map(|s| crate::media::effective_bit_depth(&s, probe.declared_bit_depth))
+        .unwrap_or((probe.declared_bit_depth, false));
+    let upsampled = crate::media::decode_f32_middle(path, dur)
+        .map(|s| crate::media::is_upsampled_hires(&s, probe.sample_rate_hz))
+        .unwrap_or(false);
+    Some(crate::media::AudioQuality {
+        bit_depth,
+        sample_rate: probe.sample_rate_hz,
+        padded,
+        upsampled,
+    })
+}
+
 trait IfEmptyElse {
     fn if_empty_else(self, o: &str) -> String;
 }
@@ -4190,6 +4679,171 @@ impl IfEmptyElse for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{JobOpts, MusicFileFormat, Settings};
+    use std::sync::Arc;
+
+    // ---------- пресеты качества: маршрутизация ----------
+
+    /// Загрузчик с настройками без сети: колбэки — заглушки.
+    fn dl_for_test(s: Settings) -> Downloader {
+        Downloader::new(s, Arc::new(|_: &Progress| {}), Arc::new(|_: String| {}))
+    }
+
+    /// «Средний»: только нативный lossy-источники, без P2P и тяжёлых шлюзов.
+    #[test]
+    fn medium_preset_routes_native_lossy_only() {
+        let s = Settings::default();
+        // Без аккаунтов остаются источники без входа.
+        assert_eq!(lossy_order(&s), vec!["soundcloud", "youtube"]);
+        // Порядок при активных аккаунтах не проверяем (нужен вход в VK/Яндекс) —
+        // главное, что heavy-источники в order не попадают никогда.
+        assert!(!lossy_order(&s).iter().any(|k| {
+            matches!(
+                *k,
+                "soulseek" | "trackers" | "deezer" | "hires" | "netease" | "zvuk" | "ia"
+            )
+        }));
+    }
+
+    /// «Высокий»: эшелоны FLAC, trackers только с Torznab, breaker пропускает
+    /// мёртвые пулы, личный ARL Deezer оставляет источник.
+    #[test]
+    fn high_preset_routes_flac_echelons() {
+        let _g = crate::pool_breaker::test_lock();
+        crate::pool_breaker::reset_for_tests();
+        let s = Settings::default();
+        let order = high_order(&s);
+        // Спринтеры (deezer/netease/bandcamp) идут до тяжеловесов (ia/hires).
+        let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
+        assert!(
+            pos("deezer") < pos("ia"),
+            "эшелон 1 до эшелона 2: {order:?}"
+        );
+        assert!(
+            pos("bandcamp") < pos("hires"),
+            "эшелон 1 до эшелона 2: {order:?}"
+        );
+        assert!(order.contains(&"hires"));
+        // Без Torznab трекеров в «высоком» нет (публичные дают 1.7% хитов за 20–79 с).
+        assert!(!order.contains(&"trackers"));
+        // С Torznab — есть.
+        let s = Settings {
+            torznab_url: "http://prowlarr/api/v1/search".into(),
+            ..Settings::default()
+        };
+        assert!(high_order(&s).contains(&"trackers"));
+        // Без токена Звука zvuk нет; с токеном — есть (после yandex/deezer).
+        assert!(!order.contains(&"zvuk"));
+        let s = Settings {
+            zvuk_token: "t".into(),
+            ..Settings::default()
+        };
+        assert!(high_order(&s).contains(&"zvuk"));
+        crate::pool_breaker::reset_for_tests();
+    }
+
+    /// Circuit breaker в маршрутизации: два провала пула — источник пропущен,
+    /// личный ARL его сохраняет.
+    #[test]
+    fn breaker_skips_dead_pools_in_routing() {
+        let _g = crate::pool_breaker::test_lock();
+        crate::pool_breaker::reset_for_tests();
+        crate::pool_breaker::record_failure("deezer");
+        crate::pool_breaker::record_failure("deezer");
+        crate::pool_breaker::record_failure("hires");
+        crate::pool_breaker::record_failure("hires");
+        let s = Settings::default();
+        assert!(!high_order(&s).contains(&"deezer"));
+        assert!(!high_order(&s).contains(&"hires"));
+        assert!(!hires_order(&s).contains(&"deezer"));
+        assert!(!hires_order(&s).contains(&"hires"));
+        // Личный ARL / успех пул возвращают в маршрутизацию.
+        crate::pool_breaker::record_success("deezer");
+        crate::pool_breaker::record_success("hires");
+        assert!(high_order(&s).contains(&"deezer"));
+        assert!(hires_order(&s).contains(&"hires"));
+        crate::pool_breaker::reset_for_tests();
+    }
+
+    /// «Hi-res»: трекеры всегда, даже без Torznab; расширенный порядок тяжёлых.
+    #[test]
+    fn hires_preset_includes_trackers_always() {
+        let _g = crate::pool_breaker::test_lock();
+        crate::pool_breaker::reset_for_tests();
+        let order = hires_order(&Settings::default());
+        assert!(order.contains(&"trackers"), "{order:?}");
+        assert!(order.contains(&"ia"));
+        assert!(order.contains(&"netease"));
+        // Сначала вероятные носители 24-bit, потом тяжёлые P2P/архивы.
+        let pos = |k: &str| order.iter().position(|x| *x == k);
+        if let (Some(h), Some(s)) = (pos("hires"), pos("soulseek")) {
+            assert!(
+                h < s,
+                "турнир идёт от шансов на 24-bit к тяжёлым: {order:?}"
+            );
+        }
+        if let (Some(h), Some(i)) = (pos("hires"), pos("ia")) {
+            assert!(
+                h < i,
+                "турнир идёт от шансов на 24-bit к тяжёлым: {order:?}"
+            );
+        }
+        crate::pool_breaker::reset_for_tests();
+    }
+
+    /// Разрешение per-task значений в загрузчике (CONTRACT.md, раздел 1).
+    #[test]
+    fn job_opts_resolve_over_settings() {
+        let mut dl = dl_for_test(Settings::default());
+        assert_eq!(dl.music_preset(), MusicPreset::High);
+        assert_eq!(dl.audio_format(), "best");
+        assert_eq!(dl.no_flac_action(), NoFlacAction::BestLossy);
+        assert!(dl.fingerprint_on());
+        assert!(dl.anti_fake_on());
+        // Строгий пользовательский порядок всегда означает пресет «свой».
+        let mut s = Settings::default();
+        s.custom_source_priority = true;
+        assert_eq!(dl_for_test(s).music_preset(), MusicPreset::Custom);
+        // HiRes: дефолт no_flac_action — Skip (никакого lossy), явное значение сильнее.
+        dl.opts.music_preset = Some(MusicPreset::HiRes);
+        assert_eq!(dl.no_flac_action(), NoFlacAction::Skip);
+        dl.opts.no_flac_action = Some(NoFlacAction::BestLossy);
+        assert_eq!(dl.no_flac_action(), NoFlacAction::BestLossy);
+        dl.opts.no_flac_action = None;
+        // Формат задания перекрывает настройки (opus реально идёт в yt-dlp).
+        dl.opts.music_file_format = Some(MusicFileFormat::Opus);
+        assert_eq!(dl.audio_format(), "opus");
+        dl.opts.music_file_format = None;
+        // «Средний» — lossy-пресет: тяжёлые FLAC-источники и строгий Яндекс выключены.
+        dl.opts.music_preset = Some(MusicPreset::Medium);
+        assert!(!dl.lossless_now());
+        assert!(!dl.yandex_strict());
+        dl.opts.music_preset = Some(MusicPreset::High);
+        assert!(dl.lossless_now());
+        assert!(dl.yandex_strict());
+        // Структура папки и тексты песен: задание сильнее настроек.
+        dl.opts = JobOpts {
+            music_folder_layout: Some(MusicFolderLayout::Flat),
+            lyrics_lrc: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(dl.folder_layout(), MusicFolderLayout::Flat);
+        assert!(dl.lyrics_on());
+        dl.opts = JobOpts::default();
+        assert_eq!(dl.folder_layout(), MusicFolderLayout::Playlist);
+        assert!(!dl.lyrics_on());
+        // verify_audio — главный выключатель поверх старых флагов.
+        dl.opts.verify_audio = Some(false);
+        assert!(!dl.fingerprint_on());
+        assert!(!dl.anti_fake_on());
+        dl.opts.verify_audio = None;
+        let mut s = Settings::default();
+        s.music_verify = false;
+        assert!(!dl_for_test(s).fingerprint_on());
+        let mut s = Settings::default();
+        s.music_anti_fake_flac = false;
+        assert!(!dl_for_test(s).anti_fake_on());
+    }
 
     struct TestDir(PathBuf);
 

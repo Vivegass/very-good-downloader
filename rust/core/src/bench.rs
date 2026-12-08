@@ -45,7 +45,9 @@ impl BenchFormat {
         match s.trim().to_ascii_lowercase().as_str() {
             "flac" => Ok(Self::Flac),
             "as-is" | "best" | "asis" => Ok(Self::AsIs),
-            other => Err(format!("--format: ожидается flac или as-is, а не «{other}»")),
+            other => Err(format!(
+                "--format: ожидается flac или as-is, а не «{other}»"
+            )),
         }
     }
     /// Значение `Settings.music_format`.
@@ -216,8 +218,7 @@ fn media_lossless_codec(codec: &str) -> bool {
     // и AAC, и ALAC — ALAC нормализуется в "flac" только если кодек именно flac;
     // для m4a-ALAC считаем lossless по расширению в пользу источника не рискуем:
     // точный кодек смотрел `probe_downloaded`, см. поле container_codec там же).
-    matches!(codec, "flac" | "wav" | "alac" | "ape" | "wv" | "aiff")
-        || codec.starts_with("pcm_")
+    matches!(codec, "flac" | "wav" | "alac" | "ape" | "wv" | "aiff") || codec.starts_with("pcm_")
 }
 
 /// Чистое время поиска за вычетом пинга сети; троттл сюда не входит (он отдельное поле).
@@ -436,7 +437,9 @@ pub fn source_available(s: &Settings, key: &str) -> bool {
         // Аккаунтные: вход + настройка поиска (как в каскаде).
         "vk" | "yandex" => accounts::active(s, key),
         "soulseek" => {
-            cfg!(feature = "p2p") && !s.slsk_username.trim().is_empty() && !s.slsk_password.trim().is_empty()
+            cfg!(feature = "p2p")
+                && !s.slsk_username.trim().is_empty()
+                && !s.slsk_password.trim().is_empty()
         }
         "trackers" => cfg!(feature = "p2p"),
         "zvuk" => accounts::active(s, key),
@@ -474,7 +477,11 @@ pub fn parse_sources(csv: &str) -> Result<Vec<String>, String> {
         if !accounts::SOURCES.iter().any(|(key, _)| *key == k) {
             return Err(format!(
                 "неизвестный источник «{k}»; доступные: {}",
-                accounts::SOURCES.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(",")
+                accounts::SOURCES
+                    .iter()
+                    .map(|(key, _)| *key)
+                    .collect::<Vec<_>>()
+                    .join(",")
             ));
         }
         if !out.iter().any(|x| x == k) {
@@ -488,86 +495,25 @@ pub fn parse_sources(csv: &str) -> Result<Vec<String>, String> {
 }
 
 pub fn all_source_keys() -> Vec<String> {
-    accounts::SOURCES.iter().map(|(k, _)| k.to_string()).collect()
+    accounts::SOURCES
+        .iter()
+        .map(|(k, _)| k.to_string())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
 // Детектор эффективной разрядности (фейковый 24-bit padding) и апсэмпла
 // ---------------------------------------------------------------------------
 
-/// Эффективная разрядность по сэмплам `s32le` (как отдаёт ffmpeg `-f s32le`:
-/// 16-bit — левым сдвигом <<16, 24-bit — <<8, 32-bit — как есть).
-///
-/// Логика: значимые биты ищем снизу. Если все сэмплы кратны 2^16 (младшие 16 бит
-/// нули) — реально 16 бит независимо от заявленных 24/32. Если заявлено 32, а
-/// младшие 8 бит нули, но бит 8..16 живёт — реальная 24. Тишина (все нули) —
-/// неопределённость: возвращаем заявленную без флага padding.
-pub fn effective_bit_depth(samples: &[i32], declared: u32) -> (u32, bool) {
-    if declared <= 16 || samples.iter().all(|s| *s == 0) {
-        return (declared, false);
-    }
-    let any_low16 = samples.iter().any(|s| s & 0xFFFF != 0);
-    if !any_low16 {
-        return (16, true);
-    }
-    if declared >= 32 {
-        let any_low8 = samples.iter().any(|s| s & 0xFF != 0);
-        if !any_low8 {
-            return (24, true);
-        }
-    }
-    (declared, false)
-}
+/// Эффективная разрядность по сэмплам `s32le` и детектор апсэмпла живут в
+/// `media.rs` (общий модуль, им пользуется и турнир Hi-Res в загрузчике).
+pub use crate::media::{
+    decode_f32_middle, decode_s32_middle, effective_bit_depth, is_upsampled_hires,
+};
 
-/// Есть ли реальная энергия выше 23 кГц (иначе полка ресемплера из 44,1 кГц).
-/// `samples` — моно в нативной частоте файла. Порог: верх тише полосы 16–20 кГц
-/// больше чем на 55 дБ — считаем апсэмплом (настоящий Hi-Res мастер шум верхов имеет).
+/// Старое имя спектрального апсэмпл-чека — теперь обёртка над `media`.
 pub fn is_upsampled(samples: &[f32], sample_rate: u32) -> bool {
-    if sample_rate < 88_200 || samples.len() < 8192 {
-        return false;
-    }
-    let nyq = sample_rate as f64 / 2.0;
-    let n = 8192usize;
-    let half = n / 2;
-    let hann: Vec<f32> = (0..n)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos())
-        .collect();
-    let mut psd = vec![0f64; half + 1];
-    let mut frames = 0usize;
-    let mut pos = 0usize;
-    while pos + n <= samples.len() && frames < 64 {
-        let mut re: Vec<f32> = samples[pos..pos + n]
-            .iter()
-            .zip(&hann)
-            .map(|(s, w)| s * w)
-            .collect();
-        let mut im = vec![0f32; n];
-        crate::fingerprint::fft(&mut re, &mut im);
-        for (k, v) in psd.iter_mut().enumerate() {
-            *v += (re[k] * re[k] + im[k] * im[k]) as f64;
-        }
-        frames += 1;
-        pos += half;
-    }
-    if frames == 0 {
-        return false;
-    }
-    let bin = |f: f64| ((f / nyq) * half as f64).round() as usize;
-    let band = |lo: f64, hi: f64| -> f64 {
-        let (a, b) = (bin(lo).min(half), bin(hi).min(half));
-        if b <= a {
-            0.0
-        } else {
-            psd[a..b].iter().sum::<f64>() / (b - a) as f64
-        }
-    };
-    let reference = band(16_000.0, 20_000.0);
-    let highs = band(23_000.0, nyq - 500.0);
-    if reference <= 0.0 {
-        return false;
-    }
-    let db = 10.0 * (highs.max(1e-300) / reference).log10();
-    db < -55.0
+    is_upsampled_hires(samples, sample_rate)
 }
 
 // ---------------------------------------------------------------------------
@@ -630,10 +576,7 @@ pub fn probe_downloaded(path: &Path) -> AudioProbe {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
         .unwrap_or_default();
-    let audio_line = text
-        .lines()
-        .find(|l| l.contains(": Audio:"))
-        .unwrap_or("");
+    let audio_line = text.lines().find(|l| l.contains(": Audio:")).unwrap_or("");
     // Частота: сегмент «44100 Hz» после запятой.
     probe.sample_rate_hz = audio_line
         .split(',')
@@ -688,47 +631,6 @@ pub fn normalize_container_codec(codec: &str, ext: &str) -> String {
         return e;
     }
     c
-}
-
-/// Декодировать 10 секунд из середины в s32le (все каналы, без микса: микс вниз
-/// в моно добавит младшие биты и убьёт детектор padding).
-pub fn decode_s32_middle(path: &Path, duration_s: f64) -> Option<Vec<i32>> {
-    let start = ((duration_s - 10.0) / 2.0).max(0.0);
-    let out = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
-        .args(["-v", "error", "-nostdin", "-ss", &format!("{start:.3}"), "-i"])
-        .arg(path)
-        .args(["-t", "10", "-vn", "-f", "s32le", "-"])
-        .output()
-        .ok()?;
-    if !out.status.success() || out.stdout.len() < 16 {
-        return None;
-    }
-    Some(
-        out.stdout
-            .chunks_exact(4)
-            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect(),
-    )
-}
-
-/// Моно в нативной частоте для спектрального апсэмпл-чека.
-pub fn decode_f32_middle(path: &Path, duration_s: f64) -> Option<Vec<f32>> {
-    let start = ((duration_s - 10.0) / 2.0).max(0.0);
-    let out = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
-        .args(["-v", "error", "-nostdin", "-ss", &format!("{start:.3}"), "-i"])
-        .arg(path)
-        .args(["-t", "10", "-vn", "-ac", "1", "-f", "f32le", "-"])
-        .output()
-        .ok()?;
-    if !out.status.success() || out.stdout.len() < 16 {
-        return None;
-    }
-    Some(
-        out.stdout
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect(),
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -812,9 +714,15 @@ fn source_stats(records: &[BenchRecord], source: &str) -> Value {
         })
         .count();
     let padded = ok.iter().filter(|r| r.is_padded_24bit).count();
-    let search_adj: Vec<f64> = attempts.iter().map(|r| r.t_search_net_adjusted_ms as f64).collect();
+    let search_adj: Vec<f64> = attempts
+        .iter()
+        .map(|r| r.t_search_net_adjusted_ms as f64)
+        .collect();
     let mbps: Vec<f64> = attempts.iter().filter_map(|r| r.download_mbps).collect();
-    let totals: Vec<f64> = attempts.iter().map(|r| r.t_total_active_ms as f64).collect();
+    let totals: Vec<f64> = attempts
+        .iter()
+        .map(|r| r.t_total_active_ms as f64)
+        .collect();
     let hit_rate = pct(ok.len(), n);
     let p50_active_s = median(&totals).map(|v| v / 1000.0);
     let score = match p50_active_s {
@@ -1104,7 +1012,10 @@ pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
             keys.sort();
             for k in keys {
                 let v = &base[k];
-                let ms = v.as_u64().map(|x| x.to_string()).unwrap_or_else(|| "—".into());
+                let ms = v
+                    .as_u64()
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "—".into());
                 md.push_str(&format!("| {k} | {} | {ms} |\n", baseline_host(k)));
             }
             md.push('\n');
@@ -1136,13 +1047,30 @@ pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
                 fmt_num(&s["hits"]),
                 format!("{:.1}", s["hit_pct"].as_f64().unwrap_or(0.0)),
                 fmt_num(&s["honest_lossless"]),
-                format!("{:.1}", s["honest_lossless_pct_of_attempts"].as_f64().unwrap_or(0.0)),
+                format!(
+                    "{:.1}",
+                    s["honest_lossless_pct_of_attempts"].as_f64().unwrap_or(0.0)
+                ),
                 fmt_num(&s["hires_real"]),
-                format!("{:.1}", s["hires_real_pct_of_attempts"].as_f64().unwrap_or(0.0)),
-                format!("{:.1}%", s["fake_or_padding_pct_of_downloaded"].as_f64().unwrap_or(0.0)),
-                format!("{:.1}%", s["fp_miss_pct_of_downloaded"].as_f64().unwrap_or(0.0)),
+                format!(
+                    "{:.1}",
+                    s["hires_real_pct_of_attempts"].as_f64().unwrap_or(0.0)
+                ),
+                format!(
+                    "{:.1}%",
+                    s["fake_or_padding_pct_of_downloaded"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                ),
+                format!(
+                    "{:.1}%",
+                    s["fp_miss_pct_of_downloaded"].as_f64().unwrap_or(0.0)
+                ),
                 fmt_ms(&s["median_search_net_adj_ms"]),
-                s["median_download_mbps"].as_f64().map(|f| format!("{f:.1}")).unwrap_or_else(|| "—".into()),
+                s["median_download_mbps"]
+                    .as_f64()
+                    .map(|f| format!("{f:.1}"))
+                    .unwrap_or_else(|| "—".into()),
                 fmt_ms(&s["p50_total_active_ms"]),
                 fmt_ms(&s["p90_total_active_ms"]),
                 format!("{:.1}%", s["net_error_pct"].as_f64().unwrap_or(0.0)),
@@ -1232,7 +1160,10 @@ pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
         "- **Пресет «Средний»** (преимущественно lossy-источники с ненулевым hit, до 6):\n\n  `{}`\n",
         join_keys(&rec["medium_pool"])
     ));
-    if rec["hires_fallback_lossless_only"].as_bool().unwrap_or(false) {
+    if rec["hires_fallback_lossless_only"]
+        .as_bool()
+        .unwrap_or(false)
+    {
         md.push_str("- **Пресет «Hi-Res»**: настоящего честного 24-bit ≥88,2 кГц в прогоне не встретилось — пул собран из lossless-источников по скорингу:\n\n");
     } else {
         md.push_str("- **Пресет «Hi-Res»** (источники с честным 24-bit ≥88,2 кГц, по доле таких находок):\n\n");
@@ -1247,12 +1178,16 @@ pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
     md
 }
 
-pub fn write_summary(out_dir: &Path, summary: &Value, records: &[BenchRecord]) -> Result<(), String> {
+pub fn write_summary(
+    out_dir: &Path,
+    summary: &Value,
+    records: &[BenchRecord],
+) -> Result<(), String> {
     let md = render_markdown(summary, records);
     std::fs::write(out_dir.join("bench_summary.md"), md)
         .map_err(|e| format!("bench_summary.md: {e}"))?;
-    let json = serde_json::to_string_pretty(summary)
-        .map_err(|e| format!("bench_summary.json: {e}"))?;
+    let json =
+        serde_json::to_string_pretty(summary).map_err(|e| format!("bench_summary.json: {e}"))?;
     std::fs::write(out_dir.join("bench_summary.json"), json)
         .map_err(|e| format!("bench_summary.json: {e}"))?;
     Ok(())
@@ -1270,7 +1205,8 @@ pub fn classify_error(msg: &str) -> &'static str {
     {
         return OUT_PAID;
     }
-    if msg.contains("не совпал с оригиналом") || msg.contains("звук не совпал") {
+    if msg.contains("не совпал с оригиналом") || msg.contains("звук не совпал")
+    {
         return OUT_FP;
     }
     if m.contains("429")
@@ -1281,7 +1217,11 @@ pub fn classify_error(msg: &str) -> &'static str {
     {
         return OUT_RATE;
     }
-    if crate::net::is_network_error(msg) || m.contains("сеть:") || m.contains("timed out") || m.contains("timeout") {
+    if crate::net::is_network_error(msg)
+        || m.contains("сеть:")
+        || m.contains("timed out")
+        || m.contains("timeout")
+    {
         return OUT_NET;
     }
     OUT_NOT_FOUND
@@ -1299,12 +1239,17 @@ fn short_result(rec: &BenchRecord) -> String {
     let total_s = rec.t_total_active_ms as f64 / 1000.0;
     let mut tail = format!("({total_s:.1}s");
     if rec.t_throttle_wait_ms > 0 {
-        tail.push_str(&format!(" + {:.1}s wait", rec.t_throttle_wait_ms as f64 / 1000.0));
+        tail.push_str(&format!(
+            " + {:.1}s wait",
+            rec.t_throttle_wait_ms as f64 / 1000.0
+        ));
     }
     tail.push(')');
     match rec.outcome.as_str() {
         OUT_OK => {
-            let bits = rec.effective_bit_depth.unwrap_or(rec.declared_bit_depth.unwrap_or(0));
+            let bits = rec
+                .effective_bit_depth
+                .unwrap_or(rec.declared_bit_depth.unwrap_or(0));
             let rate = rec.sample_rate_hz.unwrap_or(0);
             format!("{bits}/{} OK {tail}", rate / 1000)
         }
@@ -1361,10 +1306,7 @@ pub fn run_bench(
     };
     let mut records: Vec<BenchRecord> = loaded.records;
     let mut done: HashSet<(usize, String)> = loaded.done;
-    let resumed_count = records
-        .iter()
-        .filter(|r| r.track_idx >= 1)
-        .count();
+    let resumed_count = records.iter().filter(|r| r.track_idx >= 1).count();
 
     // Дописывание сырого файла; каждая запись — сразу на диск (resume после обрыва).
     let mut raw_file = std::fs::OpenOptions::new()
@@ -1390,7 +1332,10 @@ pub fn run_bench(
         rec.fail_reason = inactive_reason(settings, key);
         append_record(&rec, &mut records);
         done.insert((0, key.clone()));
-        log(format!("[bench] {key}: inactive_unconfigured — {}", rec.fail_reason));
+        log(format!(
+            "[bench] {key}: inactive_unconfigured — {}",
+            rec.fail_reason
+        ));
     }
 
     // Базовые RTT по активным источникам (3 TCP-подключения, медиана).
@@ -1509,8 +1454,8 @@ pub fn run_bench(
                     rec.file_size_bytes = Some(probe.file_size_bytes);
                     rec.actual_duration_s = Some(probe.actual_duration_s);
                     rec.sample_rate_hz = (probe.sample_rate_hz > 0).then_some(probe.sample_rate_hz);
-                    rec.declared_bit_depth = (probe.declared_bit_depth > 0)
-                        .then_some(probe.declared_bit_depth);
+                    rec.declared_bit_depth =
+                        (probe.declared_bit_depth > 0).then_some(probe.declared_bit_depth);
                     if probe.declared_bit_depth >= 24 {
                         if let Some(samples) = decode_s32_middle(&path, probe.actual_duration_s) {
                             let (eff, padded) =
@@ -1529,10 +1474,8 @@ pub fn run_bench(
 
                     // Антифейк: время — всегда, вердикт — только для lossless (как каскад).
                     let af_started = Instant::now();
-                    let af = crate::media::is_authentic_lossless(
-                        &crate::appinfo::tool("ffmpeg"),
-                        &path,
-                    );
+                    let af =
+                        crate::media::is_authentic_lossless(&crate::appinfo::tool("ffmpeg"), &path);
                     rec.t_anti_fake_ms = af_started.elapsed().as_millis() as u64;
                     let fake = matches!(&af, Ok(false)) && probe.raw_codec_lossless();
 
@@ -1586,8 +1529,7 @@ pub fn run_bench(
                 }
             }
 
-            rec.t_search_net_adjusted_ms =
-                adjusted_search_ms(rec.t_search_ms, rec.baseline_rtt_ms);
+            rec.t_search_net_adjusted_ms = adjusted_search_ms(rec.t_search_ms, rec.baseline_rtt_ms);
             rec.t_total_active_ms = rec.t_search_ms
                 + rec.t_download_ms
                 + rec.t_remux_encode_ms
@@ -1702,18 +1644,31 @@ mod tests {
         let t0 = Instant::now();
         let lim = SourceRateLimiter::new().with_policy(
             "netease",
-            RatePolicy { window_secs: 300, max_requests: 45, cost: 2, min_start_interval_ms: 12_000 },
+            RatePolicy {
+                window_secs: 300,
+                max_requests: 45,
+                cost: 2,
+                min_start_interval_ms: 12_000,
+            },
         );
         assert_eq!(lim.wait_for("netease", t0), Duration::ZERO);
         let mut lim = lim;
         lim.acquire("netease", t0);
         // Минимальный интервал стартов: +12 с.
-        assert_eq!(lim.wait_for("netease", t0 + Duration::from_secs(1)), Duration::from_secs(11));
+        assert_eq!(
+            lim.wait_for("netease", t0 + Duration::from_secs(1)),
+            Duration::from_secs(11)
+        );
 
         // Окно: максимум 4 запроса / 60 с, цена попытки 2.
         let mut lim2 = SourceRateLimiter::new().with_policy(
             "x",
-            RatePolicy { window_secs: 60, max_requests: 4, cost: 2, min_start_interval_ms: 0 },
+            RatePolicy {
+                window_secs: 60,
+                max_requests: 4,
+                cost: 2,
+                min_start_interval_ms: 0,
+            },
         );
         lim2.acquire("x", t0);
         lim2.acquire("x", t0 + Duration::from_secs(10));
@@ -1723,7 +1678,10 @@ mod tests {
             Duration::from_secs(40)
         );
         // После окна свободно.
-        assert_eq!(lim2.wait_for("x", t0 + Duration::from_secs(61)), Duration::ZERO);
+        assert_eq!(
+            lim2.wait_for("x", t0 + Duration::from_secs(61)),
+            Duration::ZERO
+        );
     }
 
     #[test]
@@ -1737,7 +1695,12 @@ mod tests {
         r.t_download_ms = 500;
         r.t_throttle_wait_ms = 12_000;
         assert_eq!(
-            r.t_search_ms + r.t_download_ms + r.t_remux_encode_ms + r.t_anti_fake_ms + r.t_fingerprint_ms + r.t_tagging_ms,
+            r.t_search_ms
+                + r.t_download_ms
+                + r.t_remux_encode_ms
+                + r.t_anti_fake_ms
+                + r.t_fingerprint_ms
+                + r.t_tagging_ms,
             1300
         );
     }
@@ -1810,18 +1773,27 @@ mod tests {
         inactive.fail_reason = "нет токена «Звука» (zvuk_token)".into();
         records.push(inactive);
 
-        let baselines: HashMap<String, Option<u64>> =
-            [("hires".to_string(), Some(50)), ("ia".to_string(), Some(80))]
-                .into_iter()
-                .collect();
-        let summary = summarize(&records, &baselines, "https://example.test/pl", BenchFormat::Flac, 4);
+        let baselines: HashMap<String, Option<u64>> = [
+            ("hires".to_string(), Some(50)),
+            ("ia".to_string(), Some(80)),
+        ]
+        .into_iter()
+        .collect();
+        let summary = summarize(
+            &records,
+            &baselines,
+            "https://example.test/pl",
+            BenchFormat::Flac,
+            4,
+        );
         let md = render_markdown(&summary, &records);
         assert!(md.contains("| hires | 4 (100.0) |"), "md:\n{md}");
         assert!(md.contains("inactive_unconfigured"), "md:\n{md}");
         assert!(md.contains("Пресет «Высокий»"), "md:\n{md}");
         assert!(md.contains("Эксклюзивность и пересечения"), "md:\n{md}");
         assert!(md.contains("hires"), "md:\n{md}");
-        let parsed: Value = serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
+        let parsed: Value =
+            serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
         assert_eq!(parsed["recommendations"]["high_order"][0], "hires");
         assert_eq!(parsed["format"], "flac");
     }
