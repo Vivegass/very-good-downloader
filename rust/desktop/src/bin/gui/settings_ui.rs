@@ -1772,9 +1772,34 @@ impl App {
         let firefox = vgd::appinfo::firefox();
         if browsers.is_empty() && firefox.is_none() {
             ui.label(ui_kit::caption(
-                "поддерживаемые браузеры не найдены",
+                "поддерживаемые браузеры не найдены — установите расширение вручную",
                 ui_kit::CaptionTone::Muted,
             ));
+        }
+        if browsers.is_empty() && firefox.is_none() {
+            // Ни один браузер не найден: открыть страницу за пользователя нельзя.
+            // Даём оба адреса по отдельности — адрес страницы и путь папки расширения.
+            if small_button("адрес страницы")
+                .show(ui)
+                .on_hover_text(
+                    "копирует адрес страницы расширений (chrome://extensions/) в буфер обмена",
+                )
+                .clicked()
+            {
+                if let Ok(mut c) = arboard::Clipboard::new() {
+                    let _ = c.set_text("chrome://extensions/");
+                }
+                self.status = "адрес страницы расширений скопирован — вставьте его в адресную строку браузера, включите «режим разработчика» и перетащите папку extension (путь — кнопкой «путь папки»)".into();
+                self.ext_steps = Some("браузер не найден (вручную)");
+            }
+            if small_button("путь папки")
+                .show(ui)
+                .on_hover_text("копирует путь к папке extension в буфер обмена")
+                .clicked()
+            {
+                self.copy_extension_folder();
+            }
+            return;
         }
         if let Some(browser) = firefox {
             if small_button("Firefox").show(ui).clicked() {
@@ -1787,9 +1812,28 @@ impl App {
             } else {
                 name
             };
-            if small_button(label).show(ui).clicked() {
+            if small_button(label)
+                .show(ui)
+                .on_hover_text(format!(
+                    "установить расширение: откроет {page}, папка extension — в буфере обмена"
+                ))
+                .clicked()
+            {
                 self.install_extension(name, &exe.clone(), page);
             }
+        }
+    }
+
+    /// Скопировать путь к папке extension (после установки — постоянная копия) в буфер обмена.
+    fn copy_extension_folder(&mut self) {
+        match vgd::appinfo::install_extension_files() {
+            Ok(dst) => {
+                if let Ok(mut c) = arboard::Clipboard::new() {
+                    let _ = c.set_text(dst.display().to_string());
+                }
+                self.status = "путь папки extension скопирован — вставьте его в адресную строку Проводника или перетащите папку на страницу расширений".into();
+            }
+            Err(e) => self.status = e,
         }
     }
 
@@ -1822,8 +1866,6 @@ impl App {
     fn ui_extension_row(&mut self, ui: &mut egui::Ui) {
         let seen = ipc::extension_version()
             .or_else(|| (!self.s.ext_version.is_empty()).then(|| self.s.ext_version.clone()));
-        let browsers_available =
-            !vgd::appinfo::browsers().is_empty() || vgd::appinfo::firefox().is_some();
         indexed_row(
             ui,
             "расширение браузера",
@@ -1841,14 +1883,7 @@ impl App {
                 },
             )),
             |ui| {
-                if browsers_available {
-                    self.browser_buttons(ui);
-                } else {
-                    ui.label(ui_kit::caption(
-                        "браузеры не найдены",
-                        ui_kit::CaptionTone::Muted,
-                    ));
-                }
+                self.browser_buttons(ui);
             },
         );
     }
@@ -1862,23 +1897,32 @@ impl App {
                 .inner_margin(margin(12.0, 8.0))
                 .show(ui, |ui| {
                     let firefox = name == "Firefox";
+                    let manual = name.contains("(вручную)");
                     let steps: &[&str] = if firefox {
                         &[
                             "1. подтвердите «добавить» в firefox;",
                             "2. разрешите доступ к сайтам;",
                             "3. при первом запуске разрешите открытие ссылок vgd://.",
                         ]
+                    } else if manual {
+                        &[
+                            "1. вставьте скопированный адрес (chrome://extensions/) в адресную строку браузера;",
+                            "2. включите «режим разработчика»;",
+                            "3. нажмите «путь папки» выше и перетащите папку extension на страницу расширений.",
+                        ]
                     } else {
                         &[
-                            "1. включите «режим разработчика»;",
-                            "2. перетащите выделенную папку extension на страницу расширений;",
+                            "1. на открытой странице расширений включите «режим разработчика»;",
+                            "2. перетащите выделенную папку extension на страницу расширений (путь уже в буфере обмена);",
                             "3. если расширение уже было — обновите его.",
                         ]
                     };
-                    ui.label(ui_kit::text(
-                        format!("установка в {name}"),
-                        ui_kit::TextRole::Body,
-                    ));
+                    let header = if manual {
+                        "установка расширения вручную".to_string()
+                    } else {
+                        format!("установка в {name}")
+                    };
+                    ui.label(ui_kit::text(header, ui_kit::TextRole::Body));
                     for step in steps {
                         ui.add(
                             egui::Label::new(ui_kit::caption(*step, ui_kit::CaptionTone::Muted))
