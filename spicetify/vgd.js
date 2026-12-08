@@ -263,7 +263,9 @@
             first(artistNames(d?.artists?.items || d?.identityTrait?.contributors?.items).join(", "), local.artist),
             first(d?.albumOfTrack?.name, d?.identityTrait?.contentHierarchyParent?.identityTrait?.name, local.album),
             d?.trackDuration?.totalMilliseconds ?? d?.duration?.totalMilliseconds ?? local.ms,
-            bestImage(d?.albumOfTrack?.coverArt?.sources), offset + itemIndex + 1);
+            bestImage(d?.albumOfTrack?.coverArt?.sources), offset + itemIndex + 1,
+            // Отрывок трека, если GraphQL его отдал (иначе доберёт программа в music.rs::spotify_list_backfill).
+            first(d?.preview?.url, d?.previewUrl, d?.preview_url));
           if (item) tracks.push(item);
         }
         if (!items.length) break;

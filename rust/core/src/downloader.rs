@@ -255,6 +255,11 @@ impl Downloader {
         self.opts.verify_audio.unwrap_or(self.s.verify_audio)
     }
 
+    /// «фиты, ремиксы и каверы» разрешены: `opts.allow_variants` → `s.allow_variants`.
+    fn allow_variants_on(&self) -> bool {
+        self.opts.allow_variants.unwrap_or(self.s.allow_variants)
+    }
+
     /// Сверка трека по звуку с эталоном (fingerprint): `verify_audio` + старое `music_verify`.
     fn fingerprint_on(&self) -> bool {
         self.verify_audio_on() && self.s.music_verify
