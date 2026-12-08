@@ -5475,10 +5475,10 @@ mod tests {
         let s = Settings::default();
         // Global — прежний порядок (старые тесты и вызовы не ломаются).
         assert_eq!(lossy_order_for(&s, crate::music::TrackRegion::Global), lossy_order(&s));
-        // Кириллица: hitmoz нет на этой сборке — vk остаётся на своём месте.
+        // Кириллица: hitmoz (16-й источник) после yandex — без аккаунтов первым.
         let o = lossy_order_for(&s, crate::music::TrackRegion::Cyrillic);
-        assert_eq!(o, vec!["soundcloud", "youtube"]);
-        // А когда hitmoz добавят в список — он встанет после yandex, vk следом.
+        assert_eq!(o, vec!["hitmoz", "soundcloud", "youtube"]);
+        // И он встанет после yandex, vk следом.
         let mut with_hitmoz: Vec<&'static str> =
             vec!["yandex", "vk", "hitmoz", "soundcloud", "youtube"];
         move_after(&mut with_hitmoz, "yandex", "hitmoz");
