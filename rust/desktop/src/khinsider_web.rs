@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::appinfo::{command, data_dir};
-use vgd_core::khinsider_dl::{KhinsiderBackend, UA, KHINSIDER_AGENT_JS};
+use vgd_core::khinsider_dl::{KhinsiderBackend, KHINSIDER_AGENT_JS, UA};
 
 fn webview_dir() -> PathBuf {
     data_dir().join("webview2")
@@ -220,7 +220,11 @@ pub fn run_window(login: bool) -> Result<(), String> {
     let proxy = event_loop.create_proxy();
     // Скрытому агенту — реальный размер виртуального окна: Cloudflare Turnstile палит
     // нулевые/крошечные innerWidth и innerHeight. Окну входа хватало 960×760.
-    let (w, h) = if login { (960.0, 760.0) } else { (1280.0, 800.0) };
+    let (w, h) = if login {
+        (960.0, 760.0)
+    } else {
+        (1280.0, 800.0)
+    };
     let window = WindowBuilder::new()
         .with_title("Проверка KHInsider — Very Good Downloader")
         .with_inner_size(tao::dpi::LogicalSize::new(w, h))

@@ -2032,7 +2032,10 @@ fn guest_part(cand_title: &str) -> Option<String> {
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_alphanumeric());
-            let next_alnum = low[end..].chars().next().is_some_and(|c| c.is_alphanumeric());
+            let next_alnum = low[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
             from = end.max(start + 1);
             if prev_alnum || next_alnum {
                 continue; // не отдельное слово («Daft», «withdraw»)
@@ -2136,7 +2139,13 @@ pub fn matches(
     cand_artist: &str,
     cand_duration: Option<f64>,
 ) -> bool {
-    matches_with(variants_allowed(), want, cand_title, cand_artist, cand_duration)
+    matches_with(
+        variants_allowed(),
+        want,
+        cand_title,
+        cand_artist,
+        cand_duration,
+    )
 }
 
 /// То же с явным режимом вариантов: глобальный переключатель один на процесс,
@@ -3065,15 +3074,29 @@ mod tests {
             title: "Stuck with U".into(),
             ..Default::default()
         };
-        assert!(matches_with(false, &stuck, "Stuck with U", "Ariana Grande", None));
+        assert!(matches_with(
+            false,
+            &stuck,
+            "Stuck with U",
+            "Ariana Grande",
+            None
+        ));
         // Разрешённый режим («фиты, ремиксы и каверы»): гости и ремиксы проходят.
-        assert!(m_allowed("Dracula (with JENNIE)", "Tame Impala", Some(213.0)));
+        assert!(m_allowed(
+            "Dracula (with JENNIE)",
+            "Tame Impala",
+            Some(213.0)
+        ));
         assert!(m_allowed(
             "Dracula (with JENNIE) (Boys Noize Disko Version)",
             "Tame Impala",
             Some(213.0)
         ));
-        assert!(m_allowed("Dracula (Boys Noize Remix)", "Tame Impala", Some(213.0)));
+        assert!(m_allowed(
+            "Dracula (Boys Noize Remix)",
+            "Tame Impala",
+            Some(213.0)
+        ));
         // Но мусор (slowed и т.п.) строго отсекается даже в разрешённом режиме.
         assert!(!m_allowed(
             "Dracula (Slowed + Reverb)",
@@ -3100,7 +3123,7 @@ mod tests {
         assert!(!is_variant_title("Dracula"));
         assert!(!is_variant_title("Daft Punk")); // «ft» внутри слова — не маркер
         assert!(is_variant_title("Stay With Me")); // «with» с хвостом «me» — форма гостя,
-        // но в `matches` хвост сверяется с запросом, поэтому совпадение не валится
+                                                   // но в `matches` хвост сверяется с запросом, поэтому совпадение не валится
         assert!(!is_variant_title("Song (Ambient)"));
     }
 }
