@@ -25,7 +25,7 @@ pub fn browsers() -> Vec<(&'static str, PathBuf, &'static str)> {
         env("ProgramFiles"),
         env("ProgramFiles(x86)"),
     );
-    let candidates: [(&str, Vec<PathBuf>, &str); 3] = [
+    let candidates: [(&str, Vec<PathBuf>, &'static str, &str); 4] = [
         (
             "Яндекс.Браузер",
             vec![
@@ -34,6 +34,7 @@ pub fn browsers() -> Vec<(&'static str, PathBuf, &'static str)> {
                 pf86.join(r"Yandex\YandexBrowser\Application\browser.exe"),
             ],
             "browser://extensions",
+            "",
         ),
         (
             "Chrome",
@@ -43,6 +44,16 @@ pub fn browsers() -> Vec<(&'static str, PathBuf, &'static str)> {
                 la.join(r"Google\Chrome\Application\chrome.exe"),
             ],
             "chrome://extensions",
+            "chrome.exe",
+        ),
+        (
+            "Brave",
+            vec![
+                pf.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                la.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            ],
+            "brave://extensions",
+            "brave.exe",
         ),
         (
             "Edge",
@@ -51,17 +62,48 @@ pub fn browsers() -> Vec<(&'static str, PathBuf, &'static str)> {
                 pf.join(r"Microsoft\Edge\Application\msedge.exe"),
             ],
             "edge://extensions",
+            "msedge.exe",
         ),
     ];
     candidates
         .into_iter()
-        .filter_map(|(name, paths, url)| {
+        .filter_map(|(name, paths, url, registry_exe)| {
             paths
                 .into_iter()
                 .find(|p| p.is_file())
+                // Стандартные папки не помогли — последний шанс: запись в реестре
+                // (Chrome часто прописывает только App Paths, без Program Files).
+                .or_else(|| {
+                    (!registry_exe.is_empty())
+                        .then(|| registry_app_path(registry_exe))
+                        .flatten()
+                })
                 .map(|p| (name, p, url))
         })
         .collect()
+}
+
+/// Путь к exe из реестра `…\App Paths\<exe>` (HKCU, затем HKLM) — запись, которую
+/// браузеры создают при установке даже в нестандартную папку.
+#[cfg(windows)]
+fn registry_app_path(exe_name: &str) -> Option<PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}");
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .find_map(|hive| {
+            winreg::RegKey::predef(hive)
+                .open_subkey(&key)
+                .and_then(|k| k.get_raw_value(""))
+                .ok()
+                .map(|v| PathBuf::from(v.to_string().trim().trim_matches('"').to_string()))
+                .filter(|p| p.is_file())
+        })
+}
+
+#[cfg(not(windows))]
+fn registry_app_path(_exe_name: &str) -> Option<PathBuf> {
+    None
 }
 
 /// Firefox, если установлен.
