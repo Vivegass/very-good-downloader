@@ -493,6 +493,13 @@ fn urls_from_body(body: &[u8]) -> Vec<String> {
         // Окно входа в аккаунт (#vgd-login открывает программа для входа через браузер) — не загрузка:
         // такая ссылка никогда не должна попасть в очередь.
         .filter(|u| is_web_url(u) && !u.to_ascii_lowercase().contains("#vgd-login"))
+        // SoundCloud-витрины (голый корень, stream, you, charts, search, discover,
+        // settings…) — не загрузка: контент только у треков, сетов и профилей
+        // артистов, иначе в очереди висит мёртвая карточка.
+        .filter(|u| {
+            !u.to_ascii_lowercase().contains("soundcloud.com")
+                || crate::music::soundcloud_url_is_content(u)
+        })
         .collect();
     if let Some(tracks) = v
         .get("tracks")
@@ -1076,6 +1083,46 @@ mod tests {
         assert_eq!(
             body(r#"{"url":"https://doctorturtle.bandcamp.com/track/jolenta-clears-the-table"}"#),
             vec!["https://doctorturtle.bandcamp.com/track/jolenta-clears-the-table".to_string()]
+        );
+    }
+
+    /// SoundCloud-витрины (stream, you, charts, search…) — не загрузка: из очереди
+    /// отсекаются, треки, сеты и профили артистов проходят.
+    #[test]
+    fn soundcloud_storefronts_are_not_queued() {
+        let body = |j: &str| urls_from_body(j.as_bytes());
+        for bad in [
+            "https://soundcloud.com",
+            "https://soundcloud.com/",
+            "https://soundcloud.com/stream",
+            "https://soundcloud.com/you/library",
+            "https://soundcloud.com/discover",
+            "https://soundcloud.com/search?q=x",
+            "https://soundcloud.com/charts/top",
+            "https://soundcloud.com/settings/account",
+            "https://soundcloud.com/upload",
+            "https://soundcloud.com/pro",
+            "https://soundcloud.com/pages/legal",
+        ] {
+            assert!(
+                body(&format!(r#"{{"url":"{bad}"}}"#)).is_empty(),
+                "витрина не должна попадать в очередь: {bad}"
+            );
+        }
+        for good in [
+            "https://soundcloud.com/artist/track-name",
+            "https://soundcloud.com/artist/sets/ep",
+            "https://soundcloud.com/artist",
+        ] {
+            assert_eq!(
+                body(&format!(r#"{{"url":"{good}"}}"#)),
+                vec![good.to_string()]
+            );
+        }
+        // Ссылки других сервисов фильтр SoundCloud не задевает.
+        assert_eq!(
+            body(r#"{"url":"https://ok.example/a"}"#),
+            vec!["https://ok.example/a".to_string()]
         );
     }
 
