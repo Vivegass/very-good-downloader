@@ -281,7 +281,7 @@ pub fn install(restart: bool, log: &dyn Fn(String)) -> Result<(), String> {
                 return Err(
                     "Spotify из Microsoft Store не поддерживается — поставьте версию с spotify.com"
                         .into(),
-                )
+                );
             }
             _ => spotify_dir().unwrap(),
         };
@@ -364,6 +364,37 @@ fn extension_outdated() -> bool {
             .join(EXT_NAME),
     )
     .is_ok_and(|have| !same(&have, EXTENSION_JS))
+}
+
+/// Аддон `vgd.js` в папке расширений Spicetify (`%APPDATA%\spicetify\Extensions`):
+/// `None` — файла нет (не установлен), `Some(true)` — совпадает с вшитым,
+/// `Some(false)` — стоит старая версия.
+pub fn extension_match() -> Option<bool> {
+    let file = env_dir("APPDATA")
+        .join("spicetify")
+        .join("Extensions")
+        .join(EXT_NAME);
+    let have = std::fs::read_to_string(&file).ok()?;
+    let same = |a: &str, b: &str| a.replace('\r', "") == b.replace('\r', "");
+    Some(same(&have, EXTENSION_JS))
+}
+
+/// Обновить или установить только аддон `vgd.js` в папке расширений Spicetify
+/// и применить его (`spicetify apply`), без переустановки всего Spicetify
+/// (полная установка — `install`).
+pub fn refresh_extension(log: &dyn Fn(String)) -> Result<(), String> {
+    let exe = spicetify_exe()
+        .ok_or("spicetify не найден — сначала установите кнопки «скачать» в spotify")?;
+    let ext_dir = config_dir().join("Extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    std::fs::write(ext_dir.join(EXT_NAME), EXTENSION_JS)
+        .map_err(|e| format!("не записал {EXT_NAME}: {e}"))?;
+    log(format!(
+        "Записываю свежий {EXT_NAME} в папку расширений Spicetify…"
+    ));
+    run(&exe, &["apply"], log).map_err(|e| format!("spicetify apply: {e}"))?;
+    log("Аддон spicetify обновлён.".into());
+    Ok(())
 }
 
 /// Проверка при входе в Windows: `Very Good Downloader.exe --spotify-repair` (без окна).
