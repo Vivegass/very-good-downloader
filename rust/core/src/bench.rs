@@ -8,7 +8,7 @@
 //! * yt-dlp-источники (vk/yandex/ytmusic/soundcloud/audius/youtube) идут тем же путём,
 //!   что и каскад: поиск+info измеряются отдельно от скачивания; берётся первый кандидат,
 //!   который скачался (антифейк и фингерпринт меряет раннер уже после, одинаково для всех).
-//! * Прямые источники (deezer/hires/khinsider/ia/netease/zvuk/bandcamp/soulseek/trackers)
+//! * Прямые источники (deezer/hires/khinsider/ia/netease/zvuk/bandcamp/hitmoz/soulseek/trackers)
 //!   зовут существующие `music_*_track`: их внутренняя граница «поиск/скачивание» одним
 //!   вызовом не видна, поэтому раннер ставит поллинг-поток на каталог попытки — момент
 //!   появления первого байта на диске ≈ конец поиска (разрешение ~5 мс). Ремукс/теги
@@ -70,7 +70,7 @@ pub struct BenchOptions {
     pub out_dir: PathBuf,
     /// Ограничение числа треков (None — все).
     pub limit: Option<usize>,
-    /// Ключи источников из `accounts::SOURCES` (пусто — все 15).
+    /// Ключи источников из `accounts::SOURCES` (пусто — все 16).
     pub sources: Vec<String>,
     pub format: BenchFormat,
     /// Не удалять скачанные файлы (по умолчанию удаляются сразу после замеров).
@@ -272,7 +272,7 @@ pub fn default_policy_for(source: &str) -> RatePolicy {
             cost: 1,
             min_start_interval_ms: 1_500,
         },
-        "khinsider" | "zvuk" | "deezer" => RatePolicy {
+        "khinsider" | "zvuk" | "deezer" | "hitmoz" => RatePolicy {
             window_secs: 0,
             max_requests: 0,
             cost: 1,
@@ -394,6 +394,7 @@ pub fn baseline_host(source: &str) -> &'static str {
         "netease" => "music-api.gdstudio.xyz",
         "ia" => "archive.org",
         "bandcamp" => "bandcamp.com",
+        "hitmoz" => "hitmoz.org",
         "khinsider" => "downloads.khinsider.com",
         "yandex" => "music.yandex.ru",
         "vk" => "vk.com",
