@@ -329,6 +329,13 @@ impl Downloader {
         self.opts.allow_variants.unwrap_or(self.s.allow_variants)
     }
 
+    /// «оригинал без цензуры»: `opts.prefer_uncensored` → `s.prefer_uncensored`.
+    fn prefer_uncensored_on(&self) -> bool {
+        self.opts
+            .prefer_uncensored
+            .unwrap_or(self.s.prefer_uncensored)
+    }
+
     /// Сверка трека по звуку с эталоном (fingerprint): `verify_audio` + старое `music_verify`.
     fn fingerprint_on(&self) -> bool {
         self.verify_audio_on() && self.s.music_verify

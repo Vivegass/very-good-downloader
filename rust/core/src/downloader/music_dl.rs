@@ -1029,6 +1029,9 @@ impl Downloader {
         // «фиты, ремиксы и каверы» — общий вход каскада музыки: строгий отсев
         // гостей/ремиксов или разрешение вариантов на каждый трек задачи.
         crate::music::set_variants_allowed(self.allow_variants_on());
+        // «оригинал без цензуры» — на каждый трек задачи: очищенные версии
+        // отсекаются по названию, на Soulseek открытые поднимаются.
+        crate::music::set_uncensored_preferred(self.prefer_uncensored_on());
         // Каскад начинается заново у каждого трека (обрыв связи повторяет этот же трек —
         // попытки прошлого захода не должны прилипать к нему).
         self.p.cascade.clear();
@@ -1339,15 +1342,23 @@ impl Downloader {
         // Маршрутизация пресетов (CONTRACT.md 2.1). «Свой» — прежний порядок
         // источников из настроек; «средний» — нативный lossy без P2P и шлюзов;
         // «высокий» — эшелоны честного FLAC с фоллбэком на lossy; «hi-res» — турнир.
+        // Регион трека (кириллица/CJK) двигает порядок внутри пресета; «свой»
+        // (ручной порядок пользователя) не трогается никогда.
+        let region = crate::music::detect_track_region(&want.artist, &want.title);
         match self.music_preset() {
             MusicPreset::High => {
                 if !self.lossless_now() {
                     // Явный lossy-формат («mp3»/«opus») при «высоком»: FLAC-эшелоны зря
                     // скачали бы файл ради перекодирования — берём нативный lossy сразу.
-                    let order = lossy_order(&self.s);
+                    let order = lossy_order_for(&self.s, region);
                     return self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample);
                 }
-                let order = high_order(&self.s);
+                let order = high_order_region(
+                    high_order(&self.s),
+                    region,
+                    self.prefer_uncensored_on(),
+                    self.lossless_now(),
+                );
                 match self.run_cascade(t, &want, num, dir, name, &order, true, &mut sample) {
                     Ok(g) => Ok(g),
                     Err(DlError::Cancelled(m)) => Err(DlError::Cancelled(m)),
@@ -1361,14 +1372,14 @@ impl Downloader {
                                 "Честный FLAC не нашёлся ({}) — беру лучший lossy без апконверта.",
                                 first_line(&m)
                             ));
-                            let order = lossy_order(&self.s);
+                            let order = lossy_order_for(&self.s, region);
                             self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample)
                         }
                     },
                 }
             }
             MusicPreset::Medium => {
-                let order = lossy_order(&self.s);
+                let order = lossy_order_for(&self.s, region);
                 self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample)
             }
             MusicPreset::HiRes => self.run_hires_tournament(t, &want, num, dir, name),
@@ -1919,6 +1930,23 @@ impl Downloader {
                     let ct = str_of(&info, &["track", "title"]);
                     let ca = str_of(&info, &["artist", "creator", "uploader", "channel"]);
                     let cd = info.get("duration").and_then(Value::as_f64);
+                    // «оригинал без цензуры»: на YouTube/YouTube Music/SoundCloud релизы
+                    // после 2026-05-01 — это очищенные версии по умолчанию, открытая
+                    // попадает в выдачу редко. Ранние — пропускаем гейт целиком.
+                    if self.prefer_uncensored_on()
+                        && crate::music::detect_track_region(&want.artist, &want.title)
+                            == crate::music::TrackRegion::Cyrillic
+                        && matches!(kind, "youtube" | "ytmusic" | "soundcloud")
+                    {
+                        let upload_date = info.get("upload_date").and_then(Value::as_str);
+                        let cand_title = if ct.is_empty() { title.as_str() } else { ct.as_str() };
+                        if !crate::music::uncensored_upload_ok(cand_title, upload_date) {
+                            let m = "релиз после 2026-05-01 без пометки uncensored — при «оригинал без цензуры» пропуск".to_string();
+                            pending = Some((kind, "failed".into(), m.clone()));
+                            last_err = m;
+                            continue;
+                        }
+                    }
                     // У Audius и VK ссылка ведёт прямо на звук — сведения уже проверены по ответу поиска.
                     if !matches!(kind, "audius" | "vk" | "yandex")
                         && !music::matches(&want, &ct, &ca, cd)
@@ -4499,7 +4527,17 @@ impl Downloader {
             let _ = std::fs::remove_file(&g.path);
             let _ = std::fs::remove_file(g.path.with_extension("lrc"));
         };
-        for kind in hires_order(&self.s) {
+        // Регион трека двигает порядок турнира так же, как «высокого»
+        // (турнир всегда lossless); «оригинал без цензуры» — Soulseek и
+        // трекеры выше Яндекс/Звук и для кириллицы.
+        let region = crate::music::detect_track_region(&want.artist, &want.title);
+        let uncensored = self.prefer_uncensored_on();
+        for kind in high_order_region(
+            hires_order(&self.s),
+            region,
+            uncensored,
+            true,
+        ) {
             if best.as_ref().is_some_and(|(r, _, _)| *r >= 4) {
                 break; // ранний выход: честный 24-bit/96 уже есть и верифицирован
             }
@@ -4586,7 +4624,8 @@ impl Downloader {
                     self.log(
                         "Турнир Hi-Res не нашёл честный FLAC — беру лучший lossy без апконверта.",
                     );
-                    let order = lossy_order(&self.s);
+                    let region = crate::music::detect_track_region(&want.artist, &want.title);
+                    let order = lossy_order_for(&self.s, region);
                     self.run_cascade(t, want, num, dir, name, &order, false, &mut sample)
                 }
             },
@@ -4880,6 +4919,113 @@ fn lossy_order(s: &crate::settings::Settings) -> Vec<&'static str> {
         .collect()
 }
 
+/// То же для региона трека: кириллица — локальный каталог после Яндекса
+/// (если источник уже добавлен в каскад; на этой сборке hitmoz в списке ещё
+/// нет — перестановка честный no-op), vk следом за ним; CJK — netease наверх,
+/// если участвует (в lossy его нет — no-op, код остаётся честным на будущее).
+/// `Global` — прежний порядок.
+fn lossy_order_for(s: &crate::settings::Settings, region: crate::music::TrackRegion) -> Vec<&'static str> {
+    let mut out = lossy_order(s);
+    match region {
+        crate::music::TrackRegion::Cyrillic => {
+            move_after(&mut out, "yandex", "hitmoz");
+            move_after(&mut out, "hitmoz", "vk");
+        }
+        crate::music::TrackRegion::Cjk => move_front(&mut out, "netease"),
+        crate::music::TrackRegion::Global => {}
+    }
+    out
+}
+
+/// Перестановка списка каскада под регион и «оригинал без цензуры». Работает
+/// поверх готового порядка (`high_order`/`hires_order`), ничего не добавляя:
+/// источника, которого в списке нет (например, hitmoz у W3 ещё не в каскаде),
+/// перестановки не создают. `Custom` (ручной порядок пользователя) сюда не
+/// попадает. `Global` без «без цензуры» — порядок не меняется вовсе.
+fn high_order_region(
+    mut order: Vec<&'static str>,
+    region: crate::music::TrackRegion,
+    prefer_uncensored: bool,
+    lossless: bool,
+) -> Vec<&'static str> {
+    match region {
+        crate::music::TrackRegion::Cyrillic => {
+            // Тяжёлые каталоги для англоязычных релизов (bandcamp, khinsider)
+            // уходят в хвост: кириллицу они находят в последнюю очередь,
+            // а экономные источники успевают ответить и так.
+            move_tail(&mut order, "bandcamp");
+            move_tail(&mut order, "khinsider"); // khinsider — последним
+            if prefer_uncensored && lossless {
+                // Открытые версии живут на P2P: Soulseek и трекеры — в начало
+                // всего списка, выше Яндекс/Звук (в этом порядке).
+                move_front(&mut order, "trackers");
+                move_front(&mut order, "soulseek");
+            }
+        }
+        crate::music::TrackRegion::Cjk => {
+            // NetEase — главный источник японского/китайского каталога.
+            move_front(&mut order, "netease");
+            // KHInsider — почти только оригинальные саундтреки игр: после
+            // Soulseek, но до трекеров/архива (если Soulseek не участвует —
+            // прямо перед трекерами, без них — перед ia).
+            insert_after_soulseek(&mut order, "khinsider");
+        }
+        crate::music::TrackRegion::Global => {}
+    }
+    order
+}
+
+/// Поставить `key` сразу после `after`. Если одного из них в списке нет —
+/// no-op (источник ещё не добавлен в каскад, например hitmoz).
+fn move_after(order: &mut Vec<&'static str>, after: &str, key: &str) {
+    let Some(pos) = order.iter().position(|k| *k == key) else {
+        return;
+    };
+    if order.iter().position(|k| *k == after).is_none() {
+        return;
+    }
+    let item = order.remove(pos);
+    // Позиция якоря могла сместиться после удаления — пересчитать.
+    let Some(anchor) = order.iter().position(|k| *k == after) else {
+        order.push(item);
+        return;
+    };
+    order.insert((anchor + 1).min(order.len()), item);
+}
+
+/// Поставить `key` первым, если он есть в списке.
+fn move_front(order: &mut Vec<&'static str>, key: &str) {
+    if let Some(pos) = order.iter().position(|k| *k == key) {
+        let item = order.remove(pos);
+        order.insert(0, item);
+    }
+}
+
+/// Поставить `key` последним, если он есть в списке.
+fn move_tail(order: &mut Vec<&'static str>, key: &str) {
+    if let Some(pos) = order.iter().position(|k| *k == key) {
+        let item = order.remove(pos);
+        order.push(item);
+    }
+}
+
+/// Вставить `key` (если есть) после soulseek; без него — перед trackers, ещё
+/// раньше — перед ia; совсем без тяжеловесов — в конец списка.
+fn insert_after_soulseek(order: &mut Vec<&'static str>, key: &str) {
+    let Some(pos) = order.iter().position(|k| *k == key) else {
+        return;
+    };
+    let item = order.remove(pos);
+    let at = order
+        .iter()
+        .position(|k| *k == "soulseek")
+        .map(|i| i + 1)
+        .or_else(|| order.iter().position(|k| *k == "trackers"))
+        .or_else(|| order.iter().position(|k| *k == "ia"))
+        .unwrap_or(order.len());
+    order.insert(at, item);
+}
+
 /// Каскад «высокого»: эшелон 1 (FLAC-спринтеры) + эшелон 2 (FLAC-тяжеловесы).
 /// Эшелон 3 (лучший lossy) строится отдельно — [`lossy_order`] — и запускается
 /// только при `no_flac_action == BestLossy`.
@@ -5028,6 +5174,135 @@ mod tests {
     /// Загрузчик с настройками без сети: колбэки — заглушки.
     fn dl_for_test(s: Settings) -> Downloader {
         Downloader::new(s, Arc::new(|_: &Progress| {}), Arc::new(|_: String| {}))
+    }
+
+    // ---------- регион трека и «оригинал без цензуры»: маршрутизация ----------
+
+    /// Перестановки под регион поверх готового порядка; Global — порядок не
+    /// меняется. hitmoz на этой сборке в каскаде ещё нет (добавит W3) —
+    /// его перестановка честный no-op.
+    #[test]
+    fn region_reorders_high_cascade() {
+        // Синтетический порядок «высокого» (как high_order_steps при готовых
+        // яндексе/soulseek/torznab/khinsider и закрытых пулах — синтетика
+        // детерминированнее глобального breaker-состояния).
+        let base = || {
+            vec![
+                "yandex",
+                "zvuk",
+                "deezer",
+                "netease",
+                "bandcamp",
+                "soulseek",
+                "ia",
+                "khinsider",
+                "trackers",
+                "hires",
+            ]
+        };
+        let cyr = crate::music::TrackRegion::Cyrillic;
+        let cjk = crate::music::TrackRegion::Cjk;
+        let glob = crate::music::TrackRegion::Global;
+        // Global — как было (и с «без цензуры» тоже: она меняет только P2P).
+        assert_eq!(high_order_region(base(), glob, false, true), base());
+        assert_eq!(high_order_region(base(), glob, true, true), base());
+        // Кириллица: bandcamp и khinsider в хвосте, khinsider — последним;
+        // hires/trackers остаются на своих местах до них.
+        let o = high_order_region(base(), cyr, false, true);
+        let pos = |o: &Vec<&str>, k: &str| o.iter().position(|x| *x == k).unwrap();
+        assert_eq!(o.last(), Some(&"khinsider"), "{o:?}");
+        assert!(pos(&o, "bandcamp") > pos(&o, "hires"), "{o:?}");
+        // Кириллица + «оригинал без цензуры» + lossless: soulseek и trackers
+        // в начале (soulseek перед trackers), выше yandex/zvuk.
+        let o = high_order_region(base(), cyr, true, true);
+        assert_eq!(&o[..2], &["soulseek", "trackers"], "{o:?}");
+        assert!(pos(&o, "soulseek") < pos(&o, "yandex"), "{o:?}");
+        // ...и только при lossless: в lossy-проходе P2P не тянут наверх.
+        let o = high_order_region(base(), cyr, true, false);
+        assert_ne!(&o[..2], &["soulseek", "trackers"], "{o:?}");
+        assert!(pos(&o, "bandcamp") > pos(&o, "hires"), "{o:?}");
+        // CJK: netease первым, khinsider после soulseek и до trackers/ia.
+        let o = high_order_region(base(), cjk, false, true);
+        assert_eq!(o.first(), Some(&"netease"), "{o:?}");
+        assert!(pos(&o, "khinsider") == pos(&o, "soulseek") + 1, "{o:?}");
+        assert!(pos(&o, "khinsider") < pos(&o, "trackers"), "{o:?}");
+        assert!(pos(&o, "khinsider") < pos(&o, "ia"), "{o:?}");
+        // CJK без soulseek: khinsider перед trackers; без trackers — перед ia.
+        let no_slsk = || {
+            base()
+                .into_iter()
+                .filter(|k| *k != "soulseek")
+                .collect::<Vec<&'static str>>()
+        };
+        let o = high_order_region(no_slsk(), cjk, false, true);
+        let pos = |o: &Vec<&str>, k: &str| o.iter().position(|x| *x == k).unwrap();
+        assert!(pos(&o, "khinsider") == pos(&o, "trackers") - 1, "{o:?}");
+        let no_slsk_no_trackers = || {
+            base()
+                .into_iter()
+                .filter(|k| !matches!(*k, "soulseek" | "trackers"))
+                .collect::<Vec<&'static str>>()
+        };
+        let o = high_order_region(no_slsk_no_trackers(), cjk, false, true);
+        let pos = |o: &Vec<&str>, k: &str| o.iter().position(|x| *x == k).unwrap();
+        assert!(pos(&o, "khinsider") < pos(&o, "ia"), "{o:?}");
+    }
+
+    /// Перестановки lossy-каскада: hitmoz после Яндекса (когда источник
+    /// появится в списке), vk следом; netease для CJK — наверх (в lossy его
+    /// нет — no-op). Базовый порядок Global не меняет.
+    #[test]
+    fn region_reorders_lossy_cascade() {
+        let s = Settings::default();
+        // Global — прежний порядок (старые тесты и вызовы не ломаются).
+        assert_eq!(lossy_order_for(&s, crate::music::TrackRegion::Global), lossy_order(&s));
+        // Кириллица: hitmoz нет на этой сборке — vk остаётся на своём месте.
+        let o = lossy_order_for(&s, crate::music::TrackRegion::Cyrillic);
+        assert_eq!(o, vec!["soundcloud", "youtube"]);
+        // А когда hitmoz добавят в список — он встанет после yandex, vk следом.
+        let mut with_hitmoz: Vec<&'static str> =
+            vec!["yandex", "vk", "hitmoz", "soundcloud", "youtube"];
+        move_after(&mut with_hitmoz, "yandex", "hitmoz");
+        move_after(&mut with_hitmoz, "hitmoz", "vk");
+        assert_eq!(
+            with_hitmoz,
+            vec!["yandex", "hitmoz", "vk", "soundcloud", "youtube"]
+        );
+        // CJK: netease в lossy не участвует — no-op.
+        assert_eq!(
+            lossy_order_for(&s, crate::music::TrackRegion::Cjk),
+            lossy_order(&s)
+        );
+        // move_after честно no-op при отсутствии любого из участников.
+        let mut o: Vec<&'static str> = vec!["yandex", "vk"];
+        move_after(&mut o, "yandex", "hitmoz");
+        assert_eq!(o, vec!["yandex", "vk"]);
+        move_after(&mut o, "hitmoz", "vk");
+        assert_eq!(o, vec!["yandex", "vk"]);
+    }
+
+    /// Интеграция: «высокий» при готовых аккаунтах с регионом и «оригиналом
+    /// без цензуры» — soulseek выше yandex, khinsider/bandcamp в хвосте.
+    #[test]
+    fn high_cascade_with_region_and_uncensored() {
+        let _g = crate::pool_breaker::test_lock();
+        crate::pool_breaker::reset_for_tests();
+        let mut s = Settings::default();
+        s.slsk_username = "user".into();
+        s.slsk_password = "pass".into();
+        s.torznab_url = "http://prowlarr/api/v1/search".into();
+        let order = high_order_region(
+            high_order_steps(&s, true, true),
+            crate::music::TrackRegion::Cyrillic,
+            true,
+            true,
+        );
+        let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
+        assert!(pos("soulseek") < pos("yandex"), "{order:?}");
+        assert_eq!(&order[..2], &["soulseek", "trackers"], "{order:?}");
+        assert_eq!(order.last(), Some(&"khinsider"), "{order:?}");
+        assert!(pos("bandcamp") > pos("netease"), "{order:?}");
+        crate::pool_breaker::reset_for_tests();
     }
 
     /// «Средний»: только нативный lossy-источники, без P2P и тяжёлых шлюзов.

@@ -280,6 +280,10 @@ pub struct Settings {
     /// которых не было в запросе (по умолчанию строго отсекаются).
     #[serde(default)]
     pub allow_variants: bool,
+    /// «оригинал без цензуры»: искать открытую версию трека — очищенные и
+    /// «радио»-версии отсекаются, на Soulseek открытые поднимаются в выдаче.
+    #[serde(default)]
+    pub prefer_uncensored: bool,
 }
 
 /// Что можно поменять пресетом или у отдельной ссылки (имена полей Settings).
@@ -377,6 +381,9 @@ pub struct JobOpts {
     /// своя папка музыки на эту задачу; `None` — из настроек, пустая строка — `<out_dir>\Музыка`
     #[serde(default)]
     pub music_out_dir: Option<String>,
+    /// «оригинал без цензуры» на эту задачу (`None` — значение из настроек)
+    #[serde(default)]
+    pub prefer_uncensored: Option<bool>,
 }
 
 impl JobOpts {
@@ -479,6 +486,7 @@ impl Default for Settings {
             music_out_dir: String::new(),
             guide_dismissed: false,
             allow_variants: false,
+            prefer_uncensored: false,
             theme: String::new(),
         }
     }
