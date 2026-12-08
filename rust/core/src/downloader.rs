@@ -215,6 +215,92 @@ impl Downloader {
         PathBuf::from(&self.s.out_dir)
     }
 
+    // ---------- музыка: разрешение per-task настроек (CONTRACT.md, раздел 1) ----------
+
+    /// Действующий музыкальный пресет: `opts.music_preset` → настройки
+    /// (`custom_source_priority` означает пресет «свой»).
+    fn music_preset(&self) -> crate::settings::MusicPreset {
+        self.opts
+            .music_preset
+            .unwrap_or_else(|| self.s.effective_music_preset())
+    }
+
+    /// Действующий формат звука: `opts.music_file_format` → `Settings::audio_format`
+    /// (легаси-поле `music_format` учитывается внутри).
+    fn audio_format(&self) -> String {
+        match self.opts.music_file_format {
+            Some(f) => match f {
+                crate::settings::MusicFileFormat::Auto => self.s.audio_format(),
+                crate::settings::MusicFileFormat::Flac => "flac".into(),
+                crate::settings::MusicFileFormat::Mp3 => "mp3".into(),
+                crate::settings::MusicFileFormat::Opus => "opus".into(),
+            },
+            None => self.s.audio_format(),
+        }
+    }
+
+    /// Что делать, если честный FLAC не найден. Дефолт пресета HiRes — `Skip`
+    /// (никакого lossy), у остальных пресетов — значение настроек.
+    fn no_flac_action(&self) -> crate::settings::NoFlacAction {
+        self.opts
+            .no_flac_action
+            .unwrap_or(match self.music_preset() {
+                crate::settings::MusicPreset::HiRes => crate::settings::NoFlacAction::Skip,
+                _ => self.s.no_flac_action,
+            })
+    }
+
+    /// Главный выключатель проверки звука и спектра: `opts.verify_audio` → `s.verify_audio`.
+    fn verify_audio_on(&self) -> bool {
+        self.opts.verify_audio.unwrap_or(self.s.verify_audio)
+    }
+
+    /// Сверка трека по звуку с эталоном (fingerprint): `verify_audio` + старое `music_verify`.
+    fn fingerprint_on(&self) -> bool {
+        self.verify_audio_on() && self.s.music_verify
+    }
+
+    /// Спектральная проверка lossless (анти-фейк): `verify_audio` + старый `music_anti_fake_flac`.
+    fn anti_fake_on(&self) -> bool {
+        self.verify_audio_on() && self.s.music_anti_fake_flac
+    }
+
+    /// Структура папки этой задачи: `opts.music_folder_layout` → настройки.
+    fn folder_layout(&self) -> crate::settings::MusicFolderLayout {
+        self.opts
+            .music_folder_layout
+            .unwrap_or(self.s.music_folder_layout)
+    }
+
+    /// Сохранять ли тексты песен: `opts.lyrics_lrc` → `s.lyrics_lrc`, плюс старый флаг `lyrics`.
+    fn lyrics_on(&self) -> bool {
+        self.opts.lyrics_lrc.unwrap_or(self.s.lyrics_lrc) || self.s.lyrics
+    }
+
+    /// Тяжёлые FLAC-источники (P2P, hi-res, NetEase, IA, zvuk, bandcamp) участвуют
+    /// только в lossless-формате. Пресет «средний» — lossy по определению: они
+    /// исключаются, даже если формат «как есть».
+    fn lossless_now(&self) -> bool {
+        match self.music_preset() {
+            crate::settings::MusicPreset::Medium => false,
+            crate::settings::MusicPreset::HiRes => true,
+            _ => matches!(self.audio_format().as_str(), "flac" | "best"),
+        }
+    }
+
+    /// Яндекс на первом проходе lossless-пресетов (High/HiRes) отдаёт либо FLAC,
+    /// либо источник пропускается. «Средний» и явный mp3/opus берут нативный поток.
+    fn yandex_strict(&self) -> bool {
+        match self.audio_format().as_str() {
+            "flac" => true,
+            "best" => matches!(
+                self.music_preset(),
+                crate::settings::MusicPreset::High | crate::settings::MusicPreset::HiRes
+            ),
+            _ => false,
+        }
+    }
+
     // ---------- основной запуск ----------
 
     /// Возвращает список итоговых файлов (оригиналы и копии для монтажа).
@@ -746,12 +832,13 @@ impl Downloader {
         args.extend(self.format_args());
         if self.opts.audio_only {
             args.push("-x".into());
-            match self.s.music_format.as_str() {
+            match self.audio_format().as_str() {
                 "mp3" => args
                     .extend(["--audio-format", "mp3", "--audio-quality", "320K"].map(String::from)),
                 "m4a" => {
                     args.extend(["--audio-format", "m4a", "--audio-quality", "0"].map(String::from))
                 }
+                "opus" => args.extend(["--audio-format", "opus"].map(String::from)),
                 "flac" if crate::media::info_has_lossless_audio(info) => {
                     args.extend(["--audio-format", "flac"].map(String::from));
                 }
