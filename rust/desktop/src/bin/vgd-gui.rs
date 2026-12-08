@@ -7,6 +7,7 @@ use egui::{
     Margin, RichText, Sense, Stroke, StrokeKind, TextStyle, Vec2,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -17,8 +18,8 @@ use vgd::downloader::{plan_existing, update_ytdlp, ytdlp_version};
 use vgd::ipc;
 use vgd::queue::{Event as QEvent, Job, Outcome, Queue, State, TicketState};
 use vgd::settings::{
-    JobOpts, MainMode, MusicFileFormat, MusicFolderLayout, MusicPreset, NoFlacAction, Settings,
-    Subscription, BROWSERS,
+    JobOpts, MainMode, MusicFileFormat, MusicFolderLayout, MusicPreset, NoFlacAction, ProxyMode,
+    Settings, Subscription, BROWSERS,
 };
 use vgd::sort::{apply_plan, default_topics, load_topics, save_topics, Topics};
 use vgd::theme::{self, Rgb, Theme};
@@ -439,6 +440,8 @@ enum Event {
     SpotifyDone(Result<(), String>),
     /// вход в Яндекс: код и страница (Some) или вход закончился (None)
     YandexCode(Option<(String, String)>),
+    /// вход в Яндекс «по коду»: код получен (Some) или не вышел (None)
+    YaDeviceAuth(Option<Result<YaPrompt, String>>),
     /// обновление программы: проверка, прогресс скачивания (gui/update_ui.rs)
     Update(update_ui::UpdEvent),
     /// выбор по названию: запрос и что нашлось в каталоге
@@ -462,6 +465,28 @@ struct CatState {
     more: bool,
     /// список закрыт для этого текста
     closed: String,
+}
+
+/// Подсказка входа в Яндекс «по коду» от ядра (`vgd::yandex_acc::start_device_auth`).
+#[derive(Clone)]
+struct YaPrompt {
+    user_code: String,
+    device_code: String,
+    url: String,
+    interval: u64,
+    /// unix, сек — до когда код действителен
+    expires: u64,
+}
+
+/// Карточка входа «по коду»: код на экране и фоновый поллинг в отдельной нити.
+/// `poll` — последний ответ нити: None — ждём подтверждения, Ok — вошли (токен
+/// записан ядром), Err — вход не удался или код истёк (нить остановилась).
+#[derive(Clone)]
+struct YaDevice {
+    prompt: YaPrompt,
+    poll: Arc<Mutex<Option<Result<(), String>>>>,
+    /// нить поллинга заканчивается, когда карточка закрыта
+    open: Arc<AtomicBool>,
 }
 
 /// Окно дискографии.
@@ -545,6 +570,9 @@ struct MusicDraft {
     /// «фиты, ремиксы и каверы»: разрешать версии with/feat/remix/cover,
     /// которых не было в запросе (по умолчанию строго отсекаются).
     allow_variants: bool,
+    /// «оригинал без цензуры»: для русских треков искать версии без запикиваний мата
+    /// (p2p и ранние заливы в обход цензуры стримингов).
+    prefer_uncensored: bool,
     folder_layout: MusicFolderLayout,
     /// своя папка музыки на эти ссылки ("" — подпапка «Музыка» в папке загрузок)
     out_dir: String,
@@ -558,6 +586,7 @@ impl MusicDraft {
             no_flac_action: s.no_flac_action,
             verify_audio: s.verify_audio,
             allow_variants: s.allow_variants,
+            prefer_uncensored: s.prefer_uncensored,
             folder_layout: s.music_folder_layout,
             out_dir: s.music_out_dir.clone(),
         }
@@ -581,6 +610,7 @@ impl MusicDraft {
             || self.no_flac_action != base.no_flac_action
             || self.verify_audio != base.verify_audio
             || self.allow_variants != base.allow_variants
+            || self.prefer_uncensored != base.prefer_uncensored
             || self.folder_layout != base.folder_layout
             || self.out_dir != base.out_dir
     }
@@ -624,6 +654,8 @@ struct App {
     preset_new: String,
     /// вход в Яндекс идёт: код и страница для ввода
     ya_code: Option<(String, String)>,
+    /// вход в Яндекс «по коду»: карточка с кодом и фоновый поллинг (gui/settings_ui.rs)
+    ya_device: Option<YaDevice>,
     /// выбор по названию под полем ссылок
     cat: CatState,
     /// окно дискографии
@@ -822,6 +854,7 @@ impl App {
             edit_job: None,
             preset_new: String::new(),
             ya_code: None,
+            ya_device: None,
             cat: CatState::default(),
             disco: None,
             disco_seq: 0,
@@ -959,6 +992,7 @@ impl App {
             };
             o.verify_audio = Some(self.music_draft.verify_audio);
             o.allow_variants = Some(self.music_draft.allow_variants);
+            o.prefer_uncensored = Some(self.music_draft.prefer_uncensored);
             o.music_folder_layout = Some(self.music_draft.folder_layout);
             o.lyrics_lrc = Some(self.music_draft.lyrics_lrc);
             o.music_out_dir = Some(self.music_draft.out_dir.clone());
@@ -1772,6 +1806,66 @@ impl App {
                         self.side_task = false;
                     }
                     self.ya_code = c;
+                }
+                Event::YaDeviceAuth(r) => {
+                    self.side_task = false;
+                    match r {
+                        Some(Ok(prompt)) => {
+                            // фоновый поллинг: раз в interval сек (нить), результат — в Arc<Mutex>,
+                            // UI читает его каждый кадр; ни один путь не блокирует интерфейс
+                            let open = Arc::new(AtomicBool::new(true));
+                            let poll = Arc::new(Mutex::new(None));
+                            let (device_code, interval, expires) =
+                                (prompt.device_code.clone(), prompt.interval, prompt.expires);
+                            let (p2, o2, ctx2) = (poll.clone(), open.clone(), ctx.clone());
+                            std::thread::spawn(move || {
+                                let end = std::time::Instant::now()
+                                    + std::time::Duration::from_secs(expires);
+                                while std::time::Instant::now() < end
+                                    && o2.load(Ordering::Relaxed)
+                                {
+                                    std::thread::sleep(std::time::Duration::from_secs(
+                                        interval.max(2),
+                                    ));
+                                    if !o2.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    match vgd::yandex_acc::poll_device_auth(&device_code) {
+                                        vgd::yandex_acc::DevicePollStatus::Pending => {}
+                                        vgd::yandex_acc::DevicePollStatus::Success => {
+                                            *p2.lock().unwrap() = Some(Ok(()));
+                                            ctx2.request_repaint();
+                                            return;
+                                        }
+                                        vgd::yandex_acc::DevicePollStatus::Expired => {
+                                            *p2.lock().unwrap() = Some(Err(
+                                                "время на вход вышло — попробуйте ещё раз".into(),
+                                            ));
+                                            ctx2.request_repaint();
+                                            return;
+                                        }
+                                        vgd::yandex_acc::DevicePollStatus::Error(e) => {
+                                            *p2.lock().unwrap() = Some(Err(e));
+                                            ctx2.request_repaint();
+                                            return;
+                                        }
+                                    }
+                                }
+                                // код истёк сам (нить дожила до конца)
+                                *p2.lock().unwrap() = Some(Err(
+                                    "время на вход вышло — попробуйте ещё раз".into(),
+                                ));
+                                ctx2.request_repaint();
+                            });
+                            self.ya_device = Some(YaDevice {
+                                prompt,
+                                poll,
+                                open,
+                            });
+                        }
+                        Some(Err(error)) => self.status = format!("яндекс музыка: {error}"),
+                        None => self.ya_device = None,
+                    }
                 }
                 Event::SpotifyDone(r) => {
                     self.side_task = false;
@@ -2653,6 +2747,15 @@ downloader"
                 "если выключено — строго пропускает чужие фиты (with/feat), ремиксы, slowed и каверы, которых не было в запросе.",
                 |ui| {
                     toggle(ui, &mut draft.allow_variants);
+                },
+            );
+            divider(ui);
+            row(
+                ui,
+                "оригинал без цензуры",
+                "для русских треков ищет версии без запикиваний мата в p2p и ранних заливах в обход цензуры стримингов.",
+                |ui| {
+                    toggle(ui, &mut draft.prefer_uncensored);
                 },
             );
             divider(ui);

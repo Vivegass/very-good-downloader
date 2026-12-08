@@ -341,6 +341,8 @@ impl From<AndroidJobOpts> for JobOpts {
             music_folder_layout: o.music_folder_layout.map(|l| l.into()),
             lyrics_lrc: o.lyrics_lrc,
             music_out_dir: o.music_out_dir,
+            // поле ещё не в AndroidJobOpts (W4 добавит prefer_uncensored с конверсией)
+            prefer_uncensored: None,
         }
     }
 }

@@ -191,7 +191,9 @@ fun MusicGuideSheet(
                         }
                     }
                     // NetEase — пул публичных шлюзов: бесплатно и без входа
-                    GuideRow("NetEase", "бесплатный мировой и азиатский FLAC", divider = false) { GuideBadge("✓ Из коробки") }
+                    GuideRow("NetEase", "бесплатный мировой и азиатский FLAC") { GuideBadge("✓ Из коробки") }
+                    // Hitmoz — русские и поп-треки mp3 за секунды, без входа; в lossless-проходах пропускается
+                    GuideRow("Hitmoz (MP3)", "в «среднем» качает русские и поп-треки за секунды из коробки, даже без аккаунтов — только lossy", divider = false) { GuideBadge("✓ Из коробки") }
                 }
             }
             item {

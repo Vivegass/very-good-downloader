@@ -3,6 +3,8 @@
 package io.github.vivegass.vgd.ui
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -111,6 +113,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -137,8 +140,12 @@ import io.github.vivegass.vgd.core.khinsiderState
 import io.github.vivegass.vgd.core.yandexLoggedIn
 import io.github.vivegass.vgd.core.yandexLogout
 import io.github.vivegass.vgd.core.yandexPoll
+import io.github.vivegass.vgd.core.yandexPollDeviceAuth
 import io.github.vivegass.vgd.core.yandexStart
+import io.github.vivegass.vgd.core.yandexStartDeviceAuth
+import io.github.vivegass.vgd.core.YandexDevicePollStatus
 import io.github.vivegass.vgd.core.ytdlpVersion
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -177,6 +184,8 @@ interface SettingsHandler {
     fun vkLogin(mode: String = LoginActivity.MODE_DEFAULT) {}
     fun vkLogout() {}
     fun yandex() {}
+    /** Вход в Яндекс Музыку «по коду» (диалог кода устройства). */
+    fun yandexCodeLogin() {}
     fun youtubeLogin() {}
     fun soundcloud() {}
     fun bandcamp() {}
@@ -219,6 +228,7 @@ private val SOURCES = listOf(
     "netease" to "NetEase",
     "zvuk" to "Звук",
     "bandcamp" to "Bandcamp",
+    "hitmoz" to "Hitmoz (MP3) — из коробки / только lossy",
 )
 
 /** Сервисы, у которых программа берёт только список треков (звук защищён): название, что даёт, сайт. */
@@ -405,15 +415,13 @@ fun SettingsContent(
                     ) { sheet = "vk" }
                     nav(
                         "Яндекс Музыка",
-                        value = when {
-                            env.yaCode != null -> "Код ${env.yaCode}"
-                            env.yaLogged -> "Вход выполнен"
-                            else -> "Войти по коду"
-                        },
-                        subtitle = env.yaCode?.let { "Введите код на ya.ru/device" },
+                        value = if (env.yaLogged) "Вход выполнен" else "Войти по коду",
+                        subtitle = if (env.yaLogged) "Звук прямо с Яндекса и поиск замены" else "Код устройства: пароль программа не видит",
                         icon = Icons.Rounded.Album,
                         tint = Tint.YELLOW,
-                    ) { h.yandex() }
+                    ) {
+                        if (env.yaLogged) h.yandex() else h.yandexCodeLogin()
+                    }
                     if (env.yaLogged) {
                         toggle("Звук прямо с Яндекса", o.optBoolean("yandex_acc"), "FLAC и поиск замены там") { v -> save { it.put("yandex_acc", v) } }
                     }
@@ -490,6 +498,23 @@ fun SettingsContent(
                         icon = Icons.Rounded.VpnKey,
                         tint = Tint.GRAY,
                     ) { sheet = "p2p_socks" }
+                    custom("Прокси для сервисов режим прокси весь трафик напрямую по доменам youtube") {
+                        val modes = listOf("auto_selective", "global", "direct")
+                        Column {
+                            KitRow(
+                                "Прокси для сервисов",
+                                "YouTube — через прокси; Soulseek-пиеры и российские сервисы — напрямую",
+                                Icons.Rounded.VpnKey,
+                                Tint.BLUE,
+                            )
+                            KitSegmented(
+                                listOf("Авто по доменам", "Весь трафик", "Напрямую"),
+                                modes.indexOf(o.optString("proxy_mode", "auto_selective").ifEmpty { "auto_selective" }).coerceAtLeast(0),
+                                { i -> save { it.put("proxy_mode", modes[i]) } },
+                                Modifier.padding(start = rowPad(), end = rowPad(), bottom = 12.dp),
+                            )
+                        }
+                    }
                     nav(
                         "Torznab (Prowlarr/Jackett)",
                         value = if (o.optString("torznab_url").isNotBlank()) "Задан" else "Не задан",
@@ -588,6 +613,13 @@ fun SettingsContent(
                     ) { h.checkUpdate() }
                     toggle("Проверять автоматически", env.updAuto, "Раз в 6 часов", icon = Icons.Rounded.Schedule, tint = Tint.GREEN) { h.updatePrefs(it, env.updBeta) }
                     toggle("Бета-версии", env.updBeta, "Предлагать предварительные выпуски", icon = Icons.Rounded.Science, tint = Tint.ORANGE) { h.updatePrefs(env.updAuto, it) }
+                    toggle(
+                        "Экономия мобильного трафика",
+                        o.optBoolean("mobile_data_saver", true),
+                        "Обновления не качаются по мобильному интернету и точке доступа — откладываются до Wi-Fi",
+                        icon = Icons.Rounded.CloudDownload,
+                        tint = Tint.PURPLE,
+                    ) { v -> save { it.put("mobile_data_saver", v) } }
                 }
             }
             if (shown("system")) item(key = "ytdlp") {
@@ -857,6 +889,8 @@ private fun SourcePriorityCard(
         // Bandcamp: $0 релизы отдают FLAC и без входа, купленные — с bc_acc;
         // платные отсекаются поиском за секунды. Только lossless, как ia/netease.
         "bandcamp" to lossless,
+        // Hitmoz качает русские и поп-треки mp3 320 напрямую, без входа; в lossless-проходах пропускается.
+        "hitmoz" to true,
     )
 
     fun commitToCore(order: List<String> = workingOrder, enabled: Set<String> = enabledSet) {
@@ -903,6 +937,8 @@ private fun SourcePriorityCard(
                             (key == "hires" || key == "ia" || key == "netease" || key == "bandcamp") && !lossless -> "Только lossless"
                             key == "zvuk" && !lossless -> "Только lossless"
                             key == "zvuk" && !zvukToken -> "Нужен токен"
+                            // Hitmoz — только lossy: в FLAC-проходах пропускается
+                            key == "hitmoz" && lossless -> "Только lossy"
                             active[key] == true -> "Доступен"
                             key == "vk" || key == "yandex" -> "Без входа пропускается"
                             else -> null
@@ -1046,6 +1082,85 @@ private fun SoulseekDialog(
             )
         },
         dismissButton = { KitButton("Отмена", onDismiss, kind = Btn.TEXT) },
+    )
+}
+
+/** Вход в Яндекс Музыку «по коду» (OAuth Device Flow): код устройства, подтверждение на ya.ru/device и поллинг. */
+@Composable
+private fun YandexCodeDialog(onLoggedIn: () -> Unit, onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var code by remember { mutableStateOf<String?>(null) }
+    var url by remember { mutableStateOf("https://ya.ru/device") }
+    var intervalSec by remember { mutableIntStateOf(5) }
+    var status by remember { mutableStateOf("Получаю код…") }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            try {
+                val d = yandexStartDeviceAuth()
+                code = d.userCode
+                url = d.verificationUrl
+                intervalSec = d.intervalSec.toInt()
+                status = "Введите код на $url"
+                val end = System.currentTimeMillis() + d.expiresInSec.toLong() * 1000
+                while (System.currentTimeMillis() < end) {
+                    delay(intervalSec.toLong() * 1000)
+                    when (val r = yandexPollDeviceAuth(d.deviceCode)) {
+                        YandexDevicePollStatus.Pending -> {}
+                        YandexDevicePollStatus.Success -> {
+                            onLoggedIn()
+                            return@withContext
+                        }
+                        YandexDevicePollStatus.Expired -> {
+                            status = "Время на вход вышло — попробуйте ещё раз"
+                            return@withContext
+                        }
+                        is YandexDevicePollStatus.Error -> {
+                            status = "Вход не удался: ${r.reason}"
+                            return@withContext
+                        }
+                    }
+                }
+                status = "Время на вход вышло — попробуйте ещё раз"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                status = "Ошибка: ${e.text()}"
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Яндекс Музыка") },
+        text = {
+            Column(Modifier.heightIn(max = 460.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(status, style = MaterialTheme.typography.bodySmall)
+                code?.let { c ->
+                    Text(
+                        c,
+                        style = MaterialTheme.typography.displaySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontFamily = FontFamily.Monospace,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            KitButton(
+                "Скопировать и открыть ya.ru/device",
+                {
+                    code?.let { c ->
+                        (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                            .setPrimaryClip(ClipData.newPlainText("код яндекса", c))
+                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    }
+                },
+                kind = Btn.TEXT,
+                enabled = code != null,
+            )
+        },
+        dismissButton = { KitButton("Закрыть", onDismiss, kind = Btn.TEXT) },
     )
 }
 
@@ -1298,6 +1413,8 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
     var readiness by remember { mutableStateOf<io.github.vivegass.vgd.core.ReadinessInfo?>(null) }
     var plan by remember { mutableStateOf<List<MovePlan>?>(null) }
     var topicsOpen by remember { mutableStateOf(false) }
+    // вход в Яндекс Музыку «по коду»: окно с кодом устройства и поллингом
+    var yaDeviceOpen by remember { mutableStateOf(false) }
     val dark = MaterialTheme.colorScheme.isDark()
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -1503,6 +1620,10 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
             }
         }
 
+        override fun yandexCodeLogin() {
+            yaDeviceOpen = true
+        }
+
         override fun updateYtdlp() {
             env = env.copy(updating = true)
             scope.launch(Dispatchers.IO) {
@@ -1589,6 +1710,16 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
     SettingsContent(json, env, handler, style, colors, onStyle, onColors, nav, readiness)
     plan?.let { p -> SortDialog(p, json?.optString("out_dir").orEmpty()) { plan = null } }
     if (topicsOpen) TopicsDialog { topicsOpen = false }
+    if (yaDeviceOpen) {
+        YandexCodeDialog(
+            onLoggedIn = {
+                yaDeviceOpen = false
+                env = env.copy(yaLogged = true)
+                saveNow { it.put("yandex_acc", true) }
+            },
+            onDismiss = { yaDeviceOpen = false },
+        )
+    }
 }
 
 // ---------- папка: системный выбор ----------

@@ -1074,36 +1074,61 @@ impl App {
                         {
                             vgd::yandex_acc::logout();
                         }
-                    } else if small_button("войти в яндекс")
-                        .min_width(dens(156.0))
-                        .enabled(!self.side_task)
-                        .show(ui)
-                        .clicked()
-                        && !self.side_task
-                    {
-                        self.side_task = true;
-                        let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                        std::thread::spawn(move || {
-                            let stx = tx.clone();
-                            let sctx = ctx.clone();
-                            let result = vgd::yandex_acc::login(&|code, url| {
-                                let _ = stx.send(Event::YandexCode(Some((
-                                    code.to_string(),
-                                    url.to_string(),
-                                ))));
-                                let _ = stx.send(Event::Log(format!(
-                                    "Вход в Яндекс Музыку: код {code} — {url}"
+                    } else {
+                        if small_button("по коду")
+                            .enabled(!self.side_task)
+                            .show(ui)
+                            .clicked()
+                            && !self.side_task
+                        {
+                            // Начать вход «по коду»: запрос — в фоне (нить), результат — через событие.
+                            self.side_task = true;
+                            self.status = "яндекс музыка: получаю код…".into();
+                            let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
+                            std::thread::spawn(move || {
+                                let _ = tx.send(Event::YaDeviceAuth(Some(
+                                    vgd::yandex_acc::start_device_auth().map(|d| YaPrompt {
+                                        user_code: d.user_code,
+                                        device_code: d.device_code,
+                                        url: d.verification_url,
+                                        interval: d.interval_sec,
+                                        expires: d.expires_in_sec,
+                                    }),
                                 )));
-                                vgd::appinfo::open_url(url);
-                                sctx.request_repaint();
+                                ctx.request_repaint();
                             });
-                            let _ = tx.send(Event::YandexCode(None));
-                            let _ = tx.send(Event::Status(match result {
-                                Ok(()) => "яндекс музыка: вход выполнен".into(),
-                                Err(error) => format!("яндекс музыка: {error}"),
-                            }));
-                            ctx.request_repaint();
-                        });
+                        }
+                        if small_button("войти в яндекс")
+                            .min_width(dens(156.0))
+                            .enabled(!self.side_task)
+                            .show(ui)
+                            .clicked()
+                            && !self.side_task
+                        {
+                            self.side_task = true;
+                            let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
+                            std::thread::spawn(move || {
+                                let stx = tx.clone();
+                                let sctx = ctx.clone();
+                                let result = vgd::yandex_acc::login(&|code, url| {
+                                    let _ = stx.send(Event::YandexCode(Some((
+                                        code.to_string(),
+                                        url.to_string(),
+                                    ))));
+                                    let _ = stx.send(Event::Log(format!(
+                                        "Вход в Яндекс Музыку: код {code} — {url}"
+                                    )));
+                                    vgd::appinfo::open_url(url);
+                                    sctx.request_repaint();
+                                });
+                                let _ = tx.send(Event::YandexCode(None));
+                                let _ = tx.send(Event::Status(match result {
+                                    Ok(()) => "яндекс музыка: вход выполнен".into(),
+                                    Err(error) => format!("яндекс музыка: {error}"),
+                                }));
+                                ctx.request_repaint();
+                            });
+                        }
                     }
                 },
             );
@@ -1129,6 +1154,70 @@ impl App {
                             }
                         });
                     });
+            }
+            // Вход «по коду»: карточка с крупным кодом под строкой яндекса.
+            // Фоновый поллинг уже запущен (нить из события `YaDeviceAuth`): каждый кадр
+            // читаем его последний ответ, итог — в статус строки и закрытие карточки.
+            if let Some(d) = self.ya_device.clone() {
+                let result = d.poll.lock().unwrap().clone();
+                match result {
+                    Some(Ok(())) => {
+                        d.open.store(false, Ordering::Relaxed);
+                        self.ya_device = None;
+                        self.status = "яндекс музыка: вход выполнен".into();
+                    }
+                    Some(Err(error)) => {
+                        d.open.store(false, Ordering::Relaxed);
+                        self.ya_device = None;
+                        self.status = format!("яндекс музыка: {error}");
+                    }
+                    None => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|t| t.as_secs())
+                            .unwrap_or(0);
+                        let left = d.prompt.expires.saturating_sub(now);
+                        egui::Frame::new()
+                            .fill(pal().surface_hi)
+                            .corner_radius(rad(10))
+                            .inner_margin(margin(12.0, 10.0))
+                            .show(ui, |ui| {
+                                ui.label(ui_kit::caption(
+                                    "введите этот код на странице яндекса:",
+                                    ui_kit::CaptionTone::Muted,
+                                ));
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&d.prompt.user_code)
+                                            .size(26.0)
+                                            .color(pal().text)
+                                            .strong()
+                                            .monospace(),
+                                    );
+                                    if small_button("копировать").show(ui).clicked() {
+                                        ui.ctx().copy_text(d.prompt.user_code.clone());
+                                    }
+                                    if small_button("открыть ya.ru/device").show(ui).clicked() {
+                                        ui.ctx().open_url(egui::OpenUrl {
+                                            url: d.prompt.url.clone(),
+                                            new_tab: true,
+                                        });
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "код действует ещё {}:{}",
+                                        left / 60,
+                                        format!("{:02}", left % 60)
+                                    ))
+                                    .size(11.0)
+                                    .color(pal().faint),
+                                );
+                            });
+                        // Обратный отсчёт живёт, пока код не подтверждён.
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                    }
+                }
             }
             for (key, label, url) in [
                 (
@@ -1186,6 +1275,8 @@ impl App {
             }
             ui_kit::SettingCard::divider(ui);
             self.ui_soulseek_row(ui);
+            ui_kit::SettingCard::divider(ui);
+            self.ui_proxy_mode_row(ui);
             ui_kit::SettingCard::divider(ui);
             self.ui_p2p_socks_row(ui);
             ui_kit::SettingCard::divider(ui);
@@ -1514,6 +1605,33 @@ impl App {
                         self.settings_ui.slsk_edit = true;
                     }
                 }
+            },
+        );
+    }
+
+    /// Прокси для сервисов: youtube и стриминги с бот-защитой — по доменам через прокси,
+    /// soulseek-пиеры и российские сервисы всегда напрямую; «весь трафик» и «напрямую» — крайние режимы.
+    fn ui_proxy_mode_row(&mut self, ui: &mut egui::Ui) {
+        let label = match self.s.proxy_mode {
+            ProxyMode::AutoSelective => "авто по доменам",
+            ProxyMode::Global => "весь трафик",
+            ProxyMode::Direct => "напрямую",
+        };
+        indexed_row(
+            ui,
+            "прокси для сервисов",
+            "«авто по доменам»: youtube и стриминги с бот-защитой идут через прокси, soulseek-пиеры и российские сервисы (яндекс, vk, звук, hitmoz) — напрямую. «весь трафик» — через прокси всё, «напрямую» — прокси не используется",
+            Some(ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, label)),
+            |ui| {
+                ui_kit::SegmentedControl::show(
+                    ui,
+                    &mut self.s.proxy_mode,
+                    &[
+                        (ProxyMode::AutoSelective, "авто по доменам".to_string()),
+                        (ProxyMode::Global, "весь трафик".to_string()),
+                        (ProxyMode::Direct, "напрямую".to_string()),
+                    ],
+                );
             },
         );
     }
