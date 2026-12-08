@@ -186,6 +186,9 @@ impl App {
             "bandcamp" => "bandcamp",
             "zvuk" => "звук (токен)",
             "netease" => "netease (music_u)",
+            // быстрый переход из шпаргалки (music_guide::GoAccounts)
+            "khinsider" => "khinsider (cloudflare)",
+            "trackers" => "torznab url",
             _ => "soulseek",
         };
         self.settings_ui.active = Some(SettingsTab::Accounts);
@@ -973,6 +976,12 @@ impl App {
         };
         let extension = ipc::extension_version().is_some() || !self.s.ext_version.is_empty();
         section(ui, SettingsTab::Accounts, "вход в сервисы");
+        // шпаргалка «какие аккаунты нужны» вверху вкладки
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if music_guide::accounts_button(ui) {
+                music_guide::request_open();
+            }
+        });
         ui_kit::SettingCard::show(ui, |ui| {
             let logged = vgd::vk_web::logged_in();
             indexed_row(
@@ -1071,11 +1080,7 @@ impl App {
                     "soundcloud",
                     "https://soundcloud.com/#vgd-login",
                 ),
-                (
-                    "bandcamp",
-                    "bandcamp",
-                    "https://bandcamp.com/#vgd-login",
-                ),
+                ("bandcamp", "bandcamp", "https://bandcamp.com/#vgd-login"),
             ] {
                 ui_kit::SettingCard::divider(ui);
                 let logged = vgd::accounts::logged_in(key);
@@ -1152,6 +1157,14 @@ impl App {
         });
         self.ui_lan(ui);
         self.ui_list_accounts(ui, extension);
+        // модальное окно шпаргалки, открытое кнопкой вкладки (или раньше):
+        // show_modal сам синхронизирует переданный флаг
+        let ctx = ui.ctx().clone();
+        let mut guide_open = music_guide::is_open();
+        match music_guide::show_modal(&ctx, &self.s, &mut guide_open) {
+            music_guide::GuideIntent::GoAccounts(source) => self.open_account_source(source),
+            _ => {}
+        }
     }
 
     /// Мост с телефоном (W5): включение LAN listener, QR пары и токен.
@@ -1247,7 +1260,11 @@ impl App {
         let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
         let ips: Vec<String> = value["ips"]
             .as_array()
-            .map(|a| a.iter().filter_map(|i| i.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|i| i.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
 
         // Заголовок настройки остаётся стандартным и регистрирует строку в поиске.
@@ -1270,11 +1287,7 @@ impl App {
         let body_h = ui.fonts_mut(|fonts| fonts.row_height(&body_font));
         let small_h = ui_kit::Heights::current().small;
         let ip_lines = ips.len().max(1) as f32;
-        let left_h = ip_lines * (body_h + spacing.xs)
-            + spacing.sm
-            + small_h
-            + spacing.xs
-            + small_h;
+        let left_h = ip_lines * (body_h + spacing.xs) + spacing.sm + small_h + spacing.xs + small_h;
 
         let avail_w = ui.available_width();
         let pad_x = spacing.md;
@@ -1303,10 +1316,8 @@ impl App {
         };
         let right_h = qr_w + spacing.xs + timer_h;
         let content_h = left_h.max(right_h).ceil();
-        let (block, _) = ui.allocate_exact_size(
-            Vec2::new(avail_w, content_h + 2.0 * pad_y),
-            Sense::hover(),
-        );
+        let (block, _) =
+            ui.allocate_exact_size(Vec2::new(avail_w, content_h + 2.0 * pad_y), Sense::hover());
         let inner = egui::Rect::from_min_size(
             block.min + Vec2::new(pad_x, pad_y),
             Vec2::new(inner_w, content_h),
@@ -1341,9 +1352,8 @@ impl App {
         left_ui.add_space(spacing.xs);
         if small_button("копировать код").show(&mut left_ui).clicked() {
             if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                let _ = clipboard.set_text(
-                    value["one_time_code"].as_str().unwrap_or("").to_string(),
-                );
+                let _ =
+                    clipboard.set_text(value["one_time_code"].as_str().unwrap_or("").to_string());
             }
         }
 
