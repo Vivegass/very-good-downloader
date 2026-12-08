@@ -97,7 +97,7 @@ pub fn is_music_url(url: &str) -> bool {
         || u.starts_with("vgdlist:")
         || u.contains("open.spotify.com/")
         || u.contains("spotify.link/")
-        || u.contains("soundcloud.com/")
+        || (u.contains("soundcloud.com/") && soundcloud_url_is_content(url))
         || u.contains("music.youtube.com/")
         || u.contains("music.yandex.")
         || u.contains("music.apple.com/")
@@ -163,6 +163,48 @@ pub fn is_small_music(url: &str) -> bool {
     segs.iter()
         .any(|s| matches!(*s, "track" | "album" | "song"))
         || u.contains("?i=")
+}
+
+/// SoundCloud-ссылка с реальным контентом (трек `…/<user>/<track>`, сет
+/// `…/<user>/sets/<slug>`, профиль артиста `…/<artist>`)? Витринные разделы —
+/// stream/feed/you/charts/search/discover/settings/messages/notifications/upload/
+/// pro/pages и голый корень — не контент: из очереди их отсекаем, даже если
+/// ссылка попала туда случайно (например, кнопкой на витрине).
+pub fn soundcloud_url_is_content(url: &str) -> bool {
+    let u = url.trim();
+    if !u.to_ascii_lowercase().contains("soundcloud.com") {
+        return false;
+    }
+    // Путь после хоста: «https://soundcloud.com/artist/track?in=…» → «artist/track».
+    let after = match u.find("soundcloud.com/") {
+        Some(i) => &u[i + "soundcloud.com/".len()..],
+        None => return false, // голый корень https://soundcloud.com
+    };
+    let first = after
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !first.is_empty()
+        && !matches!(
+            first.as_str(),
+            "discover"
+                | "stream"
+                | "feed"
+                | "you"
+                | "charts"
+                | "search"
+                | "settings"
+                | "messages"
+                | "notifications"
+                | "upload"
+                | "pro"
+                | "pages"
+        )
 }
 
 /// Список треков по ссылке. SoundCloud и YouTube Music разворачивает yt-dlp (в `downloader.rs`),
@@ -587,10 +629,7 @@ fn tracks_from_page(json: &str) -> Result<MusicList, String> {
                 title,
                 album: s(t, "album"),
                 duration: t["duration"].as_f64(),
-                cover: t["cover"]
-                    .as_str()
-                    .filter(|c| c.starts_with("http"))
-                    .map(String::from),
+                cover: t["cover"].as_str().and_then(|c| normalize_cover(c)),
                 ..Default::default()
             })
         })
@@ -1337,10 +1376,8 @@ fn read_list(path: &Path) -> Result<MusicList, String> {
                     .or_else(|| t["preview"].as_str())
                     .filter(|u| u.starts_with("http"))
                     .map(String::from),
-                cover: t["cover"]
-                    .as_str()
-                    .filter(|c| c.starts_with("http"))
-                    .map(String::from),
+                // обложка — и ссылка, и «spotify:image:<hex>» от Spicetify (нормализуем)
+                cover: t["cover"].as_str().and_then(|c| normalize_cover(c)),
                 // ссылка на звук (HLS), которую расширение получило на странице VK
                 source: t["url"]
                     .as_str()
@@ -1511,6 +1548,111 @@ pub fn itunes_preview(t: &Track) -> Option<String> {
 /// лишнего запроса сети, чтобы его получить.
 pub fn own_preview_url(t: &Track) -> Option<String> {
     t.preview_url.clone().filter(|u| u.starts_with("http"))
+}
+
+/// 22-символьный base62-идентификатор трека Spotify у `Track` — надёжный носитель
+/// это `key` («spotify:<id>»: vgdlist от Spicetify сохраняет `id` из списка именно
+/// в ключ, `read_list`) и на всякий случай `source` (страница open.spotify.com/track/…).
+/// Ключи-заглушки («spotify:<исполнитель — название>» из старых списков без id)
+/// и id не-треков не считаются: длина и алфавит должны совпадать с Spotify.
+pub fn spotify_track_id(t: &Track) -> Option<&str> {
+    let is_id = |s: &str| s.len() == 22 && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    if let Some(id) = t.key.strip_prefix("spotify:") {
+        if is_id(id) {
+            return Some(id);
+        }
+    }
+    let src = t.source.as_deref()?;
+    let pos = src.find("open.spotify.com/track/")?;
+    let rest = &src[pos + "open.spotify.com/track/".len()..];
+    let id = rest.split(['?', '#', '/']).next().unwrap_or("");
+    is_id(id).then_some(id)
+}
+
+/// Обложка в виде обычной ссылки: `spotify:image:<hex>` от Spicetify превращается
+/// в `https://i.scdn.co/image/<hex>`, а мелкие размеры (300px `ab67616d00001e02`,
+/// 64px `ab67616d00004851`) заменяются на 640px (`ab67616d0000b273`) — и для
+/// spotify:image, и для уже готовых ссылок i.scdn.co. Не ссылка — None.
+pub fn normalize_cover(c: &str) -> Option<String> {
+    let c = c.trim();
+    let url = if let Some(hex) = c.strip_prefix("spotify:image:") {
+        format!("https://i.scdn.co/image/{}", hex.trim())
+    } else if c.starts_with("http") {
+        c.to_string()
+    } else {
+        return None;
+    };
+    let url = url
+        .replace("ab67616d00001e02", "ab67616d0000b273")
+        .replace("ab67616d00004851", "ab67616d0000b273");
+    (!url.is_empty()).then_some(url)
+}
+
+/// Ленивый эталон Spotify: у трека из списка (vgdlist плейлиста — GraphQL отдаёт
+/// превью пачкой только для своих объектов, поэтому прилетает пусто) нет
+/// `preview_url`, но есть 22-символьный Spotify id — быстрый запрос страницы трека
+/// (таймаут 4 с, без повторов) за родным `audioPreview.url` из `__NEXT_DATA__`.
+/// Ставится до каталогов Deezer/iTunes: родной отрывок — 100% та запись.
+/// Свой превью уже есть / id нет / сеть молчит — None, каскад идёт дальше.
+pub fn spotify_preview_lazy(t: &Track) -> Option<String> {
+    if own_preview_url(t).is_some() {
+        return None;
+    }
+    let id = spotify_track_id(t)?;
+    let html = crate::http::get(&format!("https://open.spotify.com/track/{id}"))
+        .ua(UA)
+        .timeout(4)
+        .retries(0)
+        .text()
+        .ok()?;
+    spotify_preview_from_html(&html)
+}
+
+/// `audioPreview.url` из `__NEXT_DATA__` HTML-страницы Spotify: данные у страницы
+/// трека лежат глубже, чем у встраиваемого плеера (`props.pageProps…`), поэтому
+/// ищем объект `audioPreview` обходом JSON, не полагаясь на точный путь.
+/// Чистая функция — проверяется по фикстуре без сети.
+fn spotify_preview_from_html(html: &str) -> Option<String> {
+    let start = html.find("<script id=\"__NEXT_DATA__\"")?;
+    let body_start = html[start..].find('>')? + start + 1;
+    let end = html[body_start..].find("</script>")? + body_start;
+    let d: Value = serde_json::from_str(&html[body_start..end]).ok()?;
+    fn walk(v: &Value, out: &mut Option<String>) {
+        if out.is_some() {
+            return;
+        }
+        match v {
+            Value::Object(m) => {
+                if let Some(u) = m
+                    .get("audioPreview")
+                    .and_then(|p| p.get("url"))
+                    .and_then(Value::as_str)
+                    .filter(|u| u.starts_with("http"))
+                {
+                    *out = Some(u.to_string());
+                    return;
+                }
+                for (_, x) in m {
+                    walk(x, out);
+                    if out.is_some() {
+                        return;
+                    }
+                }
+            }
+            Value::Array(a) => {
+                for x in a {
+                    walk(x, out);
+                    if out.is_some() {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    walk(&d, &mut found);
+    found
 }
 
 /// Публичные каталоги для эталона: сначала Deezer, затем iTunes Search API
@@ -3009,6 +3151,158 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(own_preview_url(&bad), None);
+    }
+
+    /// SoundCloud-витрины — не контент: в очередь не попадают (даже из буфера),
+    /// треки, сеты и профили артистов проходят штатно.
+    #[test]
+    fn soundcloud_storefront_urls_are_rejected() {
+        for bad in [
+            "https://soundcloud.com",
+            "https://soundcloud.com/",
+            "https://soundcloud.com/stream",
+            "https://soundcloud.com/feed",
+            "https://soundcloud.com/you/library",
+            "https://soundcloud.com/you/likes",
+            "https://soundcloud.com/discover",
+            "https://soundcloud.com/discover/sets/featured:all-music",
+            "https://soundcloud.com/search?q=x",
+            "https://soundcloud.com/charts/top",
+            "https://soundcloud.com/settings/account",
+            "https://soundcloud.com/messages",
+            "https://soundcloud.com/notifications",
+            "https://soundcloud.com/upload",
+            "https://soundcloud.com/pro",
+            "https://soundcloud.com/pages/legal",
+            "https://soundcloud.com/STREAM",
+        ] {
+            assert!(
+                !soundcloud_url_is_content(bad),
+                "витрина должна отсекаться: {bad}"
+            );
+            assert!(!is_music_url(bad), "витрина не музыкальная ссылка: {bad}");
+        }
+        for good in [
+            "https://soundcloud.com/artist/track-name",
+            "https://soundcloud.com/artist/track-name?in=other/track",
+            "https://soundcloud.com/artist/track-name/",
+            "https://soundcloud.com/artist/sets/ep",
+            "https://soundcloud.com/artist",
+            "https://soundcloud.com/pagesfan-artist", // ник, лишь начинающийся с «pages»
+        ] {
+            assert!(
+                soundcloud_url_is_content(good),
+                "контент должен проходить: {good}"
+            );
+            assert!(is_music_url(good), "контент — музыкальная ссылка: {good}");
+        }
+        // Не SoundCloud вообще — фильтр не отвечает (решают другие проверки).
+        assert!(!soundcloud_url_is_content("https://youtube.com/watch?v=x"));
+    }
+
+    /// vgdlist от Spicetify: `id` (22-символьный base62) сохраняется в ключ и
+    /// вынимается хелпером, `spotify:image:<hex>` превращается в HTTPS-обложку
+    /// 640px, artist не пустой — ленивый резолв превью возможен без дополнения.
+    #[test]
+    fn vgdlist_spotify_id_and_cover() {
+        let path = std::env::temp_dir().join(format!("vgd-test-sp2-{}.json", std::process::id()));
+        let body = json!({ "name": "Плейлист", "service": "Spotify", "tracks": [
+            { "id": "7k6hhLbsJ7ysAzBnw9AZFt", "title": "Song", "artist": "Artist",
+              "cover": "spotify:image:ab67616d00001e02d1c12c89bf555994656c27a7" }
+        ]});
+        std::fs::write(&path, body.to_string()).unwrap();
+        let l = read_list(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(l.tracks.len(), 1);
+        let t = &l.tracks[0];
+        assert_eq!(t.key, "spotify:7k6hhLbsJ7ysAzBnw9AZFt");
+        assert_eq!(spotify_track_id(t), Some("7k6hhLbsJ7ysAzBnw9AZFt"));
+        assert_eq!(t.artist, "Artist");
+        assert_eq!(t.preview_url, None);
+        assert_eq!(
+            t.cover.as_deref(),
+            Some("https://i.scdn.co/image/ab67616d0000b273d1c12c89bf555994656c27a7")
+        );
+        // Мелкий размер 64px — тоже подменяется на 640px.
+        let t64 = Track {
+            cover: Some("spotify:image:ab67616d00004851aaaaaaaaaaaaaaaaaaaaaa".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            normalize_cover(t64.cover.as_deref().unwrap()).as_deref(),
+            Some("https://i.scdn.co/image/ab67616d0000b273aaaaaaaaaaaaaaaaaaaaaa")
+        );
+        // Готовая ссылка i.scdn.co 300px — подменяется, остальные ссылки — как есть.
+        assert_eq!(
+            normalize_cover("https://i.scdn.co/image/ab67616d00001e02x").as_deref(),
+            Some("https://i.scdn.co/image/ab67616d0000b273x")
+        );
+        assert_eq!(
+            normalize_cover("https://i.scdn.co/image/ab67616d0000ffffx").as_deref(),
+            Some("https://i.scdn.co/image/ab67616d0000ffffx")
+        );
+        assert_eq!(normalize_cover("не ссылка"), None);
+        // Ключи-заглушки и чужие ключи id не дают.
+        assert_eq!(
+            spotify_track_id(&Track {
+                key: "spotify:artist - title".into(),
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(
+            spotify_track_id(&Track {
+                key: "vk:1_2".into(),
+                ..Default::default()
+            }),
+            None
+        );
+        // …а страница трека в `source` — даёт.
+        let with_src = Track {
+            key: "spotify:не идентификатор".into(),
+            source: Some("https://open.spotify.com/track/5XuU9htN358NTMCcqRvfDV?si=abc".into()),
+            ..Default::default()
+        };
+        assert_eq!(spotify_track_id(&with_src), Some("5XuU9htN358NTMCcqRvfDV"));
+    }
+
+    /// Парсер `__NEXT_DATA__` страницы трека Spotify: родной `audioPreview.url`
+    /// вытаскивается без сети (фикстура) и без точного знания пути в pageProps.
+    #[test]
+    fn spotify_next_data_preview_parse() {
+        let html = "<html><head><script id=\"__NEXT_DATA__\" type=\"application/json\"> \
+            {\"props\":{\"pageProps\":{\"state\":{\"data\":{\"entity\": \
+            {\"uri\":\"spotify:track:7k6hhLbsJ7ysAzBnw9AZFt\",\"name\":\"Song\", \
+            \"audioPreview\":{\"url\":\"https://p.scdn.co/mp3-preview/xyz\",\"format\":\"mp3\"}}}}}}} \
+            </script></head><body></body></html>";
+        assert_eq!(
+            spotify_preview_from_html(html).as_deref(),
+            Some("https://p.scdn.co/mp3-preview/xyz")
+        );
+        // Другой путь в pageProps (структура страницы менялась) — обход находит и его.
+        let flat = "<script id=\"__NEXT_DATA__\">{\"props\":{\"pageProps\":{\"track\": \
+            {\"audioPreview\":{\"url\":\"https://p.scdn.co/mp3-preview/abc\"}}}}}</script>";
+        assert_eq!(
+            spotify_preview_from_html(flat).as_deref(),
+            Some("https://p.scdn.co/mp3-preview/abc")
+        );
+        // Нет данных плеера — None (ленивый шаг тихо уступает каскаду).
+        assert_eq!(
+            spotify_preview_from_html("<html><head></head></html>"),
+            None
+        );
+        let broken = "<script id=\"__NEXT_DATA__\">{bitое json</script>";
+        assert_eq!(spotify_preview_from_html(broken), None);
+        // Нет audioPreview, но preview_url у трека уже есть — ленивый шаг не вызывается.
+        let own = Track {
+            key: "spotify:7k6hhLbsJ7ysAzBnw9AZFt".into(),
+            preview_url: Some("https://p.scdn.co/mp3-preview/own".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            own_preview_url(&own).as_deref(),
+            Some("https://p.scdn.co/mp3-preview/own")
+        );
     }
 
     /// Строгий отсев непрошеных гостей: «Dracula (with JENNIE)» стоял в выдаче

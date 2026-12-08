@@ -1,5 +1,7 @@
 // SoundCloud: кнопка ↓ в ряду «Like / Repost / Share / Copy Link» — у страницы трека/плейлиста,
 // у каждого трека в списках и в ленте. Звук программа берёт прямо с SoundCloud.
+// Витринные разделы (stream, feed, you, charts, search, discover…) без трека кнопок не получают
+// и в программу не отправляются — только карточки со своим permalink.
 //
 // Если на странице в гидратации (`__sc_hydration`) у трека есть открытое превью
 // (`preview_mp3_128_url` или `media.transcodings` progressive/snipped), оно уходит
@@ -18,6 +20,16 @@
     }
   };
 
+  /** Витринные разделы SoundCloud (нет трека/сета/профиля): кнопку на самой странице
+   *  не рисуем и её URL в программу не отправляем — только карточки со своим permalink. */
+  function isShowcase() {
+    const first = (location.pathname || "").split("?")[0].split("/").filter(Boolean)[0] || "";
+    return (
+      !first ||
+      ["discover", "stream", "feed", "you", "charts", "search", "settings", "messages", "notifications", "upload", "pro", "pages"].includes(first.toLowerCase())
+    );
+  }
+
   /** Ссылка для группы кнопок: трек в списке, элемент ленты или сама страница. */
   function urlFor(group) {
     const item = group.closest(".trackList__item, .soundList__item, .searchList__item, .compactTrackList__item, .systemPlaylistTrackList__item");
@@ -27,7 +39,8 @@
         item.querySelector("a[href*='/'][href]:not([href='']):not([href^='http'])");
       if (a) return clean(a.getAttribute("href"));
     }
-    return clean(location.href);
+    // Ссылка страницы — только если это страница трека/сета/профиля; витрину не отправляем.
+    return isShowcase() ? null : clean(location.href);
   }
 
   // ---------- гидратация страницы: превью треков без лишних запросов ----------
@@ -134,6 +147,7 @@
   /** Отправка кнопки: превью из гидратации в `preview_url`, нет его — прежний URL. */
   function send(group, btn) {
     const url = urlFor(group);
+    if (!url) return; // витрина — отправлять нечего
     const isSet = /\/sets\//.test(url);
     const data = hydrationData();
     if (data) {
@@ -157,8 +171,10 @@
   function place() {
     document.querySelectorAll(".soundActions .sc-button-group").forEach((g) => {
       if (g.querySelector(".vgd-sc")) return;
+      const url = urlFor(g);
+      if (!url) return; // витрина без карточки трека — кнопка не нужна
       const size = g.classList.contains("sc-button-group-medium") ? "sc-button-medium" : "sc-button-small";
-      const isSet = /\/sets\//.test(urlFor(g));
+      const isSet = /\/sets\//.test(url);
       const b = VGD.button(`vgd-sc sc-button sc-button-secondary sc-button-icon ${size}`, isSet ? "Скачать плейлист в Very Good Downloader" : "Скачать в Very Good Downloader", (btn) =>
         send(g, btn)
       );
