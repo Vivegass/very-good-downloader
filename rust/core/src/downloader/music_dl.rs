@@ -2253,8 +2253,8 @@ impl Downloader {
     ) -> (Option<crate::fingerprint::ReferenceFrames>, &'static str) {
         // Отрывок самого сервиса — эталон той записи, что пользователь видит.
         let own = |frames| (Some(frames), own_reference_label(want));
-        if let Some(f) = music::own_preview_url(want)
-            .and_then(|u| crate::fingerprint::frames_of_preview_url(&u))
+        if let Some(f) =
+            music::own_preview_url(want).and_then(|u| crate::fingerprint::frames_of_preview_url(&u))
         {
             return own(f);
         }
@@ -3156,15 +3156,19 @@ impl Downloader {
         label: &str,
     ) -> Result<String, String> {
         let min = self.same_min(&p.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
-        let src = sample.source();
         match self.reference_similarity(sample, want, p) {
             Some(sim) if sim < min => {
                 // «…не совпал с оригиналом (сходство 40%, эталон Deezer) — ищу дальше.»
+                // Ярлык читается ПОСЛЕ сверки: на первом кандидате эталон строится
+                // прямо внутри `reference_similarity` — до вызова его ещё нет.
                 self.log(format!(
                     "«{}»: на {label} нашёлся трек, но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.",
                     want.display(),
                     sim * 100.0,
-                    src.map(|s| format!(", {s}")).unwrap_or_default()
+                    sample
+                        .source()
+                        .map(|s| format!(", {s}"))
+                        .unwrap_or_default()
                 ));
                 let _ = std::fs::remove_file(p);
                 let _ = std::fs::remove_file(p.with_extension("lrc"));
@@ -3172,8 +3176,15 @@ impl Downloader {
             }
             Some(sim) => {
                 // «…, звук совпал с оригиналом на 95% (эталон Deezer)»
-                let mark = src.map(|s| format!(" ({s})")).unwrap_or_default();
-                Ok(format!(", звук совпал с оригиналом на {:.0}%{}", sim * 100.0, mark))
+                let mark = sample
+                    .source()
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default();
+                Ok(format!(
+                    ", звук совпал с оригиналом на {:.0}%{}",
+                    sim * 100.0,
+                    mark
+                ))
             }
             None => Ok(String::new()),
         }
@@ -4722,8 +4733,8 @@ fn hires_order_steps(
         out.push("soulseek"); // широкое окно сбора, до 20 кандидатов
     }
     out.push("ia"); // rows = 25
-    // KHInsider — самый медленный каталог (паузы против Cloudflare): после быстрых
-    // универсальных каталогов, перед трекерами.
+                    // KHInsider — самый медленный каталог (паузы против Cloudflare): после быстрых
+                    // универсальных каталогов, перед трекерами.
     if khinsider_ready {
         out.push("khinsider");
     }

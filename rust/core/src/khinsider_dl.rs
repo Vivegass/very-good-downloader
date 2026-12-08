@@ -77,9 +77,7 @@ fn search_map() -> MutexGuard<'static, Option<HashMap<String, Vec<(String, Strin
 const CACHE_MAX: usize = 128;
 
 fn cache_get(url: &str) -> Option<String> {
-    page_map()
-        .as_ref()
-        .and_then(|m| m.get(url).cloned())
+    page_map().as_ref().and_then(|m| m.get(url).cloned())
 }
 
 fn cache_put(url: &str, html: &str) {
@@ -1172,7 +1170,10 @@ mod tests {
         let hint = "Cloudflare блокирует прямой запрос — используйте расширение VGD в браузере";
         assert_eq!(cloudflare_block(403, "<html>Forbidden</html>"), Some(hint));
         assert_eq!(cloudflare_block(503, ""), Some(hint));
-        assert_eq!(cloudflare_block(403, "<title>Just a moment...</title>"), Some(hint));
+        assert_eq!(
+            cloudflare_block(403, "<title>Just a moment...</title>"),
+            Some(hint)
+        );
         assert_eq!(cloudflare_block(503, "<p>JUST A MOMENT…</p>"), Some(hint));
         assert_eq!(
             cloudflare_block(200, "<title>Just a moment...</title>"),
@@ -1288,7 +1289,11 @@ mod tests {
         };
         let first = page_html_cached(&url, &mut net).unwrap();
         let second = page_html_cached(&url, &mut net).unwrap();
-        assert_eq!(calls.get(), 1, "второй запрос страницы альбома должен идти в кэш");
+        assert_eq!(
+            calls.get(),
+            1,
+            "второй запрос страницы альбома должен идти в кэш"
+        );
         assert_eq!(first, second, "кэш-попадание отдаёт тот же html");
         // страница трека каждый раз своя — в кэш не попадает
         let track = track_page_url("cache-album", "01.%20Song.mp3");
@@ -1324,7 +1329,9 @@ mod tests {
             "https://downloads.khinsider.com/search?search=jdun&type=song&sort=name"
         ));
         assert!(!cacheable("https://example.com/search?search=jdun"));
-        assert!(!cacheable("https://downloads.khinsider.com/forums/index.php"));
+        assert!(!cacheable(
+            "https://downloads.khinsider.com/forums/index.php"
+        ));
     }
 
     /// Кэш ограничен: при переполнении старые записи вытесняются, размер не растёт.
@@ -1337,8 +1344,6 @@ mod tests {
         }
         assert!(page_map().as_ref().map_or(0, |m| m.len()) <= CACHE_MAX);
         // последний записанный остался
-        assert!(
-            cache_get(&album_url(&format!("overflow-{}", CACHE_MAX * 2 - 1))).is_some()
-        );
+        assert!(cache_get(&album_url(&format!("overflow-{}", CACHE_MAX * 2 - 1))).is_some());
     }
 }
