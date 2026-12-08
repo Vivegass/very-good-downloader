@@ -45,8 +45,20 @@
   const isLiked = (u) => typeOf(u) === T.COLLECTION || /:collection(:tracks)?$/.test(u || "");
   const artistNames = (items) =>
     (Array.isArray(items) ? items : []).map((a) => first(a?.profile?.name, a?.name, a?.title)).filter(Boolean);
+  // Обложка для программы: spotify:image:<hex> → https://i.scdn.co/image/<hex>,
+  // мелкие размеры (300px, 64px) заменяем на 640px.
+  const coverUrl = (cover) => {
+    if (typeof cover !== "string" || !cover.trim()) return undefined;
+    let url = cover.trim();
+    const m = /^spotify:image:([0-9a-f]{32})$/i.exec(url);
+    if (m) url = "https://i.scdn.co/image/" + m[1];
+    if (/^https?:\/\/i\.scdn\.co\/image\//i.test(url)) {
+      url = url.replace("ab67616d00001e02", "ab67616d0000b273").replace("ab67616d00004851", "ab67616d0000b273");
+    }
+    return url;
+  };
   const bestImage = (src) =>
-    Array.isArray(src) && src.length ? [...src].sort((a, b) => (b?.width || b?.maxWidth || 0) - (a?.width || a?.maxWidth || 0))[0]?.url : undefined;
+    coverUrl(Array.isArray(src) && src.length ? [...src].sort((a, b) => (b?.width || b?.maxWidth || 0) - (a?.width || a?.maxWidth || 0))[0]?.url : undefined);
 
   // spotify:local:artist:album:title:seconds — метаданные могут быть только в самом URI.
   const localMetadata = (uri) => {
@@ -70,7 +82,7 @@
 
   /** Трек в формате списка программы (как у расширения браузера). */
   const track = (uri, title, artist, album, ms, cover, idx, preview) =>
-    title ? { id: /^spotify:track:/i.test(uri || "") ? idOf(uri) : "", title, artist: artist || "", album: album || "", duration: ms ? Math.round(ms / 1000) : undefined, cover, idx, preview_url: typeof preview === "string" && preview.startsWith("http") ? preview : undefined } : null;
+    title ? { id: /^spotify:track:/i.test(uri || "") ? idOf(uri) : "", title, artist: artist || "", album: album || "", duration: ms ? Math.round(ms / 1000) : undefined, cover: coverUrl(cover), idx, preview_url: typeof preview === "string" && preview.startsWith("http") ? preview : undefined } : null;
 
   // ---------- связь с программой ----------
 

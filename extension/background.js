@@ -74,6 +74,19 @@ async function ticketStatus(ticket) {
   }
 }
 
+/** Витринный раздел SoundCloud (нет трека/сета/профиля)? stream, feed, you, charts,
+ *  search, discover, settings… — в программу не отправляем. */
+function isScShowcase(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (!/(^|\.)soundcloud\.com$/i.test(u.hostname)) return false;
+    const first = u.pathname.split("/").filter(Boolean)[0] || "";
+    return !first || ["discover", "stream", "feed", "you", "charts", "search", "settings", "messages", "notifications", "upload", "pro", "pages"].includes(first.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 /** Отправить ссылку; если программа не отвечает — запустить её через vgd://. */
 async function download(rawUrl, tabId) {
   const url = cleanUrl(rawUrl);
@@ -84,6 +97,10 @@ async function download(rawUrl, tabId) {
   // Главная bandcamp.com без трека/альбома — тоже не загрузка (иначе «Unsupported URL» в очереди).
   if (/^https?:\/\/(www\.)?bandcamp\.com\/?([?#].*)?$/i.test(url)) {
     return { ok: false, error: "откройте на Bandcamp трек или альбом" };
+  }
+  // Витрины SoundCloud — то же самое: контент только у трека, плейлиста или профиля артиста.
+  if (isScShowcase(url)) {
+    return { ok: false, error: "откройте на SoundCloud трек, плейлист или профиль" };
   }
   const res = await postJson({ url });
   if (res) {
