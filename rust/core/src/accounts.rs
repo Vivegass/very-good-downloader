@@ -308,6 +308,13 @@ pub fn p2p_available() -> bool {
 
 /// Источник работает от аккаунта пользователя (вошёл и галочка включена).
 pub fn active(s: &Settings, kind: &str) -> bool {
+    active_in(s, kind, crate::khinsider_dl::state_ready())
+}
+
+/// [`active`] с явным состоянием проверки khinsider cloudflare — чтобы тесты
+/// порядка источников не зависели от живого `khinsider_state.json` в `%APPDATA%`
+/// (на машине разработчика проверка может быть пройдена).
+fn active_in(s: &Settings, kind: &str, khinsider_ready: bool) -> bool {
     match kind {
         "vk" => s.vk_search && crate::vk::logged_in(),
         "yandex" => s.yandex_acc && crate::yandex_acc::logged_in(),
@@ -322,7 +329,7 @@ pub fn active(s: &Settings, kind: &str) -> bool {
         // нашёлся ли настоящий lossless.
         "netease" => netease_ready(s),
         // KHInsider работает только с куками пользователя: проверка cloudflare пройдена.
-        "khinsider" => crate::khinsider_dl::state_ready(),
+        "khinsider" => khinsider_ready,
         // Bandcamp активен всегда: $0/`Free Download` релизы отдают FLAC даже без
         // входа, а с `accounts/bandcamp.txt` (identity) и `bc_acc: true` — ещё и
         // купленные. Платный некуюпленный релиз поиск отсекает мгновенно (см.
@@ -418,13 +425,20 @@ pub fn custom_order(s: &Settings) -> Vec<&'static str> {
 /// Где искать звук. В строгом режиме список пользователя не переставляется и не дополняется.
 /// В обычном — сначала активные аккаунты; при lossless P2P поднимается в начало.
 pub fn source_order(s: &Settings) -> Vec<&'static str> {
+    source_order_in(s, crate::khinsider_dl::state_ready())
+}
+
+/// [`source_order`] с явным флагом «проверка cloudflare khinsider пройдена» —
+/// для тестов без реального `khinsider_state.json` в `%APPDATA%` (как `for_url_in`
+/// здесь же и `high_order_steps` в загрузчике).
+pub fn source_order_in(s: &Settings, khinsider_ready: bool) -> Vec<&'static str> {
     if s.custom_source_priority {
         return custom_order(s)
             .into_iter()
-            .filter(|k| !matches!(*k, "vk" | "yandex") || active(s, k))
+            .filter(|k| !matches!(*k, "vk" | "yandex") || active_in(s, k, khinsider_ready))
             .collect();
     }
-    let mut order = order_with(&user_order(s), |k| active(s, k));
+    let mut order = order_with(&user_order(s), |k| active_in(s, k, khinsider_ready));
     // khinsider участвует в авто-каскаде только когда проверка cloudflare пройдена
     // (khinsider_state == ready): активность решает accounts::active.
     if lossless(s) && cfg!(feature = "p2p") {
@@ -645,13 +659,13 @@ mod tests {
             music_format: "flac".into(),
             ..Settings::default()
         };
-        assert_eq!(source_order(&s)[0], "soulseek");
-        assert_eq!(source_order(&s)[1], "trackers");
+        assert_eq!(source_order_in(&s, false)[0], "soulseek");
+        assert_eq!(source_order_in(&s, false)[1], "trackers");
         // NetEase и Bandcamp активны по умолчанию (GD Studio и $0 Bandcamp) —
         // идут сразу после P2P, перед пассивными источниками.
-        assert_eq!(source_order(&s)[2], "netease");
-        assert_eq!(source_order(&s)[3], "bandcamp");
-        assert_eq!(source_order(&s)[4], "ytmusic");
+        assert_eq!(source_order_in(&s, false)[2], "netease");
+        assert_eq!(source_order_in(&s, false)[3], "bandcamp");
+        assert_eq!(source_order_in(&s, false)[4], "ytmusic");
 
         // В сжатом формате автоподъёма нет; сам P2P-запрос пропускается загрузчиком.
         let s = Settings {
@@ -659,7 +673,7 @@ mod tests {
             music_format: "mp3".into(),
             ..Settings::default()
         };
-        let order = source_order(&s);
+        let order = source_order_in(&s, false);
         assert_eq!(order[0], "trackers");
         assert_eq!(order[1], "netease");
         assert_eq!(order[2], "bandcamp");
@@ -681,7 +695,10 @@ mod tests {
             music_format: "flac".into(),
             ..Settings::default()
         };
-        assert_eq!(source_order(&s), vec!["youtube", "soundcloud", "ytmusic"]);
+        assert_eq!(
+            source_order_in(&s, false),
+            vec!["youtube", "soundcloud", "ytmusic"]
+        );
     }
 
     #[test]
@@ -696,7 +713,7 @@ mod tests {
             ],
             ..Settings::default()
         };
-        assert_eq!(source_order(&s), vec!["soundcloud", "audius"]);
+        assert_eq!(source_order_in(&s, false), vec!["soundcloud", "audius"]);
     }
 
     #[test]
@@ -713,7 +730,7 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(
-            source_order(&s),
+            source_order_in(&s, false),
             vec!["ytmusic", "soulseek", "youtube", "trackers"]
         );
     }
@@ -727,7 +744,7 @@ mod tests {
             music_format: "flac".into(),
             ..Settings::default()
         };
-        assert_eq!(source_order(&s), vec!["youtube", "deezer"]);
+        assert_eq!(source_order_in(&s, false), vec!["youtube", "deezer"]);
         // В обычном режиме недостающее (все новые источники) добавляется в конец,
         // В обычном режиме недостающее (все новые источники) добавляются в конец
         // в порядке SOURCES; KHInsider участвует в авто-каскаде (активность решает
@@ -740,7 +757,7 @@ mod tests {
             music_format: "flac".into(),
             ..Settings::default()
         };
-        let order = source_order(&s);
+        let order = source_order_in(&s, false);
         // NetEase активен по умолчанию (GD Studio работает бесплатно) и в
         // авто-каскаде идёт раньше пассивных новых источников (сборки с p2p
         // ставят ещё и Soulseek/трекеры вперёд).
@@ -766,7 +783,7 @@ mod tests {
             music_order: vec!["khinsider".into(), "ia".into()],
             ..Settings::default()
         };
-        assert_eq!(source_order(&strict), vec!["khinsider", "ia"]);
+        assert_eq!(source_order_in(&strict, false), vec!["khinsider", "ia"]);
     }
 
     #[test]

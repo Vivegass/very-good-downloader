@@ -1757,12 +1757,13 @@ impl App {
     fn ui_integrations(&mut self, ui: &mut egui::Ui) {
         section(ui, SettingsTab::Appearance, "интеграции");
         self.ui_extension_wizard(ui);
+        // Ровно две строки: расширение браузера и приложение spotify. Аддон spicetify
+        // (`vgd.js`) — та же интеграция: его статус объединён со состоянием кнопок
+        // (см. `ui_spotify_row`), отдельной строки у него больше нет.
         ui_kit::SettingCard::show(ui, |ui| {
             self.ui_extension_row(ui);
             ui_kit::SettingCard::divider(ui);
             self.ui_spotify_row(ui);
-            ui_kit::SettingCard::divider(ui);
-            self.ui_spicetify_row(ui);
         });
         self.ui_extension_steps(ui);
     }
@@ -1771,14 +1772,12 @@ impl App {
         let browsers = vgd::appinfo::browsers();
         let firefox = vgd::appinfo::firefox();
         if browsers.is_empty() && firefox.is_none() {
+            // Ни один браузер не найден: открыть страницу за пользователя нельзя.
+            // Даём оба адреса по отдельности — адрес страницы и путь папки расширения.
             ui.label(ui_kit::caption(
                 "поддерживаемые браузеры не найдены — установите расширение вручную",
                 ui_kit::CaptionTone::Muted,
             ));
-        }
-        if browsers.is_empty() && firefox.is_none() {
-            // Ни один браузер не найден: открыть страницу за пользователя нельзя.
-            // Даём оба адреса по отдельности — адрес страницы и путь папки расширения.
             if small_button("адрес страницы")
                 .show(ui)
                 .on_hover_text(
@@ -1789,10 +1788,10 @@ impl App {
                 if let Ok(mut c) = arboard::Clipboard::new() {
                     let _ = c.set_text("chrome://extensions/");
                 }
-                self.status = "адрес страницы расширений скопирован — вставьте его в адресную строку браузера, включите «режим разработчика» и перетащите папку extension (путь — кнопкой «путь папки»)".into();
+                self.status = "адрес страницы расширений скопирован — вставьте его в адресную строку браузера, включите «режим разработчика» и перетащите папку extension (путь — кнопкой «папка»)".into();
                 self.ext_steps = Some("браузер не найден (вручную)");
             }
-            if small_button("путь папки")
+            if small_button("папка")
                 .show(ui)
                 .on_hover_text("копирует путь к папке extension в буфер обмена")
                 .clicked()
@@ -1807,7 +1806,8 @@ impl App {
             }
         }
         for (name, exe, page) in browsers.iter().rev() {
-            let label: &str = match *name {
+            // Подписи браузеров — в строчных: lowercase-типографика всего приложения.
+            let label: &'static str = match *name {
                 "Яндекс.Браузер" => "яндекс",
                 "Chrome" => "chrome",
                 "Brave" => "brave",
@@ -1817,12 +1817,21 @@ impl App {
             if small_button(label)
                 .show(ui)
                 .on_hover_text(format!(
-                    "установить расширение: откроет {page}, папка extension — в буфере обмена"
+                    "установить расширение: скопирует адрес {page} — вставьте его в адресную строку браузера"
                 ))
                 .clicked()
             {
-                self.install_extension(name, &exe.clone(), page);
+                self.install_extension(label, &exe.clone(), page);
             }
+        }
+        // Путь к папке extension — отдельной кнопкой: при клике на браузер в буфер
+        // обмена идёт адрес страницы расширений, а не путь (см. `install_extension`).
+        if small_button("папка")
+            .show(ui)
+            .on_hover_text("копирует путь к папке extension в буфер обмена")
+            .clicked()
+        {
+            self.copy_extension_folder();
         }
     }
 
@@ -1910,13 +1919,13 @@ impl App {
                         &[
                             "1. вставьте скопированный адрес (chrome://extensions/) в адресную строку браузера;",
                             "2. включите «режим разработчика»;",
-                            "3. нажмите «путь папки» выше и перетащите папку extension на страницу расширений.",
+                            "3. нажмите «папка» выше и перетащите папку extension на страницу расширений.",
                         ]
                     } else {
                         &[
-                            "1. на открытой странице расширений включите «режим разработчика»;",
-                            "2. перетащите выделенную папку extension на страницу расширений (путь уже в буфере обмена);",
-                            "3. если расширение уже было — обновите его.",
+                            "1. вставьте скопированный адрес в адресную строку браузера (chromium не открывает chrome:// извне);",
+                            "2. включите «режим разработчика»;",
+                            "3. нажмите «папка» выше и перетащите папку extension на страницу расширений (если расширение уже было — обновите его).",
                         ]
                     };
                     let header = if manual {
@@ -1938,36 +1947,58 @@ impl App {
         }
     }
 
+    /// Строка «приложение spotify» — вся интеграция Spicetify (`vgd.js`) в одной строке.
+    /// Статус объединяется по приоритету: кнопок нет → «не установлено»; кнопки на месте,
+    /// но `%APPDATA%\spicetify\Extensions\vgd.js` отличается от вшитого `EXTENSION_JS` →
+    /// «нужно обновить»; кнопки на месте и аддон совпадает → «актуально».
+    /// «обновить» и «переустановить» делают одно и то же: свежий `vgd.js` + `spicetify apply`.
     fn ui_spotify_row(&mut self, ui: &mut egui::Ui) {
         use vgd::spotify_app::Status;
         let now = ui.input(|i| i.time);
+        // Оба статуса (кнопки и сверка аддона) читаются вместе и не чаще раза в 3 с.
         let id = egui::Id::unique("spotify-status");
-        let cached: Option<(f64, u8)> = ui.data(|data| data.get_temp(id));
-        let status = match cached {
-            Some((time, status)) if now - time < 3.0 => status,
+        let cached: Option<(f64, u8, u8)> = ui.data(|data| data.get_temp(id));
+        let (status, addon) = match cached {
+            Some((time, status, addon)) if now - time < 3.0 => (status, addon),
             _ => {
                 let status = vgd::spotify_app::status() as u8;
-                ui.data_mut(|data| data.insert_temp(id, (now, status)));
-                status
+                let addon = match vgd::spotify_app::extension_match() {
+                    Some(true) => 1,
+                    Some(false) => 2,
+                    None => 0,
+                };
+                ui.data_mut(|data| data.insert_temp(id, (now, status, addon)));
+                (status, addon)
             }
         };
         let status = [Status::NoSpotify, Status::Store, Status::Off, Status::On][status as usize];
-        let (text, kind) = match status {
-            Status::On => ("кнопки на месте", ui_kit::StatusKind::Ok),
-            Status::Off if self.s.spotify_app => {
-                ("ожидает закрытия spotify", ui_kit::StatusKind::Warn)
-            }
-            Status::Off => ("не установлено", ui_kit::StatusKind::Neutral),
+        let fresh = addon == 1; // vgd.js совпадает со вшитым в программу
+        let (text, kind, primary, refresh) = match status {
+            Status::On if fresh => ("актуально", ui_kit::StatusKind::Ok, "переустановить", true),
+            Status::On => ("нужно обновить", ui_kit::StatusKind::Warn, "обновить", true),
+            Status::Off => (
+                "не установлено",
+                ui_kit::StatusKind::Neutral,
+                "установить",
+                false,
+            ),
+            Status::NoSpotify => (
+                "spotify не найден",
+                ui_kit::StatusKind::Neutral,
+                "установить",
+                false,
+            ),
             Status::Store => (
                 "microsoft store не поддерживается",
                 ui_kit::StatusKind::Error,
+                "установить",
+                false,
             ),
-            Status::NoSpotify => ("spotify не найден", ui_kit::StatusKind::Neutral),
         };
         indexed_row(
             ui,
             "приложение spotify",
-            "кнопки скачивания в интерфейсе spotify через spicetify; автоматическое восстановление после обновлений",
+            "кнопки скачивания в интерфейсе spotify через spicetify: аддон vgd.js сверяется со встроенным в программу и обновляется без переустановки всего spicetify; после обновления spotify кнопки возвращаются сами",
             Some(ui_kit::StatusBadge::new(kind, text)),
             |ui| {
                 if self.s.spotify_app && small_button("не следить").show(ui).clicked() {
@@ -1976,87 +2007,37 @@ impl App {
                         vgd::spotify_app::set_autorepair(false, &exe);
                     }
                 }
-                let can = matches!(status, Status::On | Status::Off) && !self.side_task;
-                if small_button(if status == Status::On {
-                    "переустановить"
-                } else {
-                    "установить"
-                })
-                .enabled(can)
-                .show(ui)
-                .clicked()
-                    && can
-                {
+                let can = !self.side_task && matches!(status, Status::On | Status::Off);
+                if small_button(primary).enabled(can).show(ui).clicked() && can {
                     self.side_task = true;
-                    self.status = "ставлю кнопки в spotify (spotify перезапустится)…".into();
                     let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                    std::thread::spawn(move || {
-                        let log_tx = tx.clone();
-                        let result = vgd::spotify_app::install(true, &|message| {
-                            let _ = log_tx.send(Event::Log(message));
+                    if refresh {
+                        // Единое действие «обновить»/«переустановить»:
+                        // перезапись свежего vgd.js + spicetify apply.
+                        self.status = "обновляю аддон spicetify…".into();
+                        std::thread::spawn(move || {
+                            let log_tx = tx.clone();
+                            let result = vgd::spotify_app::refresh_extension(&|message| {
+                                let _ = log_tx.send(Event::Log(message));
+                            });
+                            let _ = tx.send(Event::Status(match result {
+                                Ok(()) => "аддон spicetify обновлён".into(),
+                                Err(error) => format!("spicetify: {error}"),
+                            }));
+                            ctx.request_repaint();
                         });
-                        let _ = tx.send(Event::SpotifyDone(result));
-                        ctx.request_repaint();
-                    });
-                }
-            },
-        );
-    }
-
-    /// Строка «аддон spicetify»: сверяет `%APPDATA%\spicetify\Extensions\vgd.js`
-    /// с вшитым в программу `EXTENSION_JS` (без учёта `\r`) и предлагает
-    /// обновить/установить аддон без переустановки всего Spicetify.
-    fn ui_spicetify_row(&mut self, ui: &mut egui::Ui) {
-        let now = ui.input(|i| i.time);
-        // Файл маленький, но читаем не чаще раза в 3 с — как статус приложения spotify выше.
-        let id = egui::Id::unique("spicetify-addon");
-        let cached: Option<(f64, u8)> = ui.data(|data| data.get_temp(id));
-        let state = match cached {
-            Some((time, state)) if now - time < 3.0 => state,
-            _ => {
-                let state = match vgd::spotify_app::extension_match() {
-                    Some(true) => 1,
-                    Some(false) => 2,
-                    None => 0,
-                };
-                ui.data_mut(|data| data.insert_temp(id, (now, state)));
-                state
-            }
-        };
-        let (text, kind) = match state {
-            1 => ("актуален", ui_kit::StatusKind::Ok),
-            2 => ("нужно обновить", ui_kit::StatusKind::Warn),
-            _ => ("не установлен", ui_kit::StatusKind::Neutral),
-        };
-        let label = if state == 1 {
-            "переустановить"
-        } else if state == 2 {
-            "обновить"
-        } else {
-            "установить"
-        };
-        indexed_row(
-            ui,
-            "аддон spicetify",
-            "аддон vgd.js в папке расширений spicetify: сверяется с версией, вшитой в программу; после обновления выполняется spicetify apply",
-            Some(ui_kit::StatusBadge::new(kind, text)),
-            |ui| {
-                let can = !self.side_task;
-                if small_button(label).enabled(can).show(ui).clicked() && can {
-                    self.side_task = true;
-                    self.status = "обновляю аддон spicetify…".into();
-                    let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                    std::thread::spawn(move || {
-                        let log_tx = tx.clone();
-                        let result = vgd::spotify_app::refresh_extension(&|message| {
-                            let _ = log_tx.send(Event::Log(message));
+                    } else {
+                        // Полная установка: spicetify + vgd.js + apply (spotify перезапустится).
+                        self.status = "ставлю кнопки в spotify (spotify перезапустится)…".into();
+                        std::thread::spawn(move || {
+                            let log_tx = tx.clone();
+                            let result = vgd::spotify_app::install(true, &|message| {
+                                let _ = log_tx.send(Event::Log(message));
+                            });
+                            let _ = tx.send(Event::SpotifyDone(result));
+                            ctx.request_repaint();
                         });
-                        let _ = tx.send(Event::Status(match result {
-                            Ok(()) => "аддон spicetify обновлён".into(),
-                            Err(error) => format!("spicetify: {error}"),
-                        }));
-                        ctx.request_repaint();
-                    });
+                    }
                 }
             },
         );

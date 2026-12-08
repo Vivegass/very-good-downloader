@@ -1590,8 +1590,9 @@ pub fn normalize_cover(c: &str) -> Option<String> {
 
 /// Ленивый эталон Spotify: у трека из списка (vgdlist плейлиста — GraphQL отдаёт
 /// превью пачкой только для своих объектов, поэтому прилетает пусто) нет
-/// `preview_url`, но есть 22-символьный Spotify id — быстрый запрос страницы трека
-/// (таймаут 4 с, без повторов) за родным `audioPreview.url` из `__NEXT_DATA__`.
+/// `preview_url`, но есть 22-символьный Spotify id — быстрый запрос встраиваемого
+/// плеера `open.spotify.com/embed/track/<id>` (таймаут 4 с, без повторов) за
+/// родным `audioPreview.url` из `__NEXT_DATA__` — он есть на embed-странице всегда.
 /// Ставится до каталогов Deezer/iTunes: родной отрывок — 100% та запись.
 /// Свой превью уже есть / id нет / сеть молчит — None, каскад идёт дальше.
 pub fn spotify_preview_lazy(t: &Track) -> Option<String> {
@@ -1599,7 +1600,7 @@ pub fn spotify_preview_lazy(t: &Track) -> Option<String> {
         return None;
     }
     let id = spotify_track_id(t)?;
-    let html = crate::http::get(&format!("https://open.spotify.com/track/{id}"))
+    let html = crate::http::get(&format!("https://open.spotify.com/embed/track/{id}"))
         .ua(UA)
         .timeout(4)
         .retries(0)
