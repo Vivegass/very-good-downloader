@@ -836,41 +836,75 @@ fn format_rank(remote_path: &str) -> u8 {
     }
 }
 
+/// Метки открытой («без цензуры») версии в пути файла на пире.
+const UNCENSORED_MARKS: &[&str] = &["explicit", "uncensored", "dirty", "без цензуры", "original"];
+
+/// Бонус кандидату за открытую версию в пути файла при включённой настройке
+/// «оригинал без цензуры»; выключенная — всегда 0. Награда за маркеры больше
+/// штрафа за длину названия/несовпадение пары секунд, но меньше приоритета
+/// 24-bit (50 000) и скорости пира: маркер поднимает кандидата среди равных,
+/// а плохой файл быстрее всё равно не вытащит.
+fn uncensored_boost(remote_path: &str) -> i32 {
+    uncensored_boost_on(remote_path, crate::music::uncensored_preferred())
+}
+
+/// То же с явным режимом: глобальный переключатель один на процесс, поэтому
+/// тесты сверяют оба режима здесь, не трогая его.
+fn uncensored_boost_on(remote_path: &str, preferred: bool) -> i32 {
+    if !preferred {
+        return 0;
+    }
+    let p = remote_path.to_lowercase();
+    let hits = UNCENSORED_MARKS
+        .iter()
+        .filter(|m| p.contains(*m))
+        .count();
+    // Максимум двух маркеров хватает: «(Explicit) (uncensored)» и так открыт.
+    hits.min(2) as i32 * 20_000
+}
+
 fn compare_candidates(a: &AudioCandidate, b: &AudioCandidate, query: &SearchQuery) -> Ordering {
-    let score = |c: &AudioCandidate| {
-        let mut score = 0i64;
-        if c.free_slot {
-            score += 100_000_000;
-        }
-        // Скорость — главный фактор после free_slot: медленный пир тянет очередь.
-        // ×500: пир на 5 МБ/с обходит пира на 500 КБ/с даже с 24-bit файлом.
-        score += i64::from(c.upload_speed.unwrap_or(0).min(50_000_000) / 1024) * 500;
-        if c.bit_depth == Some(24) {
-            score += 50_000;
-        }
-        score += i64::from(c.sample_rate.unwrap_or(0).min(192_000));
-        // Занятая очередь и нулевая скорость — сильный штраф.
-        if c.queue_length.unwrap_or(0) > 0 {
-            score -= i64::from(c.queue_length.unwrap_or(0).min(100_000)) * 10_000;
-        }
-        if c.upload_speed.unwrap_or(1) == 0 {
-            score -= 50_000_000;
-        }
-        // Целый альбом одним файлом (CUE+образ) — не то, что просили: его
-        // секцию префиксный стрим не вырежет, пришлось бы качать весь образ.
-        // Кандидат остаётся последним рубежом, но не конкурирует с точным треком.
-        if is_likely_cue_image(c, query) {
-            score -= 250_000_000;
-        }
-        if let (Some(want), Some(got)) = (query.duration, c.duration) {
-            score -= (want.as_secs_f64() - got.as_secs_f64()).abs() as i64 * 1000;
-        }
-        score
-    };
+    let uncensored = crate::music::uncensored_preferred();
+    let score = |c: &AudioCandidate| candidate_score(c, query, uncensored);
     format_rank(&a.remote_path)
         .cmp(&format_rank(&b.remote_path))
         .then_with(|| score(b).cmp(&score(a)))
         .then_with(|| a.remote_path.cmp(&b.remote_path))
+}
+
+/// Вес кандидата при сортировке: больше — лучше. Чистая по данным функция,
+/// режим «без цензуры» передаётся явно (тесты не трогают глобальный флаг).
+fn candidate_score(c: &AudioCandidate, query: &SearchQuery, uncensored: bool) -> i64 {
+    let mut score = 0i64;
+    // «оригинал без цензуры»: открытые версии поднимаются в выдаче.
+    score += i64::from(uncensored_boost_on(&c.remote_path, uncensored));
+    if c.free_slot {
+        score += 100_000_000;
+    }
+    // Скорость — главный фактор после free_slot: медленный пир тянет очередь.
+    // ×500: пир на 5 МБ/с обходит пира на 500 КБ/с даже с 24-bit файлом.
+    score += i64::from(c.upload_speed.unwrap_or(0).min(50_000_000) / 1024) * 500;
+    if c.bit_depth == Some(24) {
+        score += 50_000;
+    }
+    score += i64::from(c.sample_rate.unwrap_or(0).min(192_000));
+    // Занятая очередь и нулевая скорость — сильный штраф.
+    if c.queue_length.unwrap_or(0) > 0 {
+        score -= i64::from(c.queue_length.unwrap_or(0).min(100_000)) * 10_000;
+    }
+    if c.upload_speed.unwrap_or(1) == 0 {
+        score -= 50_000_000;
+    }
+    // Целый альбом одним файлом (CUE+образ) — не то, что просили: его
+    // секцию префиксный стрим не вырежет, пришлось бы качать весь образ.
+    // Кандидат остаётся последним рубежом, но не конкурирует с точным треком.
+    if is_likely_cue_image(c, query) {
+        score -= 250_000_000;
+    }
+    if let (Some(want), Some(got)) = (query.duration, c.duration) {
+        score -= (want.as_secs_f64() - got.as_secs_f64()).abs() as i64 * 1000;
+    }
+    score
 }
 
 /// Похоже на «целый альбом одним файлом»: длительности файл не отдал
@@ -1024,6 +1058,57 @@ mod tests {
         // Занятая очередь сильно штрафует даже быстрый пир.
         let queued = base(5_000_000, true, 30, 24);
         assert_eq!(compare_candidates(&queued, &fast, &q), Ordering::Greater);
+    }
+
+    /// «Оригинал без цензуры»: explicit/uncensored-версия в пути пира стоит
+    /// выше такой же простой при равном остальном; с выключенной настройкой
+    /// бонуса нет вовсе.
+    #[test]
+    fn uncensored_version_ranks_above_plain_when_preferred() {
+        let q = SearchQuery {
+            artist: "artist".into(),
+            title: "song".into(),
+            album: None,
+            duration: None,
+            limit: 4,
+        };
+        let mk = |path: &str| AudioCandidate {
+            id: "x".into(),
+            provider: ProviderKind::Soulseek,
+            title: "Song.flac".into(),
+            remote_path: path.into(),
+            size: 30_000_000,
+            duration: None,
+            bit_rate: None,
+            sample_rate: Some(44_100),
+            bit_depth: None,
+            free_slot: true,
+            queue_length: None,
+            upload_speed: Some(5_000_000),
+            locator: SourceLocator::Soulseek {
+                username: "u".into(),
+                remote_filename: "t.flac".into(),
+                size: 30_000_000,
+            },
+        };
+        let plain = mk("Artist\\Album\\Song.flac");
+        let explicit = mk("Artist\\Album\\Song (explicit)\\Song.flac");
+        let unc = mk("Artist\\Album\\Song (uncensored)\\Song.flac");
+        // Выключенная настройка — бонуса нет (и boost по умолчанию 0).
+        assert_eq!(uncensored_boost_on("a\\Song (explicit).flac", false), 0);
+        assert!(uncensored_boost_on("a\\Song (explicit).flac", true) > 0);
+        let a = candidate_score(&plain, &q, true);
+        let b = candidate_score(&explicit, &q, true);
+        let c = candidate_score(&unc, &q, true);
+        assert!(b > a, "explicit ({b}) выше plain ({a}) при равном остальном");
+        assert!(c > a, "uncensored ({c}) выше plain ({a})");
+        // Бонус меньше приоритета 24-bit (50 000) — «без цензуры» не тащит
+        // плохой файл через хороший 24-bit.
+        assert!(candidate_score(&unc, &q, true) - candidate_score(&plain, &q, true) < 50_000);
+        // «dirty» и «без цензуры» тоже маркеры, plain и без маркеров — 0.
+        assert_eq!(uncensored_boost_on("a\\t.flac", true), 0);
+        assert!(uncensored_boost_on("a\\Album (dirty rip)\\t.flac", true) > 0);
+        assert!(uncensored_boost_on("a\\Song без цензуры.flac", true) > 0);
     }
 
     #[test]
