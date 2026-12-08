@@ -44,8 +44,9 @@ fn copy_track(src: &Path, dir: &Path, t: &Track, prefix: Option<&str>) -> Option
 }
 
 /// Откуда взят оригинал копии — его путь (для «_откуда скачано.txt»).
-fn existing_source(have: &std::collections::HashMap<String, PathBuf>, t: &Track) -> String {
+fn existing_source(have: &std::collections::HashMap<String, Vec<PathBuf>>, t: &Track) -> String {
     have.get(&track_key(&t.artist, &t.title))
+        .and_then(|v| v.first())
         .map(|p| p.display().to_string())
         .unwrap_or_default()
 }
@@ -307,6 +308,69 @@ fn flac_mp4_remux_file(ffmpeg: &Path, src: &Path) -> Result<PathBuf, String> {
     Ok(dst)
 }
 
+/// RAII-уборка временных файлов турнира Hi-Res и ремукса: пути, добавленные через
+/// `track`, удаляются при уходе guard'а — на успехе, ошибке, отмене и даже панике.
+/// Файл-результат снимается с учёта через `release` и живёт дальше.
+struct TmpFiles {
+    paths: Vec<PathBuf>,
+}
+
+impl TmpFiles {
+    fn track(&mut self, p: &Path) {
+        self.paths.push(p.to_path_buf());
+    }
+
+    fn release(&mut self, p: &Path) {
+        self.paths.retain(|x| x.as_path() != p);
+    }
+}
+
+impl Default for TmpFiles {
+    fn default() -> Self {
+        Self { paths: Vec::new() }
+    }
+}
+
+impl Drop for TmpFiles {
+    fn drop(&mut self) {
+        for p in self.paths.drain(..) {
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(p.with_extension("lrc"));
+        }
+    }
+}
+
+/// Осиротевшие временные файлы прошлых запусков (`.tmp` ремукса, `.part` обрыва):
+/// удаляются, если файлу больше часа (свежие могли писаться параллельной задачей
+/// в этой же папке — их не трогаем).
+fn sweep_tmp_files(dir: &Path) {
+    let stale = std::time::Duration::from_secs(3600);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .map(|x| x.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "tmp" && ext != "part" {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok());
+        if old.is_some_and(|age| age > stale) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Стабильный ключ источника, откуда трек взяли сразу (по его ключу в архиве): «vk:…» → «vk».
 fn source_key(t: &Track) -> String {
     let prefix = t.key.split(':').next().unwrap_or("").to_string();
@@ -338,9 +402,10 @@ fn track_key(artist: &str, title: &str) -> String {
     format!("{}|{}", music::normalize(a), music::normalize(title))
 }
 
-/// Треки в папке (со вложенными) по именам файлов «01 - Исполнитель - Название.ext»: ключ → файл.
-fn existing_tracks(root: &Path) -> std::collections::HashMap<String, PathBuf> {
-    let mut out = std::collections::HashMap::new();
+/// Треки в папке (со вложенными) по именам файлов «01 - Исполнитель - Название.ext»:
+/// ключ → все найденные файлы (может быть несколько: пользователь скачал в разных форматах).
+fn existing_tracks(root: &Path) -> std::collections::HashMap<String, Vec<PathBuf>> {
+    let mut out: std::collections::HashMap<String, Vec<PathBuf>> = Default::default();
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
@@ -371,11 +436,47 @@ fn existing_tracks(root: &Path) -> std::collections::HashMap<String, PathBuf> {
             }
             if parts.len() >= 2 {
                 out.entry(track_key(parts[0], &parts[1..].join(" - ")))
-                    .or_insert(p);
+                    .or_default()
+                    .push(p);
             }
         }
     }
     out
+}
+
+/// Совпадает ли расширение файла с целевым форматом задачи (`None` — «как есть»,
+/// любой формат совпадает).
+fn ext_matches_format(p: &Path, want: Option<&str>) -> bool {
+    match want {
+        Some(w) => {
+            let e = p
+                .extension()
+                .map(|x| x.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            e == w
+        }
+        None => true,
+    }
+}
+
+/// Трек «уже есть»: файл найден и формат совпал. `force` («скачивать заново»)
+/// перекачивает всегда; подписочный прогон не смотрит формат — старое не перекачивается.
+fn already_have(
+    files: Option<&Vec<PathBuf>>,
+    want_ext: Option<&str>,
+    sub_run: bool,
+    force: bool,
+) -> bool {
+    if force {
+        return false;
+    }
+    let Some(files) = files else {
+        return false;
+    };
+    if sub_run {
+        return true;
+    }
+    files.iter().any(|p| ext_matches_format(p, want_ext))
 }
 
 /// Убрать из архива записи текущего списка, для которых на диске не осталось аудиофайла.
@@ -383,7 +484,7 @@ fn existing_tracks(root: &Path) -> std::collections::HashMap<String, PathBuf> {
 fn reconcile_archive(
     path: &Path,
     tracks: &[Track],
-    have: &std::collections::HashMap<String, PathBuf>,
+    have: &std::collections::HashMap<String, Vec<PathBuf>>,
 ) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
@@ -573,8 +674,23 @@ impl Downloader {
         reconcile_archive(&archive_path, &list.tracks, &have_here);
         reconcile_archive(&root.join(ARCHIVE), &list.tracks, &have_all);
         let numbers = self.s.music_numbers && !list.single;
+        // Фоновые прогоны подписок (ссылка — подписка) старое не перекачивают: удалили
+        // файл — не заливаем всё заново. «Скачивать заново» — только у ручных задач.
+        let sub_run = self.subscription_run();
+        let force = self.opts.force_redownload && !sub_run;
+        if force {
+            self.log("«скачивать заново» — скачаю треки заново, даже если они уже в папке.");
+        }
+        // Целевой формат задачи (`music_file_format`/пресет): файл на диске в другом
+        // формате «уже есть» не считается — opus не закрывает запрос flac.
+        // «Как есть»/«best» — любой формат совпадает по определению.
+        let want_ext = match self.audio_format().as_str() {
+            "best" => None,
+            f => Some(f.to_string()),
+        };
         let mut copied: Vec<(usize, PathBuf)> = Vec::new();
         let mut skipped = 0;
+        let mut wrong_format = 0;
         let mut todo = std::collections::VecDeque::new();
         let mut album_pos: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
@@ -589,30 +705,49 @@ impl Downloader {
             };
             let tk = track_key(&t.artist, &t.title);
             // Архив — только журнал: фактически скачанным считается ненулевой аудиофайл.
-            if have_here.contains_key(&tk) {
-                skipped += 1;
-                continue;
-            }
-            if let Some(src) = have_all.get(&tk) {
-                let tdir = match layout {
-                    // «артист / альбом»: своя папка у каждой пары исполнитель/альбом.
-                    MusicFolderLayout::ArtistAlbum => root
-                        .join(safe_name(&artist1_of(t), 80))
-                        .join(safe_name(&t.album, 100)),
-                    _ if list.by_album => dir.join(safe_name(&t.album, 100)),
-                    _ => dir.clone(),
-                };
-                let prefix = numbers
-                    .then(|| format!("{:0w$}", num, w = if list.by_album { 2 } else { width }));
-                if let Some(p) = copy_track(src, &tdir, t, prefix.as_deref()) {
-                    copied.push((i, p));
-                    continue;
+            if !force {
+                let mut here_wrong = false;
+                if let Some(files) = have_here.get(&tk) {
+                    if already_have(Some(files), want_ext.as_deref(), sub_run, force) {
+                        skipped += 1;
+                        continue;
+                    }
+                    // Формат другой (opus на диске, просят flac) — качаем в новом формате.
+                    here_wrong = !sub_run && want_ext.is_some();
+                }
+                if let Some(src) = have_all.get(&tk).and_then(|files| {
+                    files
+                        .iter()
+                        .find(|p| sub_run || ext_matches_format(p, want_ext.as_deref()))
+                }) {
+                    let tdir = match layout {
+                        // «артист / альбом»: своя папка у каждой пары исполнитель/альбом.
+                        MusicFolderLayout::ArtistAlbum => root
+                            .join(safe_name(&artist1_of(t), 80))
+                            .join(safe_name(&t.album, 100)),
+                        _ if list.by_album => dir.join(safe_name(&t.album, 100)),
+                        _ => dir.clone(),
+                    };
+                    let prefix = numbers
+                        .then(|| format!("{:0w$}", num, w = if list.by_album { 2 } else { width }));
+                    if let Some(p) = copy_track(src, &tdir, t, prefix.as_deref()) {
+                        copied.push((i, p));
+                        continue;
+                    }
+                }
+                if here_wrong {
+                    wrong_format += 1;
                 }
             }
             todo.push_back((i, num, t.clone()));
         }
         if skipped > 0 && !todo.is_empty() {
             self.log(format!("Уже есть в этой папке: {skipped} — пропускаю."));
+        }
+        if wrong_format > 0 {
+            self.log(format!(
+                "Не совпал формат файла: {wrong_format} — скачаю в новом формате."
+            ));
         }
         if !copied.is_empty() {
             self.log(format!(
@@ -719,6 +854,8 @@ impl Downloader {
         for (i, t, result) in rx {
             match result {
                 Ok(Got { path, from, url }) => {
+                    // Пустые базовые теги FLAC дописываются из трека (любой источник).
+                    self.ensure_flac_tags(&path, &t, &from);
                     crate::appinfo::append_hidden(&archive_path, &t.key);
                     if self.s.source_log {
                         super::note_source(&path, &from, &url, &self.asked);
@@ -743,6 +880,10 @@ impl Downloader {
         for h in handles {
             let _ = h.join();
         }
+        // Все рабочие потоки закончились — параллельных загрузок в папке больше нет:
+        // подчищаем осиротевшие `.tmp`/`.part` прошлых запусков (свежие не трогаем).
+        sweep_tmp_files(&dir);
+        sweep_tmp_files(&root);
         if let Some(c) = cancelled {
             return Err(c);
         }
@@ -3678,6 +3819,63 @@ impl Downloader {
         }
     }
 
+    /// У скачанного FLAC (любой источник: NetEase, Soulseek, P2P, IA) пустые базовые
+    /// Vorbis-теги TITLE/ARTIST — дописать из `Track` со стрим-копированием (`-c:a copy`).
+    /// Номер трека (и альбом) не трогаются: настоящий номер в альбоме неизвестен —
+    /// порядковый индекс плейлиста им быть не должен. Ошибки — только журнал.
+    fn ensure_flac_tags(&mut self, path: &Path, want: &Track, from: &str) {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "flac" || !path.is_file() {
+            return;
+        }
+        let tags = flac_base_tags(path);
+        let empty = |v: Option<&String>| v.map_or(true, |v| v.trim().is_empty());
+        let need_title = empty(tags.get("title"));
+        let need_artist = empty(tags.get("artist"));
+        if !need_title && !need_artist {
+            return;
+        }
+        self.p.message = format!("Дописываю теги: {}", want.display());
+        self.emit();
+        let tmp = path.with_extension("vgdtag.flac");
+        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]
+            .map(String::from)
+            .to_vec();
+        args.push(path.to_string_lossy().into_owned());
+        args.extend(["-map".into(), "0:a".into(), "-c:a".into(), "copy".into()]);
+        // Дописываем только пустое: непустой тег файла не перезаписывается.
+        if need_title && !want.title.trim().is_empty() {
+            args.extend(["-metadata".into(), format!("title={}", want.title.trim())]);
+        }
+        if need_artist && !want.artist.trim().is_empty() {
+            args.extend(["-metadata".into(), format!("artist={}", want.artist.trim())]);
+        }
+        args.push(tmp.to_string_lossy().into_owned());
+        let ran = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
+            .args(&args)
+            .output();
+        let ok = match &ran {
+            Ok(o) => {
+                o.status.success() && std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) > 0
+            }
+            Err(_) => false,
+        };
+        if ok {
+            std::fs::rename(&tmp, path).unwrap_or_else(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                self.log(format!("{from}: теги дописаны, но файл не заменить ({e})."));
+            });
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            self.log(format!(
+                "{from}: пустые теги дописать не удалось — файл оставлен как есть."
+            ));
+        }
+    }
+
     /// Поиск: (ссылка, название) лучших совпадений.
     fn music_search(
         &mut self,
@@ -4286,6 +4484,9 @@ impl Downloader {
             crate::fingerprint::ReferenceCache::disabled()
         };
         let mut best: Option<(u8, Got, String)> = None;
+        // Все кандидаты турнира — под RAII-guard: любой ранний выход (отмена, ошибка
+        // сети, паника) убирает скачанное и не оставляет полугигабайтный мусор.
+        let mut tmps = TmpFiles::default();
         let drop_candidate = |g: &Got| {
             let _ = std::fs::remove_file(&g.path);
             let _ = std::fs::remove_file(g.path.with_extension("lrc"));
@@ -4307,6 +4508,7 @@ impl Downloader {
             self.emit();
             match self.try_hires_source(kind, want, num, dir, name, &mut sample) {
                 Ok(g) => {
+                    tmps.track(&g.path);
                     let q = hires_quality(&g.path).unwrap_or(crate::media::AudioQuality {
                         bit_depth: 0,
                         sample_rate: 0,
@@ -4324,10 +4526,12 @@ impl Downloader {
                         ));
                         self.cascade(kind, "failed", format!("качество ниже: {text}"));
                         drop_candidate(&g);
+                        tmps.release(&g.path);
                         continue;
                     }
                     if let Some((_, old, _)) = best.take() {
                         drop_candidate(&old);
+                        tmps.release(&old.path);
                     }
                     self.log(format!(
                         "«{}»: {label} — {text} (ранг {rank}) — лучший кандидат пока.",
@@ -4339,6 +4543,7 @@ impl Downloader {
                 Err(DlError::Cancelled(m)) => {
                     if let Some((_, old, _)) = best.take() {
                         drop_candidate(&old);
+                        tmps.release(&old.path);
                     }
                     return Err(DlError::Cancelled(m));
                 }
@@ -4346,6 +4551,7 @@ impl Downloader {
                     if is_network_error(&m) && !self.net_source_down(kind, label, &m) {
                         if let Some((_, old, _)) = best.take() {
                             drop_candidate(&old);
+                            tmps.release(&old.path);
                         }
                         return fail(m);
                     }
@@ -4356,6 +4562,7 @@ impl Downloader {
         }
         match best {
             Some((_, g, text)) => {
+                tmps.release(&g.path);
                 self.log(format!(
                     "«{}» — победил в турнире Hi-Res: {} ({text}).",
                     want.display(),
@@ -4614,6 +4821,29 @@ fn tag_ffmpeg_args(
     }
     args.push(tmp.to_string_lossy().into_owned());
     args
+}
+
+/// Базовые Vorbis-теги FLAC по выводу `ffmpeg -i` (строки вида «    title  : …»).
+/// Пусто/отсутствует — тега нет или он пустой.
+fn flac_base_tags(path: &Path) -> std::collections::HashMap<String, String> {
+    let out = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(path)
+        .output();
+    let text = out
+        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+        .unwrap_or_default();
+    let mut m = std::collections::HashMap::new();
+    for l in text.lines() {
+        let Some((k, v)) = l.trim().split_once(':') else {
+            continue;
+        };
+        let k = k.trim().to_ascii_lowercase();
+        if matches!(k.as_str(), "title" | "artist") {
+            m.insert(k, v.trim().to_string());
+        }
+    }
+    m
 }
 
 /// Текст без меток времени из .lrc («[00:12.34] строка» → «строка»).
@@ -5038,7 +5268,12 @@ mod tests {
             let src = src_dir.join(format!("01 - Artist - Title.{ext}"));
             std::fs::write(&src, b"audio").unwrap();
             let found = existing_tracks(&src_dir);
-            assert_eq!(found.get(&track_key("Artist", "Title")), Some(&src));
+            assert_eq!(
+                found
+                    .get(&track_key("Artist", "Title"))
+                    .and_then(|v| v.first()),
+                Some(&src)
+            );
             let copied = copy_track(&src, &dst_dir, &track(), Some("01")).unwrap();
             assert_eq!(copied.extension().and_then(|e| e.to_str()), Some(ext));
             assert_eq!(
@@ -5062,6 +5297,108 @@ mod tests {
 
         assert!(have.is_empty());
         assert_eq!(std::fs::read_to_string(archive).unwrap(), "");
+    }
+
+    /// Смена формата: на диске `.opus`, просят `.flac` — «уже есть» не считается,
+    /// трек качается в новом формате; подписочный прогон старое не перекачивает.
+    #[test]
+    fn opus_on_disk_does_not_cover_flac_request() {
+        let dir = TestDir::new("fmt");
+        std::fs::write(dir.0.join("01 - Artist - Title.opus"), b"audio").unwrap();
+        let files = existing_tracks(&dir.0)
+            .get(&track_key("Artist", "Title"))
+            .cloned()
+            .unwrap_or_default();
+        // Ручная задача с целевым форматом: opus — не совпадение, качаем flac.
+        assert!(!already_have(Some(&files), Some("flac"), false, false));
+        // Тот же формат — «уже есть».
+        assert!(already_have(Some(&files), Some("opus"), false, false));
+        // «Как есть»/«best» — любой формат совпадает.
+        assert!(already_have(Some(&files), None, false, false));
+        // Подписка: формат не смотрим, старое не перекачиваем.
+        assert!(already_have(Some(&files), Some("flac"), true, false));
+        // «Скачивать заново»: даже совпадение по формату перекачивается.
+        assert!(!already_have(Some(&files), Some("opus"), false, true));
+    }
+
+    /// Оба файла в папке (opus со старой задачи, flac с новой): формат-фильтр
+    /// находит нужный — повтор не перекачивает трек заново.
+    #[test]
+    fn both_formats_are_seen_and_the_right_one_skips() {
+        let dir = TestDir::new("both");
+        std::fs::write(dir.0.join("01 - Artist - Title.opus"), b"a").unwrap();
+        std::fs::write(dir.0.join("02 - Artist - Title.flac"), b"a").unwrap();
+        let have = existing_tracks(&dir.0);
+        let files = have.get(&track_key("Artist", "Title")).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(already_have(Some(files), Some("flac"), false, false));
+        assert!(already_have(Some(files), Some("opus"), false, false));
+        // Копия из другой папки — только файл нужного формата.
+        let src = files
+            .iter()
+            .find(|p| ext_matches_format(p, Some("flac")))
+            .unwrap();
+        assert_eq!(src.extension().and_then(|e| e.to_str()), Some("flac"));
+    }
+
+    /// RAII-guard турнира Hi-Res: tracked-файлы удаляются при уходе guard'а,
+    /// released (победитель) — остаются.
+    #[test]
+    fn tmp_files_guard_cleans_tracked_paths_on_drop() {
+        let dir = TestDir::new("tmpguard");
+        let loser = dir.0.join("01 - Artist - Title.flac");
+        let winner = dir.0.join("02 - Artist - Title.flac");
+        std::fs::write(&loser, b"a").unwrap();
+        std::fs::write(&winner, b"a").unwrap();
+        std::fs::write(loser.with_extension("lrc"), b"[00:00.00] l").unwrap();
+        {
+            let mut tmps = TmpFiles::default();
+            tmps.track(&loser);
+            tmps.track(&winner);
+            tmps.release(&winner);
+        } // guard уходит: проигравший кандидат и его .lrc убраны
+        assert!(!loser.exists());
+        assert!(!loser.with_extension("lrc").exists());
+        assert!(winner.exists());
+    }
+
+    /// Зачистка сиротских `.tmp`/`.part` не трогает свежие файлы (могла идти
+    /// параллельная загрузка) и не задевает аудиофайлы.
+    #[test]
+    fn sweep_keeps_fresh_files_and_audio() {
+        let dir = TestDir::new("sweep");
+        std::fs::write(dir.0.join("01 - Artist - Title.flac.tmp"), b"partial").unwrap();
+        std::fs::write(dir.0.join("01 - Artist - Title.mp3.part"), b"partial").unwrap();
+        std::fs::write(dir.0.join("01 - Artist - Title.flac"), b"audio").unwrap();
+        sweep_tmp_files(&dir.0);
+        assert!(dir.0.join("01 - Artist - Title.flac.tmp").exists());
+        assert!(dir.0.join("01 - Artist - Title.mp3.part").exists());
+        assert!(dir.0.join("01 - Artist - Title.flac").exists());
+    }
+
+    /// Дописывание пустых тегов идёт через `tag_ffmpeg_args` с num=0: аргументы
+    /// пишут только title/artist (стрим-копия), номер трека не появляется —
+    /// индекс плейлиста не должен становиться track=.
+    #[test]
+    fn flac_base_tags_read_and_ensure_args_skip_track_number() {
+        let dir = TestDir::new("tags");
+        let path = dir.0.join("01 - Artist - Title.flac");
+        std::fs::write(&path, b"not a flac").unwrap();
+        assert!(flac_base_tags(&path)
+            .get("title")
+            .map_or(true, |v| v.is_empty()));
+        let args = tag_ffmpeg_args(
+            &path,
+            &path.with_extension("vgdtag.flac"),
+            None,
+            &track(),
+            0,
+        );
+        assert!(!args.iter().any(|a| a.starts_with("track=")));
+        assert!(args.contains(&"title=Title".to_string()));
+        assert!(args.contains(&"artist=Artist".to_string()));
+        assert!(args.contains(&"-c:a".to_string()) && args.contains(&"copy".to_string()));
+        // звук не перекодируется
     }
 
     #[test]

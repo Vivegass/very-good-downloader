@@ -215,6 +215,75 @@ impl Downloader {
         PathBuf::from(&self.s.out_dir)
     }
 
+    /// Это фоновая проверка подписки (`seed_only`, «vgd sync», GUI-подписки):
+    /// ссылка задачи совпадает с подпиской из настроек. Старое в подписках
+    /// не перекачивается — даже если пользователь удалил файлы с диска.
+    fn subscription_run(&self) -> bool {
+        self.s.subscriptions.iter().any(|sub| sub.url == self.asked)
+    }
+
+    /// Решение по архиву для одного видео: `true` — качаем, `false` — «уже скачано».
+    /// Запись архива блокирует только когда файл записи ещё на диске и режим/разрешение
+    /// задачи совпали с записанными. Устаревшие строки (файл удалён) собираются в `dead`
+    /// для вычистки из архива; старые однословные строки блокируют как раньше.
+    fn archive_allows(
+        &self,
+        e: &Entry,
+        archive: &HashSet<String>,
+        dead: &mut Vec<String>,
+        sub_run: bool,
+    ) -> bool {
+        let key = archive_key(e);
+        if !archive_has(archive, &key) {
+            return true; // не скачано раньше — качаем
+        }
+        if self.opts.force_redownload {
+            return true; // «скачивать заново»: историю игнорируем целиком
+        }
+        if sub_run {
+            return false; // подписка: скачанное раньше не перекачиваем
+        }
+        let out = self.out();
+        let want_audio = self.opts.audio_only;
+        // Целевое разрешение: у звука высоты нет (0), у видео — как просили (0 = без ограничения).
+        let want_height: u64 = if want_audio {
+            0
+        } else {
+            u64::from(self.s.max_height)
+        };
+        let mut live = false;
+        for line in archive.iter().filter(|l| split_archive_line(l).0 == key) {
+            match split_archive_line(line).1 {
+                // Старая строка без уточнений — как раньше: блокирует.
+                None => live = true,
+                Some((file, height)) => {
+                    let p = out.join(&file);
+                    if !p.is_file() {
+                        dead.push(line.clone());
+                        continue; // файла больше нет — запись мёртвая
+                    }
+                    // Другой режим (видео на диске, просят звук; или наоборот): файл
+                    // оставляем в архиве — он пригодится для другого режима.
+                    if is_audio_ext(&file) != want_audio {
+                        continue;
+                    }
+                    // Другое целевое разрешение: тот же файл не подходит.
+                    if !want_audio && height != want_height {
+                        continue;
+                    }
+                    live = true;
+                }
+            }
+        }
+        if !live && !dead.is_empty() {
+            self.log(format!(
+                "«{}» значился в архиве, но файла на диске больше нет — скачаю заново.",
+                e.id
+            ));
+        }
+        !live
+    }
+
     // ---------- музыка: разрешение per-task настроек (CONTRACT.md, раздел 1) ----------
 
     /// Действующий музыкальный пресет: `opts.music_preset` → настройки
@@ -343,15 +412,24 @@ impl Downloader {
 
         let listing = self.list(url)?;
         let n = listing.entries.len();
+        // Подписочный прогон (`seed_only`, «vgd sync», GUI-подписки): старое не перекачиваем.
+        let sub_run = self.subscription_run();
         let mut archive = read_archive(&self.out());
+        let mut dead: Vec<String> = Vec::new();
         let todo: Vec<(usize, Entry)> = listing
             .entries
             .iter()
             .cloned()
             .enumerate()
             // Фрагмент или «только звук» — это другой файл: качаем, даже если видео уже скачано.
-            .filter(|(_, e)| self.opts.is_variant() || !archive.contains(&archive_key(e)))
+            // Запись архива не блокирует, если файла с диска нет (сама запись тогда чистится)
+            // или целевой режим/разрешение другие — это другой файл.
+            .filter(|(_, e)| self.archive_allows(e, &archive, &mut dead, sub_run))
             .collect();
+        // Мёртвые записи (файлы удалены) — вычищаем из архива, чтобы они не копились.
+        if !dead.is_empty() {
+            rewrite_archive_without(&self.out(), &dead);
+        }
         // Первая проверка подписки: запоминаем всё, что уже есть, — дальше качаются только новые.
         if self.opts.seed_only {
             for (_, e) in &todo {
@@ -813,7 +891,25 @@ impl Downloader {
         }
         let _ = std::fs::remove_file(&json_path);
         if !self.opts.is_variant() {
-            append_archive(&self.out(), &archive_key_info(&info, e));
+            // Запись с уточнением «файл | высота»: при повторе можно проверить, что файл
+            // ещё на диске и режим/разрешение совпали (см. `archive_allows`).
+            let file = self
+                .results
+                .last()
+                .and_then(|p| Path::new(p).strip_prefix(self.out()).ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let key = archive_key_info(&info, e);
+            if file.is_empty() {
+                // Итоговый путь неясен (ошибка доработки) — старая однословная запись.
+                append_archive(&self.out(), &key);
+            } else {
+                // Высота — фактический потолок загрузки: источник, ограниченный max_height.
+                let h_src = str_of(&info, &["height"]).parse::<u64>().unwrap_or(0);
+                let max_h = u64::from(self.s.max_height);
+                let height = if max_h > 0 { h_src.min(max_h) } else { h_src };
+                append_archive(&self.out(), &format!("{key} | {file} | {height}"));
+            }
         }
         Ok(())
     }
@@ -891,6 +987,10 @@ impl Downloader {
         }
         if self.use_cookies {
             args.extend(self.cookie_args());
+        }
+        // «скачивать заново»: yt-dlp не должен останавливаться на готовом файле.
+        if self.opts.force_redownload {
+            args.push("--force-overwrites".into());
         }
         self.p.stage = "video".into();
         self.p.message = "Начинаю загрузку…".into();
@@ -1754,6 +1854,54 @@ fn append_archive(out: &Path, key: &str) {
     crate::appinfo::append_hidden(&out.join(ARCHIVE_NAME), key);
 }
 
+/// Есть ли в архиве строки этого видео (ключ «extractor id» — до уточнения).
+fn archive_has(archive: &HashSet<String>, key: &str) -> bool {
+    archive.iter().any(|l| split_archive_line(l).0 == key)
+}
+
+/// Разбор строки архива: ключ («extractor id») и уточнение «файл | высота».
+/// Старые однословные строки («extractor id») — уточнения нет, блокируют как раньше.
+fn split_archive_line(line: &str) -> (String, Option<(String, u64)>) {
+    match line.split_once(" | ") {
+        Some((key, rest)) => {
+            let (file, height) = match rest.rsplit_once(" | ") {
+                Some((f, h)) => (f.trim().to_string(), h.trim().parse::<u64>().unwrap_or(0)),
+                None => (rest.trim().to_string(), 0),
+            };
+            (key.trim().to_string(), Some((file, height)))
+        }
+        None => (line.trim().to_string(), None),
+    }
+}
+
+/// Звук ли это по расширению имени файла из архива (видео — всё остальное).
+fn is_audio_ext(file: &str) -> bool {
+    let ext = Path::new(file)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    ["mp3", "m4a", "opus", "flac", "wav", "ogg", "aac"].contains(&ext.as_str())
+}
+
+/// Вычистить из архива перечисленные строки (мёртвые записи: файлы удалены с диска)
+/// перезаписью файла целиком; скрытый атрибут уже стоит, ошибки молча игнорируются.
+fn rewrite_archive_without(out: &Path, dead: &[String]) {
+    let Ok(text) = std::fs::read_to_string(out.join(ARCHIVE_NAME)) else {
+        return;
+    };
+    let kept: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !dead.iter().any(|d| d == l))
+        .collect();
+    let contents = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept.join("\n"))
+    };
+    let _ = std::fs::write(out.join(ARCHIVE_NAME), contents);
+}
+
 pub const SOURCE_LOG: &str = "_откуда скачано.txt";
 
 /// Строка в «_откуда скачано.txt» в папке файла: когда, что, откуда взято, по какой ссылке.
@@ -2233,6 +2381,7 @@ fn update_ytdlp_in_place(log: &dyn Fn(String)) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn login() {
@@ -2243,5 +2392,141 @@ mod tests {
             "Private video. Sign in if you've been granted access"
         ));
         assert!(!needs_login("HTTP Error 403: Forbidden"));
+    }
+
+    /// Временная папка с загрузчиком: настройки смотрят в неё, колбэки — заглушки.
+    struct T {
+        dir: PathBuf,
+        dl: Downloader,
+    }
+
+    impl T {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("vgd-archive-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let s = Settings {
+                out_dir: dir.to_string_lossy().into_owned(),
+                ..Settings::default()
+            };
+            let dl = Downloader::new(s, Arc::new(|_: &Progress| {}), Arc::new(|_: String| {}));
+            Self { dir, dl }
+        }
+
+        fn asked(mut self, url: &str) -> Self {
+            self.dl.asked = url.into();
+            self
+        }
+
+        fn subscribed(mut self, url: &str) -> Self {
+            self.dl.s.subscriptions.push(crate::settings::Subscription {
+                url: url.into(),
+                ..Default::default()
+            });
+            self
+        }
+    }
+
+    impl Drop for T {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn entry() -> Entry {
+        Entry {
+            url: "https://ru.pinterest.com/pin/1/".into(),
+            id: "abc123".into(),
+            extractor: "pinterest".into(),
+        }
+    }
+
+    fn key() -> String {
+        archive_key(&entry()) // «pinterest abc123»
+    }
+
+    /// Pinterest-сценарий: ID в архиве, файл с диска удалён → разрешает скачивание,
+    /// мёртвый ID вычищается из архива.
+    #[test]
+    fn deleted_file_invalidates_archive_entry() {
+        let t = T::new("dead");
+        let line = format!("{} | Видео.mp4 | 1080", key());
+        std::fs::write(t.dir.join(ARCHIVE_NAME), format!("{line}\n")).unwrap();
+        let archive = read_archive(&t.dir);
+        let mut dead = Vec::new();
+        assert!(t.dl.archive_allows(&entry(), &archive, &mut dead, false));
+        assert_eq!(dead, vec![line.clone()]);
+        rewrite_archive_without(&t.dir, &dead);
+        assert!(!read_archive(&t.dir).contains(&line));
+    }
+
+    /// Файл на диске и режим/разрешение совпали → блокирует; другой режим,
+    /// другое разрешение и «скачивать заново» → не блокирует.
+    #[test]
+    fn live_entry_blocks_only_for_the_same_target() {
+        let mut t = T::new("live");
+        std::fs::write(t.dir.join("Видео.mp4"), b"video").unwrap();
+        let line = format!("{} | Видео.mp4 | 1080", key());
+        let archive: HashSet<String> = [line].into_iter().collect();
+        let mut dead = Vec::new();
+
+        // Тот же файл, тот же режим и потолок разрешения — блокирует.
+        t.dl.s.max_height = 1080;
+        assert!(!t.dl.archive_allows(&entry(), &archive, &mut dead, false));
+        assert!(dead.is_empty());
+
+        // Просят «только звук» — качаем рядом, запись не блокирует.
+        t.dl.opts.audio_only = true;
+        assert!(t.dl.archive_allows(&entry(), &archive, &mut dead, false));
+        t.dl.opts.audio_only = false;
+
+        // Другое целевое разрешение — качаем.
+        t.dl.s.max_height = 720;
+        assert!(t.dl.archive_allows(&entry(), &archive, &mut dead, false));
+        t.dl.s.max_height = 0;
+
+        // «скачивать заново» — история игнорируется, мёртвых записей нет.
+        t.dl.opts.force_redownload = true;
+        assert!(t.dl.archive_allows(&entry(), &archive, &mut dead, false));
+        assert!(dead.is_empty());
+
+        // Старая однословная строка архива — как раньше: блокирует.
+        t.dl.opts.force_redownload = false;
+        let old: HashSet<String> = [key()].into_iter().collect();
+        assert!(!t.dl.archive_allows(&entry(), &old, &mut dead, false));
+    }
+
+    /// Подписочный прогон (ссылка совпадает с подпиской): старое не перекачиваем,
+    /// архив не инвалидируется даже при отсутствующем файле.
+    #[test]
+    fn subscription_run_keeps_archive_intact() {
+        let t = T::new("sub")
+            .asked("https://www.youtube.com/@chan")
+            .subscribed("https://www.youtube.com/@chan");
+        let line = format!("{} | Видео.mp4 | 1080", key());
+        std::fs::write(t.dir.join(ARCHIVE_NAME), format!("{line}\n")).unwrap();
+        let archive = read_archive(&t.dir);
+        let mut dead = Vec::new();
+        assert!(!t.dl.archive_allows(&entry(), &archive, &mut dead, true));
+        assert!(dead.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(t.dir.join(ARCHIVE_NAME)).unwrap(),
+            format!("{line}\n")
+        );
+    }
+
+    /// Новая запись архива разбирается обратно: ключ, файл и высота на месте.
+    #[test]
+    fn archive_line_roundtrip() {
+        let l = "youtube dQw4 | Плейлист/Видео.mp4 | 720";
+        assert_eq!(split_archive_line(l).0, "youtube dQw4");
+        assert_eq!(
+            split_archive_line(l).1,
+            Some(("Плейлист/Видео.mp4".into(), 720))
+        );
+        assert_eq!(split_archive_line("youtube dQw4").1, None);
+        assert!(is_audio_ext("01 - A - B.opus"));
+        assert!(!is_audio_ext("01 - A - B.mp4"));
     }
 }
