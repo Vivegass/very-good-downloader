@@ -162,6 +162,18 @@ object Vgd {
         }.start()
     }
 
+    /** С параметрами ссылки в виде `AndroidJobOpts` (пер-загрузка: пресет музыки, формат, …). */
+    fun addWithOpts(context: Context, url: String, opts: io.github.vivegass.vgd.core.AndroidJobOpts) {
+        DownloadService.start(context)
+        Thread {
+            try {
+                core().addWithOpts(url, opts)
+            } catch (e: Throwable) {
+                addLog("Ошибка: $e")
+            }
+        }.start()
+    }
+
     /** Строка в журнал (из любой нити: `update` не теряет строки при одновременной записи). */
     fun addLog(line: String) {
         _log.update { l -> if (l.size >= 3000) l.drop(l.size - 2999) + line else l + line }

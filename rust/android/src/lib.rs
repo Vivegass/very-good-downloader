@@ -16,7 +16,11 @@ use std::sync::Arc;
 
 use vgd_core::appinfo::{self, Paths, Tool};
 use vgd_core::queue::{Job, Outcome, Runner, State};
-use vgd_core::settings::{JobOpts, Settings};
+use vgd_core::settings::{
+    JobOpts, MainMode as CoreMainMode, MusicFileFormat as CoreMusicFileFormat,
+    MusicFolderLayout as CoreMusicFolderLayout, MusicPreset as CoreMusicPreset,
+    NoFlacAction as CoreNoFlacAction, Settings,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -149,6 +153,256 @@ pub fn save_settings_json(json: String) -> Result<(), VgdError> {
 #[uniffi::export]
 pub fn torznab_check(url: String, api_key: String) -> Result<String, VgdError> {
     vgd_core::p2p::torznab_check_caps(&url, &api_key).map_err(|e| fail(e.to_string()))
+}
+
+// ---------- зеркала настроек для Kotlin (крохотные конверсии, без бизнес-логики) ----------
+
+/// Режим главного экрана: видео или музыка.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MainMode {
+    Video,
+    Music,
+}
+
+impl From<CoreMainMode> for MainMode {
+    fn from(m: CoreMainMode) -> Self {
+        match m {
+            CoreMainMode::Video => MainMode::Video,
+            CoreMainMode::Music => MainMode::Music,
+        }
+    }
+}
+
+impl From<MainMode> for CoreMainMode {
+    fn from(m: MainMode) -> Self {
+        match m {
+            MainMode::Video => CoreMainMode::Video,
+            MainMode::Music => CoreMainMode::Music,
+        }
+    }
+}
+
+/// Музыкальный пресет качества (объективный, из ядра).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MusicPreset {
+    High,
+    Medium,
+    HiRes,
+    Custom,
+}
+
+impl From<CoreMusicPreset> for MusicPreset {
+    fn from(p: CoreMusicPreset) -> Self {
+        match p {
+            CoreMusicPreset::High => MusicPreset::High,
+            CoreMusicPreset::Medium => MusicPreset::Medium,
+            CoreMusicPreset::HiRes => MusicPreset::HiRes,
+            CoreMusicPreset::Custom => MusicPreset::Custom,
+        }
+    }
+}
+
+impl From<MusicPreset> for CoreMusicPreset {
+    fn from(p: MusicPreset) -> Self {
+        match p {
+            MusicPreset::High => CoreMusicPreset::High,
+            MusicPreset::Medium => CoreMusicPreset::Medium,
+            MusicPreset::HiRes => CoreMusicPreset::HiRes,
+            MusicPreset::Custom => CoreMusicPreset::Custom,
+        }
+    }
+}
+
+/// Формат музыкального файла на одну загрузку.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MusicFileFormat {
+    Auto,
+    Flac,
+    Mp3,
+    Opus,
+}
+
+impl From<CoreMusicFileFormat> for MusicFileFormat {
+    fn from(f: CoreMusicFileFormat) -> Self {
+        match f {
+            CoreMusicFileFormat::Auto => MusicFileFormat::Auto,
+            CoreMusicFileFormat::Flac => MusicFileFormat::Flac,
+            CoreMusicFileFormat::Mp3 => MusicFileFormat::Mp3,
+            CoreMusicFileFormat::Opus => MusicFileFormat::Opus,
+        }
+    }
+}
+
+impl From<MusicFileFormat> for CoreMusicFileFormat {
+    fn from(f: MusicFileFormat) -> Self {
+        match f {
+            MusicFileFormat::Auto => CoreMusicFileFormat::Auto,
+            MusicFileFormat::Flac => CoreMusicFileFormat::Flac,
+            MusicFileFormat::Mp3 => CoreMusicFileFormat::Mp3,
+            MusicFileFormat::Opus => CoreMusicFileFormat::Opus,
+        }
+    }
+}
+
+/// Что делать, если честный FLAC нигде не найден.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NoFlacAction {
+    BestLossy,
+    Skip,
+}
+
+impl From<CoreNoFlacAction> for NoFlacAction {
+    fn from(a: CoreNoFlacAction) -> Self {
+        match a {
+            CoreNoFlacAction::BestLossy => NoFlacAction::BestLossy,
+            CoreNoFlacAction::Skip => NoFlacAction::Skip,
+        }
+    }
+}
+
+impl From<NoFlacAction> for CoreNoFlacAction {
+    fn from(a: NoFlacAction) -> Self {
+        match a {
+            NoFlacAction::BestLossy => CoreNoFlacAction::BestLossy,
+            NoFlacAction::Skip => CoreNoFlacAction::Skip,
+        }
+    }
+}
+
+/// Структура папок для музыки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MusicFolderLayout {
+    Playlist,
+    ArtistAlbum,
+    Flat,
+}
+
+impl From<CoreMusicFolderLayout> for MusicFolderLayout {
+    fn from(l: CoreMusicFolderLayout) -> Self {
+        match l {
+            CoreMusicFolderLayout::Playlist => MusicFolderLayout::Playlist,
+            CoreMusicFolderLayout::ArtistAlbum => MusicFolderLayout::ArtistAlbum,
+            CoreMusicFolderLayout::Flat => MusicFolderLayout::Flat,
+        }
+    }
+}
+
+impl From<MusicFolderLayout> for CoreMusicFolderLayout {
+    fn from(l: MusicFolderLayout) -> Self {
+        match l {
+            MusicFolderLayout::Playlist => CoreMusicFolderLayout::Playlist,
+            MusicFolderLayout::ArtistAlbum => CoreMusicFolderLayout::ArtistAlbum,
+            MusicFolderLayout::Flat => CoreMusicFolderLayout::Flat,
+        }
+    }
+}
+
+/// Пер-загрузка переопределения ссылки (зеркало `JobOpts` для Kotlin).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidJobOpts {
+    pub from: String,
+    pub to: String,
+    pub audio_only: bool,
+    pub seed_only: bool,
+    pub max_age_days: u32,
+    pub preset: String,
+    /// JSON `Map<String, Value>` из JobOpts.over (UniFFI Map<_, Value> не умеет); "{}" — пусто
+    pub over_json: String,
+    pub split_tracks: bool,
+    pub force_redownload: bool,
+    pub music_preset: Option<MusicPreset>,
+    pub music_file_format: Option<MusicFileFormat>,
+    pub no_flac_action: Option<NoFlacAction>,
+    pub verify_audio: Option<bool>,
+    pub allow_variants: Option<bool>,
+    pub music_folder_layout: Option<MusicFolderLayout>,
+    pub lyrics_lrc: Option<bool>,
+    pub music_out_dir: Option<String>,
+}
+
+impl From<AndroidJobOpts> for JobOpts {
+    fn from(o: AndroidJobOpts) -> Self {
+        JobOpts {
+            from: o.from,
+            to: o.to,
+            audio_only: o.audio_only,
+            seed_only: o.seed_only,
+            max_age_days: o.max_age_days,
+            preset: o.preset,
+            // не JSON (например, пустая строка) — пустой Map, как "{}"
+            over: serde_json::from_str(&o.over_json).unwrap_or_default(),
+            split_tracks: o.split_tracks,
+            force_redownload: o.force_redownload,
+            music_preset: o.music_preset.map(|p| p.into()),
+            music_file_format: o.music_file_format.map(|f| f.into()),
+            no_flac_action: o.no_flac_action.map(|a| a.into()),
+            verify_audio: o.verify_audio,
+            allow_variants: o.allow_variants,
+            music_folder_layout: o.music_folder_layout.map(|l| l.into()),
+            lyrics_lrc: o.lyrics_lrc,
+            music_out_dir: o.music_out_dir,
+        }
+    }
+}
+
+// ---------- хелперы режимов и готовности источников ----------
+
+/// true — музыкальный ввод: ссылка музыкального сервиса или поисковый текст
+/// «Артист — Название» (зеркало `auto_music_mode` десктопа, vgd-gui.rs).
+#[uniffi::export]
+pub fn detect_music_input(text: String) -> bool {
+    text.lines().any(|l| {
+        let t = l.trim();
+        let u = t.to_ascii_lowercase();
+        // чистые музыкальные ссылки (spotify, яндекс музыка, deezer, bandcamp, звук, soundcloud, …);
+        // youtube-видео музыкальной ссылкой не считаем — за ним качается видеофайл
+        if u.starts_with("http") || u.starts_with("vgdlist:") {
+            return vgd_core::music::is_music_url(t) && !u.contains("youtube.com/");
+        }
+        // текстовый запрос — обычный текст со словами, не ссылка и не обрывок адреса
+        vgd_core::music::is_search(t) && t.contains(' ')
+    })
+}
+
+/// Готовность источников для шпаргалки: пять базовых («vk», «yandex», «soulseek»,
+/// «khinsider», «bandcamp») плюс входы и сопутствующие флаги.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ReadinessInfo {
+    pub ready_count: u32,
+    pub total_count: u32,
+    pub vk: bool,
+    pub yandex: bool,
+    pub soulseek: bool,
+    pub khinsider: bool,
+    pub bandcamp: bool,
+    pub lan_paired: bool,
+    pub vk_logged_in: bool,
+    pub yandex_logged_in: bool,
+    pub khinsider_state: String,
+    pub zvuk_configured: bool,
+}
+
+/// Готовность источников (долго — не из главной нити: читает файлы входов).
+#[uniffi::export]
+pub fn sources_readiness() -> ReadinessInfo {
+    let s = Settings::load();
+    let sum = vgd_core::accounts::readiness_summary(&s);
+    let ready = |key: &str| sum.items.iter().any(|i| i.key == key && i.ready);
+    ReadinessInfo {
+        ready_count: sum.ready as u32,
+        total_count: sum.total as u32,
+        vk: ready("vk"),
+        yandex: ready("yandex"),
+        soulseek: ready("soulseek"),
+        khinsider: ready("khinsider"),
+        bandcamp: ready("bandcamp"),
+        // как `Lan.paired` на ПК: и адрес, и токен пары непустые
+        lan_paired: !s.lan_pc_url.trim().is_empty() && !s.lan_paired_token.trim().is_empty(),
+        vk_logged_in: vgd_core::vk::logged_in(),
+        yandex_logged_in: vgd_core::yandex_acc::logged_in(),
+        khinsider_state: vgd_core::khinsider_dl::read_state(),
+        zvuk_configured: !s.zvuk_token.trim().is_empty(),
+    }
 }
 
 // ---------- очередь ----------
@@ -326,16 +580,12 @@ impl Core {
     pub fn add_with(self: Arc<Self>, url: String, opts_json: String) -> Result<u64, VgdError> {
         let opts: JobOpts =
             serde_json::from_str(&opts_json).map_err(|e| fail(format!("параметры: {e}")))?;
-        let id = self.runner.with(|q| {
-            let id = q.add(url.trim().to_string(), opts, None, None);
-            // Сначала сохранить активный URL: фоновая orphan-очистка движка читает этот файл.
-            save_queue(q);
-            q.start();
-            id
-        });
-        self.notify();
-        self.clone().quick_info(vec![id]);
-        Ok(id)
+        Ok(self.add_opts(url, opts))
+    }
+
+    /// Поставить ссылку с параметрами (`AndroidJobOpts` — зеркалом `JobOpts`) и запустить.
+    pub fn add_with_opts(self: Arc<Self>, url: String, opts: AndroidJobOpts) -> Result<u64, VgdError> {
+        Ok(self.add_opts(url, opts.into()))
     }
 
     /// Проверить подписки (все или одну): новые видео/треки; при первой проверке — только запомнить, что есть.
@@ -378,20 +628,11 @@ impl Core {
 
     /// Поставить ссылку в очередь и запустить. `audio_only` — только звук.
     pub fn add(self: Arc<Self>, url: String, audio_only: bool) -> u64 {
-        let id = self.runner.with(|q| {
-            let opts = JobOpts {
-                audio_only,
-                ..Default::default()
-            };
-            let id = q.add(url.trim().to_string(), opts, None, None);
-            // Сначала сохранить активный URL: фоновая orphan-очистка движка читает этот файл.
-            save_queue(q);
-            q.start();
-            id
-        });
-        self.notify();
-        self.clone().quick_info(vec![id]);
-        id
+        let opts = JobOpts {
+            audio_only,
+            ..Default::default()
+        };
+        self.add_opts(url, opts)
     }
 
     pub fn pause(&self, id: u64) {
@@ -481,6 +722,20 @@ impl Core {
 }
 
 impl Core {
+    /// Общий путь постановки в очередь и запуска (для `add`, `add_with`, `add_with_opts`).
+    fn add_opts(self: Arc<Self>, url: String, opts: JobOpts) -> u64 {
+        let id = self.runner.with(|q| {
+            let id = q.add(url.trim().to_string(), opts, None, None);
+            // Сначала сохранить активный URL: фоновая orphan-очистка движка читает этот файл.
+            save_queue(q);
+            q.start();
+            id
+        });
+        self.notify();
+        self.clone().quick_info(vec![id]);
+        id
+    }
+
     /// Название и превью карточки сразу, не дожидаясь очереди: лёгкий запрос oEmbed (YouTube, SoundCloud, Vimeo,
     /// Spotify…). Пока названия нет — на карточке ссылка. В отдельной нити, ошибки молча.
     fn quick_info(self: Arc<Self>, ids: Vec<u64>) {
@@ -1427,6 +1682,148 @@ mod tests {
         assert!(lines
             .iter()
             .any(|l| l.starts_with("форматы YouTube с QuickJS")));
+    }
+
+    /// Полностью «пустой» `AndroidJobOpts` (как его бы собрал Kotlin с дефолтами).
+    fn empty_opts() -> AndroidJobOpts {
+        AndroidJobOpts {
+            from: String::new(),
+            to: String::new(),
+            audio_only: false,
+            seed_only: false,
+            max_age_days: 0,
+            preset: String::new(),
+            over_json: "{}".into(),
+            split_tracks: false,
+            force_redownload: false,
+            music_preset: None,
+            music_file_format: None,
+            no_flac_action: None,
+            verify_audio: None,
+            allow_variants: None,
+            music_folder_layout: None,
+            lyrics_lrc: None,
+            music_out_dir: None,
+        }
+    }
+
+    #[test]
+    fn android_job_opts_to_job_opts() {
+        let opts = AndroidJobOpts {
+            from: "1:30".into(),
+            to: "2:45".into(),
+            audio_only: true,
+            seed_only: true,
+            max_age_days: 7,
+            preset: "подписка".into(),
+            over_json: r#"{"preset_key":"flac"}"#.into(),
+            split_tracks: true,
+            force_redownload: true,
+            music_preset: Some(MusicPreset::HiRes),
+            music_file_format: Some(MusicFileFormat::Opus),
+            no_flac_action: Some(NoFlacAction::Skip),
+            verify_audio: Some(false),
+            allow_variants: Some(true),
+            music_folder_layout: Some(MusicFolderLayout::ArtistAlbum),
+            lyrics_lrc: Some(true),
+            music_out_dir: Some("D:\\мусор\\музыка".into()),
+        };
+        let j: JobOpts = opts.clone().into();
+        assert_eq!(j.from, "1:30");
+        assert_eq!(j.to, "2:45");
+        assert!(j.audio_only);
+        assert!(j.seed_only);
+        assert_eq!(j.max_age_days, 7);
+        assert_eq!(j.preset, "подписка");
+        assert_eq!(
+            j.over.get("preset_key").and_then(|v| v.as_str()),
+            Some("flac")
+        );
+        assert!(j.split_tracks);
+        assert!(j.force_redownload);
+        assert_eq!(j.music_preset, Some(vgd_core::settings::MusicPreset::HiRes));
+        assert_eq!(
+            j.music_file_format,
+            Some(vgd_core::settings::MusicFileFormat::Opus)
+        );
+        assert_eq!(
+            j.no_flac_action,
+            Some(vgd_core::settings::NoFlacAction::Skip)
+        );
+        assert_eq!(j.verify_audio, Some(false));
+        assert_eq!(j.allow_variants, Some(true));
+        assert_eq!(
+            j.music_folder_layout,
+            Some(vgd_core::settings::MusicFolderLayout::ArtistAlbum)
+        );
+        assert_eq!(j.lyrics_lrc, Some(true));
+        assert_eq!(j.music_out_dir.as_deref(), Some("D:\\мусор\\музыка"));
+        // не JSON и пустая строка — пустой Map (как "{}")
+        let mut bad = opts;
+        bad.over_json = "не json".into();
+        assert!(JobOpts::from(bad).over.is_empty());
+        let empty = empty_opts();
+        assert!(JobOpts::from(empty).over.is_empty());
+    }
+
+    #[test]
+    fn settings_enums_roundtrip() {
+        // зеркала → ядро и обратно, 1-в-1
+        use vgd_core::settings;
+        for m in [
+            (MainMode::Video, settings::MainMode::Video),
+            (MainMode::Music, settings::MainMode::Music),
+        ] {
+            assert_eq!(MainMode::from(m.1), m.0);
+            assert_eq!(settings::MainMode::from(m.0), m.1);
+        }
+        for p in [
+            (MusicPreset::High, settings::MusicPreset::High),
+            (MusicPreset::Medium, settings::MusicPreset::Medium),
+            (MusicPreset::HiRes, settings::MusicPreset::HiRes),
+            (MusicPreset::Custom, settings::MusicPreset::Custom),
+        ] {
+            assert_eq!(MusicPreset::from(p.1), p.0);
+            assert_eq!(settings::MusicPreset::from(p.0), p.1);
+        }
+        for f in [
+            (MusicFileFormat::Auto, settings::MusicFileFormat::Auto),
+            (MusicFileFormat::Flac, settings::MusicFileFormat::Flac),
+            (MusicFileFormat::Mp3, settings::MusicFileFormat::Mp3),
+            (MusicFileFormat::Opus, settings::MusicFileFormat::Opus),
+        ] {
+            assert_eq!(MusicFileFormat::from(f.1), f.0);
+            assert_eq!(settings::MusicFileFormat::from(f.0), f.1);
+        }
+        for a in [
+            (NoFlacAction::BestLossy, settings::NoFlacAction::BestLossy),
+            (NoFlacAction::Skip, settings::NoFlacAction::Skip),
+        ] {
+            assert_eq!(NoFlacAction::from(a.1), a.0);
+            assert_eq!(settings::NoFlacAction::from(a.0), a.1);
+        }
+        for l in [
+            (MusicFolderLayout::Playlist, settings::MusicFolderLayout::Playlist),
+            (
+                MusicFolderLayout::ArtistAlbum,
+                settings::MusicFolderLayout::ArtistAlbum,
+            ),
+            (MusicFolderLayout::Flat, settings::MusicFolderLayout::Flat),
+        ] {
+            assert_eq!(MusicFolderLayout::from(l.1), l.0);
+            assert_eq!(settings::MusicFolderLayout::from(l.0), l.1);
+        }
+    }
+
+    #[test]
+    fn detect_music_input_mirrors_desktop() {
+        assert!(detect_music_input("https://open.spotify.com/track/1".into()));
+        assert!(detect_music_input("Артист — Название".into()));
+        assert!(!detect_music_input("https://www.youtube.com/watch?v=jNQXAC9IVRw".into()));
+        assert!(!detect_music_input("".into()));
+        // фактически: is_music_url("https://youtu.be/x") == false (youtu.be — не музыкальный сервис)
+        assert!(!vgd_core::music::is_music_url("https://youtu.be/x"));
+        assert!(!detect_music_input("https://youtu.be/x".into()));
     }
 
     #[test]
