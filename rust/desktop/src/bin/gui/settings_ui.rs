@@ -1612,16 +1612,11 @@ impl App {
     /// Прокси для сервисов: youtube и стриминги с бот-защитой — по доменам через прокси,
     /// soulseek-пиеры и российские сервисы всегда напрямую; «весь трафик» и «напрямую» — крайние режимы.
     fn ui_proxy_mode_row(&mut self, ui: &mut egui::Ui) {
-        let label = match self.s.proxy_mode {
-            ProxyMode::AutoSelective => "авто по доменам",
-            ProxyMode::Global => "весь трафик",
-            ProxyMode::Direct => "напрямую",
-        };
         indexed_row(
             ui,
             "прокси для сервисов",
             "«авто по доменам»: youtube и стриминги с бот-защитой идут через прокси, soulseek-пиеры и российские сервисы (яндекс, vk, звук, hitmoz) — напрямую. «весь трафик» — через прокси всё, «напрямую» — прокси не используется",
-            Some(ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, label)),
+            None,
             |ui| {
                 ui_kit::SegmentedControl::show(
                     ui,
