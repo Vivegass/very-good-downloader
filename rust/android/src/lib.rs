@@ -318,6 +318,8 @@ pub struct AndroidJobOpts {
     pub music_folder_layout: Option<MusicFolderLayout>,
     pub lyrics_lrc: Option<bool>,
     pub music_out_dir: Option<String>,
+    /// «оригинал без цензуры» на эту задачу (`None` — значение из настроек)
+    pub prefer_uncensored: Option<bool>,
 }
 
 impl From<AndroidJobOpts> for JobOpts {
@@ -341,6 +343,7 @@ impl From<AndroidJobOpts> for JobOpts {
             music_folder_layout: o.music_folder_layout.map(|l| l.into()),
             lyrics_lrc: o.lyrics_lrc,
             music_out_dir: o.music_out_dir,
+            prefer_uncensored: o.prefer_uncensored,
         }
     }
 }
@@ -1129,6 +1132,57 @@ pub fn yandex_poll(device_code: String) -> Result<bool, VgdError> {
     vgd_core::yandex_acc::device_poll(&device_code).map_err(fail)
 }
 
+// ---------- Яндекс Музыка: вход кодом (новый контрактный API со статусами) ----------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct YandexDevicePromptInfo {
+    pub device_code: String,
+    /// код, который пользователь вводит на странице
+    pub user_code: String,
+    pub verification_url: String,
+    pub interval_sec: u64,
+    pub expires_in_sec: u64,
+}
+
+/// Статус одного опроса: ошибка живёт в `Error` — отдельный Result не нужен.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum YandexDevicePollStatus {
+    Pending,
+    Success,
+    Expired,
+    Error { reason: String },
+}
+
+impl From<vgd_core::yandex_acc::DevicePollStatus> for YandexDevicePollStatus {
+    fn from(s: vgd_core::yandex_acc::DevicePollStatus) -> Self {
+        use vgd_core::yandex_acc::DevicePollStatus as S;
+        match s {
+            S::Pending => YandexDevicePollStatus::Pending,
+            S::Success => YandexDevicePollStatus::Success,
+            S::Expired => YandexDevicePollStatus::Expired,
+            S::Error(reason) => YandexDevicePollStatus::Error { reason },
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn yandex_start_device_auth() -> Result<YandexDevicePromptInfo, VgdError> {
+    let d = vgd_core::yandex_acc::start_device_auth().map_err(fail)?;
+    Ok(YandexDevicePromptInfo {
+        device_code: d.device_code,
+        user_code: d.user_code,
+        verification_url: d.verification_url,
+        interval_sec: d.interval_sec,
+        expires_in_sec: d.expires_in_sec,
+    })
+}
+
+/// Ожидание/ошибка/истечение — в статусе; успех сам сохраняет токен.
+#[uniffi::export]
+pub fn yandex_poll_device_auth(device_code: String) -> YandexDevicePollStatus {
+    vgd_core::yandex_acc::poll_device_auth(&device_code).into()
+}
+
 #[uniffi::export]
 pub fn yandex_logged_in() -> bool {
     vgd_core::yandex_acc::logged_in()
@@ -1704,6 +1758,7 @@ mod tests {
             music_folder_layout: None,
             lyrics_lrc: None,
             music_out_dir: None,
+            prefer_uncensored: None,
         }
     }
 
@@ -1727,6 +1782,7 @@ mod tests {
             music_folder_layout: Some(MusicFolderLayout::ArtistAlbum),
             lyrics_lrc: Some(true),
             music_out_dir: Some("D:\\мусор\\музыка".into()),
+            prefer_uncensored: Some(true),
         };
         let j: JobOpts = opts.clone().into();
         assert_eq!(j.from, "1:30");
@@ -1758,6 +1814,7 @@ mod tests {
         );
         assert_eq!(j.lyrics_lrc, Some(true));
         assert_eq!(j.music_out_dir.as_deref(), Some("D:\\мусор\\музыка"));
+        assert_eq!(j.prefer_uncensored, Some(true));
         // не JSON и пустая строка — пустой Map (как "{}")
         let mut bad = opts;
         bad.over_json = "не json".into();

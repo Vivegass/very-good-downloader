@@ -62,6 +62,7 @@ fn send(r: crate::http::Request) -> Result<Value, String> {
 }
 
 /// Начало входа: код, который пользователь вводит на странице Яндекса.
+#[derive(Debug)]
 pub struct DeviceCode {
     pub device_code: String,
     pub user_code: String,
@@ -81,6 +82,11 @@ pub fn device_start() -> Result<DeviceCode, String> {
         ("device_id", &device_id),
         ("device_name", "Very Good Downloader"),
     ]))?;
+    parse_device_code_response(&v)
+}
+
+/// Чистый разбор ответа `POST /device/code` (без сети — для тестов).
+pub fn parse_device_code_response(v: &Value) -> Result<DeviceCode, String> {
     Ok(DeviceCode {
         device_code: v["device_code"]
             .as_str()
@@ -103,24 +109,112 @@ pub fn device_start() -> Result<DeviceCode, String> {
 
 /// Опрос: Ok(true) — вошли (токен сохранён), Ok(false) — пользователь ещё не подтвердил.
 pub fn device_poll(device_code: &str) -> Result<bool, String> {
-    let v = send(crate::http::post(&format!("{OAUTH}/token")).form(&[
-        ("grant_type", "device_code"),
-        ("code", device_code),
-        ("client_id", CLIENT_ID),
-        ("client_secret", CLIENT_SECRET),
-    ]))?;
-    if let Some(t) = v["access_token"].as_str() {
-        let saved = json!({ "access_token": t, "refresh_token": v["refresh_token"], "expires_in": v["expires_in"] });
-        std::fs::write(token_file(), saved.to_string()).map_err(|e| e.to_string())?;
-        return Ok(true);
+    match poll_device_auth(device_code) {
+        DevicePollStatus::Success => Ok(true),
+        DevicePollStatus::Pending => Ok(false),
+        DevicePollStatus::Expired => Err("код истёк — запросите новый".to_string()),
+        DevicePollStatus::Error(m) => Err(m),
+    }
+}
+
+// ---------- новый API device-flow (контракт W4): статусы, urn-grant, чистые парсеры ----------
+
+/// Первый шаг входа по коду: то же самое, что device_start(), но с контрактными полями.
+#[derive(Debug, Clone)]
+pub struct YandexDevicePrompt {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub interval_sec: u64,
+    pub expires_in_sec: u64,
+}
+
+pub fn start_device_auth() -> Result<YandexDevicePrompt, String> {
+    let d = device_start()?;
+    Ok(YandexDevicePrompt {
+        device_code: d.device_code,
+        user_code: d.user_code,
+        verification_url: d.url,
+        interval_sec: d.interval,
+        expires_in_sec: d.expires_in,
+    })
+}
+
+/// Результат одного опроса `/token`: ожидание / вошли / код истёк / ошибка.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DevicePollStatus {
+    Pending,
+    Success,
+    Expired,
+    Error(String),
+}
+
+/// Чистая классификация ответа `/token` (без сети и записи файла — для тестов).
+pub fn classify_poll_response(v: &Value) -> DevicePollStatus {
+    if v["access_token"]
+        .as_str()
+        .is_some_and(|t| !t.is_empty())
+    {
+        return DevicePollStatus::Success;
     }
     match v["error"].as_str() {
-        Some("authorization_pending") | Some("slow_down") => Ok(false),
-        Some(_) => Err(v["error_description"]
-            .as_str()
-            .unwrap_or("вход не удался")
-            .to_string()),
-        None => Ok(false),
+        Some("authorization_pending") | Some("slow_down") => DevicePollStatus::Pending,
+        Some("expired_token") | Some("access_denied") => DevicePollStatus::Expired,
+        Some(e) => DevicePollStatus::Error(
+            v["error_description"]
+                .as_str()
+                .unwrap_or(e)
+                .to_string(),
+        ),
+        None => DevicePollStatus::Pending,
+    }
+}
+
+/// Сохранить токен тем же форматом JSON, что и раньше (`yandex_token.json`).
+pub fn save_token_value(path: &std::path::Path, v: &Value) -> Result<(), String> {
+    let saved = json!({
+        "access_token": v["access_token"].as_str().unwrap_or(""),
+        "refresh_token": v["refresh_token"],
+        "expires_in": v["expires_in"],
+    });
+    std::fs::write(path, saved.to_string()).map_err(|e| e.to_string())
+}
+
+/// Один опрос: grant_type сначала `urn:ietf:params:oauth:grant-type:device_code`;
+/// если сервер не понимает grant (`unsupported_grant_type` / `invalid_request` про grant) —
+/// ОДИН повтор тем же запросом со старым `grant_type=device_code`. Успех сам пишет файл токена.
+pub fn poll_device_auth(device_code: &str) -> DevicePollStatus {
+    let attempt = |grant: &str| -> Result<Value, String> {
+        send(crate::http::post(&format!("{OAUTH}/token")).form(&[
+            ("grant_type", grant),
+            ("code", device_code),
+            ("client_id", CLIENT_ID),
+            ("client_secret", CLIENT_SECRET),
+        ]))
+    };
+    let v = match attempt("urn:ietf:params:oauth:grant-type:device_code") {
+        Ok(v) => v,
+        Err(e) => return DevicePollStatus::Error(e),
+    };
+    let e = v["error"].as_str().unwrap_or("");
+    let d = v["error_description"].as_str().unwrap_or("");
+    if e == "unsupported_grant_type" || (e == "invalid_request" && d.contains("grant")) {
+        let v = match attempt("device_code") {
+            Ok(v) => v,
+            Err(e) => return DevicePollStatus::Error(e),
+        };
+        return match classify_poll_response(&v) {
+            DevicePollStatus::Success => save_token_value(&token_file(), &v)
+                .map(|_| DevicePollStatus::Success)
+                .unwrap_or_else(DevicePollStatus::Error),
+            other => other,
+        };
+    }
+    match classify_poll_response(&v) {
+        DevicePollStatus::Success => save_token_value(&token_file(), &v)
+            .map(|_| DevicePollStatus::Success)
+            .unwrap_or_else(DevicePollStatus::Error),
+        other => other,
     }
 }
 
@@ -275,5 +369,99 @@ mod tests {
         // python: hmac.new(b'kzqU4XhfCaY6B6JTHODeq5', b'1700000000123losslessflacflac-mp4aac-mp4he-aac-mp4aache-aacmp3raw', sha256)
         let s = file_info_sign(1_700_000_000, "123", "lossless", "raw");
         assert_eq!(s, "iZyXIDbop0dbtTaOklZtW02559UkGiSPaZJ7VAHF+Cc");
+    }
+
+    /// Полный разбор ответа /device/code со всеми полями.
+    #[test]
+    fn parse_device_code_response_full() {
+        let v = serde_json::json!({
+            "device_code": "dc-123",
+            "user_code": "abcd-4321",
+            "verification_url": "https://yandex.ru/device",
+            "interval": 7,
+            "expires_in": 600
+        });
+        let d = parse_device_code_response(&v).expect("должен распарситься");
+        assert_eq!(d.device_code, "dc-123");
+        assert_eq!(d.user_code, "abcd-4321");
+        assert_eq!(d.url, "https://yandex.ru/device");
+        assert_eq!(d.interval, 7);
+        assert_eq!(d.expires_in, 600);
+    }
+
+    /// Дефолты и clamp: interval 1 → 2 (не спамить чаще 2 с), URL по умолчанию ya.ru/device.
+    #[test]
+    fn parse_device_code_response_defaults_and_clamp() {
+        let v = serde_json::json!({ "device_code": "dc", "interval": 1 });
+        let d = parse_device_code_response(&v).expect("должен распарситься");
+        assert_eq!(d.user_code, "");
+        assert_eq!(d.url, "https://ya.ru/device");
+        assert_eq!(d.interval, 2);
+        assert_eq!(d.expires_in, 300);
+    }
+
+    /// Нет device_code — понятная ошибка из error_description.
+    #[test]
+    fn parse_device_code_response_missing_code() {
+        let v = serde_json::json!({ "error": "bad", "error_description": "no code" });
+        let e = parse_device_code_response(&v).expect_err("должна быть ошибка");
+        assert_eq!(e, "Яндекс: no code");
+    }
+
+    /// Классификация ответов /token.
+    #[test]
+    fn classify_poll_response_cases() {
+        let success = serde_json::json!({ "access_token": "tok", "refresh_token": "r", "expires_in": 3600 });
+        assert_eq!(classify_poll_response(&success), DevicePollStatus::Success);
+        // пустой access_token — не успех
+        let empty = serde_json::json!({ "access_token": "" });
+        assert_eq!(classify_poll_response(&empty), DevicePollStatus::Pending);
+        for e in ["authorization_pending", "slow_down"] {
+            assert_eq!(
+                classify_poll_response(&serde_json::json!({ "error": e })),
+                DevicePollStatus::Pending,
+                "{e}"
+            );
+        }
+        for e in ["expired_token", "access_denied"] {
+            assert_eq!(
+                classify_poll_response(&serde_json::json!({ "error": e })),
+                DevicePollStatus::Expired,
+                "{e}"
+            );
+        }
+        assert_eq!(
+            classify_poll_response(&serde_json::json!({
+                "error": "bad_verification_code",
+                "error_description": "код неверен"
+            })),
+            DevicePollStatus::Error("код неверен".into())
+        );
+        // описание отсутствует — падаем на сам error
+        assert_eq!(
+            classify_poll_response(&serde_json::json!({ "error": "unknown" })),
+            DevicePollStatus::Error("unknown".into())
+        );
+        // нет ни токена, ни ошибки — продолжаем ждать
+        assert_eq!(classify_poll_response(&serde_json::json!({})), DevicePollStatus::Pending);
+    }
+
+    /// save_token_value пишет тот же JSON, что и раньше; путь — временный файл.
+    #[test]
+    fn save_token_value_roundtrip() {
+        let path = std::env::temp_dir().join(format!("vgd_yatoken_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let v = serde_json::json!({
+            "access_token": "tok-1",
+            "refresh_token": "ref-1",
+            "expires_in": 3600
+        });
+        save_token_value(&path, &v).expect("записаться");
+        let back: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("читается")).expect("json");
+        assert_eq!(back["access_token"], "tok-1");
+        assert_eq!(back["refresh_token"], "ref-1");
+        assert_eq!(back["expires_in"], 3600);
+        std::fs::remove_file(&path).expect("удалиться");
     }
 }
