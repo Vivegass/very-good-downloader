@@ -107,6 +107,8 @@ import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import io.github.vivegass.vgd.DownloadService
+import io.github.vivegass.vgd.LoginActivity
+import io.github.vivegass.vgd.ScanActivity
 import io.github.vivegass.vgd.Updater
 import io.github.vivegass.vgd.Vgd
 import io.github.vivegass.vgd.core.JobInfo
@@ -129,7 +131,7 @@ fun App(style: String, colors: String, onStyle: (String) -> Unit, onColors: (Str
     val nav: @Composable () -> Unit = { MainNav(page, active) { page = it } }
     key(page) {
         when (Page.entries[page]) {
-            Page.Download -> DownloadScreen(nav)
+            Page.Download -> DownloadScreen(nav) { page = 3 }
             Page.Subs -> SubsScreen(nav)
             Page.Log -> LogScreen(nav)
             Page.Settings -> SettingsScreen(nav, style, colors, onStyle, onColors)
@@ -213,7 +215,10 @@ private fun hasAllFiles(ctx: Context): Boolean =
     else ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
 @Composable
-private fun DownloadScreen(nav: @Composable () -> Unit) {
+private fun DownloadScreen(
+    nav: @Composable () -> Unit,
+    onGoAccounts: (String) -> Unit = {},
+) {
     val ctx = LocalContext.current
     val jobs by Vgd.jobs.collectAsState()
     val ready by Vgd.ready.collectAsState()
@@ -234,6 +239,29 @@ private fun DownloadScreen(nav: @Composable () -> Unit) {
             val a = JSONObject(io.github.vivegass.vgd.core.settingsJson()).optJSONArray("presets")
             (0 until (a?.length() ?: 0)).map { a!!.getJSONObject(it).optString("name") }.filter { it.isNotEmpty() }
         }.getOrDefault(emptyList())
+    }
+    // Настройки главного экрана (режим, пресет, высота, шпаргалка) — как пресеты: прочитать при входе на экран.
+    val sc = remember {
+        runCatching { JSONObject(io.github.vivegass.vgd.core.settingsJson()) }.getOrDefault(JSONObject())
+    }
+    // Готовность источников для шпаргалки — в IO-потоке при возобновлении экрана (как lanPc).
+    var readiness by remember { mutableStateOf<io.github.vivegass.vgd.core.ReadinessInfo?>(null) }
+    LifecycleResumeEffect(Unit) {
+        Thread {
+            readiness = runCatching { io.github.vivegass.vgd.core.sourcesReadiness() }.getOrNull()
+        }.start()
+        onPauseOrDispose { }
+    }
+    /** Сохранить поле главного экрана в settings.json и перечитать его в ядре (паттерн subscribe()). */
+    fun saveSettings(change: (JSONObject) -> Unit) {
+        Thread {
+            runCatching {
+                val o = JSONObject(io.github.vivegass.vgd.core.settingsJson())
+                change(o)
+                io.github.vivegass.vgd.core.saveSettingsJson(o.toString())
+                Vgd.coreOrNull()?.reloadSettings()
+            }.onFailure { Vgd.addLog("Ошибка: настройки: $it") }
+        }.start()
     }
     val actions = remember { CoreActions(ctx.applicationContext) }
     // мост с пком настроен — показать кнопку «на пк» (перечитывается при возврате на экран)
@@ -282,6 +310,31 @@ private fun DownloadScreen(nav: @Composable () -> Unit) {
                 storagePerm.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         },
+        initialMode = sc.optString("main_mode"),
+        initialHeight = sc.optInt("max_height", 0),
+        musicPreset = sc.optString("music_preset", "high").ifEmpty { "high" },
+        customPresetAvailable = sc.optBoolean("custom_source_priority") || sc.optString("music_preset") == "custom",
+        initialMusicFileFormat = sc.optString("music_file_format", "auto").ifEmpty { "auto" },
+        initialNoFlacAction = sc.optString("no_flac_action", "best_lossy").ifEmpty { "best_lossy" },
+        initialLyricsLrc = sc.optBoolean("lyrics_lrc") || sc.optBoolean("lyrics"),
+        initialVerifyAudio = sc.optBoolean("verify_audio", true),
+        initialAllowVariants = sc.optBoolean("allow_variants"),
+        initialFolderLayout = sc.optString("music_folder_layout", "playlist").ifEmpty { "playlist" },
+        initialGuideDismissed = sc.optBoolean("guide_dismissed"),
+        readiness = readiness,
+        onModeChange = { m -> saveSettings { it.put("main_mode", m) } },
+        onMusicPresetChange = { k ->
+            saveSettings {
+                if (k == "custom") it.put("custom_source_priority", true)
+                else {
+                    it.put("custom_source_priority", false)
+                    it.put("music_preset", k)
+                }
+            }
+        },
+        onHeightChange = { h -> saveSettings { it.put("max_height", h) } },
+        onGuideDismissedChange = { saveSettings { it.put("guide_dismissed", true) } },
+        onGoAccounts = onGoAccounts,
     )
 }
 
@@ -330,12 +383,49 @@ fun DownloadContent(
     /** мост с пком настроен: кнопка «на пк» отправляет ссылки туда (скачать на телефоне тоже можно) */
     lanPc: Boolean = false,
     onToPc: (List<String>) -> Unit = {},
+    /** режим: "" | "video" | "music" (пусто при initialAudio=true — музыка) */
+    initialMode: String = "",
+    /** глобальная настройка max_height: чип высоты сохраняет её в settings.json (как на пк) */
+    initialHeight: Int = 0,
+    musicPreset: String = "high", // high|medium|hi_res|custom
+    customPresetAvailable: Boolean = false,
+    /** черновик музыки — сидится из настроек при открытии экрана, сам их не меняет */
+    initialMusicFileFormat: String = "auto",
+    initialNoFlacAction: String = "best_lossy",
+    initialLyricsLrc: Boolean = false,
+    initialVerifyAudio: Boolean = true,
+    initialAllowVariants: Boolean = false,
+    initialFolderLayout: String = "playlist",
+    initialGuideDismissed: Boolean = false,
+    readiness: io.github.vivegass.vgd.core.ReadinessInfo? = null,
+    onModeChange: (String) -> Unit = {},
+    onMusicPresetChange: (String) -> Unit = {},
+    onHeightChange: (Int) -> Unit = {},
+    onGuideDismissedChange: () -> Unit = {},
+    /** ключ источника; обёртка переключает на вкладку Настроек */
+    onGoAccounts: (String) -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val st = LocalVgdStyle.current
     val pad = cardPad()
     var text by rememberSaveable { mutableStateOf(initialText) }
-    var audio by rememberSaveable { mutableStateOf(initialAudio) }
+    // режим «Видео | Музыка»: initialAudio=true при пустом initialMode — музыка
+    var mode by rememberSaveable {
+        mutableStateOf(if (initialMode.isNotEmpty()) initialMode else if (initialAudio) "music" else "video")
+    }
+    // черновик музыки: только для ссылок, добавленных сейчас; глобальные настройки не меняет
+    var mFormat by rememberSaveable {
+        mutableStateOf(
+            if (musicPreset == "hi_res" && initialMusicFileFormat in listOf("mp3", "opus")) "auto" else initialMusicFileFormat,
+        )
+    }
+    var noFlac by rememberSaveable {
+        mutableStateOf(if (musicPreset == "medium") "best_lossy" else initialNoFlacAction)
+    }
+    var lrc by rememberSaveable { mutableStateOf(initialLyricsLrc) }
+    var verify by rememberSaveable { mutableStateOf(initialVerifyAudio) }
+    var variants by rememberSaveable { mutableStateOf(initialAllowVariants) }
+    var folder by rememberSaveable { mutableStateOf(initialFolderLayout) }
     var showOpts by rememberSaveable { mutableStateOf(false) }
     var from by rememberSaveable { mutableStateOf("") }
     var to by rememberSaveable { mutableStateOf("") }
@@ -343,6 +433,11 @@ fun DownloadContent(
     var preset by rememberSaveable { mutableStateOf("") }
     var presetSheet by remember { mutableStateOf(false) }
     var shareHint by remember { mutableStateOf(false) }
+    var height by rememberSaveable { mutableIntStateOf(initialHeight) }
+    var mPreset by rememberSaveable { mutableStateOf(musicPreset) }
+    var force by rememberSaveable { mutableStateOf(false) }
+    var guideDismissed by rememberSaveable { mutableStateOf(initialGuideDismissed) }
+    var guideOpen by rememberSaveable { mutableStateOf(false) }
     // лист дискографии (исполнитель из выбора по названию или ссылка на исполнителя)
     var disco by remember { mutableStateOf<DiscoReq?>(null) }
     val snack = remember { SnackbarHostState() }
@@ -374,13 +469,55 @@ fun DownloadContent(
         .filter { it.id !in hidden }
     val active = jobs.count { it.state == JobState.QUEUED || it.state == JobState.RUNNING }
 
-    fun opts() = JSONObject()
-        .put("audio_only", audio)
-        .put("from", from.trim())
-        .put("to", to.trim())
-        .put("split_tracks", split)
-        .put("preset", preset)
-        .toString()
+    /** Ввести/вставить текст и сразу увидеть, что это музыка: обратно в «Видео» не переключаем. */
+    fun autoSwitchMusic(t: String) {
+        if (mode != "video" || t.isBlank()) return
+        if (runCatching { io.github.vivegass.vgd.core.detectMusicInput(t) }.getOrDefault(false)) {
+            mode = "music"
+            onModeChange("music")
+        }
+    }
+
+    /** Смена пресета музыки: черновик поджимается под пресет (как clamp_to_preset на пк). */
+    fun pickMusicPreset(k: String) {
+        when (k) {
+            "hi_res" -> {
+                noFlac = "skip"
+                if (mFormat == "mp3" || mFormat == "opus") mFormat = "auto"
+            }
+            "medium" -> {
+                noFlac = "best_lossy"
+                if (mFormat == "flac") mFormat = "auto"
+            }
+        }
+        mPreset = k
+        onMusicPresetChange(k)
+    }
+
+    fun opts() = if (mode == "music") {
+        JSONObject()
+            .put("audio_only", true)
+            .put("music_preset", mPreset)
+            .put("music_file_format", mFormat)
+            .put("verify_audio", verify)
+            .put("allow_variants", variants)
+            .put("music_folder_layout", folder)
+            .put("lyrics_lrc", lrc)
+            .put("split_tracks", split)
+            .put("force_redownload", force)
+            // «средний» сам знает, что делать без FLAC — ключ не кладём (как на пк)
+            .let { if (mPreset != "medium") it.put("no_flac_action", noFlac) else it }
+            .toString()
+    } else {
+        JSONObject()
+            .put("audio_only", false)
+            .put("from", from.trim())
+            .put("to", to.trim())
+            .put("split_tracks", split)
+            .put("preset", preset)
+            .put("force_redownload", force)
+            .toString()
+    }
 
     fun start() {
         // Ссылка на исполнителя — сначала выбрать, какие релизы качать.
@@ -453,16 +590,25 @@ fun DownloadContent(
             item(key = "input") {
                 KitCard(Modifier.fillMaxWidth().padding(horizontal = pad)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        // Режим: над полем ввода, чтобы на 360dp поле оставалось на всю ширину.
+                        KitSegmented(listOf("Видео", "Музыка"), if (mode == "music") 1 else 0, onSelect = { i ->
+                            mode = if (i == 1) "music" else "video"
+                            onModeChange(mode)
+                        })
                         KitTextField(
                             value = text,
-                            onChange = { text = it },
-                            placeholder = "Ссылка или название трека (можно несколько, по одной в строке)",
+                            onChange = { text = it; autoSwitchMusic(it) },
+                            placeholder = if (mode == "music") "Вставь ссылку, плейлист или название трека" else "Вставь ссылку на видео или плейлист",
                             minLines = 2,
                             trailing = {
                                 IconButton(onClick = {
                                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                     val t = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
-                                    if (t.isNotBlank()) text = if (text.isBlank()) t.trim() else text.trimEnd() + "\n" + t.trim()
+                                    if (t.isNotBlank()) {
+                                        val newText = if (text.isBlank()) t.trim() else text.trimEnd() + "\n" + t.trim()
+                                        text = newText
+                                        autoSwitchMusic(newText)
+                                    }
                                 }) { Icon(Icons.Rounded.ContentPaste, contentDescription = "Вставить") }
                             },
                         )
@@ -474,21 +620,131 @@ fun DownloadContent(
                             },
                             onArtist = { disco = it },
                         )
-                        KitSegmented(listOf("Видео", "Только звук"), if (audio) 1 else 0, { audio = it == 1 })
+                        // Полоса качества под полем: высоты видео или музыкальные пресеты.
+                        if (mode == "music") {
+                            val presetKeys = if (customPresetAvailable) listOf("high", "medium", "hi_res", "custom") else listOf("high", "medium", "hi_res")
+                            KitSegmented(
+                                listOf("Высокий", "Средний", "Hi-Res") + if (customPresetAvailable) listOf("Свой") else emptyList(),
+                                presetKeys.indexOf(mPreset),
+                                onSelect = { i -> pickMusicPreset(presetKeys[i]) },
+                            )
+                            Text(
+                                musicPresetCaption(mPreset),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            readiness?.takeIf { !guideDismissed }?.let { r ->
+                                GuideBanner(r.readyCount, r.totalCount, onOpen = { guideOpen = true }, onDismiss = {
+                                    guideDismissed = true
+                                    onGuideDismissedChange()
+                                })
+                            } ?: GuideChip { guideOpen = true }
+                        } else {
+                            val heightOptions = listOf(0, 2160, 1440, 1080, 720)
+                            KitSegmented(
+                                listOf("Макс", "4K", "1440p", "1080p", "720p"),
+                                heightOptions.indexOf(height),
+                                onSelect = { i ->
+                                    height = heightOptions[i]
+                                    onHeightChange(height)
+                                },
+                            )
+                        }
                         if (showOpts) {
-                            Text("Фрагмент — пусто, чтобы целиком", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                KitTextField(from, { from = it }, "С 1:30", Modifier.weight(1f), singleLine = true)
-                                KitTextField(to, { to = it }, "До 2:45", Modifier.weight(1f), singleLine = true)
-                            }
-                            KitRow(
-                                "Микс или альбом → отдельные треки",
-                                subtitle = "По главам или таймкодам в описании",
-                                modifier = Modifier.clip(RoundedCornerShape(12.dp)),
-                                onClick = { split = !split },
-                            ) { KitSwitch(split) }
-                            if (presets.isNotEmpty()) {
-                                KitRow("Пресет", value = preset.ifEmpty { "Обычные настройки" }, nav = true, onClick = { presetSheet = true })
+                            if (mode == "music") {
+                                Text("Формат файла", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                val formatKeys = when (mPreset) {
+                                    "hi_res" -> listOf("auto", "flac")
+                                    "medium" -> listOf("auto", "mp3", "opus")
+                                    else -> listOf("auto", "flac", "mp3", "opus")
+                                }
+                                KitSegmented(formatKeys.map { musicFormatLabel(it) }, formatKeys.indexOf(mFormat).coerceAtLeast(0), onSelect = { i ->
+                                    mFormat = formatKeys[i]
+                                })
+                                if (mPreset == "medium") {
+                                    // В «средний» потери не ищутся: строка честно неактивна (как на пк).
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("Если нет FLAC", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Spacer(Modifier.weight(1f))
+                                        Text(
+                                            "как у пресета",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                } else {
+                                    Text("Если нет FLAC", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    KitSegmented(listOf("Лучший lossy", "Пропускать"), if (noFlac == "skip") 1 else 0, onSelect = { i ->
+                                        noFlac = if (i == 1) "skip" else "best_lossy"
+                                    })
+                                }
+                                Text("Структура папки", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                val folderKeys = listOf("playlist", "artist_album", "flat")
+                                KitSegmented(
+                                    listOf("Плейлист", "Артист/Альбом", "В одну"),
+                                    folderKeys.indexOf(folder).coerceAtLeast(0),
+                                    onSelect = { i -> folder = folderKeys[i] },
+                                )
+                                KitRow(
+                                    "Тексты песен (.lrc)",
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)),
+                                    onClick = { lrc = !lrc },
+                                ) { KitSwitch(lrc) }
+                                KitRow(
+                                    "Микс → отдельные треки",
+                                    subtitle = "По главам или таймкодам в описании",
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)),
+                                    onClick = { split = !split },
+                                ) { KitSwitch(split) }
+                                KitRow(
+                                    "Проверка звука и спектра",
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)),
+                                    onClick = { verify = !verify },
+                                ) { KitSwitch(verify) }
+                                KitRow(
+                                    "Фиты, ремиксы и каверы",
+                                    subtitle = "Версии с feat/remix/cover не из запроса",
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)),
+                                    onClick = { variants = !variants },
+                                ) { KitSwitch(variants) }
+                                KitRow(
+                                    "Скачивать заново",
+                                    subtitle = "Игнорирует архив и перезаписывает файл",
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)),
+                                    onClick = { force = !force },
+                                ) { KitSwitch(force) }
+                                Text(
+                                    "Действует на ссылки, добавленные сейчас",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Text("Фрагмент — пусто, чтобы целиком", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    KitTextField(from, { from = it }, "С 1:30", Modifier.weight(1f), singleLine = true)
+                                    KitTextField(to, { to = it }, "До 2:45", Modifier.weight(1f), singleLine = true)
+                                }
+                                KitRow(
+                                    "Микс или альбом → отдельные треки",
+                                    subtitle = "По главам или таймкодам в описании",
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)),
+                                    onClick = { split = !split },
+                                ) { KitSwitch(split) }
+                                if (presets.isNotEmpty()) {
+                                    KitRow("Пресет", value = preset.ifEmpty { "Обычные настройки" }, nav = true, onClick = { presetSheet = true })
+                                }
+                                KitRow(
+                                    "Скачивать заново",
+                                    subtitle = "Игнорирует архив и перезаписывает файл",
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)),
+                                    onClick = { force = !force },
+                                ) { KitSwitch(force) }
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -603,6 +859,19 @@ fun DownloadContent(
         )
     }
     if (shareHint) ShareHintDialog { shareHint = false }
+    if (guideOpen) {
+        MusicGuideSheet(
+            readiness = readiness,
+            onDismiss = { guideOpen = false },
+            onVkLogin = { ctx.startActivity(LoginActivity.intent(ctx, LoginActivity.VK)) },
+            onYandexLogin = { onGoAccounts("yandex") },
+            onSoulseek = { onGoAccounts("soulseek") },
+            onKhinsider = { ctx.startActivity(LoginActivity.intent(ctx, LoginActivity.KHINSIDER, LoginActivity.MODE_KHINSIDER)) },
+            onBandcampZvuk = { onGoAccounts("bandcamp") },
+            onTorznab = { onGoAccounts("torznab") },
+            onScanQr = { ctx.startActivity(Intent(ctx, ScanActivity::class.java)) },
+        )
+    }
     disco?.let { req ->
         DiscoSheet(
             req,
@@ -620,6 +889,22 @@ fun DownloadContent(
 }
 
 private fun JobInfo.isActive() = state == JobState.QUEUED || state == JobState.RUNNING || state == JobState.PAUSED
+
+/** Подпись под музыкальными пресетами (одна строка). */
+private fun musicPresetCaption(k: String): String = when (k) {
+    "medium" -> "Быстрый MP3/AAC/Opus без ожидания P2P"
+    "hi_res" -> "Турнир 24-bit Hi-Res со всех FLAC-сетей"
+    "custom" -> "Свой порядок источников из настроек"
+    else -> "Честный FLAC · быстрый поиск с резервом"
+}
+
+/** Лейбл сегмента формата файла. */
+private fun musicFormatLabel(k: String): String = when (k) {
+    "flac" -> "FLAC"
+    "mp3" -> "MP3"
+    "opus" -> "Opus"
+    else -> "Авто"
+}
 
 @Composable
 private fun SwipeToRemove(onRemove: () -> Unit, content: @Composable () -> Unit) {

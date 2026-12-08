@@ -144,6 +144,59 @@ class ScreensTest(private val style: String, private val dark: Boolean) {
     }
 
     @Test
+    fun musicModeSwitchChangesPlaceholder() {
+        org.junit.Assume.assumeTrue("Проверяется в одном стиле", style == Style.ALL.first() && !dark)
+        rule.setContent {
+            VgdTheme(style, Palette.AUTO, dark = dark) {
+                DownloadContent(
+                    jobs = emptyList(), ready = "", allFiles = true, presets = emptyList(), actions = none,
+                    nav = {}, onAllFiles = {},
+                )
+            }
+        }
+        rule.onNodeWithText("Вставь ссылку на видео или плейлист").assertExists()
+        rule.onNodeWithText("Музыка").performClick()
+        rule.onNodeWithText("Вставь ссылку, плейлист или название трека").assertExists()
+    }
+
+    @Test
+    fun musicPresetHiResShowsCaption() {
+        org.junit.Assume.assumeTrue("Проверяется в одном стиле", style == Style.ALL.first() && !dark)
+        rule.setContent {
+            VgdTheme(style, Palette.AUTO, dark = dark) {
+                DownloadContent(
+                    jobs = emptyList(), ready = "", allFiles = true, presets = emptyList(), actions = none,
+                    nav = {}, onAllFiles = {}, initialMode = "music",
+                )
+            }
+        }
+        rule.onNodeWithText("Hi-Res").performClick()
+        rule.onNodeWithText("Турнир 24-bit Hi-Res со всех FLAC-сетей").assertExists()
+    }
+
+    @Test
+    fun musicOptionsShowNoFlacAndRedownload() {
+        org.junit.Assume.assumeTrue("Проверяется в одном стиле", style == Style.ALL.first() && !dark)
+        rule.setContent {
+            VgdTheme(style, Palette.AUTO, dark = dark) {
+                DownloadContent(
+                    jobs = emptyList(), ready = "", allFiles = true, presets = emptyList(), actions = none,
+                    nav = {}, onAllFiles = {}, initialMode = "music",
+                )
+            }
+        }
+        val vertical = rule.onNode(
+            androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange),
+        )
+        vertical.performScrollToNode(hasText("Параметры"))
+        rule.onNodeWithText("Параметры").performClick()
+        vertical.performScrollToNode(hasText("Если нет FLAC"))
+        rule.onNodeWithText("Если нет FLAC").assertExists()
+        vertical.performScrollToNode(hasText("Скачивать заново"))
+        rule.onNodeWithText("Скачивать заново").assertExists()
+    }
+
+    @Test
     fun settings() = shot("$name-settings.png") {
         SettingsContent(
             settings,

@@ -1,12 +1,24 @@
 package io.github.vivegass.vgd
 
-import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
 import androidx.core.content.pm.ShortcutManagerCompat
 import io.github.vivegass.vgd.core.extractUrl
 import io.github.vivegass.vgd.core.settingsJson
+import io.github.vivegass.vgd.ui.Btn
+import io.github.vivegass.vgd.ui.KitButton
+import io.github.vivegass.vgd.ui.Style
+import io.github.vivegass.vgd.ui.VgdTheme
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 
 /**
@@ -14,8 +26,15 @@ import org.json.JSONObject
  * прозрачный экран берёт ссылку и сразу закрывается (как фоновая загрузка на пк).
  * Если телефон спарен с пком («Компьютер по сети» в настройках), ссылка уходит на пк
  * (`POST /lan/add`); пк не отвечает — локальная загрузка не страдает и ставится как обычно.
+ *
+ * Музыкальная ссылка (не «VGD: звук») — быстрый выбор пресета: Высокий / Средний / Hi-Res,
+ * в один тап — в очередь с `audio_only` и пресетом (выбор сохраняется в settings.json).
  */
-class ShareActivity : Activity() {
+class ShareActivity : ComponentActivity() {
+
+    /** один тап — одно действие (повторное нажатие не должно ставить две загрузки) */
+    private var handled = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val url = linkFrom(intent)
@@ -24,11 +43,73 @@ class ShareActivity : Activity() {
         val audio = shortcut == Shortcuts.AUDIO || componentName.className.endsWith(".ShareAudio")
         if (url == null) {
             Toast.makeText(this, R.string.share_no_link, Toast.LENGTH_SHORT).show()
-        } else if (!sendToPc(url, audio)) {
-            Vgd.add(this, url, audio)
-            Shortcuts.used(this, if (audio) Shortcuts.AUDIO else Shortcuts.VIDEO)
-            Toast.makeText(this, if (audio) R.string.share_added_audio else R.string.share_added, Toast.LENGTH_SHORT).show()
+            finish()
+        } else if (audio) {
+            if (!sendToPc(url, true)) {
+                Vgd.add(this, url, true)
+                Shortcuts.used(this, Shortcuts.AUDIO)
+                Toast.makeText(this, R.string.share_added_audio, Toast.LENGTH_SHORT).show()
+            }
+            finish()
+        } else if (runCatching { io.github.vivegass.vgd.core.detectMusicInput(url) }.getOrDefault(false)) {
+            // Музыкальная ссылка — быстрый выбор пресета (в 1 тап, без открытия программы).
+            val paired = runCatching { Lan.paired(JSONObject(settingsJson())) }.getOrDefault(false)
+            setContent {
+                VgdTheme(Style.pref(this), Style.colors(this)) {
+                    AlertDialog(
+                        onDismissRequest = { finish() },
+                        title = { Text("Скачать музыку") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("high" to "Высокий", "medium" to "Средний", "hi_res" to "Hi-Res").forEach { (key, label) ->
+                                    KitButton(label, { addMusic(url, key) }, modifier = Modifier.fillMaxWidth())
+                                }
+                                if (paired) {
+                                    KitButton("Отправить на ПК", {
+                                        if (handled) return@KitButton
+                                        handled = true
+                                        if (!sendToPc(url, true)) localMusic(url) else finish()
+                                    }, kind = Btn.TONAL, modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                        },
+                        confirmButton = { KitButton("Отмена", { finish() }, kind = Btn.TEXT) },
+                    )
+                }
+            }
+        } else {
+            if (!sendToPc(url, false)) {
+                Vgd.add(this, url, false)
+                Shortcuts.used(this, Shortcuts.VIDEO)
+                Toast.makeText(this, R.string.share_added, Toast.LENGTH_SHORT).show()
+            }
+            finish()
         }
+    }
+
+    /** Тап по пресету: сохранить выбор (`music_preset`, `main_mode="music"`) и поставить в очередь. */
+    private fun addMusic(url: String, key: String) {
+        if (handled) return
+        handled = true
+        runCatching {
+            val o = JSONObject(settingsJson())
+            o.put("music_preset", key)
+            o.put("main_mode", "music")
+            io.github.vivegass.vgd.core.saveSettingsJson(o.toString())
+            Vgd.coreOrNull()?.reloadSettings()
+        }
+        Vgd.addWith(this, url, JSONObject().put("audio_only", true).put("music_preset", key).toString())
+        Shortcuts.used(this, Shortcuts.AUDIO)
+        Toast.makeText(this, R.string.share_added_audio, Toast.LENGTH_SHORT).show()
+        finish()
+    }
+
+    /** Пк не принял — поставить локально с сохранённым пресетом (тост «пк не отвечает» уже показан). */
+    private fun localMusic(url: String) {
+        val key = runCatching { JSONObject(settingsJson()).optString("music_preset") }.getOrDefault("").ifEmpty { "high" }
+        Vgd.addWith(this, url, JSONObject().put("audio_only", true).put("music_preset", key).toString())
+        Shortcuts.used(this, Shortcuts.AUDIO)
+        Toast.makeText(this, R.string.share_added_audio, Toast.LENGTH_SHORT).show()
         finish()
     }
 
