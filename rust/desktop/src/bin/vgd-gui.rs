@@ -22,6 +22,8 @@ use vgd::theme::{self, Rgb, Theme};
 
 #[path = "gui/appearance.rs"]
 mod appearance;
+#[path = "gui/music_guide.rs"]
+mod music_guide;
 #[path = "gui/settings_ui.rs"]
 mod settings_ui;
 #[path = "gui/ui_kit.rs"]

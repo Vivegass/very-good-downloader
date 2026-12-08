@@ -319,6 +319,59 @@ pub fn netease_ready(s: &Settings) -> bool {
     true
 }
 
+/// Пять базовых источников для шпаргалки на главном экране: ключ и подпись.
+pub const BASE_SOURCES: [(&str, &str); 5] = [
+    ("vk", "вк"),
+    ("yandex", "яндекс музыка"),
+    ("soulseek", "soulseek"),
+    ("khinsider", "khinsider"),
+    ("bandcamp", "bandcamp"),
+];
+
+/// Один базовый источник в шпаргалке.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadinessItem {
+    pub key: &'static str,
+    pub name: &'static str,
+    /// подключён и готов отдавать звук
+    pub ready: bool,
+}
+
+/// Готовность базовых источников — для плашки под пресетами и для шпаргалки.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadinessSummary {
+    pub items: Vec<ReadinessItem>,
+    /// сколько базовых источников подключено
+    pub ready: usize,
+    pub total: usize,
+}
+
+/// Сколько базовых источников готовы прямо сейчас.
+/// Bandcamp считается подключённым только со входом (`bc_acc` + кука `identity`):
+/// бесплатные $0-релизы работают и без него, но купленные — нет.
+pub fn readiness_summary(s: &Settings) -> ReadinessSummary {
+    let items: Vec<ReadinessItem> = BASE_SOURCES
+        .iter()
+        .map(|(key, name)| {
+            let ready = match *key {
+                "bandcamp" => s.bc_acc && logged_in("bandcamp"),
+                other => active(s, other),
+            };
+            ReadinessItem {
+                key,
+                name,
+                ready,
+            }
+        })
+        .collect();
+    let ready = items.iter().filter(|i| i.ready).count();
+    ReadinessSummary {
+        total: items.len(),
+        ready,
+        items,
+    }
+}
+
 /// Lossless-формат («как есть» / flac): в обычном режиме P2P-источники автоматически
 /// поднимаются наверх очереди (soulseek → трекеры), чтобы сначала брался оригинальный FLAC.
 pub fn lossless(s: &Settings) -> bool {
