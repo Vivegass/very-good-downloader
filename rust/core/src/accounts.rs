@@ -357,11 +357,7 @@ pub fn readiness_summary(s: &Settings) -> ReadinessSummary {
                 "bandcamp" => s.bc_acc && logged_in("bandcamp"),
                 other => active(s, other),
             };
-            ReadinessItem {
-                key,
-                name,
-                ready,
-            }
+            ReadinessItem { key, name, ready }
         })
         .collect();
     let ready = items.iter().filter(|i| i.ready).count();
@@ -375,7 +371,7 @@ pub fn readiness_summary(s: &Settings) -> ReadinessSummary {
 /// Lossless-формат («как есть» / flac): в обычном режиме P2P-источники автоматически
 /// поднимаются наверх очереди (soulseek → трекеры), чтобы сначала брался оригинальный FLAC.
 pub fn lossless(s: &Settings) -> bool {
-    matches!(s.music_format.as_str(), "flac" | "best")
+    matches!(s.audio_format().as_str(), "flac" | "best")
 }
 
 /// Порядок из настроек для обычного режима и редактора: недостающее — в конце.

@@ -3,8 +3,8 @@
 
 pub mod accounts;
 pub mod appinfo;
-pub mod bench;
 pub mod bandcamp_dl;
+pub mod bench;
 pub mod catalog;
 pub mod deezer_dl;
 pub mod downloader;
@@ -19,6 +19,7 @@ pub mod net;
 pub mod netease_gw;
 #[cfg(feature = "p2p")]
 pub mod p2p;
+pub mod pool_breaker;
 pub mod query;
 pub mod queue;
 pub mod settings;

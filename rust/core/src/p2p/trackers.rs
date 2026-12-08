@@ -187,7 +187,7 @@ pub fn search_trackers(query: &str, timeout: Duration) -> Result<Vec<TrackerHit>
         hits.extend(search_bitsearch(&text, deadline));
     }
 
-    let mut out = rank(dedupe(hits));
+    let mut out = rank(dedupe(drop_lossy_titles(hits)));
 
     // 4. Слабый результат либо нативный скрипт (CJK/кириллица) в запросе —
     //    расширяем запрос алиасами MusicBrainz: Romaji «Aoi Eir» ↔ «藍井エイル»,
@@ -216,7 +216,34 @@ pub fn search_trackers(query: &str, timeout: Duration) -> Result<Vec<TrackerHit>
         }
         out = rank(dedupe(out));
     }
+    // Расширенные запросы добавили новые раздачи — ещё раз отбрасываем lossy-заголовки.
+    out.retain(|h| lossless_title_ok(&h.name));
     Ok(out)
+}
+
+/// Отсев lossy/не-музыкальных раздач по названию — до скачивания метаданных.
+fn drop_lossy_titles(hits: Vec<TrackerHit>) -> Vec<TrackerHit> {
+    hits.into_iter()
+        .filter(|h| lossless_title_ok(&h.name))
+        .collect()
+}
+
+/// Раздача с явным lossy или не-музыкой в названии (MP3, 320kbps, AAC, M4B,
+/// Audiobook) отбрасывается сразу — torrents-источник в каскаде не должен
+/// ждать метаданных раздачи, чтобы узнать, что там mp3. Если рядом с пометкой
+/// всё же написано «FLAC» (сборник «FLAC + MP3 320»), раздача остаётся.
+pub fn lossless_title_ok(name: &str) -> bool {
+    let tokens: Vec<String> = name
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect();
+    let bad = ["mp3", "320kbps", "aac", "m4b", "audiobook"];
+    let has_bad = tokens.iter().any(|w| bad.contains(&w.as_str()))
+        || tokens.windows(2).any(|w| w == ["320", "kbps"]);
+    let has_flac = tokens.iter().any(|w| w == "flac");
+    !has_bad || has_flac
 }
 
 /// Остаток бюджета; `None` — время вышло.
@@ -1035,6 +1062,28 @@ pub fn pick_track_file(query: &SearchQuery, files: &[super::TorrentFile]) -> Opt
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Lossy-заголовки отбрасываются до скачивания метаданных; FLAC рядом спасает.
+    #[test]
+    fn lossy_titles_are_dropped_flac_titles_survive() {
+        // Явный lossy в названии — мимо.
+        for bad in [
+            "Artist - Album (2011) [MP3 320]",
+            "Artist - Album 320kbps",
+            "Artist - Album [320 kbps] CBR",
+            "Artist - Album AAC 256",
+            "Artist - Audiobook Chapter 1",
+            "Book Title M4B",
+        ] {
+            assert!(!lossless_title_ok(bad), "должен быть отброшен: {bad}");
+        }
+        // FLAC рядом с пометкой lossy — сборник «FLAC + MP3»: оставляем.
+        assert!(lossless_title_ok("Artist - Album FLAC + MP3 320"));
+        assert!(lossless_title_ok("Artist - Album [FLAC 24/96]"));
+        // Без пометок судить нельзя — оставляем (решают спектр и метаданные).
+        assert!(lossless_title_ok("Artist - Album (2011)"));
+        assert!(lossless_title_ok("Artist - Album [24bit Hi-Res]"));
+    }
 
     fn file(index: usize, name: &str, size: u64) -> super::super::TorrentFile {
         super::super::TorrentFile {

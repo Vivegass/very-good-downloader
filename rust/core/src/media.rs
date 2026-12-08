@@ -171,6 +171,185 @@ pub fn fmt_eta(s: f64) -> String {
     }
 }
 
+// ---------- реальная разрядность и апсэмпл (турнир Hi-Res, bench.rs) ----------
+
+/// Эффективная разрядность по сэмплам `s32le` (как отдаёт ffmpeg `-f s32le`:
+/// 16-bit — левым сдвигом <<16, 24-bit — <<8, 32-bit — как есть).
+///
+/// Логика: значимые биты ищем снизу. Если все сэмплы кратны 2^16 (младшие 16 бит
+/// нули) — реально 16 бит независимо от заявленных 24/32. Если заявлено 32, а
+/// младшие 8 бит нули, но бит 8..16 живёт — реальная 24. Тишина (все нули) —
+/// неопределённость: возвращаем заявленную без флага padding.
+pub fn effective_bit_depth(samples: &[i32], declared: u32) -> (u32, bool) {
+    if declared <= 16 || samples.iter().all(|s| *s == 0) {
+        return (declared, false);
+    }
+    let any_low16 = samples.iter().any(|s| s & 0xFFFF != 0);
+    if !any_low16 {
+        return (16, true);
+    }
+    if declared >= 32 {
+        let any_low8 = samples.iter().any(|s| s & 0xFF != 0);
+        if !any_low8 {
+            return (24, true);
+        }
+    }
+    (declared, false)
+}
+
+/// Есть ли реальная энергия выше 23 кГц (иначе полка ресемплера из 44,1 кГц).
+/// `samples` — моно в нативной частоте файла. Порог: верх тише полосы 16–20 кГц
+/// больше чем на 55 дБ — считаем апсэмплом (настоящий Hi-Res мастер шум верхов имеет).
+pub fn is_upsampled_hires(samples: &[f32], sample_rate: u32) -> bool {
+    if sample_rate < 88_200 || samples.len() < 8192 {
+        return false;
+    }
+    let nyq = sample_rate as f64 / 2.0;
+    let n = 8192usize;
+    let half = n / 2;
+    let hann: Vec<f32> = (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos())
+        .collect();
+    let mut psd = vec![0f64; half + 1];
+    let mut frames = 0usize;
+    let mut pos = 0usize;
+    while pos + n <= samples.len() && frames < 64 {
+        let mut re: Vec<f32> = samples[pos..pos + n]
+            .iter()
+            .zip(&hann)
+            .map(|(s, w)| s * w)
+            .collect();
+        let mut im = vec![0f32; n];
+        crate::fingerprint::fft(&mut re, &mut im);
+        for (k, v) in psd.iter_mut().enumerate() {
+            *v += (re[k] * re[k] + im[k] * im[k]) as f64;
+        }
+        frames += 1;
+        pos += half;
+    }
+    if frames == 0 {
+        return false;
+    }
+    let bin = |f: f64| ((f / nyq) * half as f64).round() as usize;
+    let band = |lo: f64, hi: f64| -> f64 {
+        let (a, b) = (bin(lo).min(half), bin(hi).min(half));
+        if b <= a {
+            0.0
+        } else {
+            psd[a..b].iter().sum::<f64>() / (b - a) as f64
+        }
+    };
+    let reference = band(16_000.0, 20_000.0);
+    let highs = band(23_000.0, nyq - 500.0);
+    if reference <= 0.0 {
+        return false;
+    }
+    let db = 10.0 * (highs.max(1e-300) / reference).log10();
+    db < -55.0
+}
+
+/// Реальное качество аудиофайла для турнира Hi-Res: разрядность после отсева
+/// пустого padding'а, частота, флаги фейкового «24-bit» и апсэмпла.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioQuality {
+    /// Эффективная разрядность (`effective_bit_depth`): padded 24-bit разжалован до 16.
+    pub bit_depth: u32,
+    /// Частота дискретизации, Гц (0 — не удалось прочитать).
+    pub sample_rate: u32,
+    /// Заявленный 24/32-bit оказался пустым padding'ом.
+    pub padded: bool,
+    /// Частота выше 88,2 кГц, но энергии >23 кГц нет — апсэмпл.
+    pub upsampled: bool,
+}
+
+/// Ранг качества в турнире Hi-Res (чем больше — тем лучше):
+/// 4 — честный 24-bit при >= 88,2 кГц (не апсэмпл); 3 — честный 24-bit при 44,1/48 кГц;
+/// 2 — честный 16-bit при >= 88,2 кГц; 1 — честный 16-bit при 44,1/48 кГц
+/// (включая разжалованный padded-«24-bit»).
+pub fn hires_rank(q: &AudioQuality) -> u8 {
+    let true24 = q.bit_depth >= 24;
+    let hires_rate = q.sample_rate >= 88_200;
+    match (true24, hires_rate && !q.upsampled) {
+        (true, true) => 4,
+        (true, false) => 3,
+        (false, true) => 2,
+        (false, false) => 1,
+    }
+}
+
+/// Короткое описание качества для журнала турнира: «честный 24-bit / 96 кГц»,
+/// «padded 24-bit (реально 16 бит) / 44.1 кГц», «апсэмпл 16-bit / 96 кГц».
+pub fn hires_quality_text(q: &AudioQuality) -> String {
+    let khz = if q.sample_rate % 1000 == 0 {
+        format!("{}", q.sample_rate / 1000)
+    } else {
+        format!("{:.1}", q.sample_rate as f64 / 1000.0)
+    };
+    let bits = if q.padded {
+        "padded 24-bit (реально 16 бит)".to_string()
+    } else if q.upsampled {
+        format!("апсэмпл {}-bit", q.bit_depth)
+    } else {
+        format!("честный {}-bit", q.bit_depth)
+    };
+    format!("{bits} / {khz} кГц")
+}
+
+/// Декодировать 10 секунд из середины в s32le (все каналы, без микса: микс вниз
+/// в моно добавит младшие биты и убьёт детектор padding).
+pub fn decode_s32_middle(path: &Path, duration_s: f64) -> Option<Vec<i32>> {
+    let start = ((duration_s - 10.0) / 2.0).max(0.0);
+    let out = command(tool("ffmpeg"))
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-ss",
+            &format!("{start:.3}"),
+            "-i",
+        ])
+        .arg(path)
+        .args(["-t", "10", "-vn", "-f", "s32le", "-"])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 16 {
+        return None;
+    }
+    Some(
+        out.stdout
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    )
+}
+
+/// Моно в нативной частоте для спектрального апсэмпл-чека.
+pub fn decode_f32_middle(path: &Path, duration_s: f64) -> Option<Vec<f32>> {
+    let start = ((duration_s - 10.0) / 2.0).max(0.0);
+    let out = command(tool("ffmpeg"))
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-ss",
+            &format!("{start:.3}"),
+            "-i",
+        ])
+        .arg(path)
+        .args(["-t", "10", "-vn", "-ac", "1", "-f", "f32le", "-"])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 16 {
+        return None;
+    }
+    Some(
+        out.stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    )
+}
+
 // ---------- спектральная проверка lossless («отсеивать фейковый flac») ----------
 
 /// Длина кадра анализа: 8192 отсчёта (~0,19 с) — бин ~5–6 Гц при 44,1/48 кГц.
@@ -539,5 +718,75 @@ mod tests {
             .map(|s| s * 0.02)
             .collect();
         assert_eq!(spectral_verdict(44_100, &windows_of(&x)), AfVerdict::Quiet);
+    }
+
+    // ---------- турнир Hi-Res: ранги качества ----------
+
+    #[test]
+    fn hires_rank_orders_real_quality() {
+        let q = |bits: u32, rate: u32, padded: bool, upsampled: bool| AudioQuality {
+            bit_depth: bits,
+            sample_rate: rate,
+            padded,
+            upsampled,
+        };
+        // Ранг 4: честный 24-bit при >= 88,2 кГц, не апсэмпл.
+        assert_eq!(hires_rank(&q(24, 96_000, false, false)), 4);
+        assert_eq!(hires_rank(&q(24, 176_400, false, false)), 4);
+        // Ранг 3: честный 24-bit при 44,1/48 кГц.
+        assert_eq!(hires_rank(&q(24, 48_000, false, false)), 3);
+        assert_eq!(hires_rank(&q(24, 44_100, false, false)), 3);
+        // Апсэмпл 24/96 — только ранг 3 (частота настоящая не была).
+        assert_eq!(hires_rank(&q(24, 96_000, false, true)), 3);
+        // Ранг 2: честный 16-bit при >= 88,2 кГц.
+        assert_eq!(hires_rank(&q(16, 88_200, false, false)), 2);
+        // Ранг 1: честный 16-bit при 44,1/48 кГц и lossy-кандидат (без разрядности).
+        assert_eq!(hires_rank(&q(16, 44_100, false, false)), 1);
+        assert_eq!(hires_rank(&q(0, 44_100, false, false)), 1);
+    }
+
+    /// Побеждает честный 24/96, а не padded «24-bit» с нулями в младших 8 битах:
+    /// тот разжалован до честного 16-bit (ранг 1).
+    #[test]
+    fn true_24_96_beats_padded_24_48() {
+        // NetEase-подделка: заявленные 24 бита, младшие 8 нулевые, 16 реально живут.
+        let padded_samples: Vec<i32> = [1i32 << 16, 2 << 16, -3 << 16, 12345 << 16].to_vec();
+        let (bits, padded) = effective_bit_depth(&padded_samples, 24);
+        assert_eq!((bits, padded), (16, true), "padded 24-bit разжалован до 16");
+        let fake = AudioQuality {
+            bit_depth: bits,
+            sample_rate: 48_000,
+            padded,
+            upsampled: false,
+        };
+        let real = AudioQuality {
+            bit_depth: 24,
+            sample_rate: 96_000,
+            padded: false,
+            upsampled: false,
+        };
+        assert_eq!(hires_rank(&fake), 1);
+        assert_eq!(hires_rank(&real), 4);
+        assert!(hires_rank(&real) > hires_rank(&fake));
+        // Текст для журнала турнира.
+        assert_eq!(hires_quality_text(&real), "честный 24-bit / 96 кГц");
+        assert_eq!(
+            hires_quality_text(&fake),
+            "padded 24-bit (реально 16 бит) / 48 кГц"
+        );
+    }
+
+    #[test]
+    fn effective_bit_depth_basics() {
+        // Честные 16 бит отдаёт ffmpeg сдвигом <<16 — заявлено 16, разжалования нет.
+        assert_eq!(effective_bit_depth(&[1 << 16, 2 << 16], 16), (16, false));
+        // Тишина — неопределённость, заявили как есть.
+        assert_eq!(effective_bit_depth(&[0, 0, 0], 24), (24, false));
+        // 32-бит с нулевыми младшими 8 битами — реальная 24 с padding.
+        let s32_as_24: Vec<i32> = [1i32 << 8, 2 << 8, -3 << 8].to_vec();
+        assert_eq!(effective_bit_depth(&s32_as_24, 32), (24, true));
+        // Честные 24 бита (бит 0..8 живёт) — без флага.
+        let real24: Vec<i32> = [1i32 << 8 | 1, 2 << 8 | 2, -3 << 8 | 3].to_vec();
+        assert_eq!(effective_bit_depth(&real24, 24), (24, false));
     }
 }

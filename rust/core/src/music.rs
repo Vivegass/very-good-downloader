@@ -2078,8 +2078,12 @@ pub fn matches(
     hit * 3 >= words.len() * 2
 }
 
-/// Папка для музыки: <папка загрузок>\Музыка.
+/// Папка для музыки: своя `music_out_dir`, если задана, иначе <папка загрузок>\Музыка.
 pub fn music_root(s: &Settings) -> PathBuf {
+    let own = s.music_out_dir.trim();
+    if !own.is_empty() {
+        return PathBuf::from(own);
+    }
     PathBuf::from(&s.out_dir).join("Музыка")
 }
 
