@@ -142,6 +142,7 @@ fn source_label(kind: &str) -> &'static str {
         "netease" => "NetEase",
         "zvuk" => "Звук",
         "bandcamp" => "Bandcamp",
+        "hitmoz" => "Hitmoz",
         _ => "YouTube",
     }
 }
@@ -1531,6 +1532,12 @@ impl Downloader {
                 self.cascade(kind, "skipped", "участвует только в flac/«как есть»");
                 continue;
             }
+            // Hitmoz отдаёт только lossy MP3 — в строгом lossless-проходе «высокого»
+            // пропускается (в Medium/lossy-фоллбэке yandex_strict == false и он работает).
+            if kind == "hitmoz" && yandex_strict {
+                self.cascade(kind, "skipped", "hitmoz — только lossy (MP3)");
+                continue;
+            }
             match kind {
                 // В обычном режиме исходный VK/Яндекс уже пробовали выше. В строгом — ищем на его позиции.
                 "vk" if !self.s.custom_source_priority && t.key.starts_with("vk:") => {}
@@ -1541,9 +1548,11 @@ impl Downloader {
                 "soulseek" | "trackers" if !base.is_empty() => {
                     queries.push((kind, label, base.clone()))
                 }
-                // Deezer, Hi-Res шлюз, KHInsider, Internet Archive, NetEase, Звук и Bandcamp
-                // качают напрямую через свои страницы/API — строка поиска им нужна только внутри.
-                "deezer" | "hires" | "khinsider" | "ia" | "netease" | "zvuk" | "bandcamp" => {
+                // Deezer, Hi-Res шлюз, KHInsider, Internet Archive, NetEase, Звук,
+                // Bandcamp и Hitmoz качают напрямую через свои страницы/API —
+                // строка поиска им нужна только внутри.
+                "deezer" | "hires" | "khinsider" | "ia" | "netease" | "zvuk" | "bandcamp"
+                | "hitmoz" => {
                     queries.push((kind, label, base.clone()))
                 }
                 _ => {
@@ -1813,6 +1822,31 @@ impl Downloader {
                                 }
                             }
                         }
+                        Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m)) => {
+                            self.log(format!("{label}: {}", first_line(&m)));
+                            self.cascade(kind, "failed", first_line(&m));
+                            last_err = m;
+                        }
+                    }
+                    continue;
+                }
+                // Hitmoz: зеркала с прямыми MP3, без входа. Теги ставит сама
+                // track-функция; спектральная проверка для lossy MP3 не нужна.
+                if kind == "hitmoz" {
+                    self.p.message = format!("Ищу на {label}: {}", want.display());
+                    self.emit();
+                    match self.music_hitmoz_track(&want, num, dir, name) {
+                        Ok(g) => match self.sample_check(&mut sample, &want, &g.path, label) {
+                            Ok(_) => {
+                                self.cascade(kind, "ok", format!("взял с {label}"));
+                                break 'search Ok(g);
+                            }
+                            Err(reason) => {
+                                self.cascade(kind, "failed", reason.clone());
+                                last_err = reason;
+                            }
+                        },
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
                             self.log(format!("{label}: {}", first_line(&m)));
@@ -2799,6 +2833,48 @@ impl Downloader {
             path: dst,
             from: "KHInsider".into(),
             url: page_url.to_string(),
+        })
+    }
+
+    /// Трек Hitmoz: поиск по зеркалам → первый подходящий MP3 → скачивание
+    /// с проверкой магии и длительности. Теги ставятся здесь же (прямой файл).
+    fn music_hitmoz_track(
+        &mut self,
+        want: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+    ) -> R<Got> {
+        let _ = std::fs::create_dir_all(dir);
+        let hits = crate::hitmoz_dl::search(&want.artist, &want.title).map_err(DlError::Failed)?;
+        // Совпадение по словам названия/исполнителя и длительности; обе длительности
+        // известны — жёсткое окно ±4 с (у каталога точные хронометражи).
+        let mut cands: Vec<crate::hitmoz_dl::HitmozHit> = hits
+            .into_iter()
+            .filter(|h| music::matches(want, &h.title, &h.artist, h.duration))
+            .filter(|h| match (want.duration, h.duration) {
+                (Some(a), Some(b)) => (a - b).abs() <= 4.0,
+                _ => true,
+            })
+            .collect();
+        if cands.is_empty() {
+            return fail("на Hitmoz похожего не нашлось");
+        }
+        let hit = cands.remove(0);
+        let dst = dir.join(format!("{}.mp3", track_stem(want, name)));
+        self.p.message = format!("Скачиваю с Hitmoz: {}", want.display());
+        self.emit();
+        crate::hitmoz_dl::download_hit(&hit, &dst, want.duration).map_err(DlError::Failed)?;
+        self.tag_direct_file(&dst, want, num, "Hitmoz (MP3)");
+        self.log(format!("«{}» — взял с Hitmoz (MP3).", want.display()));
+        Ok(Got {
+            path: dst,
+            from: "Hitmoz (MP3)".into(),
+            url: if hit.page_url.is_empty() {
+                hit.url
+            } else {
+                hit.page_url
+            },
         })
     }
 
@@ -4378,6 +4454,10 @@ impl Downloader {
                 me.music_bandcamp_track(want, num, dir, None)
                     .map_err(bench_dl_string)
             }),
+            "hitmoz" => self.bench_direct(dir, phases, |me| {
+                me.music_hitmoz_track(want, num, dir, None)
+                    .map_err(bench_dl_string)
+            }),
             #[cfg(feature = "p2p")]
             "soulseek" | "trackers" => {
                 let query = crate::p2p::SearchQuery {
@@ -4995,13 +5075,16 @@ fn lrc_to_plain(lrc: &str) -> String {
 
 // ---------- пресеты качества (CONTRACT.md 2.1) ----------
 
-/// Быстрые lossy-источники: yandex (as-is) → vk → soundcloud → youtube → ytmusic,
-/// без неактивных аккаунтов (у SoundCloud и YouTube поиск работает и без входа).
+/// Быстрые lossy-источники: yandex (as-is) → vk → hitmoz → soundcloud → youtube → ytmusic,
+/// без неактивных аккаунтов (у SoundCloud, YouTube и Hitmoz поиск работает и без входа).
 /// Это и весь каскад «среднего», и эшелон 3 «высокого»/фоллбэк турнира.
 fn lossy_order(s: &crate::settings::Settings) -> Vec<&'static str> {
-    ["yandex", "vk", "soundcloud", "youtube", "ytmusic"]
+    ["yandex", "vk", "hitmoz", "soundcloud", "youtube", "ytmusic"]
         .into_iter()
-        .filter(|k| crate::accounts::active(s, k) || matches!(*k, "soundcloud" | "youtube"))
+        .filter(|k| {
+            crate::accounts::active(s, k)
+                || matches!(*k, "hitmoz" | "soundcloud" | "youtube")
+        })
         .collect()
 }
 
@@ -5445,8 +5528,9 @@ mod tests {
     #[test]
     fn medium_preset_routes_native_lossy_only() {
         let s = Settings::default();
-        // Без аккаунтов остаются источники без входа.
-        assert_eq!(lossy_order(&s), vec!["soundcloud", "youtube"]);
+        // Без аккаунтов остаются источники без входа; hitmoz активен всегда
+        // и стоит до soundcloud/youtube (после vk).
+        assert_eq!(lossy_order(&s), vec!["hitmoz", "soundcloud", "youtube"]);
         // Порядок при активных аккаунтах не проверяем (нужен вход в VK/Яндекс) —
         // главное, что heavy-источники в order не попадают никогда.
         assert!(!lossy_order(&s).iter().any(|k| {
@@ -5476,6 +5560,8 @@ mod tests {
             "эшелон 1 до эшелона 2: {order:?}"
         );
         assert!(order.contains(&"hires"));
+        // Hitmoz — только lossy: в строгом FLAC-каскаде «высокого» его нет.
+        assert!(!order.contains(&"hitmoz"));
         // Без Torznab трекеров в «высоком» нет (публичные дают 1.7% хитов за 20–79 с).
         assert!(!order.contains(&"trackers"));
         // С Torznab — есть.

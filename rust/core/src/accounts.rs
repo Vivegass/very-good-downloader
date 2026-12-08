@@ -233,6 +233,8 @@ pub enum MusicSource {
     Zvuk,
     /// Bandcamp: $0/`Free Download` и купленные (с `bc_acc` и кукой `identity`) релизы — настоящий FLAC.
     Bandcamp,
+    /// Hitmoz: каталог с прямыми MP3 (зеркала hitmoz.org/…), без входа, только lossy.
+    Hitmoz,
 }
 
 impl MusicSource {
@@ -253,6 +255,7 @@ impl MusicSource {
             Self::Netease => "netease",
             Self::Zvuk => "zvuk",
             Self::Bandcamp => "bandcamp",
+            Self::Hitmoz => "hitmoz",
         }
     }
 
@@ -275,6 +278,7 @@ impl MusicSource {
             "netease" => Self::Netease,
             "zvuk" => Self::Zvuk,
             "bandcamp" => Self::Bandcamp,
+            "hitmoz" => Self::Hitmoz,
             _ => return None,
         })
     }
@@ -290,8 +294,9 @@ impl MusicSource {
 /// netease — GD Studio Music API (бесплатный шлюз, lossless только настоящий FLAC), MUSIC_U и VGD_NETEASE_GATEWAYS — резерв/override;
 /// `zvuk` — прямой FLAC «Звука», активен только при заданном `zvuk_token`;
 /// `bandcamp` — $0 и купленные релизы Bandcamp (настоящий FLAC), активен всегда:
-/// бесплатные отдают FLAC и без входа, платные без входа отсекаются за секунды.
-pub const SOURCES: [(&str, &str); 15] = [
+/// бесплатные отдают FLAC и без входа, платные без входа отсекаются за секунды;
+/// `hitmoz` — прямые MP3 (зеркала hitmoz.org/…), без входа, только lossy.
+pub const SOURCES: [(&str, &str); 16] = [
     ("vk", "VK"),
     ("yandex", "Яндекс Музыка"),
     ("ytmusic", "YouTube Music"),
@@ -307,6 +312,7 @@ pub const SOURCES: [(&str, &str); 15] = [
     ("netease", "NetEase"),
     ("zvuk", "Звук"),
     ("bandcamp", "Bandcamp"),
+    ("hitmoz", "Hitmoz (MP3)"),
 ];
 
 /// P2P-источники доступны в сборках ПК и Android с фичей `p2p`.
@@ -343,6 +349,9 @@ fn active_in(s: &Settings, kind: &str, khinsider_ready: bool) -> bool {
         // купленные. Платный некуюпленный релиз поиск отсекает мгновенно (см.
         // `bandcamp_dl`), не качая превью.
         "bandcamp" => true,
+        // Hitmoz — каталог с прямыми MP3: работает без входа (и только в lossy,
+        // решает маршрутизация в загрузчике).
+        "hitmoz" => true,
         _ => false,
     }
 }
@@ -572,7 +581,8 @@ mod tests {
                 "ia",
                 "netease",
                 "zvuk",
-                "bandcamp"
+                "bandcamp",
+                "hitmoz"
             ]
         );
     }
@@ -617,22 +627,30 @@ mod tests {
             MusicSource::parse("bandcamp").map(MusicSource::key),
             Some("bandcamp")
         );
+        // Hitmoz — 16-й источник, в конце списка после bandcamp; работает без входа.
+        assert_eq!(MusicSource::parse("hitmoz"), Some(MusicSource::Hitmoz));
+        assert_eq!(
+            MusicSource::parse("hitmoz").map(MusicSource::key),
+            Some("hitmoz")
+        );
         // Разбор не зависит от порядка в SOURCES: явный match по ключу.
         assert_eq!(MusicSource::parse("vk"), Some(MusicSource::Vk));
         assert_eq!(MusicSource::parse("hires"), Some(MusicSource::Hires));
         assert_eq!(MusicSource::parse("bogus"), None);
         assert_eq!(MusicSource::parse(""), None);
         assert_eq!(MusicSource::parse("неизвестный"), None);
-        // Новые ключи — в конце SOURCES, после hires; Bandcamp — 15-й и последний.
+        // Новые ключи — в конце SOURCES, после hires; hitmoz — 16-й и последний.
         let keys: Vec<&str> = SOURCES.iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys.len(), 15);
-        assert_eq!(keys.last(), Some(&"bandcamp"));
+        assert_eq!(keys.len(), 16);
+        assert_eq!(keys.last(), Some(&"hitmoz"));
         assert_eq!(
-            &keys[keys.len() - 6..],
-            &["hires", "khinsider", "ia", "netease", "zvuk", "bandcamp"]
+            &keys[keys.len() - 7..],
+            &["hires", "khinsider", "ia", "netease", "zvuk", "bandcamp", "hitmoz"]
         );
-        // Bandcamp активен всегда (и без входа: $0 релизы), в отличие от zvuk.
+        // Bandcamp активен всегда (и без входа: $0 релизы), hitmoz — тоже;
+        // в отличие от zvuk.
         assert!(active(&Settings::default(), "bandcamp"));
+        assert!(active(&Settings::default(), "hitmoz"));
         // zvuk активен только с токеном; netease работает без входа.
         let s = Settings::default();
         assert!(!active(&s, "zvuk"));
@@ -670,10 +688,12 @@ mod tests {
         assert_eq!(source_order_in(&s, false)[0], "soulseek");
         assert_eq!(source_order_in(&s, false)[1], "trackers");
         // NetEase и Bandcamp активны по умолчанию (GD Studio и $0 Bandcamp) —
-        // идут сразу после P2P, перед пассивными источниками.
+        // идут сразу после P2P, Hitmoz (тоже без входа) рядом с ними,
+        // перед пассивными источниками.
         assert_eq!(source_order_in(&s, false)[2], "netease");
         assert_eq!(source_order_in(&s, false)[3], "bandcamp");
-        assert_eq!(source_order_in(&s, false)[4], "ytmusic");
+        assert_eq!(source_order_in(&s, false)[4], "hitmoz");
+        assert_eq!(source_order_in(&s, false)[5], "ytmusic");
 
         // В сжатом формате автоподъёма нет; сам P2P-запрос пропускается загрузчиком.
         let s = Settings {
