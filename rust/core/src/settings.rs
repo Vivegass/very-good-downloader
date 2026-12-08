@@ -276,6 +276,10 @@ pub struct Settings {
     /// Развёрнутая подсказка-шпаргалка под пресетами скрыта (остался чип «? гид»).
     #[serde(default)]
     pub guide_dismissed: bool,
+    /// «фиты, ремиксы и каверы»: разрешать версии with/feat/remix/mix/cover,
+    /// которых не было в запросе (по умолчанию строго отсекаются).
+    #[serde(default)]
+    pub allow_variants: bool,
 }
 
 /// Что можно поменять пресетом или у отдельной ссылки (имена полей Settings).
@@ -358,6 +362,9 @@ pub struct JobOpts {
     /// проверка звука и спектра (анти-фейк + fingerprint)
     #[serde(default)]
     pub verify_audio: Option<bool>,
+    /// «фиты, ремиксы и каверы» на эту задачу (`None` — значение из настроек)
+    #[serde(default)]
+    pub allow_variants: Option<bool>,
     /// структура папки на эту задачу
     #[serde(default)]
     pub music_folder_layout: Option<MusicFolderLayout>,
@@ -468,6 +475,7 @@ impl Default for Settings {
             music_folder_layout: MusicFolderLayout::Playlist,
             music_out_dir: String::new(),
             guide_dismissed: false,
+            allow_variants: false,
             theme: String::new(),
         }
     }

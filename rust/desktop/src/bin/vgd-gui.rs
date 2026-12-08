@@ -542,6 +542,9 @@ struct MusicDraft {
     lyrics_lrc: bool,
     no_flac_action: NoFlacAction,
     verify_audio: bool,
+    /// «фиты, ремиксы и каверы»: разрешать версии with/feat/remix/cover,
+    /// которых не было в запросе (по умолчанию строго отсекаются).
+    allow_variants: bool,
     folder_layout: MusicFolderLayout,
     /// своя папка музыки на эти ссылки ("" — подпапка «Музыка» в папке загрузок)
     out_dir: String,
@@ -554,6 +557,7 @@ impl MusicDraft {
             lyrics_lrc: s.lyrics_lrc,
             no_flac_action: s.no_flac_action,
             verify_audio: s.verify_audio,
+            allow_variants: s.allow_variants,
             folder_layout: s.music_folder_layout,
             out_dir: s.music_out_dir.clone(),
         }
@@ -576,6 +580,7 @@ impl MusicDraft {
             || self.lyrics_lrc != base.lyrics_lrc
             || self.no_flac_action != base.no_flac_action
             || self.verify_audio != base.verify_audio
+            || self.allow_variants != base.allow_variants
             || self.folder_layout != base.folder_layout
             || self.out_dir != base.out_dir
     }
@@ -953,6 +958,7 @@ impl App {
                 _ => Some(self.music_draft.no_flac_action),
             };
             o.verify_audio = Some(self.music_draft.verify_audio);
+            o.allow_variants = Some(self.music_draft.allow_variants);
             o.music_folder_layout = Some(self.music_draft.folder_layout);
             o.lyrics_lrc = Some(self.music_draft.lyrics_lrc);
             o.music_out_dir = Some(self.music_draft.out_dir.clone());
@@ -2045,9 +2051,9 @@ downloader"
                         ui.scope(|ui| {
                             ui.set_max_width(omni_w);
                             let hint: &str = if mode_before == MainMode::Music {
-                                "вставь ссылку, плейлист или название трека — несколько с новой строки"
+                                "вставь ссылку, плейлист или название трека"
                             } else {
-                                "вставь ссылку на видео или плейлист — несколько можно с новой строки"
+                                "вставь ссылку на видео или плейлист"
                             };
                             ui_kit::SearchBar::omnibox(
                                 egui::Id::unique("urls"),
@@ -2628,6 +2634,15 @@ downloader"
             row(ui, "проверка звука и спектра", "отпечаток (~0,7 с на трек) отсекает каверы и чужие записи, спектральная проверка — фейковые «FLAC», собранные из mp3.", |ui| {
                 toggle(ui, &mut draft.verify_audio);
             });
+            divider(ui);
+            row(
+                ui,
+                "фиты, ремиксы и каверы",
+                "если выключено — строго пропускает чужие фиты (with/feat), ремиксы, slowed и каверы, которых не было в запросе.",
+                |ui| {
+                    toggle(ui, &mut draft.allow_variants);
+                },
+            );
             divider(ui);
             row(ui, "структура папки", "как раскладывать скачанные треки: «плейлист» — <музыка>/<плейлист>, «артист / альбом» — <музыка>/<артист>/<альбом>, «в одну» — всё прямо в папку музыки.", |ui| {
                 segmented(
@@ -3765,7 +3780,8 @@ fn divider(ui: &mut egui::Ui) {
     ui.painter().rect_filled(rect, 0, pal().divider);
 }
 
-/// Строка: подпись слева (подсказка при наведении), элементы управления справа.
+/// Строка: подпись слева (подсказка при наведении через `ui_kit::HelpTip`),
+/// элементы управления справа.
 fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui)) {
     let group = SET_GROUP.with(|g| g.borrow().clone());
     SET_INDEX.with(|i| {
@@ -3773,8 +3789,6 @@ fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui
             v.push((group.clone(), label.to_string(), tip.to_string()));
         }
     });
-    let open_id = egui::Id::unique(("tip", label));
-    let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     let r = ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), dens(38.0)),
         Layout::left_to_right(Align::Center),
@@ -3782,26 +3796,10 @@ fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui
             ui.set_min_height(dens(38.0));
             ui.label(RichText::new(label).size(13.0).color(pal().text));
             if !tip.is_empty() {
-                // Кружок «?»: щелчок показывает/скрывает пояснение под строкой.
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let hot = resp.hovered() || open;
-                ui.painter().circle_stroke(
-                    rect.center(),
-                    7.5,
-                    Stroke::new(1.0, if hot { pal().text } else { pal().faint }),
-                );
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    "?",
-                    FontId::monospace(10.5),
-                    if hot { pal().text } else { pal().muted },
-                );
-                if resp.clicked() {
-                    open = !open;
-                    ui.data_mut(|d| d.insert_temp(open_id, open));
-                }
+                // Подсказка дизайн-системы: иконка `(?)`, всплывает по hover или
+                // закрепляется поповером по клику — пояснение больше не занимает
+                // постоянное место под строкой.
+                ui_kit::HelpTip::new(tip).show(ui);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), add);
         },
@@ -3838,10 +3836,6 @@ fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui
             StrokeKind::Outside,
         );
         ui.ctx().request_repaint();
-    }
-    if open && !tip.is_empty() {
-        ui.add(egui::Label::new(RichText::new(tip).size(11.5).color(pal().muted)).wrap());
-        ui.add_space(6.0);
     }
 }
 
