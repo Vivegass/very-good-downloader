@@ -4635,9 +4635,23 @@ fn lossy_order(s: &crate::settings::Settings) -> Vec<&'static str> {
 /// Эшелон 3 (лучший lossy) строится отдельно — [`lossy_order`] — и запускается
 /// только при `no_flac_action == BestLossy`.
 fn high_order(s: &crate::settings::Settings) -> Vec<&'static str> {
+    high_order_steps(
+        s,
+        crate::accounts::active(s, "yandex"),
+        crate::khinsider_dl::state_ready(),
+    )
+}
+
+/// То же с явными флагами «яндекс готов» и «проверка khinsider пройдена»: тест
+/// порядка каскада не зависит от файлов аккаунтов и state-файла на машине.
+fn high_order_steps(
+    s: &crate::settings::Settings,
+    yandex_ready: bool,
+    khinsider_ready: bool,
+) -> Vec<&'static str> {
     let mut out = Vec::new();
     // Эшелон 1: спринтеры — дают честный FLAC за секунды.
-    if crate::accounts::active(s, "yandex") {
+    if yandex_ready {
         out.push("yandex");
     }
     if crate::zvuk_dl::token_of(s).is_some() {
@@ -4656,7 +4670,9 @@ fn high_order(s: &crate::settings::Settings) -> Vec<&'static str> {
         out.push("soulseek");
     }
     out.push("ia");
-    if crate::khinsider_dl::state_ready() {
+    // KHInsider — самый медленный каталог (паузы против Cloudflare): в самом конце,
+    // после быстрых универсальных каталогов.
+    if khinsider_ready {
         out.push("khinsider");
     }
     // В «высоком» трекеры только с Torznab: публичные дают 1.7% хитов за 20–79 с.
@@ -4672,6 +4688,19 @@ fn high_order(s: &crate::settings::Settings) -> Vec<&'static str> {
 /// Источники турнира «hi-res»: сначала вероятные носители 24-bit, затем тяжёлые
 /// P2P и архивы. Трекеры включены всегда (включая CUE+образ), даже без Torznab.
 fn hires_order(s: &crate::settings::Settings) -> Vec<&'static str> {
+    hires_order_steps(
+        s,
+        crate::accounts::active(s, "yandex"),
+        crate::khinsider_dl::state_ready(),
+    )
+}
+
+/// То же с явными флагами «яндекс готов» и «проверка khinsider пройдена» — для теста.
+fn hires_order_steps(
+    s: &crate::settings::Settings,
+    yandex_ready: bool,
+    khinsider_ready: bool,
+) -> Vec<&'static str> {
     let mut out = Vec::new();
     if !crate::pool_breaker::is_open("hires") {
         out.push("hires"); // Tidal/Qobuz master — самый вероятный 24-bit
@@ -4686,14 +4715,16 @@ fn hires_order(s: &crate::settings::Settings) -> Vec<&'static str> {
     if !s.deezer_arl.trim().is_empty() || !crate::pool_breaker::is_open("deezer") {
         out.push("deezer");
     }
-    if crate::accounts::active(s, "yandex") {
+    if yandex_ready {
         out.push("yandex"); // только FLAC-кандидаты
     }
     if !s.slsk_username.trim().is_empty() && !s.slsk_password.trim().is_empty() {
         out.push("soulseek"); // широкое окно сбора, до 20 кандидатов
     }
     out.push("ia"); // rows = 25
-    if crate::khinsider_dl::state_ready() {
+    // KHInsider — самый медленный каталог (паузы против Cloudflare): после быстрых
+    // универсальных каталогов, перед трекерами.
+    if khinsider_ready {
         out.push("khinsider");
     }
     out.push("trackers"); // всегда, включая CUE+образ
@@ -4850,6 +4881,29 @@ mod tests {
             );
         }
         crate::pool_breaker::reset_for_tests();
+    }
+
+    /// KHInsider — самый медленный каталог (паузы против Cloudflare): в «высоком»
+    /// и «hi-res» он строго ПОСЛЕ быстрых универсальных каталогов
+    /// (yandex, netease, soulseek) и всегда при готовой проверке.
+    #[test]
+    fn khinsider_comes_after_fast_catalogs() {
+        let mut s = Settings::default();
+        s.slsk_username = "user".into();
+        s.slsk_password = "pass".into();
+        let order = high_order_steps(&s, true, true);
+        let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
+        assert!(pos("khinsider") > pos("yandex"), "{order:?}");
+        assert!(pos("khinsider") > pos("netease"), "{order:?}");
+        assert!(pos("khinsider") > pos("soulseek"), "{order:?}");
+        let order = hires_order_steps(&s, true, true);
+        let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
+        assert!(pos("khinsider") > pos("yandex"), "{order:?}");
+        assert!(pos("khinsider") > pos("netease"), "{order:?}");
+        assert!(pos("khinsider") > pos("soulseek"), "{order:?}");
+        // без готовой проверки khinsider в каскаде нет (как и было)
+        assert!(!high_order_steps(&s, true, false).contains(&"khinsider"));
+        assert!(!hires_order_steps(&s, true, false).contains(&"khinsider"));
     }
 
     /// Разрешение per-task значений в загрузчике (CONTRACT.md, раздел 1).
