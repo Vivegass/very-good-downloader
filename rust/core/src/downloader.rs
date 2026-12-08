@@ -396,6 +396,9 @@ impl Downloader {
         self.wait_proxy()?;
         self.tiktok = url.contains("tiktok.com");
         self.asked = url.to_string();
+        // Процессная политика прокси (net.rs): per-job режим из JobOpts, иначе из настроек.
+        let mode = self.opts.proxy_mode.unwrap_or(self.s.proxy_mode);
+        crate::net::set_proxy_policy(mode, self.s.effective_proxy_hosts());
         // Своя папка музыки на эту задачу (карточка «параметры»): общие настройки не меняются.
         if let Some(dir) = self.opts.music_out_dir.clone() {
             self.s.music_out_dir = dir;
