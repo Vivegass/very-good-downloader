@@ -636,7 +636,7 @@ fun DownloadContent(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             readiness?.takeIf { !guideDismissed }?.let { r ->
-                                GuideBanner(r.readyCount, r.totalCount, onOpen = { guideOpen = true }, onDismiss = {
+                                GuideBanner(r.readyCount.toInt(), r.totalCount.toInt(), onOpen = { guideOpen = true }, onDismiss = {
                                     guideDismissed = true
                                     onGuideDismissedChange()
                                 })
