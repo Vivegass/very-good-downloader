@@ -17,11 +17,18 @@ use std::time::{Duration, Instant};
 pub const POOL_BREAKER_TTL: Duration = Duration::from_secs(20 * 60);
 /// Провалов подряд, после которых пул открывается.
 pub const POOL_BREAKER_FAILS: u32 = 2;
+/// TTL breaker'а YouTube: анти-бот остывает дольше публичных пулов (15 минут).
+pub const YT_BREAKER_TTL: Duration = Duration::from_secs(15 * 60);
+/// Поиск/инфо дольше этого при живой сети — признак того, что YouTube тянет время.
+const YT_SLOW_HINT: Duration = Duration::from_secs(15);
 
-/// Счётчик одного пула: провалы подряд и момент открытия.
+/// Счётчик одного пула: провалы подряд, момент открытия и свой TTL.
+/// YouTube-ячейкам (см. `record_yt_failure`) TTL переустанавливается на
+/// [`YT_BREAKER_TTL`], остальные пулы живут со стандартными 20 минутами.
 struct Cell {
     fails: u32,
     open_until: Option<Instant>,
+    ttl: Duration,
 }
 
 impl Cell {
@@ -29,6 +36,7 @@ impl Cell {
         Self {
             fails: 0,
             open_until: None,
+            ttl: POOL_BREAKER_TTL,
         }
     }
 }
@@ -76,7 +84,7 @@ pub fn record_failure(pool: &str) {
     }
     cell.fails += 1;
     if cell.fails >= POOL_BREAKER_FAILS {
-        cell.open_until = Some(Instant::now() + POOL_BREAKER_TTL);
+        cell.open_until = Some(Instant::now() + cell.ttl);
     }
 }
 
@@ -100,6 +108,88 @@ pub fn record_success(pool: &str) {
 /// Сброс всего состояния (для тестов).
 pub fn reset_for_tests() {
     cells().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+// ---------- YouTube breaker (youtube / ytmusic) ----------
+
+/// Ключ пула для yt-источника: всё, кроме ytmusic, — «youtube».
+fn yt_pool(kind: &str) -> &str {
+    if kind == "ytmusic" {
+        "ytmusic"
+    } else {
+        "youtube"
+    }
+}
+
+/// Ошибка анти-бота YouTube (нужен вход/подтверждение, лимит запросов, мёртвые куки).
+pub fn is_yt_bot_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    [
+        "sign in to confirm",
+        "not a bot",
+        "http error 429",
+        "cookies are no longer valid",
+    ]
+    .iter()
+    .any(|k| e.contains(k))
+}
+
+/// Штатный «не нашлось» — это работа поиска, счётчик breaker'а он не двигает.
+fn is_track_miss(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("не нашл") || e.contains("не найден") || e.contains("пустой поиск")
+}
+
+/// Провал yt-источника. Бот-маркер открывает ОБА yt-пула сразу (анти-бот
+/// бьёт по youtube.com и music.youtube.com одинаково); поиск/инфо дольше 15 с
+/// при живой сети — счётчик провалов, два подряд открывают пул на 15 минут.
+/// Заморозку не двигают: короткие ошибки и штатный «не нашлось».
+pub fn record_yt_failure(kind: &str, err: &str, elapsed: Duration, online: bool) {
+    if is_track_miss(err) {
+        return;
+    }
+    let pool = yt_pool(kind);
+    let mut map = cells().lock().unwrap_or_else(|e| e.into_inner());
+    if is_yt_bot_error(err) {
+        for p in ["youtube", "ytmusic"] {
+            let cell = map.entry(p.to_string()).or_insert_with(Cell::new);
+            cell.ttl = YT_BREAKER_TTL;
+            cell.fails = 0;
+            cell.open_until = Some(Instant::now() + YT_BREAKER_TTL);
+        }
+        return;
+    }
+    if elapsed <= YT_SLOW_HINT || !online {
+        return;
+    }
+    let cell = map.entry(pool.to_string()).or_insert_with(Cell::new);
+    cell.ttl = YT_BREAKER_TTL;
+    if cell.open_until.is_some_and(|t| Instant::now() < t) {
+        return; // уже открыт — счётчик не растёт
+    }
+    cell.fails += 1;
+    if cell.fails >= POOL_BREAKER_FAILS {
+        cell.open_until = Some(Instant::now() + YT_BREAKER_TTL);
+    }
+}
+
+/// yt-источник сейчас пропускается (заморожен на 15 минут).
+pub fn yt_is_open(kind: &str) -> bool {
+    is_open(yt_pool(kind))
+}
+
+/// Успех одного из yt-источников: счётчики провалов обоих сбрасываются —
+/// заморозка означает анти-бот, а не «сервис умер навсегда».
+pub fn record_yt_success() {
+    record_success("youtube");
+    record_success("ytmusic");
+}
+
+/// Сброс yt-breaker'ов целиком (обновились куки — пробуем снова сразу).
+pub fn reset_youtube() {
+    let mut map = cells().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove("youtube");
+    map.remove("ytmusic");
 }
 
 /// Провал означает «пул умер целиком» (нет токенов/шлюзов, сеть или кулдаун),
@@ -222,5 +312,106 @@ mod tests {
         assert!(is_pool_death("шлюзы lossless не заданы"));
         let _g = test_lock();
         reset_for_tests();
+    }
+
+    /// Бот-ошибка YouTube открывает оба yt-пула сразу, `reset_youtube` закрывает.
+    #[test]
+    fn yt_bot_error_opens_both_and_reset_closes() {
+        let _g = test_lock();
+        reset_for_tests();
+        assert!(!yt_is_open("youtube"));
+        assert!(!yt_is_open("ytmusic"));
+        // Бот-маркер открывает сразу, даже офлайн и за 0 мс.
+        record_yt_failure(
+            "youtube",
+            "ERROR: Sign in to confirm you're not a bot",
+            Duration::ZERO,
+            false,
+        );
+        assert!(yt_is_open("youtube"));
+        assert!(yt_is_open("ytmusic"), "анти-бот замораживает оба источника");
+        // Куки обновились (accounts::save) — сброс закрывает оба.
+        reset_youtube();
+        assert!(!yt_is_open("youtube"));
+        assert!(!yt_is_open("ytmusic"));
+        // 429 от ytmusic — тоже бот-маркер, снова оба.
+        record_yt_failure(
+            "ytmusic",
+            "HTTP Error 429: Too Many Requests",
+            Duration::from_secs(20),
+            true,
+        );
+        assert!(yt_is_open("youtube") && yt_is_open("ytmusic"));
+        assert!(!is_open("deezer"), "обычные пулы не затронуты");
+        reset_for_tests();
+    }
+
+    /// Два таймаута дольше 15 с на живой сети открывают yt-пул на 15 минут;
+    /// офлайн и короткие ошибки — нет; успех сбрасывает счётчики обоих.
+    #[test]
+    fn yt_timeouts_open_after_two_only_online() {
+        let _g = test_lock();
+        reset_for_tests();
+        let err = "yt-dlp завершился с ошибкой: unable to download video data";
+        record_yt_failure("youtube", err, Duration::from_secs(16), true);
+        assert!(!yt_is_open("youtube"), "один таймаут ещё не открывает");
+        // Офлайн: счётчик не растёт.
+        record_yt_failure("youtube", err, Duration::from_secs(16), false);
+        assert!(!yt_is_open("youtube"));
+        record_yt_failure("youtube", err, Duration::from_secs(16), true);
+        assert!(
+            yt_is_open("youtube"),
+            "два «живых» таймаута подряд открывают"
+        );
+        assert_eq!(YT_BREAKER_TTL, Duration::from_secs(15 * 60));
+        // Успех сбрасывает счётчики обоих пулов.
+        record_yt_success();
+        assert!(!yt_is_open("youtube"));
+        record_yt_failure("youtube", err, Duration::from_secs(16), true);
+        assert!(!yt_is_open("youtube"), "успех обнулил счётчик");
+        reset_for_tests();
+    }
+
+    /// Штатный «не нашлось» и короткие ошибки breaker YouTube не двигают.
+    #[test]
+    fn yt_track_miss_and_short_errors_do_not_open() {
+        let _g = test_lock();
+        reset_for_tests();
+        record_yt_failure(
+            "youtube",
+            "по запросу ничего не нашлось",
+            Duration::from_secs(20),
+            true,
+        );
+        record_yt_failure(
+            "youtube",
+            "по запросу ничего не нашлось",
+            Duration::from_secs(20),
+            true,
+        );
+        assert!(!yt_is_open("youtube"), "«не нашлось» — это работа поиска");
+        record_yt_failure(
+            "ytmusic",
+            "yt-dlp завершился с ошибкой",
+            Duration::from_millis(300),
+            true,
+        );
+        assert!(!yt_is_open("ytmusic"), "короткая ошибка не считается");
+        reset_for_tests();
+    }
+
+    /// Классификация бот-маркеров YouTube.
+    #[test]
+    fn yt_bot_markers_classification() {
+        assert!(is_yt_bot_error("Sign in to confirm that you're not a bot"));
+        assert!(is_yt_bot_error(
+            "This helps our systems confirm you're NOT A BOT"
+        ));
+        assert!(is_yt_bot_error("HTTP Error 429: Too Many Requests"));
+        assert!(is_yt_bot_error(
+            "cookies are no longer valid because the account was signed out"
+        ));
+        assert!(!is_yt_bot_error("video unavailable"));
+        assert!(!is_yt_bot_error("сеть: Connection timed out"));
     }
 }

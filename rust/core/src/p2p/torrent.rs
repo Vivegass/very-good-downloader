@@ -53,6 +53,14 @@ impl TorrentProvider {
     pub async fn new(settings: &Settings, output: PathBuf) -> Result<Self, P2pError> {
         tokio::fs::create_dir_all(&output).await?;
         let socks = super::resolve_p2p_socks(settings).await?;
+        // Прокси для BT-пиров — только в режиме «весь трафик»: селективный режим
+        // и «напрямую» качают у пиров напрямую (DHT, трекеры и входящий порт
+        // при этом работают как раньше).
+        let socks = if settings.proxy_mode == crate::settings::ProxyMode::Global {
+            socks
+        } else {
+            None
+        };
         let opts = SessionOptions {
             // На Android directories не может определить project-dir для persistent DHT.
             // Оставляем DHT включённым, но храним его состояние только в памяти процесса.

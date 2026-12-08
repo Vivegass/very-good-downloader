@@ -341,6 +341,8 @@ impl From<AndroidJobOpts> for JobOpts {
             music_folder_layout: o.music_folder_layout.map(|l| l.into()),
             lyrics_lrc: o.lyrics_lrc,
             music_out_dir: o.music_out_dir,
+            // Селективный прокси на задачу: UI Android подключит поле позже, пока — из настроек.
+            proxy_mode: None,
         }
     }
 }
