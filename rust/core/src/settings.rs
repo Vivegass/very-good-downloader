@@ -54,6 +54,67 @@ fn default_true() -> bool {
     true
 }
 
+/// Режим главного экрана: что качаем — видео или музыку.
+/// Хранится в настройках (выбор запоминается), по умолчанию — видео.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MainMode {
+    #[default]
+    Video,
+    Music,
+}
+
+/// Объективный музыкальный пресет качества (см. `.swarm-presets/CONTRACT.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicPreset {
+    /// честный FLAC по умолчанию, ~7–12 с/трек
+    #[default]
+    High,
+    /// максимальная скорость: нативный lossy без перекодирования, ~4–8 с/трек
+    Medium,
+    /// турнир реальной разрядности 24-bit, строго без lossy
+    HiRes,
+    /// свой порядок источников (`music_order` + `custom_source_priority`)
+    Custom,
+}
+
+/// Формат музыкального файла на одну загрузку / в настройках.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicFileFormat {
+    /// как есть (нативный поток источника)
+    #[default]
+    Auto,
+    Flac,
+    Mp3,
+    Opus,
+}
+
+/// Что делать, если честный FLAC нигде не найден.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NoFlacAction {
+    /// забрать лучший нативный lossy без фейкового апконверта во FLAC
+    #[default]
+    BestLossy,
+    /// честный отказ «честный FLAC не найден»
+    Skip,
+}
+
+/// Структура папок для музыки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicFolderLayout {
+    /// `<музыка>/<плейлист>/…` — как сейчас
+    #[default]
+    Playlist,
+    /// `<музыка>/<артист>/<альбом>/…`
+    ArtistAlbum,
+    /// всё в одну папку `<музыка>`
+    Flat,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -186,6 +247,35 @@ pub struct Settings {
     /// На Android: выбранный ПК (`http://IP:38517`); на ПК поле не используется
     #[serde(default)]
     pub lan_pc_url: String,
+
+    // ---------- режим «видео | музыка» и музыкальные пресеты ----------
+    /// Режим главного экрана (запоминается).
+    #[serde(default)]
+    pub main_mode: MainMode,
+    /// Выбранный музыкальный пресет качества (запоминается).
+    #[serde(default)]
+    pub music_preset: MusicPreset,
+    /// Формат музыкального файла: авто / flac / mp3 / opus.
+    #[serde(default)]
+    pub music_file_format: MusicFileFormat,
+    /// Сохранять тексты песен рядом с треком (`.lrc`).
+    #[serde(default)]
+    pub lyrics_lrc: bool,
+    /// Что делать, если честный FLAC не найден.
+    #[serde(default)]
+    pub no_flac_action: NoFlacAction,
+    /// Проверка звука и спектра (анти-фейк + fingerprint).
+    #[serde(default = "default_true")]
+    pub verify_audio: bool,
+    /// Структура папки для музыки.
+    #[serde(default)]
+    pub music_folder_layout: MusicFolderLayout,
+    /// Своя папка для музыки; пусто — `<out_dir>\Музыка` (как раньше).
+    #[serde(default)]
+    pub music_out_dir: String,
+    /// Развёрнутая подсказка-шпаргалка под пресетами скрыта (остался чип «? гид»).
+    #[serde(default)]
+    pub guide_dismissed: bool,
 }
 
 /// Что можно поменять пресетом или у отдельной ссылки (имена полей Settings).
@@ -253,6 +343,27 @@ pub struct JobOpts {
     pub over: Map<String, Value>,
     /// микс или альбом одним видео → отдельные треки по главам / таймкодам
     pub split_tracks: bool,
+
+    // ---------- музыкальные переопределения на одну задачу ----------
+    // `None` — берётся значение из настроек (или дефолт пресета, см. CONTRACT.md).
+    /// музыкальный пресет качества на эту задачу
+    #[serde(default)]
+    pub music_preset: Option<MusicPreset>,
+    /// формат файла на эту задачу
+    #[serde(default)]
+    pub music_file_format: Option<MusicFileFormat>,
+    /// что делать, если честный FLAC не найден
+    #[serde(default)]
+    pub no_flac_action: Option<NoFlacAction>,
+    /// проверка звука и спектра (анти-фейк + fingerprint)
+    #[serde(default)]
+    pub verify_audio: Option<bool>,
+    /// структура папки на эту задачу
+    #[serde(default)]
+    pub music_folder_layout: Option<MusicFolderLayout>,
+    /// сохранять `.lrc` рядом с треком
+    #[serde(default)]
+    pub lyrics_lrc: Option<bool>,
 }
 
 impl JobOpts {
@@ -345,6 +456,15 @@ impl Default for Settings {
             lan_paired_token: String::new(),
             lan_device_name: String::new(),
             lan_pc_url: String::new(),
+            main_mode: MainMode::Video,
+            music_preset: MusicPreset::High,
+            music_file_format: MusicFileFormat::Auto,
+            lyrics_lrc: false,
+            no_flac_action: NoFlacAction::BestLossy,
+            verify_audio: true,
+            music_folder_layout: MusicFolderLayout::Playlist,
+            music_out_dir: String::new(),
+            guide_dismissed: false,
             theme: String::new(),
         }
     }
@@ -479,6 +599,42 @@ impl Settings {
     /// `torznab_api_key`. Пустой ключ допустим, если он уже внутри адреса.
     pub fn torznab_endpoints(&self) -> Vec<(String, String)> {
         split_torznab_urls(&self.torznab_url, &self.torznab_api_key)
+    }
+
+    /// Действующий музыкальный пресет. Строгий пользовательский порядок источников
+    /// (`custom_source_priority`) всегда означает пресет «свой» — как работало раньше.
+    pub fn effective_music_preset(&self) -> MusicPreset {
+        if self.custom_source_priority {
+            MusicPreset::Custom
+        } else {
+            self.music_preset
+        }
+    }
+
+    /// Действующий формат звука в терминах legacy-поля `music_format`
+    /// (`best` / `mp3` / `m4a` / `flac` / `opus`). Явный `music_file_format` важнее старого поля.
+    pub fn audio_format(&self) -> String {
+        match self.music_file_format {
+            MusicFileFormat::Auto => self.music_format.clone(),
+            MusicFileFormat::Flac => "flac".into(),
+            MusicFileFormat::Mp3 => "mp3".into(),
+            MusicFileFormat::Opus => "opus".into(),
+        }
+    }
+
+    /// Проверять ли звук: новый главный выключатель `verify_audio` поверх старых флагов.
+    pub fn fingerprint_enabled(&self) -> bool {
+        self.verify_audio && self.music_verify
+    }
+
+    /// Спектральная проверка lossless-кандидатов (анти-фейк) с учётом `verify_audio`.
+    pub fn anti_fake_enabled(&self) -> bool {
+        self.verify_audio && self.music_anti_fake_flac
+    }
+
+    /// Сохранять ли тексты песен: новое поле `lyrics_lrc` или старый флаг `lyrics`.
+    pub fn lyrics_enabled(&self) -> bool {
+        self.lyrics_lrc || self.lyrics
     }
 }
 
