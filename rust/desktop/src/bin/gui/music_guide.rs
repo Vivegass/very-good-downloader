@@ -97,8 +97,9 @@ pub(crate) fn readiness_banner(
 /// Мини-чип `? гид` слева от кнопки папки (когда плашка скрыта).
 /// `true` — пользователь попросил открыть шпаргалку.
 pub(crate) fn guide_chip(ui: &mut egui::Ui) -> bool {
-    ui_kit::Button::new("гид")
-        .icon('?')
+    // `?` в обычном тексте: в значковом шрифте Segoe MDL2 ASCII `?` отсутствует —
+    // иконкой он рисуется квадратиком (тофу).
+    ui_kit::Button::new("? гид")
         .variant(ui_kit::ButtonVariant::Tonal)
         .size(ui_kit::ButtonSize::Small)
         .tooltip("шпаргалка по источникам и качеству")
@@ -111,8 +112,8 @@ pub(crate) fn guide_chip(ui: &mut egui::Ui) -> bool {
 /// Кнопка `? какие аккаунты нужны` в верхней части вкладки «аккаунты и доступ».
 /// `true` — открыть шпаргалку.
 pub(crate) fn accounts_button(ui: &mut egui::Ui) -> bool {
-    ui_kit::Button::new("какие аккаунты нужны")
-        .icon('?')
+    // `?` в обычном тексте — по той же причине, что и у `guide_chip`.
+    ui_kit::Button::new("? какие аккаунты нужны")
         .variant(ui_kit::ButtonVariant::Tonal)
         .size(ui_kit::ButtonSize::Small)
         .tooltip("шпаргалка по источникам и качеству")
