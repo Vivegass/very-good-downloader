@@ -319,6 +319,7 @@ private fun DownloadScreen(
         initialLyricsLrc = sc.optBoolean("lyrics_lrc") || sc.optBoolean("lyrics"),
         initialVerifyAudio = sc.optBoolean("verify_audio", true),
         initialAllowVariants = sc.optBoolean("allow_variants"),
+        initialPreferUncensored = sc.optBoolean("prefer_uncensored"),
         initialFolderLayout = sc.optString("music_folder_layout", "playlist").ifEmpty { "playlist" },
         initialGuideDismissed = sc.optBoolean("guide_dismissed"),
         readiness = readiness,
@@ -395,6 +396,7 @@ fun DownloadContent(
     initialLyricsLrc: Boolean = false,
     initialVerifyAudio: Boolean = true,
     initialAllowVariants: Boolean = false,
+    initialPreferUncensored: Boolean = false,
     initialFolderLayout: String = "playlist",
     initialGuideDismissed: Boolean = false,
     readiness: io.github.vivegass.vgd.core.ReadinessInfo? = null,
@@ -425,6 +427,7 @@ fun DownloadContent(
     var lrc by rememberSaveable { mutableStateOf(initialLyricsLrc) }
     var verify by rememberSaveable { mutableStateOf(initialVerifyAudio) }
     var variants by rememberSaveable { mutableStateOf(initialAllowVariants) }
+    var unc by rememberSaveable { mutableStateOf(initialPreferUncensored) }
     var folder by rememberSaveable { mutableStateOf(initialFolderLayout) }
     var showOpts by rememberSaveable { mutableStateOf(false) }
     var from by rememberSaveable { mutableStateOf("") }
@@ -501,6 +504,7 @@ fun DownloadContent(
             .put("music_file_format", mFormat)
             .put("verify_audio", verify)
             .put("allow_variants", variants)
+            .put("prefer_uncensored", unc)
             .put("music_folder_layout", folder)
             .put("lyrics_lrc", lrc)
             .put("split_tracks", split)
@@ -713,6 +717,12 @@ fun DownloadContent(
                                     modifier = Modifier.clip(RoundedCornerShape(12.dp)),
                                     onClick = { variants = !variants },
                                 ) { KitSwitch(variants) }
+                                KitRow(
+                                    "Оригинал без цензуры",
+                                    subtitle = "Русские треки без запикиваний мата",
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)),
+                                    onClick = { unc = !unc },
+                                ) { KitSwitch(unc) }
                                 KitRow(
                                     "Скачивать заново",
                                     subtitle = "Игнорирует архив и перезаписывает файл",
@@ -1147,6 +1157,20 @@ fun JobCard(j: JobInfo, actions: QueueActions, lifted: Boolean, onRemove: () -> 
 fun UpdateBanner(st: Updater.State) {
     val ctx = LocalContext.current
     val c = MaterialTheme.colorScheme
+    // окно-вопрос «Дождаться Wi-Fi?»: версию попросили скачать в лимитной сети при экономии трафика
+    val meteredAsk by Updater.meteredAsk.collectAsState()
+    meteredAsk?.let { ask ->
+        val mb = "%.1f".format(ask.size.toLong() / 1_048_576.0)
+        AlertDialog(
+            onDismissRequest = { Updater.deferForWifi(ctx, ask) },
+            title = { Text("Доступна версия ${ask.version} (${mb} МБ)") },
+            text = {
+                Text("Телефон сейчас в лимитной сети — мобильный интернет или точка доступа. Чтобы не потратить мобильный трафик, скачивание можно отложить до Wi-Fi.")
+            },
+            confirmButton = { KitButton("Дождаться Wi-Fi", { Updater.deferForWifi(ctx, ask) }, kind = Btn.PRIMARY) },
+            dismissButton = { KitButton("Скачать сейчас ($mb МБ)", { Updater.downloadNow(ctx, ask) }, kind = Btn.TEXT) },
+        )
+    }
     val info = when (st) {
         is Updater.State.Found -> st.info
         is Updater.State.Downloading -> st.info

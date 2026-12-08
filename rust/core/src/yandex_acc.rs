@@ -138,6 +138,91 @@ pub fn login(show: &dyn Fn(&str, &str)) -> Result<(), String> {
     Err("время на вход вышло — попробуйте ещё раз".into())
 }
 
+// ---------- вход «по коду» (Device Flow для интерфейсов): контрактные имена ----------
+
+/// Код входа «по коду»: контекст подсказки для интерфейса (код крупно, страница, интервал опроса).
+#[derive(Clone, Debug)]
+pub struct YandexDevicePrompt {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub interval_sec: u64,
+    pub expires_in_sec: u64,
+}
+
+/// Результат одного опроса входа «по коду».
+#[derive(Clone, Debug, PartialEq)]
+pub enum DevicePollStatus {
+    /// пользователь ещё не подтвердил (или просит подождать ещё)
+    Pending,
+    /// вошли — токен уже записан в yandex_token.json
+    Success,
+    /// код истёк или вход отклонён — начать заново
+    Expired,
+    /// ошибка сети или Яндекса
+    Error(String),
+}
+
+/// Начало входа «по коду»: тот же device_start, но с полями под контракт интерфейсов.
+pub fn start_device_auth() -> Result<YandexDevicePrompt, String> {
+    let d = device_start()?;
+    Ok(YandexDevicePrompt {
+        device_code: d.device_code,
+        user_code: d.user_code,
+        verification_url: d.url,
+        interval_sec: d.interval,
+        expires_in_sec: d.expires_in,
+    })
+}
+
+/// Классификация ответа `/token` без побочных эффектов (чистая — для тестов).
+fn classify_poll_response(v: &Value) -> DevicePollStatus {
+    if v["access_token"].as_str().is_some_and(|t| !t.is_empty()) {
+        return DevicePollStatus::Success;
+    }
+    match v["error"].as_str() {
+        Some("authorization_pending") | Some("slow_down") => DevicePollStatus::Pending,
+        Some("expired_token") | Some("access_denied") => DevicePollStatus::Expired,
+        Some(_) => DevicePollStatus::Error(
+            v["error_description"]
+                .as_str()
+                .unwrap_or("вход не удался")
+                .to_string(),
+        ),
+        None => DevicePollStatus::Pending,
+    }
+}
+
+/// Записать токен в файл (формат как у device_poll/login); чистая — для тестов и переиспользования.
+fn write_token_file(path: &PathBuf, v: &Value) -> Result<(), String> {
+    let saved = json!({
+        "access_token": v["access_token"],
+        "refresh_token": v["refresh_token"],
+        "expires_in": v["expires_in"],
+    });
+    std::fs::write(path, saved.to_string()).map_err(|e| e.to_string())
+}
+
+/// Один опрос входа «по коду»: Success сам записывает yandex_token.json (как device_poll).
+pub fn poll_device_auth(device_code: &str) -> DevicePollStatus {
+    let v = match send(crate::http::post(&format!("{OAUTH}/token")).form(&[
+        ("grant_type", "device_code"),
+        ("code", device_code),
+        ("client_id", CLIENT_ID),
+        ("client_secret", CLIENT_SECRET),
+    ])) {
+        Ok(v) => v,
+        Err(e) => return DevicePollStatus::Error(e),
+    };
+    let status = classify_poll_response(&v);
+    if status == DevicePollStatus::Success {
+        if let Err(e) = write_token_file(&token_file(), &v) {
+            return DevicePollStatus::Error(e);
+        }
+    }
+    status
+}
+
 /// GET от имени вошедшего пользователя; `extra` — дополнительные заголовки «Имя: значение».
 fn auth_get(url: &str, extra: &[&str]) -> Result<Value, String> {
     let token = token().ok_or("нет входа в Яндекс Музыку")?;
@@ -275,5 +360,42 @@ mod tests {
         // python: hmac.new(b'kzqU4XhfCaY6B6JTHODeq5', b'1700000000123losslessflacflac-mp4aac-mp4he-aac-mp4aache-aacmp3raw', sha256)
         let s = file_info_sign(1_700_000_000, "123", "lossless", "raw");
         assert_eq!(s, "iZyXIDbop0dbtTaOklZtW02559UkGiSPaZJ7VAHF+Cc");
+    }
+
+    /// Классификация ответов /token: pending/slow_down — ждём, токен — успех, истёк — заново.
+    #[test]
+    fn poll_response_classifies() {
+        assert_eq!(
+            classify_poll_response(&json!({"error": "authorization_pending"})),
+            DevicePollStatus::Pending
+        );
+        assert_eq!(
+            classify_poll_response(&json!({"error": "slow_down"})),
+            DevicePollStatus::Pending
+        );
+        assert_eq!(
+            classify_poll_response(&json!({"error": "expired_token"})),
+            DevicePollStatus::Expired
+        );
+        assert_eq!(
+            classify_poll_response(&json!({"error": "access_denied"})),
+            DevicePollStatus::Expired
+        );
+        assert_eq!(
+            classify_poll_response(&json!({"error": "bad_verification_code", "error_description": "…"})),
+            DevicePollStatus::Error("…".into())
+        );
+        assert_eq!(
+            classify_poll_response(&json!({"access_token": "t", "refresh_token": "r", "expires_in": 3600})),
+            DevicePollStatus::Success
+        );
+        // Файл пишется тем же форматом, что читает token(): access_token непустой.
+        let dir = std::env::temp_dir().join(format!("vgd-ya-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("yandex_token.json");
+        write_token_file(&path, &json!({"access_token": "tok", "refresh_token": "r", "expires_in": 3600})).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["access_token"], "tok");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

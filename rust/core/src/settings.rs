@@ -115,6 +115,19 @@ pub enum MusicFolderLayout {
     Flat,
 }
 
+/// Какой трафик пускать через прокси.
+/// `auto_selective` — через прокси только перечисленные в `proxy_hosts` домены (YouTube и
+/// стриминги с бот-защитой), Soulseek-пиры и российские сервисы — напрямую;
+/// `global` — весь трафик; `direct` — вообще без прокси.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    #[default]
+    AutoSelective,
+    Global,
+    Direct,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -280,6 +293,17 @@ pub struct Settings {
     /// которых не было в запросе (по умолчанию строго отсекаются).
     #[serde(default)]
     pub allow_variants: bool,
+    /// «оригинал без цензуры»: для русских треков искать версии без запикиваний мата
+    /// (p2p и ранние заливы в обход цензуры стримингов).
+    #[serde(default)]
+    pub prefer_uncensored: bool,
+    /// Какой трафик пускать через прокси (YouTube и стриминги — по доменам, РФ-сервисы — напрямую).
+    #[serde(default)]
+    pub proxy_mode: ProxyMode,
+    /// Экономия мобильного трафика: обновления APK не качаются по лимитной сети
+    /// (точка доступа с телефона и мобильный интернет). По умолчанию включено.
+    #[serde(default = "default_true")]
+    pub mobile_data_saver: bool,
 }
 
 /// Что можно поменять пресетом или у отдельной ссылки (имена полей Settings).
@@ -377,6 +401,9 @@ pub struct JobOpts {
     /// своя папка музыки на эту задачу; `None` — из настроек, пустая строка — `<out_dir>\Музыка`
     #[serde(default)]
     pub music_out_dir: Option<String>,
+    /// «оригинал без цензуры» на эту задачу (`None` — значение из настроек)
+    #[serde(default)]
+    pub prefer_uncensored: Option<bool>,
 }
 
 impl JobOpts {
@@ -480,6 +507,9 @@ impl Default for Settings {
             guide_dismissed: false,
             allow_variants: false,
             theme: String::new(),
+            prefer_uncensored: false,
+            proxy_mode: ProxyMode::AutoSelective,
+            mobile_data_saver: true,
         }
     }
 }

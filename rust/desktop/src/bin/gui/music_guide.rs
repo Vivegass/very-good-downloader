@@ -226,6 +226,15 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                             SourceStatus::Ready("✓ из коробки"),
                             &mut target,
                         );
+                        ui_kit::SettingCard::divider(ui);
+                        // hitmoz — русские и поп-треки mp3 за секунды, без входа; участвует только в lossy
+                        source_row(
+                            ui,
+                            "hitmoz",
+                            "в «среднем» качает русские и поп-треки за секунды из коробки, даже без аккаунтов; только lossy (mp3).",
+                            SourceStatus::Ready("✓ из коробки"),
+                            &mut target,
+                        );
                     });
 
                     guide_card(
