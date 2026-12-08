@@ -1802,15 +1802,17 @@ impl App {
             return;
         }
         if let Some(browser) = firefox {
-            if small_button("Firefox").show(ui).clicked() {
+            if small_button("firefox").show(ui).clicked() {
                 self.install_firefox(&browser);
             }
         }
         for (name, exe, page) in browsers.iter().rev() {
-            let label: &str = if *name == "Яндекс.Браузер" {
-                "Яндекс"
-            } else {
-                name
+            let label: &str = match *name {
+                "Яндекс.Браузер" => "яндекс",
+                "Chrome" => "chrome",
+                "Brave" => "brave",
+                "Edge" => "edge",
+                other => other,
             };
             if small_button(label)
                 .show(ui)
