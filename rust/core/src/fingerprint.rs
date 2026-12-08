@@ -27,6 +27,13 @@ const BANDS: usize = 24;
 /// Сходство, начиная с которого считаем, что запись та же.
 pub const SAME_MIN: f32 = 0.5;
 
+/// Порог «тот же трек» для вариантов (гость или ремикс/микс/кавер, когда они
+/// разрешены настройкой «фиты, ремиксы и каверы»): `SAME_MIN − 0.05`, но не
+/// ниже 0.5 — припев у фита совпадает с сольным оригиналом частично.
+pub fn variant_same_min() -> f32 {
+    (SAME_MIN - 0.05).max(0.5)
+}
+
 /// Эталонный отпечаток: спектрограмма короткого окна оригинала.
 pub type ReferenceFrames = Vec<[f32; BANDS]>;
 
@@ -171,16 +178,24 @@ where
 #[derive(Clone, Debug, Default)]
 pub struct ReferenceCache {
     frames: Option<Option<ReferenceFrames>>,
+    /// ярлык источника эталона («эталон Deezer») — для журнала сверки
+    source: Option<&'static str>,
 }
 
 impl ReferenceCache {
     pub fn new() -> Self {
-        Self { frames: None }
+        Self {
+            frames: None,
+            source: None,
+        }
     }
 
     /// Эталона нет и строить его не нужно (`music_verify` выключен).
     pub fn disabled() -> Self {
-        Self { frames: Some(None) }
+        Self {
+            frames: Some(None),
+            source: None,
+        }
     }
 
     pub fn is_resolved(&self) -> bool {
@@ -189,6 +204,19 @@ impl ReferenceCache {
 
     pub fn set(&mut self, frames: Option<ReferenceFrames>) {
         self.frames = Some(frames);
+        self.source = None;
+    }
+
+    /// Запомнить эталон вместе с ярлыком источника («эталон Spotify» /
+    /// «эталон Bandcamp» / «эталон Deezer» / «эталон iTunes» / «эталон сервиса»).
+    pub fn set_with_source(&mut self, frames: Option<ReferenceFrames>, source: &'static str) {
+        self.frames = Some(frames);
+        self.source = Some(source);
+    }
+
+    /// Ярлык источника эталона, если эталон построен через `set_with_source`.
+    pub fn source(&self) -> Option<&'static str> {
+        self.source
     }
 
     pub fn frames(&self) -> Option<&ReferenceFrames> {
