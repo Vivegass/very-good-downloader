@@ -37,6 +37,8 @@ pub struct Request {
     retries: u32,
     follow: bool,
     proxy: Option<String>,
+    /// явный отказ от прокси: env-политики и системный прокси игнорируются
+    direct: bool,
 }
 
 pub fn get(url: &str) -> Request {
@@ -79,6 +81,7 @@ impl Request {
             retries: 0,
             follow: true,
             proxy: None,
+            direct: false,
         }
     }
 
@@ -155,10 +158,29 @@ impl Request {
         self
     }
 
+    /// Без прокси, что бы ни было в окружении (прямые домены селективного режима).
+    pub fn direct(mut self) -> Self {
+        self.direct = true;
+        self
+    }
+
     fn agent(&self) -> Result<ureq::Agent, String> {
         let proxy = match &self.proxy {
             Some(p) => Some(ureq::Proxy::new(p).map_err(|e| format!("сеть: прокси {p}: {e}"))?),
-            None => ureq::Proxy::try_from_env(),
+            None => {
+                // Явный `.direct()` — без прокси, env игнорируется. Иначе: если
+                // процессная политика установлена и этому хосту прокси не нужен —
+                // тоже напрямую; прочие хосты и отсутствие политики — как раньше (env).
+                if self.direct {
+                    None
+                } else if crate::net::proxy_policy().is_some_and(|(mode, hosts)| {
+                    !crate::net::should_use_proxy(&mode, &hosts, &self.url)
+                }) {
+                    None
+                } else {
+                    ureq::Proxy::try_from_env()
+                }
+            }
         };
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(self.timeout)))

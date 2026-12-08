@@ -16,6 +16,8 @@ use crate::sort::safe_name;
 const ARCHIVE: &str = ".music_archive.txt";
 /// Подпапка для треков, найденных не там, где их просили (настройка «замены — в отдельную папку»).
 pub const REPLACED_DIR: &str = "_из других мест";
+/// Причина пропуска замороженного YouTube-breaker'ом источника.
+const YT_FROZEN_MESSAGE: &str = "YouTube временно заморожен на 15 мин (анти-бот / таймаут)";
 
 /// Откуда скачан трек: файл, сервис, ссылка.
 struct Got {
@@ -27,6 +29,28 @@ struct Got {
 /// Первый исполнитель трека (до запятой) — для раскладки «артист / альбом».
 fn artist1_of(t: &Track) -> String {
     t.artist.split(',').next().unwrap_or("").trim().to_string()
+}
+
+/// Ссылка ведёт на YouTube / YouTube Music (поддомены включены).
+fn is_yt_url(url: &str) -> bool {
+    ["youtube.com", "youtu.be", "music.youtube.com"]
+        .iter()
+        .any(|h| crate::net::host_matches(&crate::net::url_host(url), h))
+}
+
+/// Аргументы `--extractor-args` для yt-dlp: клиент mweb у YouTube —
+/// меньше анти-бота (полный клиент всегда требует вход). Токен `yt_po_token`
+/// приписывается к клиенту, если задан. Для не-YouTube ссылок — пусто.
+pub fn yt_extractor_args(s: &crate::settings::Settings, url: &str) -> Vec<String> {
+    if !is_yt_url(url) {
+        return Vec::new();
+    }
+    let mut v = String::from("youtube:player_client=mweb,default");
+    let token = s.yt_po_token.trim();
+    if !token.is_empty() {
+        v.push_str(&format!(",po_token={token}"));
+    }
+    vec!["--extractor-args".into(), v]
 }
 
 /// Скопировать уже скачанный трек в папку плейлиста под именем «NN - Исполнитель - Название» (и .lrc рядом).
@@ -1529,6 +1553,8 @@ impl Downloader {
         }
         let mut last_err = String::from("ничего похожего не нашлось");
         let mut tried = std::collections::HashSet::new();
+        // «skipped» по заморозке уже говорили (не дублируем на второй quoted-запрос).
+        let mut yt_skip_said: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // P2P-запрос: один на источник (Soulseek или трекеры) — качает напрямую,
         // минуя yt-dlp-цикл кандидатов. Жёсткий таймаут — в движке P2P.
         #[cfg(feature = "p2p")]
@@ -1559,6 +1585,14 @@ impl Downloader {
                 if pending.as_ref().is_some_and(|(pk, _, _)| *pk != kind) {
                     let (pk, st, rs) = pending.take().unwrap();
                     self.cascade(pk, &st, rs);
+                }
+                // YouTube breaker: анти-бот/таймауты замораживают источник на 15 минут —
+                // пропускаем мгновенно все его запросы (обычный и «в кавычках»).
+                if matches!(kind, "youtube" | "ytmusic") && crate::pool_breaker::yt_is_open(kind) {
+                    if yt_skip_said.insert(kind) {
+                        self.cascade(kind, "skipped", YT_FROZEN_MESSAGE);
+                    }
+                    continue;
                 }
                 // Soulseek/трекеры: поиск и скачивание одним вызовом движка P2P.
                 #[cfg(feature = "p2p")]
@@ -1828,7 +1862,27 @@ impl Downloader {
                 }
                 self.p.message = format!("Ищу на {label}: {}", want.display());
                 self.emit();
-                let cands = match self.music_search(kind, &q) {
+                // YouTube: замер времени поиска и учёт провалов breaker'а
+                // (анти-бот открывает сразу, таймауты — счётчиком).
+                let yt_kind = matches!(kind, "youtube" | "ytmusic");
+                let started = std::time::Instant::now();
+                let search = self.music_search(kind, &q);
+                let elapsed = started.elapsed();
+                if yt_kind {
+                    match &search {
+                        Err(DlError::Failed(m)) => {
+                            crate::pool_breaker::record_yt_failure(
+                                kind,
+                                m,
+                                elapsed,
+                                crate::net::online(),
+                            );
+                        }
+                        Ok(_) => crate::pool_breaker::record_yt_success(),
+                        _ => {}
+                    }
+                }
+                let cands = match search {
                     Ok(c) => c,
                     Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => {
@@ -1903,6 +1957,15 @@ impl Downloader {
                         Ok(i) => i,
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) if is_network_error(&m) => {
+                            if matches!(kind, "youtube" | "ytmusic") {
+                                // Бот-маркер (elapsed 0) замораживает оба yt-источника сразу.
+                                crate::pool_breaker::record_yt_failure(
+                                    kind,
+                                    &m,
+                                    std::time::Duration::ZERO,
+                                    crate::net::online(),
+                                );
+                            }
                             if !self.net_source_down(kind, label, &m) {
                                 break 'search fail(m);
                             }
@@ -1911,6 +1974,14 @@ impl Downloader {
                             continue;
                         }
                         Err(DlError::Failed(m)) => {
+                            if matches!(kind, "youtube" | "ytmusic") {
+                                crate::pool_breaker::record_yt_failure(
+                                    kind,
+                                    &m,
+                                    std::time::Duration::ZERO,
+                                    crate::net::online(),
+                                );
+                            }
                             pending = Some((kind, "failed".into(), first_line(&m)));
                             last_err = m;
                             continue;
@@ -3924,6 +3995,17 @@ impl Downloader {
             "--playlist-end".to_string(),
             "4".to_string(),
         ];
+        // mweb-клиент только для yt-целей: у ytmusic цель — ссылка music.youtube.com
+        // (совпадает по хосту), у youtube цель — `ytsearch4:` без ссылки, поэтому
+        // подсовываем домен YouTube (хост-проверка в yt_extractor_args та же).
+        if matches!(kind, "youtube" | "ytmusic") {
+            let probe = if kind == "ytmusic" {
+                target.as_str()
+            } else {
+                "https://www.youtube.com/"
+            };
+            args.extend(yt_extractor_args(&self.s, probe));
+        }
         args.push("--".into());
         args.push(target);
         let r = self.ytdlp(&args, |_, _| {})?;
@@ -3972,16 +4054,18 @@ impl Downloader {
     /// сначала с куками аккаунта: Premium / Go+ дают AAC 256. Не вышло — как обычно, без входа.
     fn music_info(&mut self, url: &str) -> R<Value> {
         if let Some((key, file)) = crate::accounts::for_url(&self.s, url) {
-            let args = vec![
+            let mut args = vec![
                 "-j".to_string(),
                 "--no-playlist".to_string(),
                 "-f".to_string(),
                 account_format(key).to_string(),
                 "--cookies".to_string(),
                 file.to_string_lossy().into_owned(),
-                "--".to_string(),
-                url.to_string(),
             ];
+            // mweb-клиент YouTube — одинаково с куками и без (см. yt_extractor_args).
+            args.extend(yt_extractor_args(&self.s, url));
+            args.push("--".to_string());
+            args.push(url.to_string());
             let err = match self.ytdlp(&args, |_, _| {}) {
                 Ok(r) if r.ok => match super::parse_json(&r.stdout) {
                     Ok(mut v) => {
@@ -4005,12 +4089,14 @@ impl Downloader {
                 first_line(&err)
             ));
         }
-        let args = vec![
+        let mut args = vec![
             "-j".to_string(),
             "--no-playlist".to_string(),
             "-f".to_string(),
             "bestaudio/best".to_string(),
         ];
+        // json_with_login_retry дописывает куки и «-- url» после этих аргументов.
+        args.extend(yt_extractor_args(&self.s, url));
         self.json_with_login_retry(&args, url)
     }
 
@@ -5022,6 +5108,56 @@ mod tests {
     use super::*;
     use crate::settings::{JobOpts, MusicFileFormat, Settings};
     use std::sync::Arc;
+
+    // ---------- yt_extractor_args: mweb-клиент YouTube ----------
+
+    /// YouTube-хосты (включая поддомены и youtu.be) получают mweb; прочие — пусто;
+    /// непустой `yt_po_token` дописывается к клиенту.
+    #[test]
+    fn yt_extractor_args_by_host_and_token() {
+        let s = Settings::default();
+        assert_eq!(
+            yt_extractor_args(&s, "https://www.youtube.com/watch?v=abc"),
+            vec![
+                "--extractor-args".to_string(),
+                "youtube:player_client=mweb,default".to_string()
+            ]
+        );
+        assert_eq!(
+            yt_extractor_args(&s, "https://Music.YouTube.com/watch?v=x"),
+            yt_extractor_args(&s, "https://www.youtube.com/watch?v=abc"),
+            "поддомен music.youtube.com — тот же yt-клиент"
+        );
+        assert_eq!(
+            yt_extractor_args(&s, "https://youtu.be/abc?t=1"),
+            vec![
+                "--extractor-args".to_string(),
+                "youtube:player_client=mweb,default".to_string()
+            ]
+        );
+        // Не-YouTube: пусто (никаких лишних аргументов).
+        assert!(yt_extractor_args(&s, "https://soundcloud.com/a/b").is_empty());
+        assert!(yt_extractor_args(&s, "https://vk.com/audio1_x").is_empty());
+        // Токен дописывается к клиенту.
+        let s = Settings {
+            yt_po_token: "AbCdEf".into(),
+            ..Settings::default()
+        };
+        let args = yt_extractor_args(&s, "https://www.youtube.com/watch?v=abc");
+        assert!(
+            args[1].contains("player_client=mweb,default,po_token=AbCdEf"),
+            "{args:?}"
+        );
+        // Пустой/пробельный токен не дописывается.
+        let s = Settings {
+            yt_po_token: "  ".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            yt_extractor_args(&s, "https://www.youtube.com/watch?v=abc")[1],
+            "youtube:player_client=mweb,default"
+        );
+    }
 
     // ---------- пресеты качества: маршрутизация ----------
 
