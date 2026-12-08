@@ -115,7 +115,10 @@ pub enum MusicFolderLayout {
     Flat,
 }
 
-/// Режим прокси для сервисов (строка настроек «прокси для сервисов»).
+/// Какой трафик пускать через прокси.
+/// `auto_selective` — через прокси только перечисленные в `proxy_hosts` домены (YouTube и
+/// стриминги с бот-защитой), Soulseek-пиры и российские сервисы — напрямую;
+/// `global` — весь трафик; `direct` — вообще без прокси.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyMode {
@@ -308,6 +311,10 @@ pub struct Settings {
     /// «радио»-версии отсекаются, на Soulseek открытые поднимаются в выдаче.
     #[serde(default)]
     pub prefer_uncensored: bool,
+    /// Экономия мобильного трафика: обновления APK не качаются по лимитной сети
+    /// (точка доступа с телефона и мобильный интернет). По умолчанию включено.
+    #[serde(default = "default_true")]
+    pub mobile_data_saver: bool,
 }
 
 /// Встроенный список доменов для режима «авто по доменам» ([`ProxyMode::AutoSelective`]).
@@ -543,6 +550,7 @@ impl Default for Settings {
             yt_po_token: String::new(),
             prefer_uncensored: false,
             theme: String::new(),
+            mobile_data_saver: true,
         }
     }
 }

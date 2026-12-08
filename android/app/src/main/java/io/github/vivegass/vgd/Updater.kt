@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -50,6 +51,10 @@ object Updater {
 
     private val _state = MutableStateFlow<State>(State.Idle)
     val state: StateFlow<State> = _state
+
+    /** Версия, которую попросили скачать в лимитной сети: окно-вопрос «Дождаться Wi-Fi?». */
+    private val _meteredAsk = MutableStateFlow<UpdateInfo?>(null)
+    val meteredAsk: StateFlow<UpdateInfo?> = _meteredAsk
 
     private const val NOTIFICATION_ID = 3
     private const val CH = "progress"
@@ -97,6 +102,56 @@ object Updater {
 
     /** Скачать (уведомление с прогрессом), проверить SHA-256 и поставить. */
     fun download(ctx: Context, info: UpdateInfo) {
+        val app = ctx.applicationContext
+        if (_state.value is State.Downloading) return
+        // Экономия мобильного трафика: в лимитной сети (мобильный интернет или точка
+        // доступа с телефона) не качаем — сначала спросим, что делать.
+        if (isMeteredNetwork(app) && mobileDataSaver(app)) {
+            _meteredAsk.value = info
+            return
+        }
+        clearDeferred(app)
+        startDownload(app, info)
+    }
+
+    /** «Скачать сейчас» из окна-вопроса: пользователь явно разрешил мобильный трафик. */
+    fun downloadNow(ctx: Context, info: UpdateInfo) {
+        _meteredAsk.value = null
+        val app = ctx.applicationContext
+        if (_state.value is State.Downloading) return
+        clearDeferred(app)
+        startDownload(app, info)
+    }
+
+    /** «Дождаться Wi-Fi»: не качаем и помечаем версию отложенной — в нелимитной сети скачается как обычно. */
+    fun deferForWifi(ctx: Context, info: UpdateInfo) {
+        _meteredAsk.value = null
+        val app = ctx.applicationContext
+        prefs(app).edit().putString("deferred_version", info.version).apply()
+        _state.value = State.Idle
+    }
+
+    /** Лимитная сеть: мобильный интернет и точка доступа с телефона (ConnectivityManager API). */
+    fun isMeteredNetwork(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        return cm.isActiveNetworkMetered
+    }
+
+    /** Настройка «экономия мобильного трафика» из settings.json (по умолчанию включена). */
+    private fun mobileDataSaver(context: Context): Boolean = runCatching {
+        org.json.JSONObject(io.github.vivegass.vgd.core.settingsJson()).optBoolean("mobile_data_saver", true)
+    }.getOrDefault(true)
+
+    private fun prefs(context: Context) = context.getSharedPreferences("updater_prefs", Context.MODE_PRIVATE)
+
+    private fun clearDeferred(context: Context) {
+        if (prefs(context).getString("deferred_version", "")?.isNotEmpty() == true) {
+            prefs(context).edit().remove("deferred_version").apply()
+        }
+    }
+
+    private fun startDownload(ctx: Context, info: UpdateInfo) {
         val app = ctx.applicationContext
         if (_state.value is State.Downloading) return
         _state.value = State.Downloading(info, 0, info.size.toLong())
