@@ -63,6 +63,17 @@ fn track_stem(t: &Track, prefix: Option<&str>) -> String {
     )
 }
 
+/// Ярлык эталона из отрывка самого сервиса — по ключу трека (для журнала сверки).
+fn own_reference_label(want: &Track) -> &'static str {
+    if want.key.starts_with("spotify:") {
+        "эталон Spotify"
+    } else if want.key.starts_with("bandcamp:") {
+        "эталон Bandcamp"
+    } else {
+        "эталон сервиса"
+    }
+}
+
 /// Название сервиса по ссылке — для журнала «откуда скачано».
 fn site_of(url: &str) -> String {
     let host = url
@@ -874,6 +885,9 @@ impl Downloader {
 
     /// Один трек: в обычном режиме сначала прямой источник; в строгом — только список пользователя.
     fn music_track(&mut self, t: &Track, num: usize, dir: &Path, name: Option<&str>) -> R<Got> {
+        // «фиты, ремиксы и каверы» — общий вход каскада музыки: строгий отсев
+        // гостей/ремиксов или разрешение вариантов на каждый трек задачи.
+        crate::music::set_variants_allowed(self.allow_variants_on());
         // Каскад начинается заново у каждого трека (обрыв связи повторяет этот же трек —
         // попытки прошлого захода не должны прилипать к нему).
         self.p.cascade.clear();
@@ -1807,11 +1821,26 @@ impl Downloader {
                             // (preview сервиса → Deezer/iTunes → ленивый нативный поток).
                             let mut note = String::new();
                             if let Some(sim) = self.reference_similarity(&mut sample, &want, &p) {
-                                if sim < crate::fingerprint::SAME_MIN {
+                                // Вариант (гость/ремикс в названии кандидата, разрешён
+                                // настройкой) — порог сверки чуть мягче: припев у фита
+                                // совпадает с оригиналом частично.
+                                let cand = if ct.is_empty() {
+                                    p.file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("")
+                                        .to_string()
+                                } else {
+                                    ct.clone()
+                                };
+                                if sim < self.same_min(&cand) {
                                     self.log(format!(
-                                        "«{}»: на {label} нашёлся «{ct}», но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
+                                        "«{}»: на {label} нашёлся «{ct}», но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.",
                                         want.display(),
-                                        sim * 100.0
+                                        sim * 100.0,
+                                        sample
+                                            .source()
+                                            .map(|s| format!(", {s}"))
+                                            .unwrap_or_default()
                                     ));
                                     let _ = std::fs::remove_file(&p);
                                     let _ = std::fs::remove_file(p.with_extension("lrc"));
@@ -1824,7 +1853,14 @@ impl Downloader {
                                         "нашлись похожие, но звук не совпал с оригиналом".into();
                                     continue;
                                 }
-                                note = format!(", звук совпал с оригиналом на {:.0}%", sim * 100.0);
+                                note = format!(
+                                    ", звук совпал с оригиналом на {:.0}%{}",
+                                    sim * 100.0,
+                                    sample
+                                        .source()
+                                        .map(|s| format!(" ({s})"))
+                                        .unwrap_or_default()
+                                );
                             }
                             if t.source.is_some() || !label.is_empty() {
                                 self.log(format!("«{}» — взял с {label}{note}.", want.display()));
@@ -2204,36 +2240,38 @@ impl Downloader {
         Some(path)
     }
 
-    /// Эталон звука трека для сверки по отпечатку — строгий каскад
-    /// (`fingerprint::resolve_reference_frames`): 1) `preview_url` самого сервиса,
-    /// 2) каталоги Deezer → iTunes, 3) лениво — нативный поток исходного сервиса
-    /// (ВК/Яндекс/SoundCloud; только 30-секундное окно через ffmpeg). Шаг 3
-    /// вызывается только если шаги 1–2 не дали кадров; результат кэширует
-    /// `ReferenceCache` вызывающего, так что нативный поток запрашивается
-    /// ровно один раз на трек. Любая ошибка — `None` (сверять нечем).
-    fn build_reference_frames(&self, want: &Track) -> Option<crate::fingerprint::ReferenceFrames> {
-        crate::fingerprint::resolve_reference_frames(
-            || {
-                music::own_preview_url(want)
-                    .and_then(|u| crate::fingerprint::frames_of_preview_url(&u))
-            },
-            || {
-                // Deezer, затем iTunes: распаковался только URL, но кадры не вышли —
-                // пробуем следующий каталог, а не сдаёмся сразу.
-                if let Some(u) = music::deezer_preview(want) {
-                    if let Some(f) = crate::fingerprint::frames_of_preview_url(&u) {
-                        return Some(f);
-                    }
-                }
-                if let Some(u) = music::itunes_preview(want) {
-                    if let Some(f) = crate::fingerprint::frames_of_preview_url(&u) {
-                        return Some(f);
-                    }
-                }
-                None
-            },
-            || self.native_reference_frames(want),
-        )
+    /// Эталон звука трека для сверки по отпечатку — строгий каскад: 1) `preview_url`
+    /// самого сервиса, 2) каталоги Deezer → iTunes, 3) лениво — нативный поток
+    /// исходного сервиса (ВК/Яндекс/SoundCloud; только 30-секундное окно через
+    /// ffmpeg). Шаг 3 вызывается только если шаги 1–2 не дали кадров. Любая
+    /// ошибка — эталона нет (сверять нечем). Второе значение — ярлык источника
+    /// эталона для журнала сверки («эталон Spotify» / «эталон Bandcamp» /
+    /// «эталон Deezer» / «эталон iTunes» / «эталон сервиса»).
+    fn build_reference_frames(
+        &self,
+        want: &Track,
+    ) -> (Option<crate::fingerprint::ReferenceFrames>, &'static str) {
+        // Отрывок самого сервиса — эталон той записи, что пользователь видит.
+        let own = |frames| (Some(frames), own_reference_label(want));
+        if let Some(f) = music::own_preview_url(want)
+            .and_then(|u| crate::fingerprint::frames_of_preview_url(&u))
+        {
+            return own(f);
+        }
+        // Deezer, затем iTunes: распаковался только URL, но кадры не вышли —
+        // пробуем следующий каталог, а не сдаёмся сразу.
+        if let Some(u) = music::deezer_preview(want) {
+            if let Some(f) = crate::fingerprint::frames_of_preview_url(&u) {
+                return (Some(f), "эталон Deezer");
+            }
+        }
+        if let Some(u) = music::itunes_preview(want) {
+            if let Some(f) = crate::fingerprint::frames_of_preview_url(&u) {
+                return (Some(f), "эталон iTunes");
+            }
+        }
+        // Нативный поток исходного сервиса — ленивый шаг 3.
+        (self.native_reference_frames(want), "эталон сервиса")
     }
 
     /// Шаг 3 каскада: эталон из нативного потока исходного сервиса — только его
@@ -2826,6 +2864,11 @@ impl Downloader {
         pick_title: Option<&str>,
     ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
+        // Временная папка Bandcamp живёт ровно до конца этой попытки — успех,
+        // paid-skip («нет прямого скачивания»), ошибка скачивания или отмена —
+        // и убирается целиком (RAII), вместе с мусором прошлых запусков.
+        // Файл-результат к возврату уже перенесён в `dst`.
+        let _tmp = crate::bandcamp_dl::TmpGuard::take(dir);
         // Есть страница скачивания и (вход активен или релиз $0/куплен) — качаем FLAC.
         if !tr.downloadable_for(account_active) {
             return fail("нет прямого скачивания (не $0 и не куплен)");
@@ -2853,10 +2896,7 @@ impl Downloader {
         let dst = dir.join(format!("{}.{ext}", track_stem(want, name)));
         std::fs::copy(&path, &dst)
             .map_err(|e| DlError::Failed(format!("не перенести файл: {e}")))?;
-        let _ = std::fs::remove_file(&path);
-        if let Some(tmp) = path.parent() {
-            let _ = std::fs::remove_dir(tmp); // пустая временная папка больше не нужна
-        }
+        let _ = std::fs::remove_file(&path); // временная папка целиком уберёт guard `_tmp`
         self.log(format!(
             "«{}» — взял с Bandcamp ({}).",
             want.display(),
@@ -3082,7 +3122,8 @@ impl Downloader {
         if !sample.is_resolved() {
             self.p.message = format!("Беру образец звука: {}", want.display());
             self.emit();
-            sample.set(self.build_reference_frames(want));
+            let (frames, source) = self.build_reference_frames(want);
+            sample.set_with_source(frames, source);
         }
         if sample.frames().is_none() {
             return None;
@@ -3092,9 +3133,21 @@ impl Downloader {
         sample.compare_candidate(candidate)
     }
 
+    /// Порог сходства «это тот же трек» для кандидата: для варианта (гость или
+    /// ремикс/микс/кавер в названии, разрешённого настройкой «фиты, ремиксы и
+    /// каверы») — чуть мягче, припев у фита совпадает с оригиналом частично.
+    /// В строгом режиме порог обычный — такие кандидаты отсекаются раньше, в `matches`.
+    fn same_min(&self, cand_title: &str) -> f32 {
+        if crate::music::variants_allowed() && crate::music::is_variant_title(cand_title) {
+            crate::fingerprint::variant_same_min()
+        } else {
+            crate::fingerprint::SAME_MIN
+        }
+    }
+
     /// Сверка скачанного кандидата по звуку с эталоном каскада. `Ok(note)` —
     /// совпало (или сверять нечем); `Err` — не совпал: кандидат удалён вместе
-    /// с его .lrc, каскад идёт дальше.
+    /// с его .lrc, каскад идёт дальше. В журнал идёт и ярлык источника эталона.
     fn sample_check(
         &mut self,
         sample: &mut crate::fingerprint::ReferenceCache,
@@ -3102,18 +3155,26 @@ impl Downloader {
         p: &Path,
         label: &str,
     ) -> Result<String, String> {
+        let min = self.same_min(&p.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
+        let src = sample.source();
         match self.reference_similarity(sample, want, p) {
-            Some(sim) if sim < crate::fingerprint::SAME_MIN => {
+            Some(sim) if sim < min => {
+                // «…не совпал с оригиналом (сходство 40%, эталон Deezer) — ищу дальше.»
                 self.log(format!(
-                    "«{}»: на {label} нашёлся трек, но звук не совпал с оригиналом (сходство {:.0}%) — ищу дальше.",
+                    "«{}»: на {label} нашёлся трек, но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.",
                     want.display(),
-                    sim * 100.0
+                    sim * 100.0,
+                    src.map(|s| format!(", {s}")).unwrap_or_default()
                 ));
                 let _ = std::fs::remove_file(p);
                 let _ = std::fs::remove_file(p.with_extension("lrc"));
                 Err("нашлись похожие, но звук не совпал с оригиналом".into())
             }
-            Some(sim) => Ok(format!(", звук совпал с оригиналом на {:.0}%", sim * 100.0)),
+            Some(sim) => {
+                // «…, звук совпал с оригиналом на 95% (эталон Deezer)»
+                let mark = src.map(|s| format!(" ({s})")).unwrap_or_default();
+                Ok(format!(", звук совпал с оригиналом на {:.0}%{}", sim * 100.0, mark))
+            }
             None => Ok(String::new()),
         }
     }

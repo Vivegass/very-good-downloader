@@ -13,6 +13,7 @@
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::appinfo::data_dir;
 use crate::settings::Settings;
@@ -1996,15 +1997,119 @@ const COVER_MARKS: &[&str] = &[
     "cover",
 ];
 
+// ---------- «фиты, ремиксы и каверы»: строгий режим по умолчанию ----------
+
+/// Разрешены ли непрошеные варианты (гости with/feat, ремиксы, каверы, которых
+/// не было в запросе): пока выключено, `matches` отсекает их строго. Ставится
+/// загрузчиком на каждый трек из настройки «фиты, ремиксы и каверы».
+static VARIANTS_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Включить/выключить разрешение вариантов (`allow_variants_on()` задачи).
+pub fn set_variants_allowed(on: bool) {
+    VARIANTS_ALLOWED.store(on, Ordering::Relaxed);
+}
+
+/// Разрешены ли варианты (гости/ремиксы/каверы, которых не было в запросе).
+pub fn variants_allowed() -> bool {
+    VARIANTS_ALLOWED.load(Ordering::Relaxed)
+}
+
+/// Маркеры гостевого участия в названии: «(with JENNIE)», «(feat. …)», «ft …»,
+/// «featuring …». Гость — текст ПОСЛЕ маркера (до закрывающей скобки или конца
+/// строки); маркер без хвоста гостем не считается.
+const GUEST_MARKERS: &[&str] = &["with", "feat", "ft", "featuring"];
+
+/// Хвост после гостевого маркера в названии кандидата: текст до закрывающей
+/// скобки или конца строки («Dracula (with JENNIE)» → «jennie»). Слово «with»
+/// само по себе («Stuck with U») — не гость: хвост пуст или его нет → `None`.
+fn guest_part(cand_title: &str) -> Option<String> {
+    let low = cand_title.to_lowercase();
+    for marker in GUEST_MARKERS {
+        let mut from = 0;
+        while let Some(rel) = low[from..].find(marker) {
+            let (start, end) = (from + rel, from + rel + marker.len());
+            let prev_alnum = low[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+            let next_alnum = low[end..].chars().next().is_some_and(|c| c.is_alphanumeric());
+            from = end.max(start + 1);
+            if prev_alnum || next_alnum {
+                continue; // не отдельное слово («Daft», «withdraw»)
+            }
+            let rest = &low[end..];
+            let tail = rest[..rest.find([')', ']']).unwrap_or(rest.len())]
+                .trim_start_matches(['.', ',', ':', ';', ' '])
+                .trim()
+                .to_string();
+            if tail.split_whitespace().next().is_none() {
+                return None; // маркер без хвоста — гостя не назвали
+            }
+            return Some(tail);
+        }
+    }
+    None
+}
+
+/// Слова гостя встречаются в запросе (исполнитель или название)? Сырые слова
+/// запроса (скобки в нём не выбрасываются) плюс нормализованные — чтобы запрос
+/// «Dracula (with JENNIE)» сам разрешал гостя.
+fn guest_words_in_query(guest: &str, want: &Track) -> bool {
+    let words = normalize(guest);
+    let guest: Vec<&str> = words.split_whitespace().collect();
+    if guest.is_empty() {
+        return true; // хвост из одних знаков — гостем не считать
+    }
+    let q = format!("{} {}", want.title, want.artist);
+    let raw: Vec<String> = q
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let norm: Vec<String> = normalize(&q)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    guest
+        .iter()
+        .any(|g| raw.iter().any(|w| w == g) || norm.iter().any(|w| w == g))
+}
+
+/// В названии кандидата есть признак «варианта»: гость (with/feat/ft/featuring)
+/// или ремикс/микс/кавер. Для них при включённой настройке порог сверки по звуку
+/// мягче (припев у фита совпадает с сольным оригиналом частично).
+pub fn is_variant_title(cand_title: &str) -> bool {
+    if guest_part(cand_title).is_some() {
+        return true;
+    }
+    let raw = cand_title.to_lowercase();
+    ["remix", "mix", "cover"]
+        .iter()
+        .any(|bad| raw.split(|c: char| !c.is_alphanumeric()).any(|w| w == *bad))
+}
+
 /// Штраф за кавер-вариант: по 1 за каждую метку в названии кандидата, которой не было
-/// в запросе пользователя. Меньше — лучше; 0 у оригинала.
+/// в запросе пользователя. Меньше — лучше; 0 у оригинала. Гостевые маркеры
+/// (with/feat/ft/featuring) тоже уводят вариант вниз выдачи.
 pub(crate) fn variant_penalty(cand: &str, want: &str) -> usize {
     let c = cand.to_lowercase();
     let w = want.to_lowercase();
+    fn words(s: &str) -> Vec<&str> {
+        s.split(|ch: char| !ch.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+    let cw = words(&c);
+    let ww = words(&w);
     COVER_MARKS
         .iter()
         .filter(|m| c.contains(**m) && !w.contains(**m))
         .count()
+        + GUEST_MARKERS
+            .iter()
+            .filter(|m| cw.contains(*m) && !ww.contains(*m))
+            .count()
 }
 
 /// Название кандидата содержит хотя бы 2/3 слов названия из запроса
@@ -2024,7 +2129,20 @@ fn title_words_hit(cand_title: &str, hint: &str) -> bool {
 }
 
 /// Подходит ли найденное: длительность (если известна) и слова названия.
+/// Режим вариантов берётся из настройки задачи («фиты, ремиксы и каверы»).
 pub fn matches(
+    want: &Track,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_duration: Option<f64>,
+) -> bool {
+    matches_with(variants_allowed(), want, cand_title, cand_artist, cand_duration)
+}
+
+/// То же с явным режимом вариантов: глобальный переключатель один на процесс,
+/// поэтому тесты сверяют оба режима здесь, не трогая его (иначе гонка).
+pub(crate) fn matches_with(
+    variants: bool,
     want: &Track,
     cand_title: &str,
     cand_artist: &str,
@@ -2047,6 +2165,7 @@ pub fn matches(
         .count();
     // Каверы, концертные и ускоренные версии — только если их просили.
     let want_all = normalize(&format!("{} {}", want.title, want.artist));
+    let strict = !variants;
     for bad in [
         "cover",
         "live",
@@ -2064,6 +2183,11 @@ pub fn matches(
         // в названии — кандидат не отклоняется.
         "mix",
     ] {
+        // «фиты, ремиксы и каверы» включены: гостевые версии, ремиксы и каверы
+        // разрешены (порог их сверки по звуку мягче), остальной мусор — мимо.
+        if !strict && matches!(bad, "cover" | "remix" | "mix") {
+            continue;
+        }
         let raw = cand_title.to_lowercase();
         let in_cand = raw.split(|c: char| !c.is_alphanumeric()).any(|w| w == bad);
         let in_want = format!("{} {}", want.title, want.artist)
@@ -2073,6 +2197,16 @@ pub fn matches(
         let _ = &want_all;
         if in_cand && !in_want {
             return false;
+        }
+    }
+    // Строгий режим: непрошеные гости — не оригинал. «Dracula (with JENNIE)»
+    // стоит в выдаче Deezer выше сольного «Dracula» Tame Impala, а припев у фита
+    // частично совпадает — отсекаем по названию, до скачивания и сверки.
+    if strict {
+        if let Some(guest) = guest_part(cand_title) {
+            if !guest_words_in_query(&guest, want) {
+                return false;
+            }
         }
     }
     hit * 3 >= words.len() * 2
@@ -2866,6 +3000,108 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(own_preview_url(&bad), None);
+    }
+
+    /// Строгий отсев непрошеных гостей: «Dracula (with JENNIE)» стоял в выдаче
+    /// Deezer выше сольного «Dracula» Tame Impala, и его припев частично совпадал
+    /// по отпечатку — фит скачивался вместо оригинала. Оба режима сверяются
+    /// через `matches_with`: глобальный переключатель один на процесс, тесты
+    /// идут параллельно — трогать его из теста значит устраивать гонку
+    /// (`single_mix_versions_are_rejected_unless_asked` читает тот же режим).
+    #[test]
+    fn dracula_guest_variants() {
+        let want = Track {
+            artist: "Tame Impala".into(),
+            title: "Dracula".into(),
+            duration: Some(213.0),
+            ..Default::default()
+        };
+        let m = |title: &str, artist: &str, dur: Option<f64>| {
+            matches_with(false, &want, title, artist, dur)
+        };
+        let m_allowed = |title: &str, artist: &str, dur: Option<f64>| {
+            matches_with(true, &want, title, artist, dur)
+        };
+        // Строгий режим (по умолчанию): сольный оригинал проходит, фиты — нет.
+        assert!(m("Dracula", "Tame Impala", Some(213.0)));
+        assert!(!m("Dracula (with JENNIE)", "Tame Impala", Some(213.0)));
+        assert!(!m(
+            "Dracula (with JENNIE) (Boys Noize Disko Version)",
+            "Tame Impala",
+            Some(213.0)
+        ));
+        assert!(!m("Dracula (feat. JENNIE)", "Tame Impala", Some(213.0)));
+        assert!(!m("Dracula featuring JENNIE", "Tame Impala", Some(213.0)));
+        // Но гость, который просили сами, разрешён — и по названию, и по артисту.
+        let want_title = Track {
+            artist: "Tame Impala".into(),
+            title: "Dracula (with JENNIE)".into(),
+            duration: Some(213.0),
+            ..Default::default()
+        };
+        assert!(matches_with(
+            false,
+            &want_title,
+            "Dracula (with JENNIE)",
+            "Tame Impala",
+            Some(213.0)
+        ));
+        let want_artist = Track {
+            artist: "Tame Impala, JENNIE".into(),
+            title: "Dracula".into(),
+            duration: Some(213.0),
+            ..Default::default()
+        };
+        assert!(matches_with(
+            false,
+            &want_artist,
+            "Dracula (with JENNIE)",
+            "Tame Impala",
+            Some(213.0)
+        ));
+        // «with» без гостя не валит совпадение: у «Stuck with U» хвост «u» есть в запросе.
+        let stuck = Track {
+            artist: "Ariana Grande".into(),
+            title: "Stuck with U".into(),
+            ..Default::default()
+        };
+        assert!(matches_with(false, &stuck, "Stuck with U", "Ariana Grande", None));
+        // Разрешённый режим («фиты, ремиксы и каверы»): гости и ремиксы проходят.
+        assert!(m_allowed("Dracula (with JENNIE)", "Tame Impala", Some(213.0)));
+        assert!(m_allowed(
+            "Dracula (with JENNIE) (Boys Noize Disko Version)",
+            "Tame Impala",
+            Some(213.0)
+        ));
+        assert!(m_allowed("Dracula (Boys Noize Remix)", "Tame Impala", Some(213.0)));
+        // Но мусор (slowed и т.п.) строго отсекается даже в разрешённом режиме.
+        assert!(!m_allowed(
+            "Dracula (Slowed + Reverb)",
+            "Tame Impala",
+            Some(213.0)
+        ));
+        // Переключатель глобальный: дефолт — строгий режим (и то и другое —
+        // однострочные store/load, без побочных эффектов для параллельных тестов,
+        // которые успели увидеть только собственные значения через matches_with).
+        set_variants_allowed(true);
+        assert!(variants_allowed());
+        set_variants_allowed(false);
+        assert!(!variants_allowed());
+    }
+
+    /// Признак «варианта» в названии: гость или ремикс/микс/кавер.
+    #[test]
+    fn variant_title_marks() {
+        assert!(is_variant_title("Dracula (with JENNIE)"));
+        assert!(is_variant_title("Dracula (feat. JENNIE)"));
+        assert!(is_variant_title("Song (Club Mix)"));
+        assert!(is_variant_title("Song Remix"));
+        assert!(is_variant_title("Stuck with U")); // «with U» — хвост есть, считаем вариантом
+        assert!(!is_variant_title("Dracula"));
+        assert!(!is_variant_title("Daft Punk")); // «ft» внутри слова — не маркер
+        assert!(is_variant_title("Stay With Me")); // «with» с хвостом «me» — форма гостя,
+        // но в `matches` хвост сверяется с запросом, поэтому совпадение не валится
+        assert!(!is_variant_title("Song (Ambient)"));
     }
 }
 
