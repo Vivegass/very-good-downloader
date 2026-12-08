@@ -115,6 +115,20 @@ pub enum MusicFolderLayout {
     Flat,
 }
 
+/// Режим прокси для сервисов (строка настроек «прокси для сервисов»).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    /// по доменам: сервисы из [`Settings::proxy_hosts`] (по умолчанию — встроенный
+    /// список музыкальных сайтов) через прокси, всё остальное — напрямую
+    #[default]
+    AutoSelective,
+    /// весь трафик программы через прокси (включая P2P-соединения)
+    Global,
+    /// ничего не ходит через прокси, даже если он есть в системе
+    Direct,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -280,6 +294,44 @@ pub struct Settings {
     /// которых не было в запросе (по умолчанию строго отсекаются).
     #[serde(default)]
     pub allow_variants: bool,
+    /// Режим прокси для сервисов: авто по доменам / весь трафик / напрямую.
+    #[serde(default)]
+    pub proxy_mode: ProxyMode,
+    /// Домены, которые в режиме «авто по доменам» ходят через прокси.
+    /// Пусто — встроенный список [`default_proxy_hosts`].
+    #[serde(default)]
+    pub proxy_hosts: Vec<String>,
+    /// PO Token для клиента mweb YouTube (анти-бот): пусто — без токена.
+    #[serde(default)]
+    pub yt_po_token: String,
+    /// Предпочитать «оригинал без цензуры» (P2P, ранние заливы) при поиске замены.
+    #[serde(default)]
+    pub prefer_uncensored: bool,
+}
+
+/// Встроенный список доменов для режима «авто по доменам» ([`ProxyMode::AutoSelective`]).
+pub const DEFAULT_PROXY_HOSTS: [&str; 16] = [
+    "youtube.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com",
+    "soundcloud.com",
+    "sndcdn.com",
+    "spotify.com",
+    "scdn.co",
+    "deezer.com",
+    "dzcdn.net",
+    "archive.org",
+    "khinsider.com",
+    "vgmsite.com",
+    "vgmtreasurechest.com",
+    "bandcamp.com",
+    "bcbits.com",
+];
+
+/// Встроенный список доменов для селективного прокси — как `Vec<String>`.
+pub fn default_proxy_hosts() -> Vec<String> {
+    DEFAULT_PROXY_HOSTS.iter().map(|h| h.to_string()).collect()
 }
 
 /// Что можно поменять пресетом или у отдельной ссылки (имена полей Settings).
@@ -377,6 +429,9 @@ pub struct JobOpts {
     /// своя папка музыки на эту задачу; `None` — из настроек, пустая строка — `<out_dir>\Музыка`
     #[serde(default)]
     pub music_out_dir: Option<String>,
+    /// режим прокси на эту задачу (`None` — значение из настроек)
+    #[serde(default)]
+    pub proxy_mode: Option<ProxyMode>,
 }
 
 impl JobOpts {
@@ -479,6 +534,10 @@ impl Default for Settings {
             music_out_dir: String::new(),
             guide_dismissed: false,
             allow_variants: false,
+            proxy_mode: ProxyMode::AutoSelective,
+            proxy_hosts: Vec::new(),
+            yt_po_token: String::new(),
+            prefer_uncensored: false,
             theme: String::new(),
         }
     }
@@ -505,6 +564,8 @@ impl Settings {
             None => Self::default(),
         };
         // 1.4: папка по умолчанию «Видео\YouTube» → «Видео\Very Good Downloader» (переезжает вместе с содержимым).
+        // Процессная политика прокси (net.rs): актуальна сразу после загрузки настроек.
+        crate::net::set_proxy_policy(s.proxy_mode, s.effective_proxy_hosts());
         if s.out_dir.eq_ignore_ascii_case(&old_default_out()) {
             let new = default_out();
             if !Path::new(&new).exists() && Path::new(&s.out_dir).exists() {
@@ -649,6 +710,16 @@ impl Settings {
     /// Сохранять ли тексты песен: новое поле `lyrics_lrc` или старый флаг `lyrics`.
     pub fn lyrics_enabled(&self) -> bool {
         self.lyrics_lrc || self.lyrics
+    }
+
+    /// Домены для режима «авто по доменам»: пустой список настроек означает
+    /// встроенный дефолт (`default_proxy_hosts`).
+    pub fn effective_proxy_hosts(&self) -> Vec<String> {
+        if self.proxy_hosts.is_empty() {
+            default_proxy_hosts()
+        } else {
+            self.proxy_hosts.clone()
+        }
     }
 }
 
@@ -866,5 +937,40 @@ mod tests {
         values.insert("lan_bridge_enabled".into(), Value::Bool(true));
         let base = Settings::default();
         assert!(!base.with_values(&values).lan_bridge_enabled);
+    }
+
+    /// Прокси-поля: дефолт — «авто по доменам» и встроенный список; сохранённые значения читаются.
+    #[test]
+    fn proxy_fields_default_and_roundtrip() {
+        let d = Settings::default();
+        assert_eq!(d.proxy_mode, ProxyMode::AutoSelective);
+        assert!(d.proxy_hosts.is_empty());
+        assert!(d.yt_po_token.is_empty());
+        assert!(!d.prefer_uncensored);
+        // Пустой список настроек = встроенный дефолт из 16 доменов.
+        assert_eq!(d.effective_proxy_hosts(), default_proxy_hosts());
+        assert_eq!(default_proxy_hosts().len(), 16);
+        assert!(default_proxy_hosts().iter().any(|h| h == "googlevideo.com"));
+        // Свои домены и режим «весь трафик» читаются; enum — snake_case.
+        let s: Settings = serde_json::from_str(
+            r#"{"proxy_mode":"global","proxy_hosts":["vk.com","yandex.net"],"yt_po_token":"tok","prefer_uncensored":true}"#,
+        )
+        .unwrap();
+        assert_eq!(s.proxy_mode, ProxyMode::Global);
+        assert_eq!(s.proxy_hosts, vec!["vk.com", "yandex.net"]);
+        assert_eq!(s.effective_proxy_hosts(), vec!["vk.com", "yandex.net"]);
+        assert_eq!(s.yt_po_token, "tok");
+        assert!(s.prefer_uncensored);
+        // Старый settings.json без этих полей читается, режим сериализуется snake_case.
+        let s: Settings = serde_json::from_str(r#"{"out_dir":"X"}"#).unwrap();
+        assert_eq!(s.proxy_mode, ProxyMode::AutoSelective);
+        assert_eq!(
+            serde_json::to_value(Settings::default().proxy_mode).unwrap(),
+            serde_json::json!("auto_selective")
+        );
+        // Поле есть и у одной задачи (None = из настроек).
+        let j: JobOpts = serde_json::from_str(r#"{"proxy_mode":"direct"}"#).unwrap();
+        assert_eq!(j.proxy_mode, Some(ProxyMode::Direct));
+        assert_eq!(JobOpts::default().proxy_mode, None);
     }
 }

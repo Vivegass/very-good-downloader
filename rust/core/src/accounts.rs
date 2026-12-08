@@ -156,6 +156,10 @@ pub fn save_json(key: &str, cookies: &Value) -> Result<(usize, bool), String> {
         return Err("куки не пришли".into());
     }
     write(key, &(lines.join("\n") + "\n"))?;
+    // Куки YouTube обновились — YouTube-breaker можно сразу закрыть (кэш «входа» больше не нужен).
+    if key == "youtube" {
+        crate::pool_breaker::reset_youtube();
+    }
     Ok((n, logged_in(key)))
 }
 
@@ -181,6 +185,10 @@ pub fn save_netscape(key: &str, text: &str) -> Result<(usize, bool), String> {
         return Err(format!("нет кук {}", svc.domains.join(", ")));
     }
     write(key, &(lines.join("\n") + "\n"))?;
+    // См. save_json: свежие куки YouTube закрывают YouTube-breaker.
+    if key == "youtube" {
+        crate::pool_breaker::reset_youtube();
+    }
     Ok((n, logged_in(key)))
 }
 
