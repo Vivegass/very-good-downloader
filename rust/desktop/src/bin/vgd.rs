@@ -42,6 +42,14 @@ fn help(s: &Settings) -> String {
       --sponsorblock       вырезать спонсорские вставки
       --chapters           разбить видео по главам на отдельные файлы
 
+  vgd bench <ссылка>       глубокий бенчмарк источников: каждый трек через каждый источник
+                            --out <папка>          папка артефактов (по умолчанию ./bench_out)
+                            --limit <N>            только первые N треков (например 100)
+                            --sources <a,b,…>      источники из {sources} (по умолчанию все активные)
+                            --format <flac|as-is>  режим запроса (по умолчанию flac)
+                            --keep-files           не удалять скачанные аудиофайлы после замеров
+                            --resume               дописывать bench_raw.jsonl, пропуская готовое (по умолчанию вкл)
+                            --no-resume            начать бенчмарк заново
   vgd yandex               войти в Яндекс Музыку (кодом) — звук прямо с Яндекса и поиск там
   vgd spotify              поставить кнопки «скачать» в приложение Spotify (Spicetify; совместимо со SpotX)
   vgd sync                 проверить подписки (из окна программы) и скачать новые видео —
@@ -56,7 +64,12 @@ fn help(s: &Settings) -> String {
 ",
         out = s.out_dir,
         edit = s.edit,
-        browsers = BROWSERS[1..BROWSERS.len() - 1].join(", ")
+        browsers = BROWSERS[1..BROWSERS.len() - 1].join(", "),
+        sources = vgd::accounts::SOURCES
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>()
+            .join(",")
     )
 }
 
@@ -93,6 +106,11 @@ struct Args {
     spotify: bool,
     yandex: bool,
     help: bool,
+    bench: bool,
+    bench_sources: Option<String>,
+    bench_format: Option<String>,
+    bench_keep_files: bool,
+    bench_resume: bool,
 }
 
 fn parse() -> Result<Args, lexopt::Error> {
@@ -130,6 +148,11 @@ fn parse() -> Result<Args, lexopt::Error> {
         sync: false,
         spotify: false,
         yandex: false,
+        bench: false,
+        bench_sources: None,
+        bench_format: None,
+        bench_keep_files: false,
+        bench_resume: true,
     };
     let mut p = lexopt::Parser::from_env();
     while let Some(arg) = p.next()? {
@@ -168,11 +191,17 @@ fn parse() -> Result<Args, lexopt::Error> {
             Long("sponsorblock") => a.sponsorblock = true,
             Long("chapters") => a.chapters = true,
             Long("music-format") => a.music_format = Some(p.value()?.string()?),
+            Long("sources") => a.bench_sources = Some(p.value()?.string()?),
+            Long("format") => a.bench_format = Some(p.value()?.string()?),
+            Long("keep-files") => a.bench_keep_files = true,
+            Long("resume") => a.bench_resume = true,
+            Long("no-resume") => a.bench_resume = false,
             Long("source-priority") => a.source_priority = Some(p.value()?.string()?),
             Long("no-custom-source-priority") => a.no_custom_source_priority = true,
             Value(v) if v == "sync" && a.urls.is_empty() => a.sync = true,
             Value(v) if v == "spotify" && a.urls.is_empty() => a.spotify = true,
             Value(v) if v == "yandex" && a.urls.is_empty() => a.yandex = true,
+            Value(v) if v == "bench" && a.urls.is_empty() => a.bench = true,
             Value(v) => {
                 let v = v.string()?;
                 // «--watch G:\папка» без «=»: следующий аргумент — папка, а не ссылка.
@@ -261,6 +290,13 @@ fn main() -> ExitCode {
     if a.help {
         print!("{}", help(&s));
         return ExitCode::SUCCESS;
+    }
+    if a.bench {
+        return bench_run(&s, &a);
+    }
+    if a.bench_sources.is_some() || a.bench_format.is_some() || a.bench_keep_files {
+        eprintln!("vgd: --sources/--format/--keep-files работают только с подкомандой bench");
+        return ExitCode::from(2);
     }
     if let Some(dir) = &a.watch {
         let root = PathBuf::from(dir.clone().or(a.out.clone()).unwrap_or(s.out_dir.clone()));
@@ -410,6 +446,93 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Глубокий бенчмарк источников (`vgd bench <ссылка|vgdlist> [опции]`).
+/// WebView2-агенты vk_web/khinsider_web регистрируются в начале `main` — тем же
+/// путём, что и основной режим скачивания, поэтому здесь повторно не нужны.
+fn bench_run(s: &Settings, a: &Args) -> ExitCode {
+    let Some(url) = a.urls.first() else {
+        eprintln!("vgd bench: нужна ссылка на плейлист или vgdlist:путь");
+        return ExitCode::from(2);
+    };
+    if a.urls.len() > 1 {
+        eprintln!("vgd bench: беру только первую ссылку — «{url}»");
+    }
+    let sources = match &a.bench_sources {
+        Some(csv) => match vgd::bench::parse_sources(csv) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("vgd bench: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => Vec::new(),
+    };
+    let format = match &a.bench_format {
+        Some(f) => match vgd::bench::BenchFormat::parse(f) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("vgd bench: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => vgd::bench::BenchFormat::Flac,
+    };
+    let log = |m: String| println!("{m}");
+    let list = match vgd::music::resolve(url, s, &log) {
+        Some(Ok(l)) => l,
+        Some(Err(e)) => {
+            eprintln!("vgd bench: {e}");
+            return ExitCode::FAILURE;
+        }
+        None => {
+            eprintln!(
+                "vgd bench: ссылка не разворачивается в список треков этим путём \
+                 (SoundCloud/YouTube Music плейлисты сюда не подходят) — дайте \
+                 Spotify/Deezer/Apple/Яндекс или vgdlist:файл"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    if list.tracks.is_empty() {
+        eprintln!("vgd bench: в ссылке нет треков");
+        return ExitCode::FAILURE;
+    }
+    let out_dir = PathBuf::from(a.out.clone().unwrap_or_else(|| "./bench_out".into()));
+    let opts = vgd::bench::BenchOptions {
+        out_dir: out_dir.clone(),
+        limit: a.limit,
+        sources,
+        format,
+        keep_files: a.bench_keep_files,
+        resume: a.bench_resume,
+        label: url.clone(),
+    };
+    println!(
+        "▶ bench: {} треков, режим {}, источники: {}",
+        list.tracks.len(),
+        format.label(),
+        if opts.sources.is_empty() {
+            "все активные".to_string()
+        } else {
+            opts.sources.join(",")
+        }
+    );
+    match vgd::bench::run_bench(s, &list.tracks, &opts, &log) {
+        Ok(_) => {
+            println!(
+                "\n✔ Готово: {}",
+                out_dir.join("bench_summary.md").display()
+            );
+            println!("  Сырые данные: {}", out_dir.join("bench_raw.jsonl").display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("vgd bench: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 

@@ -441,10 +441,12 @@ fn read_request(conn: &mut TcpStream) -> Option<Request> {
     })
 }
 
-/// Ответ; для приложения Spotify (`cors`) — с заголовками CORS, иначе его страница ответ не прочитает.
+/// Ответ; для приложения Spotify и для расширения браузера (`cors`) — с заголовками
+/// CORS, иначе их запросы с нестандартными заголовками (X-VGD/Content-Type) упираются
+/// в префлайт OPTIONS, а локальная сеть без `Allow-Private-Network` режется Chrome (PNA).
 fn respond_to(conn: &mut TcpStream, cors: Option<&str>, status: &str, body: &str) {
     let cors = cors
-        .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: X-VGD, Content-Type\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n"))
+        .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: X-VGD, Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n"))
         .unwrap_or_default();
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -510,7 +512,15 @@ fn urls_from_body(body: &[u8]) -> Vec<String> {
 fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Option<()> {
     let req = read_request(&mut conn)?;
     let path = req.path.split('?').next().unwrap_or("");
-    let cors = (req.header("origin") == Some(SPOTIFY_ORIGIN)).then_some(SPOTIFY_ORIGIN);
+    // CORS — Spotify и расширению браузера: у расширения запросы с X-VGD/Content-Type
+    // идут через префлайт, без ответа на OPTIONS Chrome fetch вообще не отправляет
+    // (плашки «не запущен» при живой программе — ровно этот случай).
+    let cors = req.header("origin").filter(|o| {
+        **o == *SPOTIFY_ORIGIN
+            || o.starts_with("chrome-extension://")
+            || o.starts_with("moz-extension://")
+            || o.starts_with("extension://")
+    });
     let loopback = peer.is_loopback();
     let token = lan_token();
     // Чужой адрес: проверка Bearer (пустой токен никого не пускает).
@@ -518,7 +528,8 @@ fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Opti
     // Расширения и второй запуск работают с loopback без токена, как раньше (CORS не трогаем).
     let legacy_ok = loopback && allowed(&req);
     match (req.method.as_str(), path) {
-        // Предварительный запрос CORS из приложения Spotify (заголовок X-VGD — «непростой»).
+        // Предварительный запрос CORS из приложения Spotify и расширения браузера
+        // (заголовок X-VGD — «непростой», без ответа на OPTIONS запрос не уйдёт).
         ("OPTIONS", _) if cors.is_some() => {
             respond_to(&mut conn, cors, "204 No Content", "");
         }
@@ -584,7 +595,9 @@ fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Opti
         },
         // Куки аккаунтов: расширение на loopback — как раньше; с чужого адреса — paired token.
         ("GET", "/cookies")
-            if (legacy_ok && req.header("origin").is_some_and(|o| o != SPOTIFY_ORIGIN))
+            // Origin может отсутствовать: fetch из service worker расширения Chrome
+            // его не шлёт — требовать наличия нельзя (иначе /ping работает, а /cookies 403).
+            if (legacy_ok && req.header("origin").is_none_or(|o| o != SPOTIFY_ORIGIN))
                 || bearer_ok =>
         {
             let service = req
@@ -605,7 +618,9 @@ fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Opti
             );
         }
         ("POST", "/cookies")
-            if (legacy_ok && req.header("origin").is_some_and(|o| o != SPOTIFY_ORIGIN))
+            // Origin может отсутствовать: fetch из service worker расширения Chrome
+            // его не шлёт — требовать наличия нельзя (иначе /ping работает, а /cookies 403).
+            if (legacy_ok && req.header("origin").is_none_or(|o| o != SPOTIFY_ORIGIN))
                 || bearer_ok =>
         {
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
@@ -783,6 +798,16 @@ mod tests {
             evil.starts_with("HTTP/1.1 403") && !evil.contains("Allow-Origin"),
             "{evil}"
         );
+        // Расширение браузера: префлайт на /cookies тоже обязан проходить (иначе
+        // chrome fetch не отправляет сам запрос — «программа не запущена» при живой программе),
+        // и с разрешением на приватную сеть (PNA), и с эхом origin расширения.
+        let pre_ext = ask("OPTIONS /cookies?service=bandcamp HTTP/1.1\r\nOrigin: chrome-extension://vgd-test\r\nAccess-Control-Request-Headers: x-vgd,content-type\r\n\r\n".into());
+        assert!(
+            pre_ext.starts_with("HTTP/1.1 204")
+                && pre_ext.contains("Access-Control-Allow-Origin: chrome-extension://vgd-test")
+                && pre_ext.contains("Access-Control-Allow-Private-Network: true"),
+            "{pre_ext}"
+        );
     }
 
     /// `POST /add` даёт номер заявки, `GET /status` отдаёт её состояние; `/show` — просьба показать окно.
@@ -862,6 +887,14 @@ mod tests {
         assert!(
             get.starts_with("HTTP/1.1 200") && get.contains(r#""state":"unwanted""#),
             "{get}"
+        );
+        // Без Origin (fetch из service worker расширения его не шлёт) — тоже 200, не 403.
+        let get_no_origin =
+            ask("GET /cookies?service=bandcamp HTTP/1.1\r\nX-VGD: 1\r\n\r\n".to_string());
+        assert!(
+            get_no_origin.starts_with("HTTP/1.1 200")
+                && get_no_origin.contains(r#""state":"unwanted""#),
+            "{get_no_origin}"
         );
         let body = r#"{"service":"bandcamp","cookies":[{"name":"identity","value":"x"}]}"#;
         let post = ask(format!(
