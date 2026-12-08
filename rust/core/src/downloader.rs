@@ -322,6 +322,10 @@ impl Downloader {
         self.wait_proxy()?;
         self.tiktok = url.contains("tiktok.com");
         self.asked = url.to_string();
+        // Своя папка музыки на эту задачу (карточка «параметры»): общие настройки не меняются.
+        if let Some(dir) = self.opts.music_out_dir.clone() {
+            self.s.music_out_dir = dir;
+        }
         // Magnet/раздача — напрямую в P2P-движок (ПК и Android), без yt-dlp.
         #[cfg(feature = "p2p")]
         if crate::p2p::is_magnet(url) || url.trim_start().starts_with("torrent:") {

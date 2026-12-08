@@ -536,13 +536,15 @@ enum Action {
 /// Черновик музыкальных карточек «параметров»: значения для следующих ссылок,
 /// общие настройки не меняют (см. `.swarm-presets/CONTRACT.md`, раздел 3.3).
 /// Инициализируется из настроек, подгоняется под выбранный пресет.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MusicDraft {
     file_format: MusicFileFormat,
     lyrics_lrc: bool,
     no_flac_action: NoFlacAction,
     verify_audio: bool,
     folder_layout: MusicFolderLayout,
+    /// своя папка музыки на эти ссылки ("" — подпапка «Музыка» в папке загрузок)
+    out_dir: String,
 }
 
 impl MusicDraft {
@@ -553,11 +555,34 @@ impl MusicDraft {
             no_flac_action: s.no_flac_action,
             verify_audio: s.verify_audio,
             folder_layout: s.music_folder_layout,
+            out_dir: s.music_out_dir.clone(),
         }
     }
 
+    /// Папка музыки для черновика: та же формула, что `music::music_root`.
+    fn music_root(&self, s: &Settings) -> PathBuf {
+        if self.out_dir.trim().is_empty() {
+            PathBuf::from(&s.out_dir).join("Музыка")
+        } else {
+            PathBuf::from(self.out_dir.trim())
+        }
+    }
+
+    /// Отличается ли черновик от общих настроек (подпись и кнопка «сбросить»).
+    fn differs_from(&self, s: &Settings) -> bool {
+        let mut base = MusicDraft::from_settings(s);
+        base.clamp_to_preset(s.effective_music_preset());
+        self.file_format != base.file_format
+            || self.lyrics_lrc != base.lyrics_lrc
+            || self.no_flac_action != base.no_flac_action
+            || self.verify_audio != base.verify_audio
+            || self.folder_layout != base.folder_layout
+            || self.out_dir != base.out_dir
+    }
+
     /// Подогнать черновик под пресет: недоступные для пресета значения сбрасываются,
-    /// «если нет flac» фиксируется по умолчанию пресета (в hi-res — только «пропускать»).
+    /// «если нет flac» ставится по умолчанию пресета (в hi-res — «пропускать»,
+    /// но пользователь может переопределить его для текущей загрузки).
     fn clamp_to_preset(&mut self, preset: MusicPreset) {
         match preset {
             MusicPreset::HiRes => {
@@ -920,14 +945,17 @@ impl App {
             let preset = self.s.effective_music_preset();
             o.music_preset = Some(preset);
             o.music_file_format = Some(self.music_draft.file_format);
-            // «средний» и hi-res сами знают, что делать без FLAC, — не переопределяем
+            // «средний» сам знает, что делать без FLAC (строка неактивна) — не переопределяем.
+            // В hi-res по умолчанию «пропускать», но пользователь может разрешить лучший lossy
+            // для этой загрузки — поэтому передаём выбор черновика.
             o.no_flac_action = match preset {
-                MusicPreset::Medium | MusicPreset::HiRes => None,
+                MusicPreset::Medium => None,
                 _ => Some(self.music_draft.no_flac_action),
             };
             o.verify_audio = Some(self.music_draft.verify_audio);
             o.music_folder_layout = Some(self.music_draft.folder_layout);
             o.lyrics_lrc = Some(self.music_draft.lyrics_lrc);
+            o.music_out_dir = Some(self.music_draft.out_dir.clone());
         }
         o
     }
@@ -1596,18 +1624,19 @@ impl App {
         }
     }
 
-    /// Сменить папку музыки (общая настройка; пусто — подпапка «Музыка» в папке загрузок).
-    fn pick_music_dir(&mut self) {
-        let root = vgd::music::music_root(&self.s);
+    /// Выбрать папку музыки для следующих ссылок (черновик карточки; общие настройки не меняются).
+    /// `None` — пользователь отменил диалог.
+    fn pick_music_dir(&self) -> Option<String> {
+        let root = self.music_draft.music_root(&self.s);
         let start = if root.is_dir() {
             root
         } else {
             PathBuf::from(vgd::settings::default_out())
         };
-        if let Some(d) = rfd::FileDialog::new().set_directory(start).pick_folder() {
-            self.s.music_out_dir = d.display().to_string();
-            self.save_settings();
-        }
+        rfd::FileDialog::new()
+            .set_directory(start)
+            .pick_folder()
+            .map(|d| d.display().to_string())
     }
 
     fn open_topics(&mut self) {
@@ -2278,7 +2307,11 @@ downloader"
                 }
                 // Параметры для следующих ссылок: фрагмент «с / до» и «только звук».
                 ui.horizontal(|ui| {
-                    let custom = self.next_opts.is_variant() || !self.next_opts.preset.is_empty() || !self.next_opts.over.is_empty();
+                    let music_custom = music && self.music_draft.differs_from(&self.s);
+                    let custom = self.next_opts.is_variant()
+                        || !self.next_opts.preset.is_empty()
+                        || !self.next_opts.over.is_empty()
+                        || music_custom;
                     let label = if custom {
                         let mut parts = Vec::new();
                         if !self.next_opts.preset.is_empty() {
@@ -2295,6 +2328,9 @@ downloader"
                         }
                         if self.next_opts.split_tracks {
                             parts.push("микс → треки".into());
+                        }
+                        if music_custom {
+                            parts.push("свои настройки музыки".into());
                         }
                         format!("параметры: {}", parts.join(" · "))
                     } else {
@@ -2329,6 +2365,10 @@ downloader"
                     }
                     if custom && link(ui, "сбросить").clicked() {
                         self.next_opts = JobOpts::default();
+                        // Музыкальные карточки — тоже разовые: возвращаем их к общим настройкам.
+                        self.music_draft = MusicDraft::from_settings(&self.s);
+                        self.music_draft
+                            .clamp_to_preset(self.s.effective_music_preset());
                     }
                 });
                 if self.show_opts {
@@ -2518,7 +2558,7 @@ downloader"
     /// Значения — черновик на следующие ссылки (`music_draft`), глобальные настройки не меняют.
     fn ui_music_opts(&mut self, ui: &mut egui::Ui) {
         let preset = self.s.effective_music_preset();
-        let mut draft = self.music_draft;
+        let mut draft = self.music_draft.clone();
         let mut pick_music = false;
 
         // Карточка 1: формат файла, тексты песен, микс → треки.
@@ -2555,7 +2595,7 @@ downloader"
         ui.add_space(4.0);
 
         // Карточка 2: если нет flac, проверка, структура папки, папка.
-        let music_dir = vgd::music::music_root(&self.s).display().to_string();
+        let music_dir = draft.music_root(&self.s).display().to_string();
         let dir_label = short_dir(&music_dir);
         card(ui, |ui| {
             match preset {
@@ -2566,15 +2606,13 @@ downloader"
                             .show(ui);
                     });
                 }
-                MusicPreset::HiRes => {
-                    // Hi-res — строго без lossy, переопределять нельзя.
-                    row(ui, "если нет flac", "hi-res качает только честный FLAC: потеряшек нет, не найдётся — честный отказ «честный FLAC не найден».", |ui| {
-                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "пропускать")
-                            .show(ui);
-                    });
-                }
                 _ => {
-                    row(ui, "если нет flac", "честного FLAC нигде нет: «лучший lossy» — забрать лучший нативный mp3/aac без фейкового апконверта во FLAC; «пропускать» — не качать и написать об этом в журнале.", |ui| {
+                    let tip = if preset == MusicPreset::HiRes {
+                        "hi-res по умолчанию — «пропускать»: честный отказ «честный FLAC не найден». для этой загрузки можно разрешить «лучший lossy» — тогда при неудаче поиска возьмётся лучший нативный mp3/aac без фейкового апконверта во FLAC."
+                    } else {
+                        "честного FLAC нигде нет: «лучший lossy» — забрать лучший нативный mp3/aac без фейкового апконверта во FLAC; «пропускать» — не качать и написать об этом в журнале."
+                    };
+                    row(ui, "если нет flac", tip, |ui| {
                         segmented(
                             ui,
                             &mut draft.no_flac_action,
@@ -2603,7 +2641,7 @@ downloader"
                 );
             });
             divider(ui);
-            row(ui, "папка", "куда складывать музыку. общая настройка: «другая…» меняет её для всех загрузок, пусто — подпапка «Музыка» в папке загрузок.", |ui| {
+            row(ui, "папка", "куда складывать музыку для этих ссылок. «другая…» меняет папку только для них; пусто — подпапка «Музыка» в папке загрузок.", |ui| {
                 if small_pill(ui, "другая…").clicked() {
                     pick_music = true;
                 }
@@ -2627,7 +2665,10 @@ downloader"
 
         self.music_draft = draft;
         if pick_music {
-            self.pick_music_dir();
+            // Папка — только для этих ссылок: общие настройки не трогаем.
+            if let Some(d) = self.pick_music_dir() {
+                self.music_draft.out_dir = d;
+            }
         }
     }
 

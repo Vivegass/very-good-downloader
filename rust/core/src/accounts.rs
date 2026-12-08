@@ -11,7 +11,7 @@
 //! он защищён (DRM / шифрование). Вход там нужен только для списков треков (через расширение).
 
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::appinfo::data_dir;
 use crate::settings::Settings;
@@ -49,17 +49,32 @@ fn service(key: &str) -> Option<&'static CookieService> {
     COOKIE_SERVICES.iter().find(|s| s.key == key)
 }
 
+/// Папка с файлами кук сервисов.
+pub fn dir() -> PathBuf {
+    data_dir().join("accounts")
+}
+
 /// Файл кук сервиса.
 pub fn file(key: &str) -> PathBuf {
-    data_dir().join("accounts").join(format!("{key}.txt"))
+    file_in(&dir(), key)
+}
+
+/// Файл кук сервиса в конкретной папке (тесты не должны зависеть от `%APPDATA%`).
+pub fn file_in(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.txt"))
 }
 
 /// Вошёл ли пользователь: в файле есть кука входа.
 pub fn logged_in(key: &str) -> bool {
+    logged_in_in(&dir(), key)
+}
+
+/// Вошёл ли пользователь — по файлам в конкретной папке.
+pub fn logged_in_in(dir: &Path, key: &str) -> bool {
     let Some(svc) = service(key) else {
         return false;
     };
-    let Ok(text) = std::fs::read_to_string(file(key)) else {
+    let Ok(text) = std::fs::read_to_string(file_in(dir, key)) else {
         return false;
     };
     text.lines().filter(|l| !l.starts_with("# ")).any(|l| {
@@ -70,7 +85,12 @@ pub fn logged_in(key: &str) -> bool {
 
 /// Файл кук, если вход есть.
 pub fn cookies_file(key: &str) -> Option<PathBuf> {
-    logged_in(key).then(|| file(key))
+    cookies_file_in(&dir(), key)
+}
+
+/// Файл кук из конкретной папки, если вход есть.
+pub fn cookies_file_in(dir: &Path, key: &str) -> Option<PathBuf> {
+    logged_in_in(dir, key).then(|| file_in(dir, key))
 }
 
 pub fn logout(key: &str) {
@@ -432,6 +452,11 @@ fn order_with(order: &[&'static str], is_active: impl Fn(&str) -> bool) -> Vec<&
 /// Какой аккаунт с куками относится к ссылке (YouTube / YouTube Music, SoundCloud, Bandcamp),
 /// если он включён и есть вход.
 pub fn for_url(s: &Settings, url: &str) -> Option<(&'static str, PathBuf)> {
+    for_url_in(s, url, &dir())
+}
+
+/// То же, но по файлам кук в конкретной папке — для тестов без реального `%APPDATA%`.
+pub fn for_url_in(s: &Settings, url: &str, dir: &Path) -> Option<(&'static str, PathBuf)> {
     let host = url
         .split("://")
         .nth(1)
@@ -452,7 +477,7 @@ pub fn for_url(s: &Settings, url: &str) -> Option<(&'static str, PathBuf)> {
     if !wanted(s, key) {
         return None;
     }
-    cookies_file(key).map(|f| (key, f))
+    cookies_file_in(dir, key).map(|f| (key, f))
 }
 
 /// Что даёт вход — для страницы «Аккаунты» (ПК и телефон).
@@ -761,18 +786,35 @@ mod tests {
 
     #[test]
     fn urls() {
+        // Тест не должен зависеть от реальных файлов в `%APPDATA%`: на машине пользователя
+        // может лежать живой `accounts/bandcamp.txt`, и `for_url` вернул бы Some.
+        // Поэтому проверяем на пустой временной папке (`for_url_in`).
+        let dir = std::env::temp_dir().join(format!("vgd-accounts-urls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let s = Settings::default();
-        assert!(for_url(&s, "https://music.youtube.com/watch?v=x").is_none()); // выключено
-                                                                               // Bandcamp: без галочки — None; с галочкой, но без входа — тоже None.
-        assert!(for_url(&s, "https://artist.bandcamp.com/track/x").is_none());
+        assert!(for_url_in(&s, "https://music.youtube.com/watch?v=x", &dir).is_none()); // выключено
+                                                                                        // Bandcamp: без галочки — None; с галочкой, но без входа — тоже None.
+        assert!(for_url_in(&s, "https://artist.bandcamp.com/track/x", &dir).is_none());
         assert!(!wanted(&s, "bandcamp"));
         let bc = Settings {
             bc_acc: true,
             ..Settings::default()
         };
         assert!(wanted(&bc, "bandcamp"));
-        assert!(for_url(&bc, "https://artist.bandcamp.com/track/x").is_none());
+        assert!(for_url_in(&bc, "https://artist.bandcamp.com/track/x", &dir).is_none());
         // Обложка с bcbits.com — не аккаунт Bandcamp (звука не даёт).
-        assert!(for_url(&bc, "https://f4.bcbits.com/img/a1_10.jpg").is_none());
+        assert!(for_url_in(&bc, "https://f4.bcbits.com/img/a1_10.jpg", &dir).is_none());
+        // Со входом (кука `identity` в файле) — куки отдаются.
+        std::fs::write(
+            file_in(&dir, "bandcamp"),
+            ".bandcamp.com\tTRUE\t/\tTRUE\t0\tidentity\tabc\n",
+        )
+        .unwrap();
+        assert_eq!(
+            for_url_in(&bc, "https://artist.bandcamp.com/track/x", &dir).map(|(k, _)| k),
+            Some("bandcamp")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
