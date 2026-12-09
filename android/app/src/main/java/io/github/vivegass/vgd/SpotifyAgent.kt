@@ -68,7 +68,7 @@ object SpotifyAgent : SpotifyPlaylistPage {
         }
         try {
             // большой плейлист (1000+ треков) прокручивается несколько минут
-            if (!latch.await(6, TimeUnit.MINUTES)) throw VgdException.Failed("страница Spotify не ответила за 6 минут")
+            if (!latch.await(6, TimeUnit.MINUTES)) throw VgdException.Failed(T("страница Spotify не ответила за 6 минут", "Spotify page didn't respond within 6 minutes"))
         } finally {
             main.post { web?.destroy() }
         }

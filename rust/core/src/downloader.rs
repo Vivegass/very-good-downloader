@@ -22,6 +22,8 @@ use crate::media::{fmt_bytes, fmt_eta, probe};
 use crate::net::{current_proxy, is_network_error, is_proxy_error};
 use crate::settings::{edit_name, JobOpts, Settings};
 use crate::sort::Sorter;
+use crate::i18n::tr;
+use crate::tr_format;
 
 mod mix;
 mod music_dl;
@@ -71,7 +73,7 @@ pub enum DlError {
 impl std::fmt::Display for DlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DlError::Cancelled(m) if m.is_empty() => write!(f, "Отменено"),
+            DlError::Cancelled(m) if m.is_empty() => write!(f, "{}", tr("Отменено", "canceled")),
             DlError::Cancelled(m) | DlError::Failed(m) => write!(f, "{m}"),
         }
     }
@@ -276,8 +278,7 @@ impl Downloader {
             }
         }
         if !live && !dead.is_empty() {
-            self.log(format!(
-                "«{}» значился в архиве, но файла на диске больше нет — скачаю заново.",
+            self.log(tr_format!("«{}» значился в архиве, но файла на диске больше нет — скачаю заново.", "«{}» was in the archive, but the file is gone — downloading it again.",
                 e.id
             ));
         }
@@ -389,7 +390,7 @@ impl Downloader {
         self.p = Progress {
             stage: "info".into(),
             title: url.into(),
-            message: "Получаю информацию…".into(),
+            message: tr("Получаю информацию…", "getting info…").into(),
             ..Default::default()
         };
         self.emit();
@@ -398,7 +399,7 @@ impl Downloader {
         self.use_cookies = false;
         self.cookies_broken = false;
         std::fs::create_dir_all(self.out())
-            .map_err(|e| DlError::Failed(format!("Не удалось создать папку: {e}")))?;
+            .map_err(|e| DlError::Failed(tr_format!("Не удалось создать папку: {e}", "couldn't create folder: {e}")))?;
         check_disk(&self.s.out_dir)?;
         self.wait_proxy()?;
         self.tiktok = url.contains("tiktok.com");
@@ -445,8 +446,7 @@ impl Downloader {
             for (_, e) in &todo {
                 append_archive(&self.out(), &archive_key(e));
             }
-            let msg = format!(
-                "Подписка «{}»: запомнил {} видео — дальше буду качать только новые.",
+            let msg = tr_format!("Подписка «{}»: запомнил {} видео — дальше буду качать только новые.", "subscription «{}»: recorded {} videos — only new videos will download.",
                 listing.title,
                 todo.len()
             );
@@ -462,11 +462,10 @@ impl Downloader {
             return Ok(Vec::new());
         }
         if listing.is_playlist {
-            self.log(format!(
-                "Плейлист «{}»: {n} видео{}",
+            self.log(tr_format!("Плейлист «{}»: {n} видео{}", "playlist «{}»: {n} videos{}",
                 listing.title,
                 if n > todo.len() {
-                    format!(" (скачано раньше: {})", n - todo.len())
+                    tr_format!(" (скачано раньше: {})", "(previously downloaded: {})", n - todo.len())
                 } else {
                     String::new()
                 }
@@ -489,8 +488,7 @@ impl Downloader {
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => {
                     if m.contains("HTTP Error 403") {
-                        self.log(format!(
-                            "YouTube временно отказал (403): {} — повторю в конце.",
+                        self.log(tr_format!("YouTube временно отказал (403): {} — повторю в конце.", "YouTube temporarily blocked the request (403): {} — retrying at the end.",
                             e.id
                         ));
                         retry_403.push((*i, e.clone()));
@@ -507,7 +505,7 @@ impl Downloader {
         // Повтор видео, на которых YouTube ответил 403: обычно через минуту всё проходит.
         if !retry_403.is_empty() {
             self.p.stage = "wait".into();
-            self.p.message = format!("Повтор после 403 ({} видео) через 30 с…", retry_403.len());
+            self.p.message = tr_format!("Повтор после 403 ({} видео) через 30 с…", "retrying after 403 ({} videos) in 30 s…", retry_403.len());
             self.emit();
             self.log(self.p.message.clone());
             self.sleep(Duration::from_secs(30))?;
@@ -528,18 +526,18 @@ impl Downloader {
 
         remove_empty_dirs(&self.out().join(".parts"));
         if self.results.is_empty() && self.errors > 0 {
-            return fail("Ни одно видео не скачалось (подробности в журнале).");
+            return fail(tr("Ни одно видео не скачалось (подробности в журнале).", "no videos downloaded (see log for details)."));
         }
         let mut msg = if self.results.is_empty() {
-            "Новых видео нет — всё уже скачано раньше.".to_string()
+            tr("Новых видео нет — всё уже скачано раньше.", "no new videos — everything was already downloaded.").to_string()
         } else {
-            format!("Готово: {} файл(ов)", self.results.len())
+            tr_format!("Готово: {} файл(ов)", "done: {} file(s)", self.results.len())
         };
         if self.errors > 0 {
-            msg += &format!(", ошибок: {} (см. журнал)", self.errors);
+            msg += &tr_format!(", ошибок: {} (см. журнал)", ", errors: {} (see log.)", self.errors);
         }
         self.log(if n > 1 {
-            format!("{msg} · видео в ссылке: {n}")
+            tr_format!("{msg} · видео в ссылке: {n}", "{msg} · videos in link: {n}")
         } else {
             msg.clone()
         });
@@ -565,7 +563,7 @@ impl Downloader {
             .chars()
             .take(300)
             .collect::<String>();
-        self.log(format!("Ошибка: {id}: {first}"));
+        self.log(tr_format!("Ошибка: {id}: {first}", "error: {id}: {first}"));
     }
 
     /// Пауза между видео, ожидание прокси и повтор, если прокси пропал посреди загрузки.
@@ -597,15 +595,14 @@ impl Downloader {
             *last = Some(Instant::now());
             match r {
                 Err(DlError::Failed(m)) if is_proxy_error(&m) && self.proxy_down() => {
-                    self.log("Связь через VPN/прокси пропала — дождусь её и повторю это видео.");
+                    self.log(tr("Связь через VPN/прокси пропала — дождусь её и повторю это видео.", "VPN/proxy connection dropped — waiting to retry this video."));
                     continue;
                 }
                 // Переключили VPN / пропала сеть: ждём связь и продолжаем это же видео
                 // (yt-dlp докачивает .part-файл с того места, где остановился).
                 Err(DlError::Failed(m)) if is_network_error(&m) && net_retries < 30 => {
                     net_retries += 1;
-                    self.log(format!(
-                        "Связь оборвалась ({}) — жду и продолжу это видео.",
+                    self.log(tr_format!("Связь оборвалась ({}) — жду и продолжу это видео.", "connection lost ({}) — waiting to resume this video.",
                         first_line(&m)
                     ));
                     self.wait_online()?;
@@ -629,8 +626,7 @@ impl Downloader {
         if proxy.alive() {
             return Ok(());
         }
-        let msg = format!(
-            "{} — жду, пока он заработает (Отменить — остановить)…",
+        let msg = tr_format!("{} — жду, пока он заработает (Отменить — остановить)…", "{} — waiting to reconnect, then resuming (cancel — stop waiting)…",
             proxy.describe()
         );
         self.log(format!("Внимание: {msg}"));
@@ -646,7 +642,7 @@ impl Downloader {
                 break;
             }
         }
-        self.log("VPN/прокси снова отвечает — продолжаю.");
+        self.log(tr("VPN/прокси снова отвечает — продолжаю.", "VPN/proxy is responding again — resuming."));
         (self.p.stage, self.p.message) = saved;
         self.emit();
         Ok(())
@@ -660,11 +656,11 @@ impl Downloader {
         }
         let saved = (self.p.stage.clone(), self.p.message.clone());
         self.p.stage = "wait".into();
-        self.p.message = "Нет связи (переключается VPN?) — жду и продолжу с того же места…".into();
+        self.p.message = tr("Нет связи (переключается VPN?) — жду и продолжу с того же места…", "no connection (VPN switching?) — waiting to resume where it stopped…").into();
         self.p.speed.clear();
         self.p.eta.clear();
         self.emit();
-        self.log(format!("Внимание: {}", self.p.message));
+        self.log(tr_format!("Внимание: {}", "caution: {}", self.p.message));
         loop {
             self.sleep(Duration::from_secs(3))?;
             self.wait_proxy()?;
@@ -672,7 +668,7 @@ impl Downloader {
                 break;
             }
         }
-        self.log("Связь вернулась — продолжаю.");
+        self.log(tr("Связь вернулась — продолжаю.", "connection restored — resuming."));
         (self.p.stage, self.p.message) = saved;
         self.emit();
         Ok(())
@@ -746,8 +742,7 @@ impl Downloader {
                         match self.json_with_login_retry(&args, &url) {
                             Ok(v) => v,
                             Err(DlError::Failed(m)) => {
-                                self.log(format!(
-                                    "Предупреждение: пропускаю {url}: {}",
+                                self.log(tr_format!("Предупреждение: пропускаю {url}: {}", "warning: skipping {url}: {}",
                                     first_line(&m)
                                 ));
                                 continue;
@@ -794,7 +789,7 @@ impl Downloader {
         self.p.percent = 0.0;
         self.p.speed.clear();
         self.p.eta.clear();
-        self.p.message = format!("Получаю сведения о видео {}…", e.id);
+        self.p.message = tr_format!("Получаю сведения о видео {}…", "getting info for video {}…", e.id);
         self.emit();
         let mut info = match single {
             Some(v) => v,
@@ -811,8 +806,7 @@ impl Downloader {
         if self.opts.max_age_days > 0 {
             if let Some(age) = upload_age_days(&str_of(&info, &["upload_date"])) {
                 if age > self.opts.max_age_days as i64 {
-                    self.log(format!(
-                        "Пропускаю (старше {} дн.): {title}",
+                    self.log(tr_format!("Пропускаю (старше {} дн.): {title}", "skipping (older than {} d.): {title}",
                         self.opts.max_age_days
                     ));
                     append_archive(&self.out(), &archive_key_info(&info, e));
@@ -843,8 +837,7 @@ impl Downloader {
         };
         // Фрагмент — своё имя файла, чтобы не затереть полное видео.
         let tmpl = if self.opts.has_section() {
-            let tag = format!(
-                " (фрагмент {}–{})",
+            let tag = tr_format!(" (фрагмент {}–{})", "(clip {}–{})",
                 self.opts.from.trim(),
                 self.opts.to.trim()
             )
@@ -872,7 +865,7 @@ impl Downloader {
             if e.id.is_empty() { "video" } else { &e.id }
         ));
         std::fs::write(&json_path, serde_json::to_vec(&info).unwrap_or_default())
-            .map_err(|err| DlError::Failed(format!("Не удалось записать временный файл: {err}")))?;
+            .map_err(|err| DlError::Failed(tr_format!("Не удалось записать временный файл: {err}", "couldn't write the temporary file: {err}")))?;
         let result = self.download(&json_path, &tmpl, &info);
         let path = match result {
             // Скачивается под именем с [id] (оно уникально — докачка и повтор не путают видео),
@@ -896,7 +889,7 @@ impl Downloader {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.errors += 1;
-                self.log(format!("Ошибка: обработка {name}: {}", first_line(&m)));
+                self.log(tr_format!("Ошибка: обработка {name}: {}", "error: processing {name}: {}", first_line(&m)));
             }
         }
         let _ = std::fs::remove_file(&json_path);
@@ -1003,7 +996,7 @@ impl Downloader {
             args.push("--force-overwrites".into());
         }
         self.p.stage = "video".into();
-        self.p.message = "Начинаю загрузку…".into();
+        self.p.message = tr("Начинаю загрузку…", "starting download…").into();
         self.emit();
         let mut final_path: Option<String> = None;
         let mut finished = 0;
@@ -1019,17 +1012,17 @@ impl Downloader {
                 r.errors
                     .last()
                     .cloned()
-                    .unwrap_or_else(|| "yt-dlp завершился с ошибкой".into()),
+                    .unwrap_or_else(|| tr("yt-dlp завершился с ошибкой", "yt-dlp exited with an error").into()),
             );
         }
         match final_path {
             Some(p) if Path::new(&p).exists() => Ok(PathBuf::from(p)),
-            Some(p) => fail(format!("Файл не найден после загрузки: {p}")),
+            Some(p) => fail(tr_format!("Файл не найден после загрузки: {p}", "file not found after download: {p}")),
             None => fail(
                 r.errors
                     .last()
                     .cloned()
-                    .unwrap_or_else(|| "yt-dlp не сообщил, куда сохранил файл".into()),
+                    .unwrap_or_else(|| tr("yt-dlp не сообщил, куда сохранил файл", "yt-dlp didn't report the output path, so the file couldn't be located").into()),
             ),
         }
     }
@@ -1051,16 +1044,16 @@ impl Downloader {
                     0.0
                 };
                 self.p.speed = num(4)
-                    .map(|s| format!("{}/с", fmt_bytes(s)))
+                    .map(|s| tr_format!("{}/с", "{}/s", fmt_bytes(s)))
                     .unwrap_or_default();
                 self.p.eta = num(5).map(fmt_eta).unwrap_or_default();
                 let note = if get(7) != "NA" { get(7) } else { get(8) };
                 self.p.message = format!(
                     "{} {} · {}",
                     if kind == "audio" {
-                        "Звук"
+                        tr("Звук", "audio")
                     } else {
-                        "Видео"
+                        tr("Видео", "video")
                     },
                     note,
                     fmt_bytes(total)
@@ -1075,7 +1068,7 @@ impl Downloader {
                 self.p.eta.clear();
                 // После видео и звука yt-dlp склеивает их — следующая строка прогресса это перекроет.
                 self.p.stage = "merge".into();
-                self.p.message = "Склеиваю видео и звук…".into();
+                self.p.message = tr("Склеиваю видео и звук…", "merging video and audio…").into();
                 self.emit();
             }
             _ => {}
@@ -1086,9 +1079,9 @@ impl Downloader {
     fn finish_video(&mut self, info: &Value, json_path: &Path, path: &Path) -> R<()> {
         let desc = describe(info);
         self.log(if desc.is_empty() {
-            format!("Скачано: {}", path.display())
+            tr_format!("Скачано: {}", "downloaded: {}", path.display())
         } else {
-            format!("Скачано: {}  [{desc}]", path.display())
+            tr_format!("Скачано: {}  [{desc}]", "downloaded: {}  [{desc}]", path.display())
         });
         let mut path = path.to_path_buf();
         if self.opts.audio_only {
@@ -1133,8 +1126,7 @@ impl Downloader {
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => {
                     self.errors += 1;
-                    self.log(format!(
-                        "Ошибка: перекодирование, оставил оригинал: {}",
+                    self.log(tr_format!("Ошибка: перекодирование, оставил оригинал: {}", "error: re-encoding failed, original kept: {}",
                         first_line(&m)
                     ));
                 }
@@ -1175,7 +1167,7 @@ impl Downloader {
                 // Не вышло пересчитать — оставляем оригинал, видео не теряем.
                 Err(DlError::Failed(m)) => {
                     self.errors += 1;
-                    self.log(format!("Ошибка: пересчёт fps: {}", first_line(&m)));
+                    self.log(tr_format!("Ошибка: пересчёт fps: {}", "error: frame rate conversion: {}", first_line(&m)));
                 }
             }
         }
@@ -1193,7 +1185,7 @@ impl Downloader {
 
     fn note_video_source(&self, info: &Value, path: &Path) {
         if self.s.source_log {
-            let site = str_of(info, &["extractor_key", "extractor"]).if_empty("сайт");
+            let site = str_of(info, &["extractor_key", "extractor"]).if_empty(tr("сайт", "source site"));
             note_source(
                 path,
                 &site,
@@ -1232,8 +1224,7 @@ impl Downloader {
     fn download_subs(&mut self, info: &Value, json_path: &Path, video: &Path) -> R<()> {
         let langs = self.pick_subs(info);
         if langs.is_empty() {
-            self.log(format!(
-                "Субтитры: нет дорожек {} (автоперевод не берём).",
+            self.log(tr_format!("Субтитры: нет дорожек {} (автоперевод не берём).", "subtitles: no {} tracks (auto-translated subtitles are skipped).",
                 self.s.sub_langs
             ));
             return Ok(());
@@ -1247,7 +1238,7 @@ impl Downloader {
         self.p.percent = 0.0;
         self.p.speed.clear();
         self.p.eta.clear();
-        self.p.message = "Субтитры…".into();
+        self.p.message = tr("Субтитры…", "subtitles…").into();
         self.emit();
         let before = sub_files(&dir, &stem, "srt");
         let mut args: Vec<String> = vec![
@@ -1274,7 +1265,7 @@ impl Downloader {
         let r = self.ytdlp(&args, |_, _| {})?;
         for e in &r.errors {
             if e.contains("429") {
-                self.log("Субтитры: YouTube временно ограничил запросы (429), видео сохранено.");
+                self.log(tr("Субтитры: YouTube временно ограничил запросы (429), видео сохранено.", "subtitles: YouTube temporarily rate-limited requests (429), video saved."));
                 break;
             }
         }
@@ -1313,9 +1304,9 @@ impl Downloader {
             .collect();
         got.sort();
         if got.is_empty() {
-            self.log("Субтитры: не скачались (YouTube мог временно ограничить запросы; видео сохранено).");
+            self.log(tr("Субтитры: не скачались (YouTube мог временно ограничить запросы; видео сохранено).", "subtitles: download failed (YouTube may have rate-limited requests; video saved)."));
         } else {
-            self.log(format!("Субтитры: {}", got.join(", ")));
+            self.log(tr_format!("Субтитры: {}", "subtitles: {}", got.join(", ")));
         }
         Ok(())
     }
@@ -1423,10 +1414,9 @@ impl Downloader {
         self.p.speed.clear();
         self.p.eta.clear();
         self.p.title = str_of(info, &["title"]).if_empty(&stem);
-        self.p.message = format!("Перекодирую: {label}");
+        self.p.message = tr_format!("Перекодирую: {label}", "encoding: {label}");
         self.emit();
-        self.log(format!(
-            "Перекодирую: {} ({label})",
+        self.log(tr_format!("Перекодирую: {} ({label})", "encoding: {} ({label})",
             dst.file_name().unwrap_or_default().to_string_lossy()
         ));
 
@@ -1476,7 +1466,7 @@ impl Downloader {
             let start = (start..err.len())
                 .find(|i| err.is_char_boundary(*i))
                 .unwrap_or(err.len());
-            return fail(format!("ffmpeg завершился с ошибкой:\n{}", &err[start..]));
+            return fail(tr_format!("ffmpeg завершился с ошибкой:\\n{}", "ffmpeg exited with an error:\\n{}", &err[start..]));
         }
         Ok(dst)
     }
@@ -1540,13 +1530,13 @@ impl Downloader {
             .errors
             .last()
             .cloned()
-            .unwrap_or_else(|| "yt-dlp завершился с ошибкой".into());
+            .unwrap_or_else(|| tr("yt-dlp завершился с ошибкой", "yt-dlp exited with an error").into());
         if !self.use_cookies
             && !self.cookies_broken
             && needs_login(&err)
             && !self.cookie_args().is_empty()
         {
-            self.log("Видео требует входа в аккаунт — повторяю с куки браузера.");
+            self.log(tr("Видео требует входа в аккаунт — повторяю с куки браузера.", "this video requires sign-in — retrying with browser cookies."));
             self.use_cookies = true;
             match self.json_with_login_retry(args, url) {
                 // Куки сработали — дальше по этой ссылке сразу с ними.
@@ -1556,8 +1546,7 @@ impl Downloader {
                     if m.to_lowercase().contains("cookie") {
                         // Браузер не установлен или куки не читаются: не пытаемся на каждом видео.
                         self.cookies_broken = true;
-                        self.log(format!(
-                            "Внимание: куки из «{}» недоступны — дальше без куки ({})",
+                        self.log(tr_format!("Внимание: куки из «{}» недоступны — дальше без куки ({})", "caution: cookies from «{}» unavailable — continuing without cookies ({})",
                             self.s.cookies,
                             m.chars().take(160).collect::<String>()
                         ));
@@ -1616,7 +1605,7 @@ impl Downloader {
                     // SoundCloud: оригинал (wav/flac) — только с входом; обычный звук качается и так
                     && !m.contains("Original download format is only available")
                 {
-                    me.log(format!("Предупреждение: {m}"));
+                    me.log(tr_format!("Предупреждение: {m}", "warning: {m}"));
                 }
             } else if !line.trim().is_empty() && !line.starts_with('[') {
                 last_other = line.to_string();
@@ -1647,7 +1636,7 @@ impl Downloader {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
-                DlError::Failed(format!("Не удалось запустить {}: {e}", program.display()))
+                DlError::Failed(tr_format!("Не удалось запустить {}: {e}", "couldn't start {}: {e}", program.display()))
             })?;
         let pid = child.id();
         self.cancel.child.lock().unwrap().push(pid);
@@ -1772,7 +1761,7 @@ fn parse_json(stdout: &str) -> R<Value> {
         })
         .ok()
         .filter(Value::is_object)
-        .ok_or_else(|| DlError::Failed("yt-dlp вернул непонятный ответ".into()))
+        .ok_or_else(|| DlError::Failed(tr("yt-dlp вернул непонятный ответ", "yt-dlp returned an unexpected response").into()))
 }
 
 /// Ошибки, при которых стоит повторить с куки браузера.
@@ -2119,8 +2108,7 @@ pub fn free_gb(folder: &str) -> Option<f64> {
 fn check_disk(folder: &str) -> R<()> {
     let min = crate::appinfo::min_free_gb().unwrap_or(MIN_FREE_GB);
     match free_gb(folder) {
-        Some(free) if free < min => Err(DlError::Cancelled(format!(
-            "На диске осталось {free:.1} ГБ (минимум {min}) — загрузка остановлена."
+        Some(free) if free < min => Err(DlError::Cancelled(tr_format!("На диске осталось {free:.1} ГБ (минимум {min}) — загрузка остановлена.", "{free:.1} GB free (minimum {min}) — download stopped."
         ))),
         _ => Ok(()),
     }
@@ -2140,8 +2128,7 @@ pub fn fetch_infos(
         if cancel.is_some_and(CancelHandle::is_cancelled) {
             break;
         }
-        log(format!(
-            "[{}–{} из {total}] Узнаю каналы и темы…",
+        log(tr_format!("[{}–{} из {total}] Узнаю каналы и темы…", "[{}–{} of {total}] looking up channels and categories…",
             n * 25 + 1,
             n * 25 + chunk.len()
         ));
@@ -2168,7 +2155,7 @@ pub fn fetch_infos(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Не удалось запустить yt-dlp: {e}"))?;
+            .map_err(|e| tr_format!("Не удалось запустить yt-dlp: {e}", "couldn't start yt-dlp: {e}"))?;
         if let Some(h) = cancel {
             h.child.lock().unwrap().push(child.id());
         }
@@ -2321,13 +2308,13 @@ pub fn update_ytdlp(log: &dyn Fn(String)) -> Result<String, String> {
         std::fs::create_dir_all(&user_bin).map_err(|e| e.to_string())?;
         if current.is_file() {
             std::fs::copy(&current, &target)
-                .map_err(|e| format!("не удалось скопировать yt-dlp: {e}"))?;
+                .map_err(|e| tr_format!("не удалось скопировать yt-dlp: {e}", "couldn't copy yt-dlp: {e}"))?;
         } else {
-            return Err("yt-dlp.exe не найден".into());
+            return Err(tr("yt-dlp.exe не найден", "yt-dlp.exe not found").into());
         }
     }
     let before = ytdlp_version().unwrap_or_default();
-    log("Проверяю новую версию yt-dlp…".into());
+    log(tr("Проверяю новую версию yt-dlp…", "checking for a new yt-dlp version…").into());
     let o = command(&target)
         .arg("-U")
         .output()
@@ -2342,7 +2329,7 @@ pub fn update_ytdlp(log: &dyn Fn(String)) -> Result<String, String> {
             .lines()
             .rev()
             .find(|l| !l.trim().is_empty())
-            .unwrap_or("ошибка")
+            .unwrap_or(tr("ошибка", "error"))
             .to_string());
     }
     let after = command(&target)
@@ -2353,7 +2340,7 @@ pub fn update_ytdlp(log: &dyn Fn(String)) -> Result<String, String> {
     if vtuple(&after) > vtuple(&before) {
         log(format!("yt-dlp: {before} → {after}"));
     } else {
-        log(format!("yt-dlp уже последней версии: {after}"));
+        log(tr_format!("yt-dlp уже последней версии: {after}", "yt-dlp is up to date: {after}"));
     }
     Ok(after)
 }
@@ -2361,7 +2348,7 @@ pub fn update_ytdlp(log: &dyn Fn(String)) -> Result<String, String> {
 /// Android: yt-dlp — zip-версия в папке приложения (её можно перезаписывать), `-U` обновляет её на месте.
 fn update_ytdlp_in_place(log: &dyn Fn(String)) -> Result<String, String> {
     let before = ytdlp_version().unwrap_or_default();
-    log("Проверяю новую версию yt-dlp…".into());
+    log(tr("Проверяю новую версию yt-dlp…", "checking for a new yt-dlp version…").into());
     let o = command(tool("yt-dlp"))
         .arg("-U")
         .output()
@@ -2376,14 +2363,14 @@ fn update_ytdlp_in_place(log: &dyn Fn(String)) -> Result<String, String> {
             .lines()
             .rev()
             .find(|l| !l.trim().is_empty())
-            .unwrap_or("ошибка")
+            .unwrap_or(tr("ошибка", "error"))
             .to_string());
     }
     let after = ytdlp_version().unwrap_or_default();
     if vtuple(&after) > vtuple(&before) {
         log(format!("yt-dlp: {before} → {after}"));
     } else {
-        log(format!("yt-dlp уже последней версии: {after}"));
+        log(tr_format!("yt-dlp уже последней версии: {after}", "yt-dlp is up to date: {after}"));
     }
     Ok(after)
 }

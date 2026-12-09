@@ -2,9 +2,10 @@
 //! Ядро — `vgd_core`; его модули доступны отсюда под прежними именами (`vgd::downloader`, …).
 
 pub use vgd_core::{
-    accounts, bench, catalog, downloader, fingerprint, http, media, music, net, p2p, queue,
+    accounts, bench, catalog, downloader, fingerprint, http, i18n, media, music, net, p2p, queue,
     settings, sort, update, vk, yandex_acc,
 };
+pub use vgd_core::tr_format;
 
 pub mod appinfo;
 pub mod ipc;

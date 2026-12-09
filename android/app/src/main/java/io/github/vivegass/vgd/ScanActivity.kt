@@ -43,7 +43,7 @@ class ScanActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         cameraPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startCamera() else {
-                Toast.makeText(this, "Без камеры — введите адрес и код вручную", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, T("Без камеры — введите адрес и код вручную", "No camera — enter the address and code manually"), Toast.LENGTH_LONG).show()
                 manualDialog()
             }
         }
@@ -58,12 +58,12 @@ class ScanActivity : ComponentActivity() {
     private fun startCamera() {
         val previewView = PreviewView(this)
         val hint = TextView(this).apply {
-            text = "Наведите камеру на QR-код на пк\n(настройки пк → «мост с телефоном»)"
+            text = T("Наведите камеру на QR-код на пк\\n(настройки пк → «мост с телефоном»)", "Point your camera at the QR code on your PC\\n(PC settings → «phone bridge»)")
             setGravity(Gravity.CENTER)
             setPadding(0, 48, 0, 24)
         }
         val manual = Button(this).apply {
-            text = "Ввести вручную"
+            text = T("Ввести вручную", "Enter manually")
             setOnClickListener { manualDialog() }
         }
         val root = LinearLayout(this).apply {
@@ -87,7 +87,7 @@ class ScanActivity : ComponentActivity() {
                 provider.unbindAll()
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
             }.onFailure { e ->
-                Vgd.addLog("Ошибка: камера: ${e.message ?: e}")
+                Vgd.addLog(T("Ошибка: камера: ${e.message ?: e}", "Error: Camera: ${e.message ?: e}"))
                 manualDialog() // камера не открылась — код руками всё равно работает
             }
         }, ContextCompat.getMainExecutor(this))
@@ -122,12 +122,12 @@ class ScanActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 0)
         }
-        val address = EditText(this).apply { hint = "адрес пк: 192.168.1.5:38517"; inputType = InputType.TYPE_CLASS_TEXT }
-        val code = EditText(this).apply { hint = "одноразовый код с пк"; inputType = InputType.TYPE_CLASS_TEXT }
+        val address = EditText(this).apply { hint = T("адрес пк: 192.168.1.5:38517", "PC address: 192.168.1.5:38517"); inputType = InputType.TYPE_CLASS_TEXT }
+        val code = EditText(this).apply { hint = T("одноразовый код с пк", "One-time PC code"); inputType = InputType.TYPE_CLASS_TEXT }
         box.addView(address)
         box.addView(code)
         android.app.AlertDialog.Builder(this)
-            .setTitle("Мост с пк")
+            .setTitle(T("Мост с пк", "PC bridge"))
             .setView(box)
             .setPositiveButton("Готово") { _, _ ->
                 val base = address.text.toString().trim()
@@ -135,10 +135,10 @@ class ScanActivity : ComponentActivity() {
                 if (base.isNotEmpty() && c.isNotEmpty()) {
                     found(JSONObject().put("manual_base", base).put("manual_code", c).toString())
                 } else {
-                    Toast.makeText(this, "Нужны и адрес, и код", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, T("Нужны и адрес, и код", "Enter the address, then the code"), Toast.LENGTH_SHORT).show()
                 }
             }
-            .setNegativeButton("Отмена", null)
+            .setNegativeButton(T("Отмена", "Cancel"), null)
             .show()
     }
 

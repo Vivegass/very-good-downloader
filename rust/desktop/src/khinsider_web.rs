@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::appinfo::{command, data_dir};
 use vgd_core::khinsider_dl::{KhinsiderBackend, KHINSIDER_AGENT_JS, UA};
+use crate::i18n::tr;
+use crate::tr_format;
 
 fn webview_dir() -> PathBuf {
     data_dir().join("webview2")
@@ -41,7 +43,7 @@ fn gui_exe() -> Option<PathBuf> {
 
 /// Открыть окно проверки cloudflare (пользователь решает её сам, на странице downloads.khinsider.com).
 pub fn open_login() -> Result<(), String> {
-    let exe = gui_exe().ok_or("не найдено окно программы")?;
+    let exe = gui_exe().ok_or(tr("не найдено окно программы", "app window not found"))?;
     std::process::Command::new(exe)
         .arg("--khinsider-login")
         .spawn()
@@ -63,14 +65,14 @@ static AGENT: Mutex<Option<Agent>> = Mutex::new(None);
 static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
 fn start_agent() -> Result<Agent, String> {
-    let exe = gui_exe().ok_or("не найдено окно программы для страниц khinsider")?;
+    let exe = gui_exe().ok_or(tr("не найдено окно программы для страниц khinsider", "app window for khinsider pages not found"))?;
     let mut child = command(exe)
         .arg("--khinsider-agent")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("не запустился агент khinsider: {e}"))?;
+        .map_err(|e| tr_format!("не запустился агент khinsider: {e}", "couldn't start the khinsider agent: {e}"))?;
     let stdin = child.stdin.take().ok_or("нет stdin")?;
     let stdout = child.stdout.take().ok_or("нет stdout")?;
     let (tx, rx) = channel();
@@ -116,9 +118,9 @@ fn start_agent() -> Result<Agent, String> {
     }
     let _ = a.child.kill();
     Err(if expired_at.is_some() {
-        "cloudflare_expired: проверка cloudflare в окне агента не пройдена".to_string()
+        tr("cloudflare_expired: проверка cloudflare в окне агента не пройдена", "cloudflare_expired: cloudflare check in the agent window didn't pass").to_string()
     } else {
-        "страница khinsider не загрузилась (нет связи или нужен webview2)".to_string()
+        tr("страница khinsider не загрузилась (нет связи или нужен webview2)", "khinsider page didn't load (offline or webview2 required)").to_string()
     })
 }
 
@@ -172,7 +174,7 @@ fn call(url: &str) -> Result<String, String> {
         .is_err()
     {
         *guard = None;
-        return Err("запрос khinsider прервался".into());
+        return Err(tr("запрос khinsider прервался", "khinsider request was interrupted").into());
     }
     // Челлендж сам проходится навигацией: челлендж (до 8 с) + навигация + fetch.
     let end = Instant::now() + Duration::from_secs(45);
@@ -196,7 +198,7 @@ fn call(url: &str) -> Result<String, String> {
             Err(_) => {
                 let _ = a.child.kill();
                 *guard = None;
-                return Err("khinsider не ответил за 45 с".into());
+                return Err(tr("khinsider не ответил за 45 с", "khinsider didn't respond within 45 s").into());
             }
         }
     }
@@ -226,7 +228,7 @@ pub fn run_window(login: bool) -> Result<(), String> {
         (1280.0, 800.0)
     };
     let window = WindowBuilder::new()
-        .with_title("Проверка KHInsider — Very Good Downloader")
+        .with_title(tr("Проверка KHInsider — Very Good Downloader", "khinsider verification — very good downloader"))
         .with_inner_size(tao::dpi::LogicalSize::new(w, h))
         .with_visible(login)
         .build(&event_loop)

@@ -35,6 +35,7 @@ object Lan {
     val SYNC_SETTINGS = setOf(
         "deezer_arl",
         "zvuk_token",
+        "netease_music_u",
         "slsk_username",
         "slsk_password",
         "slsk_listen_port",
@@ -43,10 +44,21 @@ object Lan {
         "p2p_socks",
         "music_order",
         "custom_source_priority",
+        "vk_search",
+        "yandex_acc",
+        "ytm_acc",
+        "sc_acc",
+        "bc_acc",
     )
 
     /** Файлы в папке данных пк, которые переселяются. */
-    val SYNC_FILES = setOf("accounts/youtube.txt", "accounts/soundcloud.txt", "accounts/bandcamp.txt", "yandex_token.json")
+    val SYNC_FILES = setOf(
+        "accounts/youtube.txt",
+        "accounts/soundcloud.txt",
+        "accounts/bandcamp.txt",
+        "yandex_token.json",
+        "vk_state.json",
+    )
 
     /** QR с пк: адреса, порт, одноразовый код, имя пк. */
     data class Qr(val ips: List<String>, val port: Int, val oneTimeCode: String, val deviceName: String) {
@@ -54,9 +66,28 @@ object Lan {
         val baseUrl: String get() = "http://${ips.first()}:$port"
     }
 
-    /** Разбор QR (или введённого вручную текста). `null` — это не QR пары. */
+    /**
+     * Разбор QR (или введённого вручную текста). `null` — это не QR пары.
+     * Два формата: новый URI `vgd://pair?d=<base64url_no_pad_json>` (его кладёт
+     * пк в QR — системная камера открывает deep link в это приложение) и старый
+     * сырой JSON `{"type":"vgd-lan-v1",…}` (внутренний сканер и старые QR).
+     */
     fun parseQr(text: String): Qr? = runCatching {
-        val v = JSONObject(text)
+        val t = text.trim()
+        val jsonText = if (t.startsWith("vgd://", ignoreCase = true)) {
+            // Схема vgd, host строго pair — прочие vgd:// нас не касаются.
+            val rest = t.substring(6)
+            if (!isPairHost(rest)) return null
+            if (!t.contains("?d=")) return null
+            val d = t.substringAfter("?d=").substringBefore("&").substringBefore("#")
+                .trim().trimEnd('=')
+            if (d.isEmpty()) return null
+            val padded = d + "=".repeat((4 - d.length % 4) % 4)
+            String(Base64.getUrlDecoder().decode(padded), Charsets.UTF_8)
+        } else {
+            t
+        }
+        val v = JSONObject(jsonText)
         if (v.optString("type") != QR_TYPE) return null
         val ips = mutableListOf<String>()
         val a = v.optJSONArray("ips") ?: return null
@@ -71,6 +102,13 @@ object Lan {
         if (code.isEmpty()) return null
         Qr(ips, port, code, v.optString("device_name"))
     }.getOrNull()
+
+    /** Host в `vgd://…` — именно `pair` (без учёта регистра), дальше `?`/`/`/конец. */
+    private fun isPairHost(rest: String): Boolean {
+        if (rest.length < 4 || !rest.regionMatches(0, "pair", 0, 4, ignoreCase = true)) return false
+        val c = rest.getOrNull(4)
+        return c == null || c == '?' || c == '/' || c == '&'
+    }
 
     /** Настройки телефона: спарен ли с пк (и адрес, и токен). */
     fun paired(o: JSONObject?): Boolean =
@@ -104,31 +142,86 @@ object Lan {
     /** Короткая причина для журнала: своя у наших ошибок, «не отвечает» у сетевых. */
     private fun clean(e: Throwable): RuntimeException = when {
         e is RuntimeException && e.message != null -> RuntimeException(e.message!!)
-        else -> RuntimeException("пк не отвечает: ${e.message ?: e.toString()}")
+        else -> RuntimeException(T("пк не отвечает: ${e.message ?: e.toString()}", "PC isn't responding: ${e.message ?: e.toString()}"))
     }
+
+    /** Честная подсказка, когда телефон не достучался до ПК (фаервол/сеть/VPN). */
+    fun unreachableHint(base: String): String =
+        "нет связи с $base: проверьте, что ПК включён и телефон в той же сети, " +
+            "и разрешите порт 38517 для vgd-gui.exe в брандмауэре Windows"
+
+    /** Сетевая ошибка пары/синка → подсказка с адресом и портом; прочие — как есть. */
+    private fun withHint(base: String, e: Throwable): Throwable =
+        if ((e.message ?: "").contains("пк не отвечает")) RuntimeException(unreachableHint(base)) else e
+
+    /** Итог `POST /pair`: долгоживущий токен и имя ПК из ответа. */
+    data class PairOutcome(val token: String, val deviceName: String)
 
     /**
      * Спариться: одноразовый код из QR → долгоживущий paired token.
-     * Ошибку возвращает строкой («код просрочен», «пк не отвечает»…).
+     * Ошибку возвращает строкой («код просрочен», подсказка про порт 38517…).
      */
-    fun pair(base: String, code: String, deviceName: String = android.os.Build.MODEL.ifBlank { "телефон" }): Result<String> {
+    fun pairFull(
+        base: String,
+        code: String,
+        deviceName: String = android.os.Build.MODEL.ifBlank { T("телефон", "Phone") },
+    ): Result<PairOutcome> {
         val b = base.trim().removeSuffix("/")
-        if (b.isEmpty()) return Result.failure(IllegalArgumentException("нет адреса пк"))
+        if (b.isEmpty()) return Result.failure(IllegalArgumentException(T("нет адреса пк", "Missing PC address")))
+        val url = if (b.startsWith("http://") || b.startsWith("https://")) b else "http://$b"
         return runCatching {
             val (code2, text) = http(
-                b,
+                url,
                 "/pair",
                 null,
                 JSONObject().put("one_time_code", code.trim()).put("device_name", deviceName),
                 timeoutMs = 8000,
             )
-            if (code2 != 200) throw RuntimeException(if (code2 == 403) "Код не подошёл: просрочен или уже использован" else "пк ответил ошибкой $code2")
+            if (code2 != 200) throw RuntimeException(if (code2 == 403) T("Код не подошёл: просрочен или уже использован", "Invalid code: Expired or already used") else "пк ответил ошибкой $code2")
             val v = JSONObject(text)
             val token = v.optString("paired_token")
-            if (token.isBlank()) throw RuntimeException("пк не выдал токен")
-            token
-        }.recoverCatching { throw clean(it) }
+            if (token.isBlank()) throw RuntimeException(T("пк не выдал токен", "PC didn't issue a token"))
+            PairOutcome(token, v.optString("device_name"))
+        }.recoverCatching { throw withHint(b, clean(it)) }
     }
+
+    /** Спариться (совместимый вариант): только токен. */
+    fun pair(base: String, code: String, deviceName: String = android.os.Build.MODEL.ifBlank { T("телефон", "Phone") }): Result<String> =
+        pairFull(base, code, deviceName).map { it.token }
+
+    /** Итог полного цикла пары+синка: имя ПК, его адрес и сколько файлов аккаунтов приехало. */
+    data class SyncOutcome(val deviceName: String, val baseUrl: String, val accountFiles: Int)
+
+    /**
+     * Полный цикл после QR: `POST /pair` → сохранить адрес/токен/имя ПК →
+     * `GET /lan/sync-bundle` → расшифровать и применить всё (настройки и файлы
+     * аккаунтов в `files/vgd/`), ядро перечитает настройки. Вызывать из фона.
+     * Ошибка после успешного pair (синк не достучался) всё равно оставляет
+     * сохранённую пару — повторный синк кнопкой «Забрать аккаунты с пк» дойдёт.
+     */
+    fun pairAndSync(ctx: Context, base: String, code: String, fallbackName: String = ""): Result<SyncOutcome> {
+        val b = baseUrlOf(base)
+        if (b.isEmpty() || code.isBlank()) return Result.failure(IllegalArgumentException(T("нет адреса пк или кода пары", "Missing PC address or pairing code")))
+        return runCatching {
+            val po = pairFull(b, code).getOrElse { throw withHint(b, it) }
+            val name = po.deviceName.ifBlank { fallbackName }
+            // Пара в настройках — до синка: даже если синк упадёт по сети, телефон спарен.
+            runCatching {
+                val cur = JSONObject(io.github.vivegass.vgd.core.settingsJson())
+                cur.put("lan_pc_url", b)
+                cur.put("lan_paired_token", po.token)
+                if (name.isNotBlank()) cur.put("lan_device_name", name)
+                io.github.vivegass.vgd.core.saveSettingsJson(cur.toString())
+                Vgd.coreOrNull()?.reloadSettings()
+            }
+            val payload = syncBundle(b, po.token).getOrElse { throw withHint(b, it) }
+            val files = applyBundle(ctx, payload)
+            SyncOutcome(name.ifBlank { T("ПК", "PC") }, b, files)
+        }
+    }
+
+    /** Нормализация адреса ПК из QR/ручного ввода к `http://IP:порт`. */
+    private fun baseUrlOf(raw: String): String = Lan.base(JSONObject().put("lan_pc_url", raw))
 
     /**
      * «Скачать на пк»: те же ссылки, что ставятся в очередь на телефоне.
@@ -136,11 +229,11 @@ object Lan {
      */
     fun addToPc(base: String, token: String, url: String): String? {
         val b = base.trim().removeSuffix("/")
-        if (b.isEmpty() || token.isBlank() || url.isBlank()) return "мост не настроен"
+        if (b.isEmpty() || token.isBlank() || url.isBlank()) return T("мост не настроен", "PC bridge not set up")
         return runCatching {
             val (code, _) = http(b, "/lan/add", token, JSONObject().put("url", url.trim()))
-            if (code == 403) "пк не признал токен — заново отсканируйте QR"
-            else if (code !in 200..299) "пк ответил ошибкой $code"
+            if (code == 403) T("пк не признал токен — заново отсканируйте QR", "PC rejected the token — scan the QR code again")
+            else if (code !in 200..299) T("пк ответил ошибкой $code", "PC returned error $code")
             else null
         }.getOrElse { "пк не отвечает: ${it.message ?: it}" }
     }
@@ -151,11 +244,11 @@ object Lan {
      */
     fun syncBundle(base: String, token: String): Result<JSONObject> {
         val b = base.trim().removeSuffix("/")
-        if (b.isEmpty() || token.isBlank()) return Result.failure(IllegalStateException("мост не настроен"))
+        if (b.isEmpty() || token.isBlank()) return Result.failure(IllegalStateException(T("мост не настроен", "PC bridge not set up")))
         return runCatching {
             val (code, text) = http(b, "/lan/sync-bundle", token, null, timeoutMs = 15000)
-            if (code == 403) throw RuntimeException("пк не признал токен — заново отсканируйте QR")
-            if (code !in 200..299) throw RuntimeException("пк ответил ошибкой $code")
+            if (code == 403) throw RuntimeException(T("пк не признал токен — заново отсканируйте QR", "PC rejected the token — scan the QR code again"))
+            if (code !in 200..299) throw RuntimeException(T("пк ответил ошибкой $code", "PC returned error $code"))
             decryptEnvelope(token, text)
         }.recoverCatching { throw clean(it) }
     }
@@ -163,11 +256,11 @@ object Lan {
     /** Конверт `{"v":1,"nonce":b64,"ciphertext":b64}` → содержимое (AES-256-GCM, ключ = SHA256(токен)). */
     fun decryptEnvelope(token: String, envelope: String): JSONObject = try {
         val v = JSONObject(envelope)
-        if (v.optInt("v") != 1) throw RuntimeException("неизвестная версия конверта")
+        if (v.optInt("v") != 1) throw RuntimeException(T("неизвестная версия конверта", "Unknown envelope version"))
         val b64 = Base64.getDecoder()
         val nonce = b64.decode(v.getString("nonce"))
         val ciphertext = b64.decode(v.getString("ciphertext"))
-        if (nonce.size != 12) throw RuntimeException("повреждённый nonce")
+        if (nonce.size != 12) throw RuntimeException(T("повреждённый nonce", "Invalid nonce"))
         val key = MessageDigest.getInstance("SHA-256").digest(token.toByteArray(Charsets.UTF_8))
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
@@ -175,7 +268,7 @@ object Lan {
         val plain = cipher.doFinal(ciphertext) // AES/GCM проверяет tag сам: битое не пройдёт
         JSONObject(String(plain, Charsets.UTF_8))
     } catch (e: Exception) {
-        throw RuntimeException("конверт повреждён или токен чужой: ${e.message ?: e.javaClass.simpleName}")
+        throw RuntimeException(T("конверт повреждён или токен чужой: ${e.message ?: e.javaClass.simpleName}", "Envelope is corrupted or the token doesn't match: ${e.message ?: e.javaClass.simpleName}"))
     }
 
     // ---------- применение bundle ----------

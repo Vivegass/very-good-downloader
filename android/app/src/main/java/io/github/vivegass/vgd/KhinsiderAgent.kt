@@ -130,12 +130,12 @@ object KhinsiderAgent : KhinsiderSearcher {
         // ждём, пока страница загрузится и скажет, пройдена ли проверка cloudflare
         if (!prepare().await(40, TimeUnit.SECONDS)) {
             reset()
-            throw VgdException.Failed("страница khinsider не загрузилась (нет связи)")
+            throw VgdException.Failed(T("страница khinsider не загрузилась (нет связи)", "KHInsider page didn't load (offline)"))
         }
         // проверка не готова — не падаем сразу: пробуем настоящую навигацию (авто-челлендж)
         if (!readyNow() && !recoverReady()) {
             reset()
-            throw VgdException.Failed("cloudflare_expired: проверка cloudflare устарела — пройдите её заново в настройках")
+            throw VgdException.Failed(T("cloudflare_expired: проверка cloudflare устарела — пройдите её заново в настройках", "cloudflare_expired: Cloudflare check expired — verify again in settings"))
         }
         val rid = nextRid.getAndIncrement()
         val latch = CountDownLatch(1)
@@ -144,7 +144,7 @@ object KhinsiderAgent : KhinsiderSearcher {
         val js = "window.__vgdKhiFetch && window.__vgdKhiFetch($rid, ${JSONObject.quote(url)})"
         main.post { web?.evaluateJavascript(js, null) }
         try {
-            if (!latch.await(45, TimeUnit.SECONDS)) throw VgdException.Failed("khinsider не ответил за 45 с")
+            if (!latch.await(45, TimeUnit.SECONDS)) throw VgdException.Failed(T("khinsider не ответил за 45 с", "KHInsider didn't respond within 45 s"))
         } finally {
             waiting.remove(rid)
         }

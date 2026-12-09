@@ -6,6 +6,7 @@ class VgdApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Vgd.attach(this)
+        I18n.load(this)
         VkAgent.attach(this)
         KhinsiderAgent.attach(this)
         SpotifyAgent.attach(this)

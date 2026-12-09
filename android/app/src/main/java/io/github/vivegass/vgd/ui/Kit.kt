@@ -2,6 +2,8 @@
 
 package io.github.vivegass.vgd.ui
 
+import io.github.vivegass.vgd.T
+
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -823,7 +825,7 @@ fun ChoiceSheet(title: String, choices: List<Choice>, selected: String, onSelect
                                             RadioButton(selected = sel, onClick = null)
                                         } else {
                                             Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                                                if (sel) Icon(Icons.Filled.Check, contentDescription = "выбрано", tint = c.primary)
+                                                if (sel) Icon(Icons.Filled.Check, contentDescription = T("выбрано", "Selected"), tint = c.primary)
                                             }
                                         }
                                     }

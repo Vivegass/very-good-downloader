@@ -9,6 +9,8 @@
 use serde_json::Value;
 
 use crate::music::{get_json, qenc, s};
+use crate::i18n::tr;
+use crate::tr_format;
 
 const API: &str = "https://api.deezer.com";
 
@@ -74,9 +76,9 @@ pub fn search(q: &str) -> Result<Catalog, String> {
         (a.join(), b.join(), c.join())
     });
     let (artists, albums, tracks) = (
-        artists.map_err(|_| "поиск сломался".to_string())?,
-        albums.map_err(|_| "поиск сломался".to_string())?,
-        tracks.map_err(|_| "поиск сломался".to_string())?,
+        artists.map_err(|_| tr("поиск сломался", "search failed").to_string())?,
+        albums.map_err(|_| tr("поиск сломался", "search failed").to_string())?,
+        tracks.map_err(|_| tr("поиск сломался", "search failed").to_string())?,
     );
     // Хоть один ответ — показываем; все три с ошибкой — ошибка (обычно нет сети).
     if let (Err(e), Err(_), Err(_)) = (&artists, &albums, &tracks) {
@@ -93,9 +95,9 @@ pub fn search(q: &str) -> Result<Catalog, String> {
                     id: a["id"].as_i64().unwrap_or(0),
                     title: s(a, "name"),
                     sub: if n > 0 {
-                        format!("исполнитель · {}", plural(n, "релиз", "релиза", "релизов"))
+                        tr_format!("исполнитель · {}", "artist · {}", plural(n, tr("релиз", "release"), tr("релиза", "releases"), tr("релизов", "releases")))
                     } else {
-                        "исполнитель".into()
+                        tr("исполнитель", "artist").into()
                     },
                     cover: s(a, "picture_medium"),
                     url: format!("https://www.deezer.com/artist/{}", a["id"]),
@@ -110,14 +112,14 @@ pub fn search(q: &str) -> Result<Catalog, String> {
             .map(|a| {
                 let n = a["nb_tracks"].as_u64().unwrap_or(0);
                 let kind = match s(a, "record_type").as_str() {
-                    "single" => "сингл",
+                    "single" => tr("сингл", "single"),
                     "ep" => "EP",
-                    "compile" => "сборник",
-                    _ => "альбом",
+                    "compile" => tr("сборник", "compilation"),
+                    _ => tr("альбом", "album"),
                 };
                 let mut sub = vec![s(&a["artist"], "name"), kind.to_string()];
                 if n > 0 {
-                    sub.push(plural(n, "трек", "трека", "треков"));
+                    sub.push(plural(n, tr("трек", "track"), tr("трека", "tracks"), tr("треков", "tracks")));
                 }
                 Hit {
                     kind: "album".into(),
@@ -257,7 +259,7 @@ fn is_live(t: &str) -> bool {
 pub fn artist(id: i64) -> Result<Artist, String> {
     let a = get_json(&format!("{API}/artist/{id}"), &[])?;
     if a.get("error").is_some() {
-        return Err("исполнитель не найден в каталоге".into());
+        return Err(tr("исполнитель не найден в каталоге", "artist not found in the catalog").into());
     }
     let mut list = Vec::new();
     let mut next = Some(format!("{API}/artist/{id}/albums?limit=100"));

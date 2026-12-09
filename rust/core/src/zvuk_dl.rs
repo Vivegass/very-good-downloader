@@ -29,6 +29,8 @@ use std::path::Path;
 use crate::http;
 use crate::net::is_network_error;
 use crate::settings::Settings;
+use crate::i18n::tr;
+use crate::tr_format;
 
 /// REST сайта «Звука».
 pub const TINY: &str = "https://zvuk.com/api/tiny";
@@ -112,13 +114,13 @@ fn tiny_get(token: &str, path: &str) -> Result<Value, String> {
     let url = format!("{TINY}/{path}");
     let r = base_headers(http::get(&url), token).send()?;
     if !(200..300).contains(&r.status) {
-        return Err(format!("«Звук» ответил кодом {}", r.status));
+        return Err(tr_format!("«Звук» ответил кодом {}", "«Zvuk» returned {}", r.status));
     }
     let text = r.text();
     if text.trim_start().starts_with('<') {
-        return Err("«Звук» отдал html вместо json (проверьте токен)".into());
+        return Err(tr("«Звук» отдал html вместо json (проверьте токен)", "«Zvuk» returned HTML instead of JSON (check your token)").into());
     }
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("не json: {e}"))
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| tr_format!("не json: {e}", "not json: {e}"))
 }
 
 /// GraphQL-запрос каталога: POST JSON `{query, variables, operationName}`.
@@ -133,21 +135,21 @@ fn gql(token: &str, operation: &str, query: &str, variables: Value) -> Result<Va
         .json_body(&body)
         .send()?;
     if !(200..300).contains(&r.status) {
-        return Err(format!("каталог «Звука» ответил кодом {}", r.status));
+        return Err(tr_format!("каталог «Звука» ответил кодом {}", "«Zvuk» catalog returned {}", r.status));
     }
     let text = r.text();
     if text.trim_start().starts_with('<') {
-        return Err("«Звук» отдал html вместо json (проверьте токен)".into());
+        return Err(tr("«Звук» отдал html вместо json (проверьте токен)", "«Zvuk» returned HTML instead of JSON (check your token)").into());
     }
     let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("не json: {e}"))?;
+        .map_err(|e| tr_format!("не json: {e}", "not json: {e}"))?;
     if let Some(errors) = v.get("errors").and_then(Value::as_array) {
         if !errors.is_empty() {
             let first = errors[0]
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("неизвестная ошибка");
-            return Err(format!("каталог «Звука»: {first}"));
+                .unwrap_or(tr("неизвестная ошибка", "unknown error"));
+            return Err(tr_format!("каталог «Звука»: {first}", "«Zvuk» catalog: {first}"));
         }
     }
     Ok(v)
@@ -361,8 +363,8 @@ pub fn list(
 ) -> Result<crate::music::MusicList, String> {
     match api_list(token, kind, id) {
         Ok(Some(l)) => return Ok(l),
-        Ok(None) => log("Звук: API не отдал треки — беру названия со страницы.".into()),
-        Err(e) => log(format!("Звук: {e} — беру названия со страницы.")),
+        Ok(None) => log(tr("Звук: API не отдал треки — беру названия со страницы.", "Zvuk: API returned no tracks — reading titles from the page.").into()),
+        Err(e) => log(tr_format!("Звук: {e} — беру названия со страницы.", "Zvuk: {e} — reading titles from the page.")),
     }
     // Запасной путь: HTML-страница, которую показывает браузер.
     let page = match kind {
@@ -375,15 +377,14 @@ pub fn list(
         .timeout(READ_SECS)
         .connect_timeout(CONNECT_SECS)
         .send()
-        .map_err(|e| format!("Звук: страница тоже недоступна: {e}"))?
+        .map_err(|e| tr_format!("Звук: страница тоже недоступна: {e}", "Zvuk: page is unavailable too: {e}"))?
         .text();
     let tracks = browser_page_tracks(&html);
     if tracks.is_empty() {
-        return Err(format!(
-            "Звук: в API и на странице треков нет (id {id}) — вставьте названия треков списком"
+        return Err(tr_format!("Звук: в API и на странице треков нет (id {id}) — вставьте названия треков списком", "Zvuk: no tracks from the API or page (id {id}) — paste a list of track names"
         ));
     }
-    let name = browser_page_title(&html).unwrap_or_else(|| "Звук".into());
+    let name = browser_page_title(&html).unwrap_or_else(|| tr("Звук", "Zvuk").into());
     Ok(music_list(kind, &name, tracks))
 }
 
@@ -398,7 +399,7 @@ fn api_list(token: &str, kind: Kind, id: &str) -> Result<Option<crate::music::Mu
                 serde_json::json!({ "ids": [id] }),
             )?;
             let tracks = track_list(&v);
-            Ok((!tracks.is_empty()).then(|| music_list(kind, "Звук", tracks)))
+            Ok((!tracks.is_empty()).then(|| music_list(kind, tr("Звук", "Zvuk"), tracks)))
         }
         Kind::Release => {
             let v = tiny_get(token, &format!("releases?ids={id}"))?;
@@ -406,7 +407,7 @@ fn api_list(token: &str, kind: Kind, id: &str) -> Result<Option<crate::music::Mu
             if ids.is_empty() {
                 return Ok(None);
             }
-            let name = release_title(&v).unwrap_or_else(|| "Звук".into());
+            let name = release_title(&v).unwrap_or_else(|| tr("Звук", "Zvuk").into());
             let v = gql(
                 token,
                 "getTracks",
@@ -423,8 +424,8 @@ fn api_list(token: &str, kind: Kind, id: &str) -> Result<Option<crate::music::Mu
                 Q_PLAYLIST_NAME,
                 serde_json::json!({ "ids": [id] }),
             )
-            .map(|v| list_name(&v, "Звук"))
-            .unwrap_or_else(|_| "Звук".into());
+            .map(|v| list_name(&v, tr("Звук", "Zvuk")))
+            .unwrap_or_else(|_| tr("Звук", "Zvuk").into());
             let mut all = Vec::new();
             for page in 0..50 {
                 let v = gql(
@@ -494,7 +495,7 @@ fn release_title(v: &Value) -> Option<String> {
 fn music_list(kind: Kind, name: &str, tracks: Vec<TrackInfo>) -> crate::music::MusicList {
     crate::music::MusicList {
         name: name.to_string(),
-        service: "Звук".into(),
+        service: tr("Звук", "Zvuk").into(),
         tracks: tracks
             .into_iter()
             .map(|t| crate::music::Track {
@@ -650,7 +651,7 @@ pub fn find(
     let mut cands = match quick {
         Ok(v) => track_list(&v),
         Err(e) => {
-            log(format!("Звук: быстрый поиск не удался — {e}"));
+            log(tr_format!("Звук: быстрый поиск не удался — {e}", "Zvuk: quick search failed — {e}"));
             Vec::new()
         }
     };
@@ -663,7 +664,7 @@ pub fn find(
             serde_json::json!({ "query": query, "limit": 20 }),
         ) {
             Ok(v) => cands = track_list(&v),
-            Err(e) => log(format!("Звук: поиск каталога не удался — {e}")),
+            Err(e) => log(tr_format!("Звук: поиск каталога не удался — {e}", "Zvuk: catalog search failed — {e}")),
         }
     }
     Ok(pick_candidates(cands, artist, title, duration, isrc))
@@ -775,7 +776,7 @@ pub fn stream_urls(token: &str, id: &str) -> Result<Vec<String>, String> {
         }
     }
     if out.is_empty() {
-        return Err(format!("Звук: ссылку на поток не получили ({err})"));
+        return Err(tr_format!("Звук: ссылку на поток не получили ({err})", "Zvuk: couldn't get the stream URL ({err})"));
     }
     Ok(out)
 }
@@ -839,10 +840,10 @@ pub fn file_is_flac(head: &[u8]) -> bool {
 pub fn validate_file(path: &Path) -> Result<(), String> {
     match sniff(path) {
         Sniff::Flac => Ok(()),
-        Sniff::Mp4 => Err("FLAC лежит в MP4-обёртке — нужна распаковка ffmpeg".into()),
+        Sniff::Mp4 => Err(tr("FLAC лежит в MP4-обёртке — нужна распаковка ffmpeg", "FLAC in an MP4 container — extract it with ffmpeg").into()),
         Sniff::Other => {
             let _ = std::fs::remove_file(path);
-            Err("это не FLAC (магии fLaC нет) — «Звук» отдал lossy или страницу ошибки".into())
+            Err(tr("это не FLAC (магии fLaC нет) — «Звук» отдал lossy или страницу ошибки", "not FLAC (missing fLaC signature) — «Zvuk» returned lossy audio or an error page").into())
         }
     }
 }
@@ -858,7 +859,7 @@ pub fn prepare_downloaded(path: &Path) -> Result<(), String> {
         }
         Sniff::Other => {
             let _ = std::fs::remove_file(path);
-            Err("это не FLAC (магии fLaC нет) — «Звук» отдал lossy или страницу ошибки".into())
+            Err(tr("это не FLAC (магии fLaC нет) — «Звук» отдал lossy или страницу ошибки", "not FLAC (missing fLaC signature) — «Zvuk» returned lossy audio or an error page").into())
         }
     }
 }
@@ -872,13 +873,13 @@ fn extract_flac_from_mp4(path: &Path) -> Result<(), String> {
         .args(["-vn", "-c:a", "copy", "-f", "flac"])
         .arg(&tmp)
         .status()
-        .map_err(|e| format!("не запустился ffmpeg: {e}"))?;
+        .map_err(|e| tr_format!("не запустился ffmpeg: {e}", "couldn't start ffmpeg: {e}"))?;
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(path);
-        return Err("ffmpeg не смог распаковать FLAC из MP4-обёртки".into());
+        return Err(tr("ffmpeg не смог распаковать FLAC из MP4-обёртки", "ffmpeg couldn't extract FLAC from the MP4 container").into());
     }
-    std::fs::copy(&tmp, path).map_err(|e| format!("не заменить файл: {e}"))?;
+    std::fs::copy(&tmp, path).map_err(|e| tr_format!("не заменить файл: {e}", "couldn't replace file: {e}"))?;
     let _ = std::fs::remove_file(&tmp);
     Ok(())
 }
@@ -894,7 +895,7 @@ pub fn download_track(
 ) -> Result<bool, String> {
     let urls = stream_urls(token, track_id)?;
     for u in urls.iter().take(2) {
-        log(format!("Звук: качаю поток трека {track_id}…"));
+        log(tr_format!("Звук: качаю поток трека {track_id}…", "Zvuk: downloading track stream {track_id}…"));
         let result = (|| -> Result<(), String> {
             let code = http::get(u)
                 .ua(UA)
@@ -902,7 +903,7 @@ pub fn download_track(
                 .connect_timeout(CONNECT_SECS)
                 .download(dst)?;
             if !(200..300).contains(&code) {
-                return Err(format!("поток ответил кодом {code}"));
+                return Err(tr_format!("поток ответил кодом {code}", "stream request returned {code}"));
             }
             prepare_downloaded(dst)
         })();
@@ -910,7 +911,7 @@ pub fn download_track(
             Ok(()) => return Ok(true),
             Err(e) => {
                 if is_network_error(&e) {
-                    return Err(format!("сеть: {e}"));
+                    return Err(tr_format!("сеть: {e}", "network: {e}"));
                 }
                 let _ = std::fs::remove_file(dst);
                 continue;
@@ -941,11 +942,10 @@ pub fn download(
         Some(id) if !id.trim().is_empty() => id.trim().to_string(),
         _ => {
             let Some(found) = find(token, q.artist, q.title, q.duration, q.isrc, log)? else {
-                log("Звук: в каталоге похожего трека нет.".into());
+                log(tr("Звук: в каталоге похожего трека нет.", "Zvuk: no match in the catalog.").into());
                 return Ok(false);
             };
-            log(format!(
-                "Звук: нашёл «{} — {}» (id {}).",
+            log(tr_format!("Звук: нашёл «{} — {}» (id {}).", "Zvuk: found «{} — {}» (id {}).",
                 found.artist, found.title, found.id
             ));
             found.id

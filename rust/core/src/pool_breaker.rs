@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use crate::i18n::tr;
 
 /// Сколько открытый breaker остаётся закрытым для пула.
 pub const POOL_BREAKER_TTL: Duration = Duration::from_secs(20 * 60);
@@ -19,6 +20,11 @@ pub const POOL_BREAKER_TTL: Duration = Duration::from_secs(20 * 60);
 pub const POOL_BREAKER_FAILS: u32 = 2;
 /// TTL breaker'а YouTube: анти-бот остывает дольше публичных пулов (15 минут).
 pub const YT_BREAKER_TTL: Duration = Duration::from_secs(15 * 60);
+/// TTL breaker'а NetEase (GD Studio): публичный шлюз после серии 503/429/
+/// таймаутов пропускается 5 минут — дальше каскад не ждёт его на каждом треке.
+pub const NETEASE_BREAKER_TTL: Duration = Duration::from_secs(5 * 60);
+/// Провалов подряд, после которых breaker NetEase открывается.
+pub const NETEASE_BREAKER_FAILS: u32 = 3;
 /// Поиск/инфо дольше этого при живой сети — признак того, что YouTube тянет время.
 const YT_SLOW_HINT: Duration = Duration::from_secs(15);
 
@@ -192,31 +198,81 @@ pub fn reset_youtube() {
     map.remove("ytmusic");
 }
 
+// ---------- NetEase breaker (публичный GD Studio, без личной MUSIC_U) ----------
+
+/// Провал публичного GD-шлюза NetEase: ответ 503/429 или таймаут/сеть.
+/// Штатный «lossless не нашёлся вызвать сюда не должен» (это Ok(false)).
+pub fn is_netease_death(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    if e.contains("не нашл") || e.contains("не найден") || e.contains("не нашёлся")
+    {
+        return false;
+    }
+    e.contains("503")
+        || e.contains("429")
+        || e.contains("timed out")
+        || e.contains("timeout")
+        || crate::net::is_network_error(err)
+}
+
+/// NetEase сейчас пропускается (публичный шлюз мёртв 5 минут).
+pub fn netease_is_open() -> bool {
+    is_open("netease")
+}
+
+/// Провал NetEase с учётом личной конфигурации: своя `netease_music_u`
+/// (или свой список шлюзов) breaker не открывает. После
+/// [`NETEASE_BREAKER_FAILS`] провалов подряд пул открывается на 5 минут.
+pub fn record_netease_failure(err: &str, personal: bool) {
+    if personal || !is_netease_death(err) {
+        return;
+    }
+    let mut map = cells().lock().unwrap_or_else(|e| e.into_inner());
+    let cell = map.entry("netease".to_string()).or_insert_with(Cell::new);
+    cell.ttl = NETEASE_BREAKER_TTL;
+    if cell.open_until.is_some_and(|t| Instant::now() < t) {
+        return; // уже открыт — счётчик не растёт
+    }
+    cell.fails += 1;
+    if cell.fails >= NETEASE_BREAKER_FAILS {
+        cell.open_until = Some(Instant::now() + NETEASE_BREAKER_TTL);
+    }
+}
+
+/// NetEase ответил (трек взят или штатно «нет lossless») — счётчик сброшен.
+pub fn record_netease_success() {
+    record_success("netease");
+}
+
 /// Провал означает «пул умер целиком» (нет токенов/шлюзов, сеть или кулдаун),
 /// а не «этого трека нет на сервисе». Последнее — штатная работа поиска, счётчик
 /// breaker'а она не двигает.
 pub fn is_pool_death(err: &str) -> bool {
-    let e = err.to_ascii_lowercase();
-    // Штатный «не нашлось» — не провал пула.
+    let e = err.to_lowercase();
+    // Штатный «не нашлось» — не провал пула (обе языковые формы).
     if e.contains("не нашл")
+        || e.contains("not found")
         || e.contains("не найден")
         || e.contains("пустой поиск")
+        || e.contains("empty search")
         || e.contains("нет прямого скачивания")
+        || e.contains("no direct download")
         || e.contains("недоступен (нет подписки")
+        || e.contains("unavailable (no subscription")
     {
         return false;
     }
     let marks = [
         "arl",
-        "токен",
-        "кулаун",
-        "шлюз",
-        "не сработал",
-        "не отвечает",
-        "сеть",
-        "не задан",
+        tr("токен", "token"),
+        tr("кулаун", "cooldown"),
+        tr("шлюз", "gateway"),
+        tr("не сработал", "didn't work"),
+        tr("не отвечает", "not responding"),
+        tr("сеть", "network"),
+        tr("не задан", "not configured"),
         "media",
-        "ни один",
+        tr("ни один", "none of"),
         "timeout",
         "timed out",
         "unreachable",
@@ -304,9 +360,10 @@ mod tests {
             "Deezer: рабочих ARL-токенов нет — не удалось найти публичные"
         ));
         assert!(is_pool_death("ARL не работает: media отклонил токен (403)"));
-        assert!(is_pool_death(
-            "все шлюзы lossless на кулдауне — позже попробую снова"
-        ));
+        assert!(is_pool_death(tr(
+            "все шлюзы lossless на кулдауне — позже попробую снова",
+            "all lossless gateways are cooling down — will retry later"
+        )));
         assert!(is_pool_death("сеть: Connection timed out"));
         assert!(is_pool_death("Deezer: ни один ARL не сработал"));
         assert!(is_pool_death("шлюзы lossless не заданы"));
@@ -413,5 +470,49 @@ mod tests {
         ));
         assert!(!is_yt_bot_error("video unavailable"));
         assert!(!is_yt_bot_error("сеть: Connection timed out"));
+    }
+
+    /// NetEase: три смерти GD подряд открывают breaker на 5 минут; личная
+    /// MUSIC_U и штатный «не нашёлся» его не двигают, успех сбрасывает счётчик.
+    #[test]
+    fn netease_breaker_opens_after_three_deaths() {
+        let _g = test_lock();
+        reset_for_tests();
+        assert_eq!(NETEASE_BREAKER_TTL, Duration::from_secs(5 * 60));
+        assert!(!netease_is_open());
+        // Личная cookie — breaker не открывается никогда.
+        record_netease_failure("gdstudio ответил кодом 503", true);
+        record_netease_failure("gdstudio ответил кодом 503", true);
+        record_netease_failure("gdstudio ответил кодом 503", true);
+        assert!(!netease_is_open(), "личная MUSIC_U — не публичный пул");
+        // Штатный «не нашёлся» — не смерть пула.
+        record_netease_failure("на шлюзах NetEase lossless не нашёлся", false);
+        record_netease_failure("на шлюзах NetEase lossless не нашёлся", false);
+        record_netease_failure("на шлюзах NetEase lossless не нашёлся", false);
+        assert!(!netease_is_open(), "«не нашёлся» — это работа поиска");
+        // Два 503 подряд ещё не открывают, третий — открывает.
+        record_netease_failure("gdstudio ответил кодом 503", false);
+        record_netease_failure("сеть: timed out", false);
+        assert!(!netease_is_open(), "два провала ещё не открывают");
+        record_netease_failure("gdstudio ответил кодом 429", false);
+        assert!(netease_is_open(), "три смерти подряд — breaker открыт");
+        // Успех сбрасывает счётчик: снова нужно три подряд.
+        record_netease_success();
+        assert!(!netease_is_open());
+        record_netease_failure("gdstudio ответил кодом 503", false);
+        assert!(!netease_is_open());
+        reset_for_tests();
+    }
+
+    /// Классификация смертей GD: 503/429/таймаут — да, поиск — нет.
+    #[test]
+    fn netease_death_classification() {
+        assert!(is_netease_death("gdstudio ответил кодом 503"));
+        assert!(is_netease_death("gdstudio ответил кодом 429"));
+        assert!(is_netease_death("сеть: timed out"));
+        assert!(!is_netease_death("на шлюзах NetEase lossless не нашёлся"));
+        assert!(!is_netease_death("gdstudio отдал html вместо json"));
+        let _g = test_lock();
+        reset_for_tests();
     }
 }

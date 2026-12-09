@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use crate::appinfo::APP_VERSION;
 use crate::lan;
+use crate::i18n::tr;
 
 pub const PORT: u16 = 38517;
 
@@ -117,7 +118,7 @@ pub fn pair_with_code(one_time_code: &str, device_name: &str) -> Result<String, 
         now(),
     );
     if !ok {
-        return Err("код не найден, просрочен или уже использован");
+        return Err(tr("код не найден, просрочен или уже использован", "code not found, expired or already used"));
     }
     let token = lan::new_token();
     PAIR_SAVE.lock().unwrap_or_else(|e| e.into_inner())(&token);
@@ -324,6 +325,10 @@ pub fn serve(on_urls: impl Fn(Incoming) + Send + Sync + 'static) -> bool {
     set_lan_token(saved.lan_paired_token.clone());
     if saved.lan_bridge_enabled {
         ensure_lan_token();
+        // Правило брандмауэра для порта — в фоне: старт окна не задерживаем.
+        std::thread::spawn(|| {
+            let _ = ensure_lan_firewall();
+        });
     }
     let on_urls = std::sync::Arc::new(on_urls);
     let cb = on_urls.clone();
@@ -369,11 +374,89 @@ static LAN_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 
 /// Включить/выключить LAN listener без перезапуска (окно настроек после смены настройки).
 /// Токен при включении создаётся, если его ещё нет.
+/// При включении также проверяем правило брандмауэра Windows для порта 38517:
+/// без него телефон пару не увидит, даже если QR верный.
 pub fn set_lan_enabled(on: bool) {
     LAN_ON.store(on, std::sync::atomic::Ordering::Relaxed);
     if on {
         ensure_lan_token();
+        let _ = ensure_lan_firewall();
     }
+}
+
+/// Имя правила входящего порта LAN-моста в брандмауэре Windows.
+#[cfg(windows)]
+const LAN_RULE_NAME: &str = "VGD LAN bridge (38517)";
+/// Последняя подсказка про брандмауэр (для статуса в настройках).
+static LAN_FW_HINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Подсказка про порт 38517, если правило брандмауэра не удалось поставить само.
+pub fn lan_firewall_hint() -> Option<String> {
+    LAN_FW_HINT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[cfg(windows)]
+fn lan_rule_exists() -> bool {
+    let Ok(out) = std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            &format!("name={LAN_RULE_NAME}"),
+        ])
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout).contains(LAN_RULE_NAME)
+}
+
+#[cfg(windows)]
+fn try_add_lan_rule() -> bool {
+    std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={LAN_RULE_NAME}"),
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            &format!("localport={PORT}"),
+            "profile=any",
+            "enable=yes",
+        ])
+        .status()
+        .is_ok_and(|s| s.success())
+        && lan_rule_exists()
+}
+
+/// Проверить (и при возможности добавить) правило брандмауэра для LAN-моста.
+/// Без прав администратора `netsh add rule` откажет — тогда возвращаем явную
+/// подсказку с портом и именем exe: честно, а не молчаливый «телефон не достучался».
+#[cfg(windows)]
+pub fn ensure_lan_firewall() -> Option<String> {
+    let hint = if lan_rule_exists() || try_add_lan_rule() {
+        None
+    } else {
+        Some(format!(
+            "мост с телефоном включён, но брандмауэр Windows может блокировать порт {PORT}: \
+             разрешите входящие подключения для vgd-gui.exe на порту {PORT} \
+             (правило «{LAN_RULE_NAME}» добавится само при запуске от имени администратора)"
+        ))
+    };
+    *LAN_FW_HINT.lock().unwrap_or_else(|e| e.into_inner()) = hint.clone();
+    hint
+}
+
+#[cfg(not(windows))]
+pub fn ensure_lan_firewall() -> Option<String> {
+    None
 }
 
 struct Request {
@@ -554,11 +637,16 @@ fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Opti
                 .split_once("t=")
                 .and_then(|(_, v)| v.split('&').next()?.parse().ok())
                 .unwrap_or(0);
+            // `lang` синхронизирует язык расширения и Spicetify с окном программы.
+            let lang = crate::i18n::lang_code();
             let body = match ticket(t) {
-                Some((state, text)) => {
-                    serde_json::json!({ "state": state, "text": text }).to_string()
-                }
-                None => "{\"state\":\"unknown\",\"text\":\"\"}".to_string(),
+                Some((state, text)) => serde_json::json!({
+                    "state": state,
+                    "text": text,
+                    "lang": lang,
+                })
+                .to_string(),
+                None => format!("{{\"state\":\"unknown\",\"text\":\"\",\"lang\":\"{lang}\"}}"),
             };
             respond_to(&mut conn, cors, "200 OK", &body);
         }
@@ -686,14 +774,14 @@ fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Opti
 /// Тело `POST /pair` → (новый paired token, имя телефона). Код сгорает после первого успеха.
 fn pair_request(body: &[u8]) -> Result<(String, String), &'static str> {
     if body.len() > 16 * 1024 {
-        return Err("слишком большое тело");
+        return Err(tr("слишком большое тело", "request body too large"));
     }
     let v: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| "нет json {\"one_time_code\":…}")?;
     let code = v["one_time_code"].as_str().unwrap_or("");
     let device = v["device_name"].as_str().unwrap_or("");
     if code.is_empty() {
-        return Err("нет одноразового кода");
+        return Err(tr("нет одноразового кода", "missing one-time code"));
     }
     let token = pair_with_code(code, device)?;
     Ok((token, lan::short_device(device)))
@@ -854,6 +942,11 @@ mod tests {
         );
         let (st, _) = ask(format!("GET /status?t={t} HTTP/1.1\r\nX-VGD: 1\r\n\r\n"));
         assert!(st.contains(r#""state":"queued""#), "{st}");
+        // Язык интерфейса для расширения и Spicetify: только ru/en.
+        assert!(
+            st.contains(r#""lang":"ru""#) || st.contains(r#""lang":"en""#),
+            "{st}"
+        );
         set_ticket(t, "done", "файлов: 1");
         let (st, _) = ask(format!("GET /status?t={t} HTTP/1.1\r\nX-VGD: 1\r\n\r\n"));
         assert!(st.contains(r#""state":"done""#), "{st}");

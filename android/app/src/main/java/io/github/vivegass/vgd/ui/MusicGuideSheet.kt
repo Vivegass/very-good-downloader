@@ -2,6 +2,7 @@
 
 package io.github.vivegass.vgd.ui
 
+import io.github.vivegass.vgd.T
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -47,7 +48,7 @@ fun GuideBanner(readyCount: Int, totalCount: Int, onOpen: () -> Unit, onDismiss:
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            "Источники: готовы $readyCount из $totalCount · Как выжать максимум?",
+            T("Источники: готовы $readyCount из $totalCount · Как выжать максимум?", "Sources: $readyCount of $totalCount ready · How do I get the best quality?"),
             style = MaterialTheme.typography.bodySmall,
             color = c.onSecondaryContainer,
             maxLines = 1,
@@ -59,7 +60,7 @@ fun GuideBanner(readyCount: Int, totalCount: Int, onOpen: () -> Unit, onDismiss:
         IconButton(onClick = onDismiss) {
             Icon(
                 Icons.Rounded.Close,
-                contentDescription = "Скрыть",
+                contentDescription = T("Скрыть", "Hide"),
                 tint = c.onSecondaryContainer,
                 modifier = Modifier.size(18.dp),
             )
@@ -77,7 +78,7 @@ fun GuideChip(onClick: () -> Unit) {
         color = c.secondaryContainer,
     ) {
         Text(
-            "? Гид",
+            T("? Гид", "? Guide"),
             style = MaterialTheme.typography.labelLarge,
             color = c.onSecondaryContainer,
             maxLines = 1,
@@ -150,7 +151,7 @@ fun MusicGuideSheet(
         LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp)) {
             item {
                 Text(
-                    "Шпаргалка по источникам и качеству",
+                    T("Шпаргалка по источникам и качеству", "Guide to sources and quality"),
                     style = MaterialTheme.typography.titleLarge,
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 )
@@ -159,76 +160,76 @@ fun MusicGuideSheet(
             item {
                 KitCard(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
                     KitRow(
-                        "Перенос с компьютера",
-                        "Уже настроил аккаунты на компьютере? Перенеси все входы в 1 тап по QR-коду!",
+                        T("Перенос с компьютера", "Import from PC"),
+                        T("Уже настроил аккаунты на компьютере? Перенеси все входы в 1 тап по QR-коду!", "Already set up your accounts on PC? Copy all your sign-ins in 1 tap with a QR code!"),
                         icon = Icons.Rounded.QrCodeScanner,
                         tint = Tint.BLUE,
                         trailing = {
                             if (readiness?.lanPaired == true) {
-                                GuideBadge("✓ Синхронизировано с ПК")
+                                GuideBadge(T("✓ Синхронизировано с ПК", "✓ Synced"))
                             } else {
-                                GuideAction("Сканировать QR с ПК", onScanQr)
+                                GuideAction(T("Сканировать QR с ПК", "Scan QR"), onScanQr)
                             }
                         },
                     )
                 }
             }
             item {
-                GuideCard("База на каждый день — Средний / Высокий") {
+                GuideCard(T("База на каждый день — Средний / Высокий", "Everyday picks — Medium / High")) {
                     // ВК: вход есть, но источник может быть выключен галочкой
-                    GuideRow("ВК", "~70% любых треков и русской сцены за 8 сек") {
+                    GuideRow(T("ВК", "VK"), T("~70% любых треков и русской сцены за 8 сек", "~70% of tracks including Russian releases in 8 sec")) {
                         when {
-                            readiness?.vk == true -> GuideBadge("✓ Активен")
-                            readiness?.vkLoggedIn == true -> GuideBadge("Выключено", warn = true)
-                            else -> GuideAction("Войти", onVkLogin)
+                            readiness?.vk == true -> GuideBadge(T("✓ Активен", "✓ Active"))
+                            readiness?.vkLoggedIn == true -> GuideBadge(T("Выключено", "Off"), warn = true)
+                            else -> GuideAction(T("Войти", "Sign in"), onVkLogin)
                         }
                     }
-                    GuideRow("Яндекс Музыка", "официальный CD-FLAC с Плюсом за 5–8 сек") {
+                    GuideRow(T("Яндекс Музыка", "Yandex Music"), T("официальный CD-FLAC с Плюсом за 5–8 сек", "Official CD-quality FLAC with Plus in 5–8 sec")) {
                         when {
-                            readiness?.yandex == true -> GuideBadge("✓ Активен")
-                            readiness?.yandexLoggedIn == true -> GuideBadge("Выключено", warn = true)
-                            else -> GuideAction("Войти", onYandexLogin)
+                            readiness?.yandex == true -> GuideBadge(T("✓ Активен", "✓ Active"))
+                            readiness?.yandexLoggedIn == true -> GuideBadge(T("Выключено", "Off"), warn = true)
+                            else -> GuideAction(T("Войти", "Sign in"), onYandexLogin)
                         }
                     }
                     // NetEase — пул публичных шлюзов: бесплатно и без входа
-                    GuideRow("NetEase", "бесплатный мировой и азиатский FLAC") { GuideBadge("✓ Из коробки") }
+                    GuideRow("NetEase", T("бесплатный мировой и азиатский FLAC", "Free FLAC from global and Asian catalogs")) { GuideBadge(T("✓ Из коробки", "✓ Ready")) }
                     // Hitmoz — русские и поп-треки mp3 за секунды, без входа; в lossless-проходах пропускается
-                    GuideRow("Hitmoz (MP3)", "в «среднем» качает русские и поп-треки за секунды из коробки, даже без аккаунтов — только lossy", divider = false) { GuideBadge("✓ Из коробки") }
+                    GuideRow("Hitmoz (MP3)", T("в «среднем» качает русские и поп-треки за секунды из коробки, даже без аккаунтов — только lossy", "On «Medium» it grabs Russian and pop tracks in seconds out of the box, no account needed — lossy only"), divider = false) { GuideBadge(T("✓ Из коробки", "✓ Ready")) }
                 }
             }
             item {
-                GuideCard("Охота за FLAC, Hi-Res 24-bit и редкостями") {
-                    GuideRow("Soulseek", "главная P2P-сеть аудиофилов 24/192; впиши любой придуманный логин/пароль") {
+                GuideCard(T("Охота за FLAC, Hi-Res 24-bit и редкостями", "Find FLAC, 24-bit Hi-Res and rarities")) {
+                    GuideRow("Soulseek", T("главная P2P-сеть аудиофилов 24/192; впиши любой придуманный логин/пароль", "The go-to P2P network for 24/192 audio; pick any username/password")) {
                         if (readiness?.soulseek == true) {
-                            GuideBadge("✓ Настроен")
+                            GuideBadge(T("✓ Настроен", "✓ Set up"))
                         } else {
-                            GuideAction("Ввести логин", onSoulseek)
+                            GuideAction(T("Ввести логин", "Enter login"), onSoulseek)
                         }
                     }
-                    GuideRow("KHInsider", "крупнейший архив игровых OST во FLAC; один клик по галочке Cloudflare") {
+                    GuideRow("KHInsider", T("крупнейший архив игровых OST во FLAC; один клик по галочке Cloudflare", "The largest archive of game OSTs in FLAC; complete the Cloudflare check once")) {
                         when {
-                            readiness?.khinsider == true -> GuideBadge("✓ Активен")
-                            readiness?.khinsiderState == "expired" -> GuideAction("Нужно обновить", onKhinsider)
-                            else -> GuideAction("Пройти проверку", onKhinsider)
+                            readiness?.khinsider == true -> GuideBadge(T("✓ Активен", "✓ Active"))
+                            readiness?.khinsiderState == "expired" -> GuideAction(T("Нужно обновить", "Update needed"), onKhinsider)
+                            else -> GuideAction(T("Пройти проверку", "Verify"), onKhinsider)
                         }
                     }
-                    GuideRow("Bandcamp и Звук", "$0 релизы Bandcamp и Internet Archive работают сами; вход для покупок Bandcamp или токена СберПрайма", divider = false) {
+                    GuideRow(T("Bandcamp и Звук", "Bandcamp & Zvuk"), T("$0 релизы Bandcamp и Internet Archive работают сами; вход для покупок Bandcamp или токена СберПрайма", "$0 releases on Bandcamp and Internet Archive work out of the box; sign in for Bandcamp purchases or a SberPrime token"), divider = false) {
                         if (readiness?.let { it.bandcamp && it.zvukConfigured } == true) {
-                            GuideBadge("✓ Готово")
+                            GuideBadge(T("✓ Готово", "✓ Ready"))
                         } else {
-                            GuideAction("Настроить", onBandcampZvuk)
+                            GuideAction(T("Настроить", "Set up"), onBandcampZvuk)
                         }
                     }
                 }
             }
             item {
-                GuideCard("Торрент-индексаторы — необязательно") {
-                    GuideRow("Трекеры", "открытые трекеры уже встроены") { GuideBadge("✓ Активны") }
-                    GuideRow("Torznab", "Prowlarr/Jackett на своём сервере — только если уже есть; обычному пользователю не нужно", divider = false) {
+                GuideCard(T("Торрент-индексаторы — необязательно", "Torrent indexers — optional")) {
+                    GuideRow(T("Трекеры", "Trackers"), T("открытые трекеры уже встроены", "Public trackers are built in")) { GuideBadge(T("✓ Активны", "✓ Active")) }
+                    GuideRow("Torznab", T("Prowlarr/Jackett на своём сервере — только если уже есть; обычному пользователю не нужно", "Self-hosted Prowlarr/Jackett — only if you already use it; most people don't need it"), divider = false) {
                         if (torznabConfigured) {
-                            GuideBadge("✓ Настроен")
+                            GuideBadge(T("✓ Настроен", "✓ Set up"))
                         } else {
-                            GuideAction("Настроить", onTorznab)
+                            GuideAction(T("Настроить", "Set up"), onTorznab)
                         }
                     }
                 }

@@ -1,6 +1,7 @@
 //! Экран настроек: пять разделов, общий поиск и переходы к найденным полям.
 
 use super::*;
+use vgd::i18n::{tr, UiLang};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
@@ -20,6 +21,7 @@ impl SettingsTab {
         Self::Appearance,
     ];
 
+    /// Стабильный ключ группы поиска и переходов (не зависит от языка интерфейса).
     fn label(self) -> &'static str {
         match self {
             Self::General => "общие",
@@ -27,6 +29,17 @@ impl SettingsTab {
             Self::Music => "музыка и источники",
             Self::Accounts => "аккаунты и доступ",
             Self::Appearance => "вид и обновления",
+        }
+    }
+
+    /// Подпись чипа в интерфейсе — на текущем языке.
+    fn display(self) -> &'static str {
+        match self {
+            Self::General => tr("общие", "general"),
+            Self::Video => tr("видео", "video"),
+            Self::Music => tr("музыка и источники", "music & sources"),
+            Self::Accounts => tr("аккаунты и доступ", "accounts & access"),
+            Self::Appearance => tr("вид и обновления", "appearance & updates"),
         }
     }
 
@@ -44,7 +57,7 @@ pub(crate) struct SettingsUi {
     lists_open: bool,
     slsk_edit: bool,
     extension_jump_pending: bool,
-    /// QR пары с телефоном: (json для QR, когда создан — ctx.time)
+    /// QR пары с телефоном: (URI `vgd://pair?d=…` для QR, когда создан — ctx.time)
     lan_qr: Option<(String, f64)>,
 }
 
@@ -190,13 +203,13 @@ fn small_button(label: &str) -> ui_kit::Button<'_> {
 
 fn account_badge(logged: bool, waiting: bool, extension: bool) -> ui_kit::StatusBadge<'static> {
     if logged {
-        ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "вход выполнен")
+        ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, tr("вход выполнен", "signed in"))
     } else if waiting {
-        ui_kit::StatusBadge::new(ui_kit::StatusKind::Warn, "жду браузер…")
+        ui_kit::StatusBadge::new(ui_kit::StatusKind::Warn, tr("жду браузер…", "waiting…"))
     } else if !extension {
-        ui_kit::StatusBadge::new(ui_kit::StatusKind::Warn, "нужно расширение")
+        ui_kit::StatusBadge::new(ui_kit::StatusKind::Warn, tr("нужно расширение", "extension needed"))
     } else {
-        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "нет входа")
+        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, tr("нет входа", "signed out"))
     }
 }
 
@@ -204,11 +217,11 @@ impl App {
     pub(crate) fn open_account_source(&mut self, source: &str) {
         let label = match source {
             "vk" => "vk",
-            "yandex" => "яндекс музыка",
-            "ytmusic" => "youtube и youtube music",
+            "yandex" => tr("яндекс музыка", "yandex music"),
+            "ytmusic" => tr("youtube и youtube music", "youtube and youtube music"),
             "soundcloud" => "soundcloud",
             "bandcamp" => "bandcamp",
-            "zvuk" => "звук (токен)",
+            "zvuk" => tr("звук (токен)", "zvuk (token)"),
             "netease" => "netease (music_u)",
             // быстрый переход из шпаргалки (music_guide::GoAccounts)
             "khinsider" => "khinsider (cloudflare)",
@@ -237,7 +250,7 @@ impl App {
             SET_JUMP.with(|jump| {
                 *jump.borrow_mut() = Some((
                     "вид и обновления / интеграции".into(),
-                    "расширение браузера".into(),
+                    tr("расширение браузера", "browser extension").into(),
                     now,
                     false,
                 ));
@@ -282,24 +295,24 @@ impl App {
             .show(ui, |ui| {
                 centered(ui, |ui| {
                     ui.add_space(ui_kit::Spacing::current().xl);
-                    ui_kit::PageHeader::new("настройки").show(ui, |_| {});
+                    ui_kit::PageHeader::new(tr("настройки", "settings")).show(ui, |_| {});
                     ui.add_space(ui_kit::Spacing::current().lg);
                     ui_kit::SearchBar::new(
                         egui::Id::unique("settings-search"),
                         &mut self.set_search,
-                        "поиск по настройкам…",
+                        tr("поиск по настройкам…", "search settings…"),
                     )
                     .show(ui);
                     if query.is_empty() {
                         ui.add_space(ui_kit::Spacing::current().sm);
                         let active = self.settings_ui.active();
                         let mut chips = [
-                            (SettingsTab::General.label(), active == SettingsTab::General),
-                            (SettingsTab::Video.label(), active == SettingsTab::Video),
-                            (SettingsTab::Music.label(), active == SettingsTab::Music),
-                            (SettingsTab::Accounts.label(), active == SettingsTab::Accounts),
+                            (SettingsTab::General.display(), active == SettingsTab::General),
+                            (SettingsTab::Video.display(), active == SettingsTab::Video),
+                            (SettingsTab::Music.display(), active == SettingsTab::Music),
+                            (SettingsTab::Accounts.display(), active == SettingsTab::Accounts),
                             (
-                                SettingsTab::Appearance.label(),
+                                SettingsTab::Appearance.display(),
                                 active == SettingsTab::Appearance,
                             ),
                         ];
@@ -310,7 +323,13 @@ impl App {
                     } else {
                         ui.add_space(ui_kit::Spacing::current().sm);
                         if found.is_empty() {
-                            hint(ui, "ничего не нашлось — попробуйте другое слово");
+                            hint(
+                                ui,
+                                tr(
+                                    tr("ничего не нашлось — попробуйте другое слово", "no matches — try a different term"),
+                                    "nothing found — try another word",
+                                ),
+                            );
                         } else {
                             let mut go = None;
                             ui_kit::SettingCard::show(ui, |ui| {
@@ -382,7 +401,11 @@ impl App {
                     ui.add_space(14.0);
                     ui.label(
                         RichText::new(format!(
-                            "{APP_NAME} {APP_VERSION} · yt-dlp + ffmpeg · настройки сохраняются сразу"
+                            "{APP_NAME} {APP_VERSION} · yt-dlp + ffmpeg · {}",
+                            tr(
+                                "настройки сохраняются сразу",
+                                "settings are saved immediately"
+                            )
                         ))
                         .size(10.5)
                         .color(pal().faint),
@@ -411,20 +434,20 @@ impl App {
     }
 
     fn ui_settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        section(ui, SettingsTab::General, "сохранение");
+        section(ui, SettingsTab::General, tr("сохранение", "saving"));
         ui_kit::SettingCard::show(ui, |ui| {
             let out_dir = self.s.out_dir.clone();
             indexed_caption_row(
                 ui,
-                "папка загрузок",
-                "куда сохраняются новые загрузки",
+                tr("папка загрузок", "download folder"),
+                tr("куда сохраняются новые загрузки", "where new downloads are saved"),
                 &out_dir,
                 |ui| {
-                    if small_button("открыть").show(ui).clicked() {
+                    if small_button(tr("открыть", "open")).show(ui).clicked() {
                         let _ = std::fs::create_dir_all(&self.s.out_dir);
                         open_path(Path::new(&self.s.out_dir));
                     }
-                    if small_button("выбрать").show(ui).clicked() {
+                    if small_button(tr("выбрать", "choose")).show(ui).clicked() {
                         self.pick_out_dir();
                     }
                 },
@@ -432,8 +455,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "раскладывать по папкам категория / канал",
-                "категория выбирается по ключевым словам, тегам, каналу и плейлисту",
+                tr("раскладывать по папкам категория / канал", "sort into folders by category / channel"),
+                tr("категория выбирается по ключевым словам, тегам, каналу и плейлисту", "categories are based on keywords, tags, channel and playlist"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.sort);
@@ -442,18 +465,18 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "категории и уже скачанное",
-                "настройте категории или разложите уже скачанные файлы после предпросмотра плана",
+                tr("категории и уже скачанное", "categories and existing downloads"),
+                tr("настройте категории или разложите уже скачанные файлы после предпросмотра плана", "edit categories or preview the plan before organizing existing downloads"),
                 None,
                 |ui| {
-                    if small_button("разложить…")
+                    if small_button(tr("разложить…", "organize…"))
                         .enabled(!self.side_task)
                         .show(ui)
                         .clicked()
                     {
                         self.sort_existing(ctx);
                     }
-                    if small_button("категории…").show(ui).clicked() {
+                    if small_button(tr("категории…", "categories…")).show(ui).clicked() {
                         self.open_topics();
                     }
                 },
@@ -461,8 +484,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "плейлисты и каналы целиком",
-                "выключено — из ссылки с плейлистом берётся только само видео",
+                tr("плейлисты и каналы целиком", "download full playlists and channels"),
+                tr("выключено — из ссылки с плейлистом берётся только само видео", "when off — a playlist link with a video downloads only that video"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.playlist);
@@ -471,8 +494,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "файл «откуда скачано»",
-                "рядом появляется «_откуда скачано.txt» с именем файла, сайтом и исходной ссылкой",
+                tr("файл «откуда скачано»", "«download sources» report"),
+                tr("рядом появляется «_откуда скачано.txt» с именем файла, сайтом и исходной ссылкой", "saves «_откуда скачано.txt» alongside downloads with the filename, site and original link"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.source_log);
@@ -480,7 +503,7 @@ impl App {
             );
         });
 
-        section(ui, SettingsTab::General, "пресеты");
+        section(ui, SettingsTab::General, tr("пресеты", "presets"));
         ui_kit::SettingCard::show(ui, |ui| {
             let mut remove = None;
             let mut update = None;
@@ -491,10 +514,10 @@ impl App {
                 let label = preset.name.to_lowercase();
                 let summary = preset_summary(&preset.values);
                 indexed_row(ui, &label, &summary, None, |ui| {
-                    if small_button("удалить").show(ui).clicked() {
+                    if small_button(tr("удалить", "delete")).show(ui).clicked() {
                         remove = Some(index);
                     }
-                    if small_button("взять текущие").show(ui).clicked() {
+                    if small_button(tr("взять текущие", "use current")).show(ui).clicked() {
                         update = Some(index);
                     }
                 });
@@ -510,12 +533,12 @@ impl App {
             }
             indexed_row(
                 ui,
-                "сохранить текущие как пресет",
-                "пресет можно выбрать в параметрах на главной или у отдельной ссылки в очереди",
+                tr("сохранить текущие как пресет", "save current settings as a preset"),
+                tr("пресет можно выбрать в параметрах на главной или у отдельной ссылки в очереди", "pick a preset in the main screen options or for an individual link in the queue"),
                 None,
                 |ui| {
                     let name = self.preset_new.trim().to_string();
-                    if small_button("сохранить")
+                    if small_button(tr("сохранить", "save"))
                         .enabled(!name.is_empty())
                         .show(ui)
                         .clicked()
@@ -536,7 +559,7 @@ impl App {
                     ui_kit::CompactInput::new(
                         egui::Id::unique("preset-new-name"),
                         &mut self.preset_new,
-                        "название",
+                        tr("название", "name"),
                     )
                     .width(150.0)
                     .show(ui);
@@ -544,12 +567,12 @@ impl App {
             );
         });
 
-        section(ui, SettingsTab::General, "окно и система");
+        section(ui, SettingsTab::General, tr("окно и система", "window and system"));
         ui_kit::SettingCard::show(ui, |ui| {
             indexed_row(
                 ui,
-                "предлагать скачать скопированную ссылку",
-                "на главной появится предложение скачать новую ссылку из буфера обмена",
+                tr("предлагать скачать скопированную ссылку", "offer to download copied links"),
+                tr("на главной появится предложение скачать новую ссылку из буфера обмена", "the main screen offers to download new links from the clipboard"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.clipboard_watch);
@@ -558,8 +581,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "уведомление, когда скачалось",
-                "уведомление windows; щелчок открывает папку с файлом",
+                tr("уведомление, когда скачалось", "when a download finishes, send a notification"),
+                tr("уведомление windows; щелчок открывает папку с файлом", "windows notification; click to open the file's folder"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.notify_done);
@@ -568,8 +591,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "закрывать в трей",
-                "крестик прячет окно к часам, а загрузки и приём ссылок продолжаются",
+                tr("закрывать в трей", "close to tray"),
+                tr("крестик прячет окно к часам, а загрузки и приём ссылок продолжаются", "closing the window hides it in the system tray, downloads and incoming links keep working"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.tray);
@@ -578,8 +601,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "запускать при входе в windows",
-                "программа стартует в трее без открытия окна",
+                tr("запускать при входе в windows", "start at windows sign-in"),
+                tr("программа стартует в трее без открытия окна", "starts in the tray without opening the window"),
                 None,
                 |ui| {
                     if ui_kit::Switch::show(ui, &mut self.autostart) {
@@ -594,12 +617,12 @@ impl App {
 
     fn ui_settings_video(&mut self, ui: &mut egui::Ui) {
         let force = SET_FORCE_OPEN.with(|force| force.get());
-        section(ui, SettingsTab::Video, "качество и монтаж");
+        section(ui, SettingsTab::Video, tr("качество и монтаж", "quality and editing"));
         ui_kit::SettingCard::show(ui, |ui| {
             indexed_row(
                 ui,
-                "качество",
-                "по меньшей стороне кадра; если нужного разрешения нет, берётся ближайшее ниже",
+                tr("качество", "quality"),
+                tr("по меньшей стороне кадра; если нужного разрешения нет, берётся ближайшее ниже", "based on the shorter side of the frame; if that resolution isn't available, use the next lower one"),
                 None,
                 |ui| {
                     let options: Vec<(u32, String)> = vgd::settings::HEIGHTS
@@ -612,8 +635,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "макс. fps",
-                "если нужной частоты нет, видео пересчитывается в h.264 mp4",
+                tr("макс. fps", "max. FPS"),
+                tr("если нужной частоты нет, видео пересчитывается в h.264 mp4", "if the requested frame rate isn't available, re-encode as h.264 MP4"),
                 None,
                 |ui| {
                     let options: Vec<(u32, String)> = vgd::settings::FPS_LIMITS
@@ -622,7 +645,7 @@ impl App {
                             (
                                 *fps,
                                 if *fps == 0 {
-                                    "нет".into()
+                                    tr("нет", "none").into()
                                 } else {
                                     fps.to_string()
                                 },
@@ -635,12 +658,12 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "копия для монтажа",
-                "рядом с оригиналом создаётся h.264 mp4 или prores mov; hdr переводится в sdr",
+                tr("копия для монтажа", "editing copy"),
+                tr("рядом с оригиналом создаётся h.264 mp4 или prores mov; hdr переводится в sdr", "create an h.264 MP4 or prores MOV alongside the original; convert HDR to SDR"),
                 None,
                 |ui| {
                     let options = vec![
-                        ("none".to_string(), "нет".into()),
+                        ("none".to_string(), tr("нет", "none").into()),
                         ("h264".to_string(), "h.264".into()),
                         ("prores".to_string(), "prores".into()),
                     ];
@@ -651,8 +674,8 @@ impl App {
                 ui_kit::SettingCard::divider(ui);
                 indexed_row(
                     ui,
-                    "вместо оригинала",
-                    "сохранить только выбранную монтажную версию без исходного mkv",
+                    tr("вместо оригинала", "replace original"),
+                    tr("сохранить только выбранную монтажную версию без исходного mkv", "keep only the editing copy and discard the original MKV"),
                     None,
                     |ui| {
                         ui_kit::Switch::show(ui, &mut self.s.edit_replace);
@@ -662,8 +685,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "обложка .jpg",
-                "сохранить картинку-обложку рядом с видео",
+                tr("обложка .jpg", ".jpg thumbnail"),
+                tr("сохранить картинку-обложку рядом с видео", "save the thumbnail alongside the video"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.thumbnail);
@@ -672,8 +695,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "субтитры",
-                "языки через запятую; автосубтитры берутся только на языке оригинала",
+                tr("субтитры", "subtitles"),
+                tr("языки через запятую; автосубтитры берутся только на языке оригинала", "comma-separated languages; auto-generated subtitles are only available in the original language"),
                 None,
                 |ui| {
                     if self.s.subs || force {
@@ -690,8 +713,8 @@ impl App {
                 ui_kit::SettingCard::divider(ui);
                 indexed_row(
                     ui,
-                    "автосубтитры (язык оригинала)",
-                    "сохранять автоматические субтитры языка оригинала",
+                    tr("автосубтитры (язык оригинала)", "auto subtitles (original language)"),
+                    tr("сохранять автоматические субтитры языка оригинала", "save auto-generated subtitles in the original language"),
                     None,
                     |ui| {
                         ui_kit::Switch::show(ui, &mut self.s.auto_subs);
@@ -701,8 +724,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "вырезать рекламу (sponsorblock)",
-                "вырезать спонсорские вставки и саморекламу по базе sponsorblock для youtube",
+                tr("вырезать рекламу (sponsorblock)", "remove sponsor segments (sponsorblock)"),
+                tr("вырезать спонсорские вставки и саморекламу по базе sponsorblock для youtube", "remove sponsorships and self-promotion using sponsorblock's youtube database"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.sponsorblock);
@@ -711,8 +734,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "разбить по главам",
-                "сохранить каждую главу отдельным файлом в папке рядом с видео",
+                tr("разбить по главам", "split by chapter"),
+                tr("сохранить каждую главу отдельным файлом в папке рядом с видео", "save each chapter as a separate file in a folder next to the video"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.split_chapters);
@@ -723,16 +746,16 @@ impl App {
 
     fn ui_settings_music(&mut self, ui: &mut egui::Ui) {
         let force = SET_FORCE_OPEN.with(|force| force.get());
-        section(ui, SettingsTab::Music, "формат и файлы");
+        section(ui, SettingsTab::Music, tr("формат и файлы", "format and files"));
         ui_kit::SettingCard::show(ui, |ui| {
             indexed_row(
                 ui,
-                "формат",
-                "«как есть» — лучший звук без перекодирования; mp3 320 и m4a — для совместимости",
+                tr("формат", "format"),
+                tr("«как есть» — лучший звук без перекодирования; mp3 320 и m4a — для совместимости", "«as is» — keep the best audio without re-encoding; MP3 320 and M4A — for compatibility"),
                 None,
                 |ui| {
                     let options = vec![
-                        ("best".to_string(), "как есть".into()),
+                        ("best".to_string(), tr("как есть", "as is").into()),
                         ("mp3".to_string(), "mp3 320".into()),
                         ("m4a".to_string(), "m4a".into()),
                         ("flac".to_string(), "flac".into()),
@@ -743,8 +766,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "номер трека в имени файла",
-                "«01 - исполнитель - название» сохраняет порядок плейлиста в любой папке",
+                tr("номер трека в имени файла", "track number in filename"),
+                tr("«01 - исполнитель - название» сохраняет порядок плейлиста в любой папке", "«01 - artist - title» keeps playlist order in any folder"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.music_numbers);
@@ -753,8 +776,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "тексты песен",
-                "сохранить текст внутри файла и .lrc рядом с ним",
+                tr("тексты песен", "lyrics"),
+                tr("сохранить текст внутри файла и .lrc рядом с ним", "embed lyrics in the file and save a .lrc alongside it"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.lyrics);
@@ -763,8 +786,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "сверять замену по звуку",
-                "сравнить найденный трек с 30-секундным отрывком оригинала deezer",
+                tr("сверять замену по звуку", "verify replacement audio"),
+                tr("сравнить найденный трек с 30-секундным отрывком оригинала deezer", "compare the match against a 30-second clip of the original from deezer"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.music_verify);
@@ -773,8 +796,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "отсеивать фейковый flac",
-                "проверяет спектр высоких частот и пропускает пережатые из mp3 файлы, продолжая поиск настоящего lossless",
+                tr("отсеивать фейковый flac", "reject fake FLAC"),
+                tr("проверяет спектр высоких частот и пропускает пережатые из mp3 файлы, продолжая поиск настоящего lossless", "checks the high-frequency spectrum, skips FLAC files upscaled from lossy audio, and keeps looking for a genuine lossless source"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.music_anti_fake_flac);
@@ -783,8 +806,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "искать замену недоступным трекам",
-                "искать трек на других поддерживаемых сервисах, если оригинал недоступен",
+                tr("искать замену недоступным трекам", "find replacements for unavailable tracks"),
+                tr("искать трек на других поддерживаемых сервисах, если оригинал недоступен", "if the original is unavailable, search other supported services for the track"),
                 None,
                 |ui| {
                     let mut enabled = !self.s.music_no_replace;
@@ -797,8 +820,8 @@ impl App {
                 ui_kit::SettingCard::divider(ui);
                 indexed_row(
                     ui,
-                    "замены — в отдельную папку",
-                    "класть найденные на других сервисах треки в «_из других мест»",
+                    tr("замены — в отдельную папку", "replacements — separate folder"),
+                    tr("класть найденные на других сервисах треки в «_из других мест»", "put tracks found on other services in «_из других мест»"),
                     None,
                     |ui| {
                         ui_kit::Switch::show(ui, &mut self.s.music_replace_dir);
@@ -810,14 +833,14 @@ impl App {
     }
 
     fn ui_source_priority(&mut self, ui: &mut egui::Ui) {
-        section(ui, SettingsTab::Music, "приоритет источников звука");
+        section(ui, SettingsTab::Music, tr("приоритет источников звука", "audio source priority"));
         let mut go_account = None;
         ui_kit::SettingCard::show(ui, |ui| {
             indexed_caption_row(
                 ui,
-                "свой список приоритетов",
-                "строго следовать составу и порядку списка; без автоматического подъёма аккаунтов и p2p",
-                "ищет звук строго по вашему порядку, перебивая даже родной сервис",
+                tr("свой список приоритетов", "custom source order"),
+                tr("строго следовать составу и порядку списка; без автоматического подъёма аккаунтов и p2p", "use only the sources listed in this order; don't automatically bump accounts or P2P to the top"),
+                tr("ищет звук строго по вашему порядку, перебивая даже родной сервис", "searches in your order, even ahead of the original service"),
                 |ui| {
                     let mut custom = self.s.custom_source_priority;
                     if ui_kit::Switch::show(ui, &mut custom) && custom {
@@ -923,22 +946,22 @@ impl App {
                                     && !vgd::accounts::lossless(&self.s);
                             let inactive_token = key == "zvuk" && !logged;
                             let badge = if excluded {
-                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "отключён")
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, tr("отключён", "off"))
                             } else if requires_login && !logged {
-                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "нет входа")
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, tr("нет входа", "signed out"))
                                     .clickable()
                             } else if logged && requires_login {
-                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "вход выполнен")
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, tr("вход выполнен", "signed in"))
                             } else if lossless_only {
                                 ui_kit::StatusBadge::new(
                                     ui_kit::StatusKind::Neutral,
-                                    "только lossless",
+                                    tr("только lossless", "lossless only"),
                                 )
                             } else if inactive_token {
-                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "нужен токен")
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, tr("нужен токен", "token needed"))
                                     .clickable()
                             } else {
-                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готов")
+                                ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, tr("готов", "ready"))
                             };
                             let badge_response = badge.show(ui);
                             if !excluded && (requires_login && !logged || inactive_token) {
@@ -1004,7 +1027,7 @@ impl App {
         section_action(
             ui,
             SettingsTab::Accounts,
-            "вход в сервисы",
+            tr("вход в сервисы", "sign-in"),
             |ui| {
                 if music_guide::accounts_button(ui) {
                     music_guide::request_open();
@@ -1016,7 +1039,7 @@ impl App {
             indexed_row(
                 ui,
                 "vk",
-                "звук и поиск замены от вашего аккаунта; пароль вводится только на странице vk",
+                tr("звук и поиск замены от вашего аккаунта; пароль вводится только на странице vk", "audio and replacement search through your account; enter your password on vk only"),
                 Some(ui_kit::StatusBadge::new(
                     if logged {
                         ui_kit::StatusKind::Ok
@@ -1024,17 +1047,17 @@ impl App {
                         ui_kit::StatusKind::Neutral
                     },
                     if logged {
-                        "вход выполнен"
+                        tr("вход выполнен", "signed in")
                     } else {
-                        "нет входа"
+                        tr("нет входа", "signed out")
                     },
                 )),
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.vk_search);
                     if small_button(if logged {
-                        "войти заново"
+                        tr("войти заново", "reconnect")
                     } else {
-                        "войти в vk"
+                        tr("войти в vk", "vk sign-in")
                     })
                     .min_width(dens(156.0))
                     .show(ui)
@@ -1050,8 +1073,8 @@ impl App {
             let logged = vgd::yandex_acc::logged_in();
             indexed_row(
                 ui,
-                "яндекс музыка",
-                "вход кодом на странице яндекса; с подпиской плюс доступны прямые треки и поиск замены",
+                tr("яндекс музыка", "yandex music"),
+                tr("вход кодом на странице яндекса; с подпиской плюс доступны прямые треки и поиск замены", "sign in with a code on yandex; a plus subscription enables direct downloads and replacement search"),
                 Some(ui_kit::StatusBadge::new(
                     if logged {
                         ui_kit::StatusKind::Ok
@@ -1059,15 +1082,15 @@ impl App {
                         ui_kit::StatusKind::Neutral
                     },
                     if logged {
-                        "вход выполнен"
+                        tr("вход выполнен", "signed in")
                     } else {
-                        "нет входа"
+                        tr("нет входа", "signed out")
                     },
                 )),
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.yandex_acc);
                     if logged {
-                        if small_button("выйти")
+                        if small_button(tr("выйти", "sign out"))
                             .min_width(dens(156.0))
                             .show(ui)
                             .clicked()
@@ -1075,30 +1098,7 @@ impl App {
                             vgd::yandex_acc::logout();
                         }
                     } else {
-                        if small_button("по коду")
-                            .enabled(!self.side_task)
-                            .show(ui)
-                            .clicked()
-                            && !self.side_task
-                        {
-                            // Начать вход «по коду»: запрос — в фоне (нить), результат — через событие.
-                            self.side_task = true;
-                            self.status = "яндекс музыка: получаю код…".into();
-                            let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                            std::thread::spawn(move || {
-                                let _ = tx.send(Event::YaDeviceAuth(Some(
-                                    vgd::yandex_acc::start_device_auth().map(|d| YaPrompt {
-                                        user_code: d.user_code,
-                                        device_code: d.device_code,
-                                        url: d.verification_url,
-                                        interval: d.interval_sec,
-                                        expires: d.expires_in_sec,
-                                    }),
-                                )));
-                                ctx.request_repaint();
-                            });
-                        }
-                        if small_button("войти в яндекс")
+                        if small_button(tr("войти в яндекс", "yandex sign-in"))
                             .min_width(dens(156.0))
                             .enabled(!self.side_task)
                             .show(ui)
@@ -1110,21 +1110,29 @@ impl App {
                             std::thread::spawn(move || {
                                 let stx = tx.clone();
                                 let sctx = ctx.clone();
-                                let result = vgd::yandex_acc::login(&|code, url| {
+                                let result = vgd::yandex_acc::login(&|code, url, expires| {
+                                    let deadline = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|t| t.as_secs())
+                                        .unwrap_or(0)
+                                        + expires;
                                     let _ = stx.send(Event::YandexCode(Some((
                                         code.to_string(),
                                         url.to_string(),
+                                        deadline,
                                     ))));
-                                    let _ = stx.send(Event::Log(format!(
-                                        "Вход в Яндекс Музыку: код {code} — {url}"
+                                    let _ = stx.send(Event::Log(vgd::i18n::trf(
+                                        "Вход в Яндекс Музыку: код {code} — {url}",
+                                        "yandex music sign-in: code {code} — {url}",
+                                        &[("code", code), ("url", url)],
                                     )));
                                     vgd::appinfo::open_url(url);
                                     sctx.request_repaint();
                                 });
                                 let _ = tx.send(Event::YandexCode(None));
                                 let _ = tx.send(Event::Status(match result {
-                                    Ok(()) => "яндекс музыка: вход выполнен".into(),
-                                    Err(error) => format!("яндекс музыка: {error}"),
+                                    Ok(()) => tr("яндекс музыка: вход выполнен", "yandex music: signed in").into(),
+                                    Err(error) => format!("{}: {error}", tr("яндекс музыка", "yandex music")),
                                 }));
                                 ctx.request_repaint();
                             });
@@ -1132,97 +1140,51 @@ impl App {
                     }
                 },
             );
-            if let Some((code, url)) = self.ya_code.clone() {
+            if let Some((code, url, deadline)) = self.ya_code.clone() {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|t| t.as_secs())
+                    .unwrap_or(0);
+                let left = deadline.saturating_sub(now_unix);
                 egui::Frame::new()
                     .fill(pal().surface_hi)
                     .corner_radius(rad(10))
                     .inner_margin(margin(12.0, 10.0))
                     .show(ui, |ui| {
                         ui.label(ui_kit::caption(
-                            "введите этот код на странице яндекса:",
+                            tr("введите этот код на странице яндекса:", "enter this code on the yandex page:"),
                             ui_kit::CaptionTone::Muted,
                         ));
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&code).size(26.0).color(pal().text).strong());
-                            if small_button("открыть страницу").show(ui).clicked() {
+                            if small_button(tr("открыть страницу", "open page")).show(ui).clicked() {
                                 vgd::appinfo::open_url(&url);
                             }
-                            if small_button("копировать").show(ui).clicked() {
+                            if small_button(tr("копировать", "copy")).show(ui).clicked() {
                                 if let Ok(mut clipboard) = arboard::Clipboard::new() {
                                     let _ = clipboard.set_text(code.clone());
                                 }
                             }
                         });
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}:{:02}",
+                                tr("код действует ещё", "code expires in"),
+                                left / 60,
+                                left % 60
+                            ))
+                            .size(11.0)
+                            .color(pal().faint),
+                        );
                     });
-            }
-            // Вход «по коду»: карточка с крупным кодом под строкой яндекса.
-            // Фоновый поллинг уже запущен (нить из события `YaDeviceAuth`): каждый кадр
-            // читаем его последний ответ, итог — в статус строки и закрытие карточки.
-            if let Some(d) = self.ya_device.clone() {
-                let result = d.poll.lock().unwrap().clone();
-                match result {
-                    Some(Ok(())) => {
-                        d.open.store(false, Ordering::Relaxed);
-                        self.ya_device = None;
-                        self.status = "яндекс музыка: вход выполнен".into();
-                    }
-                    Some(Err(error)) => {
-                        d.open.store(false, Ordering::Relaxed);
-                        self.ya_device = None;
-                        self.status = format!("яндекс музыка: {error}");
-                    }
-                    None => {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|t| t.as_secs())
-                            .unwrap_or(0);
-                        let left = d.prompt.expires.saturating_sub(now);
-                        egui::Frame::new()
-                            .fill(pal().surface_hi)
-                            .corner_radius(rad(10))
-                            .inner_margin(margin(12.0, 10.0))
-                            .show(ui, |ui| {
-                                ui.label(ui_kit::caption(
-                                    "введите этот код на странице яндекса:",
-                                    ui_kit::CaptionTone::Muted,
-                                ));
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&d.prompt.user_code)
-                                            .size(26.0)
-                                            .color(pal().text)
-                                            .strong()
-                                            .monospace(),
-                                    );
-                                    if small_button("копировать").show(ui).clicked() {
-                                        ui.ctx().copy_text(d.prompt.user_code.clone());
-                                    }
-                                    if small_button("открыть ya.ru/device").show(ui).clicked() {
-                                        ui.ctx().open_url(egui::OpenUrl {
-                                            url: d.prompt.url.clone(),
-                                            new_tab: true,
-                                        });
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(format!(
-                                        "код действует ещё {}:{}",
-                                        left / 60,
-                                        format!("{:02}", left % 60)
-                                    ))
-                                    .size(11.0)
-                                    .color(pal().faint),
-                                );
-                            });
-                        // Обратный отсчёт живёт, пока код не подтверждён.
-                        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-                    }
-                }
+                // Обратный отсчёт живёт, пока код не подтверждён.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
             }
             for (key, label, url) in [
                 (
                     "youtube",
-                    "youtube и youtube music",
+                    tr("youtube и youtube music", "youtube and youtube music"),
                     "https://music.youtube.com/#vgd-login",
                 ),
                 (
@@ -1250,7 +1212,7 @@ impl App {
                         };
                         let mut start = ui_kit::Switch::show(ui, enabled) && *enabled && !logged;
                         if logged {
-                            if small_button("выйти")
+                            if small_button(tr("выйти", "sign out"))
                                 .min_width(dens(156.0))
                                 .show(ui)
                                 .clicked()
@@ -1258,7 +1220,7 @@ impl App {
                                 vgd::accounts::logout(key);
                                 *enabled = false;
                             }
-                        } else if small_button("войти через браузер")
+                        } else if small_button(tr("войти через браузер", "browser sign-in"))
                             .min_width(dens(156.0))
                             .show(ui)
                             .clicked()
@@ -1294,8 +1256,8 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "куки для 18+ и закрытых",
-                "берутся только при необходимости; firefox или cookies.txt обычно удобнее зашифрованных кук chrome",
+                tr("куки для 18+ и закрытых", "cookies for 18+ and private videos"),
+                tr("берутся только при необходимости; firefox или cookies.txt обычно удобнее зашифрованных кук chrome", "used only when needed; firefox or cookies.txt is usually easier than chrome's encrypted cookies"),
                 None,
                 |ui| {
                     let previous = self.s.cookies.clone();
@@ -1313,7 +1275,7 @@ impl App {
                         });
                     if self.s.cookies == "file" && previous != "file" {
                         match rfd::FileDialog::new()
-                            .set_title("Файл cookies.txt (формат Netscape)")
+                            .set_title(tr("Файл cookies.txt (формат Netscape)", "cookies.txt file (netscape format)"))
                             .add_filter("cookies.txt", &["txt"])
                             .pick_file()
                         {
@@ -1338,13 +1300,13 @@ impl App {
 
     /// Мост с телефоном (W5): включение LAN listener, QR пары и токен.
     fn ui_lan(&mut self, ui: &mut egui::Ui) {
-        section(ui, SettingsTab::Accounts, "мост с телефоном");
+        section(ui, SettingsTab::Accounts, tr("мост с телефоном", "phone bridge"));
         let paired = !self.s.lan_paired_token.trim().is_empty();
         ui_kit::SettingCard::show(ui, |ui| {
             indexed_row(
                 ui,
-                "приём с телефона",
-                "телефон отправляет ссылки на этот пк по wi-fi. С чужих адресов работает только токен пары: без него (и расширениям с других машин) всё отклоняется. Переключение действует сразу, без перезапуска",
+                tr("приём с телефона", "receive from phone"),
+                tr("телефон отправляет ссылки на этот пк по wi-fi. С чужих адресов работает только токен пары: без него (и расширениям с других машин) всё отклоняется. Переключение действует сразу, без перезапуска", "your phone sends links to this pc over Wi-Fi. other addresses need the pairing token: without it (including browser extensions on other devices) requests are rejected. changes take effect immediately, no restart required"),
                 Some(ui_kit::StatusBadge::new(
                     if paired {
                         ui_kit::StatusKind::Ok
@@ -1352,9 +1314,9 @@ impl App {
                         ui_kit::StatusKind::Neutral
                     },
                     if paired {
-                        "телефон спарен"
+                        tr("телефон спарен", "paired")
                     } else {
-                        "выключено"
+                        tr("выключено", "off")
                     },
                 )),
                 |ui| {
@@ -1362,18 +1324,28 @@ impl App {
                         ipc::set_lan_enabled(self.s.lan_bridge_enabled);
                         if self.s.lan_bridge_enabled {
                             self.settings_ui.lan_qr = None; // новый QR с новым кодом
+                            if let Some(hint) = ipc::lan_firewall_hint() {
+                                self.status = hint;
+                            }
                         }
                     }
                 },
             );
             if self.s.lan_bridge_enabled {
+                if let Some(hint) = ipc::lan_firewall_hint() {
+                    // Порт может закрывать брандмауэр — подсказка рядом с переключателем.
+                    ui.add_space(ui_kit::Spacing::current().xs);
+                    ui.add(
+                        egui::Label::new(RichText::new(hint).size(12.0).color(pal().warn)).wrap(),
+                    );
+                }
                 ui_kit::SettingCard::divider(ui);
                 self.ui_lan_qr(ui);
                 ui_kit::SettingCard::divider(ui);
                 indexed_row(
                     ui,
-                    "токен пары",
-                    "его знает только телефон, спаренный по qr. Сменится при следующем удачном паровании; в sync bundle не входит",
+                    tr("токен пары", "pairing token"),
+                    tr("его знает только телефон, спаренный по qr. Сменится при следующем удачном паровании; в sync bundle не входит", "only the paired phone knows the token, which it gets by scanning the QR code. it changes next time pairing succeeds; not included in the sync bundle"),
                     Some(ui_kit::StatusBadge::new(
                         if paired {
                             ui_kit::StatusKind::Ok
@@ -1381,9 +1353,9 @@ impl App {
                             ui_kit::StatusKind::Warn
                         },
                         if paired {
-                            "выдан"
+                            tr("выдан", "issued")
                         } else {
-                            "будет создан сам"
+                            tr("будет создан сам", "auto-generated")
                         },
                     )),
                     |ui| {
@@ -1398,8 +1370,8 @@ impl App {
                 ui_kit::SettingCard::divider(ui);
                 indexed_row(
                     ui,
-                    "имя пк в qr",
-                    "как телефон подписывает этот компьютер",
+                    tr("имя пк в qr", "pc name in QR"),
+                    tr("как телефон подписывает этот компьютер", "how this computer appears on your phone"),
                     None,
                     |ui| {
                         ui.add(
@@ -1407,7 +1379,7 @@ impl App {
                                 .hint_text(vgd::lan::device_name())
                                 .desired_width(160.0),
                         );
-                        if small_button("по умолчанию").show(ui).clicked()
+                        if small_button(tr("по умолчанию", "use default")).show(ui).clicked()
                             && !self.s.lan_device_name.is_empty()
                         {
                             self.s.lan_device_name.clear();
@@ -1420,6 +1392,7 @@ impl App {
     }
 
     /// QR пары: свежий одноразовый код, матрица egui Painter'ом (тихая зона, палитра), без PNG.
+    /// В QR — URI `vgd://pair?d=…`: системная камера телефона откроет его как deep link.
     fn ui_lan_qr(&mut self, ui: &mut egui::Ui) {
         let now = ui.input(|i| i.time);
         let ttl = vgd::lan::PAIR_TTL_SECS as f64;
@@ -1432,17 +1405,19 @@ impl App {
         {
             let ips = vgd::lan::lan_ips();
             let code = ipc::new_pair_code();
-            let json = vgd::lan::qr_json(&ips, &code);
-            self.settings_ui.lan_qr = Some((json, now));
+            let uri = vgd::lan::qr_uri(&ips, &code);
+            self.settings_ui.lan_qr = Some((uri, now));
         }
-        let (json, at) = self
+        let (uri, at) = self
             .settings_ui
             .lan_qr
             .as_ref()
             .map(|(j, at)| (j.clone(), *at))
             .unwrap_or_default();
         let left = (ttl - (now - at)).max(0.0);
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+        // Для списка адресов и кнопки «копировать код» URI разворачивается обратно в JSON.
+        let payload = vgd::lan::qr_json_from_uri(&uri).unwrap_or_default();
+        let value: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
         let ips: Vec<String> = value["ips"]
             .as_array()
             .map(|a| {
@@ -1455,11 +1430,11 @@ impl App {
         // Заголовок настройки остаётся стандартным и регистрирует строку в поиске.
         indexed_row(
             ui,
-            "qr для телефона",
-            "настройки телефона → «подключить пк» → навести камеру. Код живёт 2 минуты и сгорает после первой удачной пары",
+            tr("qr для телефона", "phone QR code"),
+            tr("настройки телефона → «подключить пк» → навести камеру. Код живёт 2 минуты и сгорает после первой удачной пары", "phone settings → «connect pc» → point your camera at the code. the code expires after 2 minutes and can only be used to pair once"),
             Some(ui_kit::StatusBadge::new(
                 ui_kit::StatusKind::Neutral,
-                "одноразовый",
+                tr("одноразовый", "single-use"),
             )),
             |_| {},
         );
@@ -1488,7 +1463,12 @@ impl App {
         } else {
             inner_w
         };
-        let timer_text = format!("код ещё {} с — потом сам сменится", left as u64);
+        let left_text = (left as u64).to_string();
+        let timer_text = vgd::i18n::trf(
+            "код ещё {left} с — потом сам сменится",
+            "code expires in {left} s — then refreshes automatically",
+            &[("left", &left_text)],
+        );
         let timer_h = if show_qr {
             ui.fonts_mut(|fonts| {
                 fonts
@@ -1517,7 +1497,7 @@ impl App {
         left_ui.spacing_mut().item_spacing.y = 0.0;
         if ips.is_empty() {
             left_ui.label(ui_kit::caption(
-                "адрес пк не определился — телефон и пк в одной сети?",
+                tr("адрес пк не определился — телефон и пк в одной сети?", "couldn't find this pc's address — are the phone and pc on the same network?"),
                 ui_kit::CaptionTone::Muted,
             ));
             left_ui.add_space(spacing.xs);
@@ -1531,11 +1511,11 @@ impl App {
             }
         }
         left_ui.add_space(spacing.sm);
-        if small_button("новый код").show(&mut left_ui).clicked() {
+        if small_button(tr("новый код", "new code")).show(&mut left_ui).clicked() {
             self.settings_ui.lan_qr = None;
         }
         left_ui.add_space(spacing.xs);
-        if small_button("копировать код").show(&mut left_ui).clicked() {
+        if small_button(tr("копировать код", "copy code")).show(&mut left_ui).clicked() {
             if let Ok(mut clipboard) = arboard::Clipboard::new() {
                 let _ =
                     clipboard.set_text(value["one_time_code"].as_str().unwrap_or("").to_string());
@@ -1553,7 +1533,7 @@ impl App {
                     .layout(Layout::top_down(Align::Min)),
             );
             qr_ui.spacing_mut().item_spacing.y = 0.0;
-            lan_qr_painter(&mut qr_ui, &json, qr_w);
+            lan_qr_painter(&mut qr_ui, &uri, qr_w);
             qr_ui.add_space(spacing.xs);
             qr_ui.label(ui_kit::caption(timer_text, ui_kit::CaptionTone::Muted));
         }
@@ -1565,7 +1545,7 @@ impl App {
         indexed_row(
             ui,
             "soulseek",
-            "логин и пароль для поиска отдельных flac-треков; после смены данных перезапустите программу",
+            tr("логин и пароль для поиска отдельных flac-треков; после смены данных перезапустите программу", "username and password for finding individual FLAC tracks; restart the app after changing them"),
             Some(ui_kit::StatusBadge::new(
                 if filled {
                     ui_kit::StatusKind::Ok
@@ -1573,15 +1553,15 @@ impl App {
                     ui_kit::StatusKind::Neutral
                 },
                 if filled {
-                    "данные заданы"
+                    tr("данные заданы", "set")
                 } else {
-                    "нет входа"
+                    tr("нет входа", "signed out")
                 },
             )),
             |ui| {
                 if editing {
                     if filled {
-                        if small_button("готово").show(ui).clicked() {
+                        if small_button(tr("готово", "done")).show(ui).clicked() {
                             self.settings_ui.slsk_edit = false;
                         }
                     }
@@ -1597,11 +1577,11 @@ impl App {
                             .desired_width(100.0),
                     );
                 } else {
-                    if small_button("очистить").show(ui).clicked() {
+                    if small_button(tr("очистить", "clear")).show(ui).clicked() {
                         self.s.slsk_username.clear();
                         self.s.slsk_password.clear();
                     }
-                    if small_button("изменить").show(ui).clicked() {
+                    if small_button(tr("изменить", "edit")).show(ui).clicked() {
                         self.settings_ui.slsk_edit = true;
                     }
                 }
@@ -1614,17 +1594,17 @@ impl App {
     fn ui_proxy_mode_row(&mut self, ui: &mut egui::Ui) {
         indexed_row(
             ui,
-            "прокси для сервисов",
-            "«авто по доменам»: youtube и стриминги с бот-защитой идут через прокси, soulseek-пиеры и российские сервисы (яндекс, vk, звук, hitmoz) — напрямую. «весь трафик» — через прокси всё, «напрямую» — прокси не используется",
+            tr("прокси для сервисов", "service proxy"),
+            tr("«авто по доменам»: youtube и стриминги с бот-защитой идут через прокси, soulseek-пиеры и российские сервисы (яндекс, vk, звук, hitmoz) — напрямую. «весь трафик» — через прокси всё, «напрямую» — прокси не используется", "«by domain»: youtube and streaming services with bot protection use the proxy, soulseek peers and russian services (yandex, vk, zvuk, hitmoz) — connect directly. «all traffic» — proxy everything, «direct» — no proxy"),
             None,
             |ui| {
                 ui_kit::SegmentedControl::show(
                     ui,
                     &mut self.s.proxy_mode,
                     &[
-                        (ProxyMode::AutoSelective, "авто по доменам".to_string()),
-                        (ProxyMode::Global, "весь трафик".to_string()),
-                        (ProxyMode::Direct, "напрямую".to_string()),
+                        (ProxyMode::AutoSelective, tr("авто по доменам", "by domain").to_string()),
+                        (ProxyMode::Global, tr("весь трафик", "all traffic").to_string()),
+                        (ProxyMode::Direct, tr("напрямую", "direct").to_string()),
                     ],
                 );
             },
@@ -1635,8 +1615,8 @@ impl App {
         let filled = !self.s.p2p_socks.trim().is_empty();
         indexed_row(
             ui,
-            "p2p через socks5",
-            "прокси для P2P-трафика (Soulseek + BitTorrent): обходит резку peer-протокола провайдером. Пусто — найти локальный прокси автоматически (v2rayN, Clash, Nekoray…); можно задать свой адрес вида 127.0.0.1:10808. Применяется после перезапуска",
+            tr("p2p через socks5", "P2P over SOCKS5"),
+            tr("прокси для P2P-трафика (Soulseek + BitTorrent): обходит резку peer-протокола провайдером. Пусто — найти локальный прокси автоматически (v2rayN, Clash, Nekoray…); можно задать свой адрес вида 127.0.0.1:10808. Применяется после перезапуска", "proxy for P2P traffic (soulseek + bittorrent): keeps your isp from blocking peer traffic. leave blank — find a local proxy automatically (v2rayn, clash, nekoray…); or enter an address like 127.0.0.1:10808. takes effect after a restart"),
             Some(ui_kit::StatusBadge::new(
                 if filled {
                     ui_kit::StatusKind::Ok
@@ -1644,9 +1624,9 @@ impl App {
                     ui_kit::StatusKind::Neutral
                 },
                 if filled {
-                    "задан"
+                    tr("задан", "set")
                 } else {
-                    "напрямую"
+                    tr("напрямую", "direct")
                 },
             )),
             |ui| {
@@ -1669,7 +1649,7 @@ impl App {
         indexed_row(
             ui,
             "torznab url",
-            "адреса api индексаторов (prowlarr / jackett) для поиска flac на приватных трекерах; несколько — через запятую или с новой строки. переменная окружения vgd_torznab_url переопределяет поле",
+            tr("адреса api индексаторов (prowlarr / jackett) для поиска flac на приватных трекерах; несколько — через запятую или с новой строки. переменная окружения vgd_torznab_url переопределяет поле", "indexer API endpoints (prowlarr / jackett) for finding FLAC on private trackers; for multiple addresses — use commas or newlines. the vgd_torznab_url environment variable overrides this field"),
             Some(ui_kit::StatusBadge::new(
                 if filled {
                     ui_kit::StatusKind::Ok
@@ -1677,25 +1657,25 @@ impl App {
                     ui_kit::StatusKind::Neutral
                 },
                 if env_override {
-                    "задан в env"
+                    tr("задан в env", "from env")
                 } else if filled {
-                    "задан"
+                    tr("задан", "set")
                 } else {
-                    "не задан"
+                    tr("не задан", "not set")
                 },
             )),
             |ui| {
-                if small_button("проверить")
+                if small_button(tr("проверить", "check"))
                     .enabled(!self.side_task)
                     .show(ui)
                     .clicked()
                 {
                     let (url, key) = (self.s.torznab_url.clone(), self.s.torznab_api_key.clone());
                     if url.trim().is_empty() {
-                        self.status = "torznab: адрес не задан".into();
+                        self.status = tr("torznab: адрес не задан", "torznab: no address set").into();
                     } else {
                         self.side_task = true;
-                        self.status = "torznab: проверяю…".into();
+                        self.status = tr("torznab: проверяю…", "torznab: checking…").into();
                         let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
                         std::thread::spawn(move || {
                             let _ = tx.send(Event::Status(
@@ -1726,7 +1706,7 @@ impl App {
         indexed_row(
             ui,
             "torznab api key",
-            "общий apikey для всех адресов; пусто — если ключ уже внутри адреса. переменная окружения vgd_torznab_key переопределяет поле",
+            tr("общий apikey для всех адресов; пусто — если ключ уже внутри адреса. переменная окружения vgd_torznab_key переопределяет поле", "use one API key for all endpoints. leave this blank if the key is already in the URL. the vgd_torznab_key environment variable overrides this field"),
             None,
             |ui| {
                 ui_kit::CompactInput::new(
@@ -1746,7 +1726,7 @@ impl App {
         indexed_row(
             ui,
             "dht-fallback (bitsearch)",
-            "если трекеры и p2p-индексаторы ничего не нашли — тихий поиск по dht-индексу bitsearch (4 секунды на запрос, любая ошибка — пусто). медленнее и ненадёжнее, по умолчанию выключен",
+            tr("если трекеры и p2p-индексаторы ничего не нашли — тихий поиск по dht-индексу bitsearch (4 секунды на запрос, любая ошибка — пусто). медленнее и ненадёжнее, по умолчанию выключен", "if trackers and P2P indexers don't find a match — try the bitsearch DHT index in the background (4 seconds per request, fail quietly — no results on error). slower and less reliable, off by default"),
             None,
             |ui| {
                 ui_kit::Switch::show(ui, &mut self.s.dht_fallback_enabled);
@@ -1759,7 +1739,7 @@ impl App {
         indexed_row(
             ui,
             "deezer (arl)",
-            "токен своего аккаунта: с ним Deezer отдаёт flac; без него — общедоступные токены, обычно mp3 320. Проверяется при первом скачивании, перезапуск не нужен",
+            tr("токен своего аккаунта: с ним Deezer отдаёт flac; без него — общедоступные токены, обычно mp3 320. Проверяется при первом скачивании, перезапуск не нужен", "use your account token for FLAC. without it, the app tries public tokens, which usually give you MP3 320. checked on the first download, no restart needed"),
             Some(ui_kit::StatusBadge::new(
                 if filled {
                     ui_kit::StatusKind::Ok
@@ -1767,9 +1747,9 @@ impl App {
                     ui_kit::StatusKind::Neutral
                 },
                 if filled {
-                    "задан"
+                    tr("задан", "set")
                 } else {
-                    "не задан"
+                    tr("не задан", "not set")
                 },
             )),
             |ui| {
@@ -1788,7 +1768,7 @@ impl App {
         indexed_row(
             ui,
             "netease (music_u)",
-            "необязательная vip-cookie netease cloud music: резерв после пула публичных шлюзов — с ней netease отдаёт flac, который шлюзы недодали. Взять: music.163.com → войти → f12 → application → cookies → music_u",
+            tr("необязательная vip-cookie netease cloud music: резерв после пула публичных шлюзов — с ней netease отдаёт flac, который шлюзы недодали. Взять: music.163.com → войти → f12 → application → cookies → music_u", "optional vip cookie for netease cloud music: fallback after the public gateway pool — netease may provide FLAC, even when the gateways don't. to get it: music.163.com → sign in → f12 → application → cookies → music_u"),
             Some(ui_kit::StatusBadge::new(
                 if filled {
                     ui_kit::StatusKind::Ok
@@ -1796,9 +1776,9 @@ impl App {
                     ui_kit::StatusKind::Neutral
                 },
                 if filled {
-                    "задана"
+                    tr("задана", "set")
                 } else {
-                    "не задана"
+                    tr("не задана", "not set")
                 },
             )),
             |ui| {
@@ -1815,17 +1795,17 @@ impl App {
     fn ui_khinsider_row(&mut self, ui: &mut egui::Ui) {
         let state = vgd::khinsider_web::state(); // "ready" | "expired" | "none"
         let (kind, label) = match state.as_str() {
-            "ready" => (ui_kit::StatusKind::Ok, "активен"),
-            "expired" => (ui_kit::StatusKind::Warn, "нужно обновить"),
-            _ => (ui_kit::StatusKind::Neutral, "не пройден"),
+            "ready" => (ui_kit::StatusKind::Ok, tr("активен", "active")),
+            "expired" => (ui_kit::StatusKind::Warn, tr("нужно обновить", "update needed")),
+            _ => (ui_kit::StatusKind::Neutral, tr("не пройден", "unverified")),
         };
         indexed_row(
             ui,
             "khinsider (cloudflare)",
-            "осты игр с khinsider.com: flac в lossless и mp3 в lossy; сайт за cloudflare — раз в пару недель подтверждайте проверку",
+            tr("осты игр с khinsider.com: flac в lossless и mp3 в lossy; сайт за cloudflare — раз в пару недель подтверждайте проверку", "game soundtracks from khinsider.com are available as FLAC or MP3. renew the site’s cloudflare verification every couple of weeks"),
             Some(ui_kit::StatusBadge::new(kind, label)),
             |ui| {
-                if small_button("пройти проверку")
+                if small_button(tr("пройти проверку", "verify"))
                     .min_width(dens(156.0))
                     .show(ui)
                     .clicked()
@@ -1842,8 +1822,8 @@ impl App {
         let filled = !self.s.zvuk_token.trim().is_empty();
         indexed_row(
             ui,
-            "звук (токен)",
-            "x-auth-token своего аккаунта: без него источник «звук» пропускается, с ним — прямой flac без drm и свои плейлисты по ссылке. Взять: zvuk.com → войти → f12 → network → любой запрос → заголовок x-auth-token",
+            tr("звук (токен)", "zvuk (token)"),
+            tr("x-auth-token своего аккаунта: без него источник «звук» пропускается, с ним — прямой flac без drm и свои плейлисты по ссылке. Взять: zvuk.com → войти → f12 → network → любой запрос → заголовок x-auth-token", "add your x-auth-token to download DRM-free FLAC and open your own playlist links. the app skips zvuk without it. to get it: zvuk.com → sign in → f12 → network → any request → x-auth-token header"),
             Some(ui_kit::StatusBadge::new(
                 if filled {
                     ui_kit::StatusKind::Ok
@@ -1851,9 +1831,9 @@ impl App {
                     ui_kit::StatusKind::Neutral
                 },
                 if filled {
-                    "задан"
+                    tr("задан", "set")
                 } else {
-                    "не задан"
+                    tr("не задан", "not set")
                 },
             )),
             |ui| {
@@ -1868,7 +1848,7 @@ impl App {
     }
 
     fn ui_integrations(&mut self, ui: &mut egui::Ui) {
-        section(ui, SettingsTab::Appearance, "интеграции");
+        section(ui, SettingsTab::Appearance, tr("интеграции", "integrations"));
         self.ui_extension_wizard(ui);
         // Ровно две строки: расширение браузера и приложение spotify. Аддон spicetify
         // (`vgd.js`) — та же интеграция: его статус объединён со состоянием кнопок
@@ -1888,23 +1868,23 @@ impl App {
             // Ни один браузер не найден: открыть страницу за пользователя нельзя.
             // Даём оба адреса по отдельности — адрес страницы и путь папки расширения.
             ui.label(ui_kit::caption(
-                "поддерживаемые браузеры не найдены — установите расширение вручную",
+                tr("поддерживаемые браузеры не найдены — установите расширение вручную", "no supported browsers found — install the extension manually"),
                 ui_kit::CaptionTone::Muted,
             ));
-            if small_button("адрес страницы")
+            if small_button(tr("адрес страницы", "page address"))
                 .show(ui)
                 .on_hover_text(
-                    "копирует адрес страницы расширений (chrome://extensions/) в буфер обмена",
+                    tr("копирует адрес страницы расширений (chrome://extensions/) в буфер обмена", "copies the extensions page address (chrome://extensions/) to the clipboard"),
                 )
                 .clicked()
             {
                 if let Ok(mut c) = arboard::Clipboard::new() {
                     let _ = c.set_text("chrome://extensions/");
                 }
-                self.status = "адрес страницы расширений скопирован — вставьте его в адресную строку браузера, включите «режим разработчика» и перетащите папку extension (путь — кнопкой «папка»)".into();
-                self.ext_steps = Some("браузер не найден (вручную)");
+                self.status = tr("адрес страницы расширений скопирован — вставьте его в адресную строку браузера, включите «режим разработчика» и перетащите папку extension (путь — кнопкой «папка»)", "extensions page address copied — paste it into your browser's address bar, turn on «developer mode» and drag in the extension folder (for its path — click «folder»)").into();
+                self.ext_steps = Some(tr("браузер не найден (вручную)", "browser not found (manual install)"));
             }
-            if small_button("папка")
+            if small_button(tr("папка", "folder"))
                 .show(ui)
                 .on_hover_text("копирует путь к папке extension в буфер обмена")
                 .clicked()
@@ -1929,8 +1909,10 @@ impl App {
             };
             if small_button(label)
                 .show(ui)
-                .on_hover_text(format!(
-                    "установить расширение: скопирует адрес {page} — вставьте его в адресную строку браузера"
+                .on_hover_text(vgd::i18n::trf(
+                    "установить расширение: скопирует адрес {page} — вставьте его в адресную строку браузера",
+                    "install the extension: copies {page} — paste it into your browser's address bar",
+                    &[("page", page)],
                 ))
                 .clicked()
             {
@@ -1939,7 +1921,7 @@ impl App {
         }
         // Путь к папке extension — отдельной кнопкой: при клике на браузер в буфер
         // обмена идёт адрес страницы расширений, а не путь (см. `install_extension`).
-        if small_button("папка")
+        if small_button(tr("папка", "folder"))
             .show(ui)
             .on_hover_text("копирует путь к папке extension в буфер обмена")
             .clicked()
@@ -1955,7 +1937,7 @@ impl App {
                 if let Ok(mut c) = arboard::Clipboard::new() {
                     let _ = c.set_text(dst.display().to_string());
                 }
-                self.status = "путь папки extension скопирован — вставьте его в адресную строку Проводника или перетащите папку на страницу расширений".into();
+                self.status = tr("путь папки extension скопирован — вставьте его в адресную строку Проводника или перетащите папку на страницу расширений", "extension folder path copied — paste it into file explorer's address bar or drag the folder onto the extensions page").into();
             }
             Err(e) => self.status = e,
         }
@@ -1972,12 +1954,12 @@ impl App {
                 .inner_margin(margin(14.0, 10.0))
                 .show(ui, |ui| {
                     ui.label(ui_kit::text(
-                        "поставьте расширение — на сайтах появятся кнопки ↓",
+                        tr("поставьте расширение — на сайтах появятся кнопки ↓", "install the extension — get ↓ buttons on supported sites"),
                         ui_kit::TextRole::Body,
                     ));
                     ui.horizontal_wrapped(|ui| {
                         self.browser_buttons(ui);
-                        if small_button("позже").show(ui).clicked() {
+                        if small_button(tr("позже", "later")).show(ui).clicked() {
                             self.ext_wizard = false;
                         }
                     });
@@ -1992,8 +1974,8 @@ impl App {
             .or_else(|| (!self.s.ext_version.is_empty()).then(|| self.s.ext_version.clone()));
         indexed_row(
             ui,
-            "расширение браузера",
-            "кнопки ↓ на youtube, spotify, soundcloud, яндекс музыке, apple music, vk и других сайтах; установка в chrome, edge, яндекс браузер и firefox",
+            tr("расширение браузера", "browser extension"),
+            tr("кнопки ↓ на youtube, spotify, soundcloud, яндекс музыке, apple music, vk и других сайтах; установка в chrome, edge, яндекс браузер и firefox", "↓ buttons on youtube, spotify, soundcloud, yandex music, apple music, vk and other sites; works in chrome, edge, yandex browser and firefox"),
             Some(ui_kit::StatusBadge::new(
                 if seen.is_some() {
                     ui_kit::StatusKind::Ok
@@ -2001,9 +1983,9 @@ impl App {
                     ui_kit::StatusKind::Neutral
                 },
                 if seen.is_some() {
-                    "подключено"
+                    tr("подключено", "connected")
                 } else {
-                    "не подключено"
+                    tr("не подключено", "disconnected")
                 },
             )),
             |ui| {
@@ -2024,27 +2006,27 @@ impl App {
                     let manual = name.contains("(вручную)");
                     let steps: &[&str] = if firefox {
                         &[
-                            "1. подтвердите «добавить» в firefox;",
-                            "2. разрешите доступ к сайтам;",
-                            "3. при первом запуске разрешите открытие ссылок vgd://.",
+                            tr("1. подтвердите «добавить» в firefox;", "1. choose «add» in firefox;"),
+                            tr("2. разрешите доступ к сайтам;", "2. allow access to sites;"),
+                            tr("3. при первом запуске разрешите открытие ссылок vgd://.", "3. allow vgd:// links to open the first time you're asked."),
                         ]
                     } else if manual {
                         &[
-                            "1. вставьте скопированный адрес (chrome://extensions/) в адресную строку браузера;",
-                            "2. включите «режим разработчика»;",
-                            "3. нажмите «папка» выше и перетащите папку extension на страницу расширений.",
+                            tr("1. вставьте скопированный адрес (chrome://extensions/) в адресную строку браузера;", "1. paste the copied address (chrome://extensions/) into your browser's address bar;"),
+                            tr("2. включите «режим разработчика»;", "2. turn on «developer mode»;"),
+                            tr("3. нажмите «папка» выше и перетащите папку extension на страницу расширений.", "3. click «folder» above and drag the extension folder onto the extensions page."),
                         ]
                     } else {
                         &[
-                            "1. вставьте скопированный адрес в адресную строку браузера (chromium не открывает chrome:// извне);",
-                            "2. включите «режим разработчика»;",
-                            "3. нажмите «папка» выше и перетащите папку extension на страницу расширений (если расширение уже было — обновите его).",
+                            tr("1. вставьте скопированный адрес в адресную строку браузера (chromium не открывает chrome:// извне);", "1. paste the copied address into your browser's address bar (chromium won't open chrome:// links from other apps);"),
+                            tr("2. включите «режим разработчика»;", "2. turn on «developer mode»;"),
+                            tr("3. нажмите «папка» выше и перетащите папку extension на страницу расширений (если расширение уже было — обновите его).", "3. click «folder» above and drag the extension folder onto the extensions page (if it's already installed — update it)."),
                         ]
                     };
                     let header = if manual {
-                        "установка расширения вручную".to_string()
+                        tr("установка расширения вручную", "manual extension install").to_string()
                     } else {
-                        format!("установка в {name}")
+                        vgd::i18n::trf("установка в {name}", "install in {name}", &[("name", name)])
                     };
                     ui.label(ui_kit::text(header, ui_kit::TextRole::Body));
                     for step in steps {
@@ -2053,7 +2035,7 @@ impl App {
                                 .wrap(),
                         );
                     }
-                    if small_button("понятно, скрыть").show(ui).clicked() {
+                    if small_button(tr("понятно, скрыть", "ok, hide")).show(ui).clicked() {
                         self.ext_steps = None;
                     }
                 });
@@ -2087,34 +2069,34 @@ impl App {
         let status = [Status::NoSpotify, Status::Store, Status::Off, Status::On][status as usize];
         let fresh = addon == 1; // vgd.js совпадает со вшитым в программу
         let (text, kind, primary, refresh) = match status {
-            Status::On if fresh => ("актуально", ui_kit::StatusKind::Ok, "переустановить", true),
-            Status::On => ("нужно обновить", ui_kit::StatusKind::Warn, "обновить", true),
+            Status::On if fresh => (tr("актуально", "up to date"), ui_kit::StatusKind::Ok, tr("переустановить", "reinstall"), true),
+            Status::On => (tr("нужно обновить", "update needed"), ui_kit::StatusKind::Warn, tr("обновить", "update"), true),
             Status::Off => (
-                "не установлено",
+                tr("не установлено", "not installed"),
                 ui_kit::StatusKind::Neutral,
-                "установить",
+                tr("установить", "install"),
                 false,
             ),
             Status::NoSpotify => (
-                "spotify не найден",
+                tr("spotify не найден", "spotify missing"),
                 ui_kit::StatusKind::Neutral,
-                "установить",
+                tr("установить", "install"),
                 false,
             ),
             Status::Store => (
-                "microsoft store не поддерживается",
+                tr("microsoft store не поддерживается", "store unsupported"),
                 ui_kit::StatusKind::Error,
-                "установить",
+                tr("установить", "install"),
                 false,
             ),
         };
         indexed_row(
             ui,
             "приложение spotify",
-            "кнопки скачивания в интерфейсе spotify через spicetify: аддон vgd.js сверяется со встроенным в программу и обновляется без переустановки всего spicetify; после обновления spotify кнопки возвращаются сами",
+            tr("кнопки скачивания в интерфейсе spotify через spicetify: аддон vgd.js сверяется со встроенным в программу и обновляется без переустановки всего spicetify; после обновления spotify кнопки возвращаются сами", "download buttons in spotify via spicetify: vgd.js is checked against the bundled add-on and updated without reinstalling spicetify; the buttons come back automatically after spotify updates"),
             Some(ui_kit::StatusBadge::new(kind, text)),
             |ui| {
-                if self.s.spotify_app && small_button("не следить").show(ui).clicked() {
+                if self.s.spotify_app && small_button(tr("не следить", "stop monitoring")).show(ui).clicked() {
                     self.s.spotify_app = false;
                     if let Ok(exe) = std::env::current_exe() {
                         vgd::spotify_app::set_autorepair(false, &exe);
@@ -2127,21 +2109,21 @@ impl App {
                     if refresh {
                         // Единое действие «обновить»/«переустановить»:
                         // перезапись свежего vgd.js + spicetify apply.
-                        self.status = "обновляю аддон spicetify…".into();
+                        self.status = tr("обновляю аддон spicetify…", "updating the spicetify add-on…").into();
                         std::thread::spawn(move || {
                             let log_tx = tx.clone();
                             let result = vgd::spotify_app::refresh_extension(&|message| {
                                 let _ = log_tx.send(Event::Log(message));
                             });
                             let _ = tx.send(Event::Status(match result {
-                                Ok(()) => "аддон spicetify обновлён".into(),
+                                Ok(()) => tr("аддон spicetify обновлён", "spicetify add-on updated").into(),
                                 Err(error) => format!("spicetify: {error}"),
                             }));
                             ctx.request_repaint();
                         });
                     } else {
                         // Полная установка: spicetify + vgd.js + apply (spotify перезапустится).
-                        self.status = "ставлю кнопки в spotify (spotify перезапустится)…".into();
+                        self.status = tr("ставлю кнопки в spotify (spotify перезапустится)…", "installing download buttons in spotify (spotify will restart)…").into();
                         std::thread::spawn(move || {
                             let log_tx = tx.clone();
                             let result = vgd::spotify_app::install(true, &|message| {
@@ -2160,14 +2142,14 @@ impl App {
         section(
             ui,
             SettingsTab::Accounts,
-            "витрины только со списками треков",
+            tr("витрины только со списками треков", "tracklist-only services"),
         );
         let force = SET_FORCE_OPEN.with(|force| force.get());
         let mut open = force || self.settings_ui.lists_open;
         ui_kit::Disclosure::show(
             ui,
             egui::Id::unique("settings-list-accounts"),
-            "показать список сервисов",
+            tr("показать список сервисов", "show services"),
             &mut open,
             |ui| {
                 ui_kit::SettingCard::show(ui, |ui| {
@@ -2191,13 +2173,13 @@ impl App {
                                     ui_kit::StatusKind::Warn
                                 },
                                 if extension {
-                                    "через браузер"
+                                    tr("через браузер", "in browser")
                                 } else {
-                                    "нужно расширение"
+                                    tr("нужно расширение", "extension needed")
                                 },
                             )),
                             |ui| {
-                                if small_button("открыть").show(ui).clicked() {
+                                if small_button(tr("открыть", "open")).show(ui).clicked() {
                                     vgd::appinfo::open_url(list_site(account.key));
                                 }
                             },
@@ -2212,12 +2194,39 @@ impl App {
     }
 
     fn ui_settings_appearance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        section(ui, SettingsTab::Appearance, "масштаб интерфейса");
+        section(ui, SettingsTab::Appearance, tr("язык", "language"));
         ui_kit::SettingCard::show(ui, |ui| {
             indexed_row(
                 ui,
-                "масштаб",
-                "размер интерфейса в обычном окне",
+                tr("язык", "language"),
+                // Поиск обязан находить строку и по русским, и по английским словам.
+                "язык language интерфейс interface русский russian english localization locale системный system",
+                None,
+                |ui| {
+                    // «русский» и «english» всегда на родном языке: из любого языка
+                    // пользователь узнает, куда вернуться.
+                    let options: Vec<(UiLang, String)> = vec![
+                        (UiLang::System, tr("системный", "system").to_string()),
+                        (UiLang::Ru, "русский".to_string()),
+                        (UiLang::En, "english".to_string()),
+                    ];
+                    let mut current = self.s.language;
+                    if ui_kit::SegmentedControl::show(ui, &mut current, &options) {
+                        self.s.language = current;
+                        // Атомарный резолвер меняет язык сразу: следующие строки
+                        // этого же кадра egui рисуются уже на новом языке.
+                        vgd::i18n::set(current);
+                        ctx.request_repaint();
+                    }
+                },
+            );
+        });
+        section(ui, SettingsTab::Appearance, tr("масштаб интерфейса", "interface scale"));
+        ui_kit::SettingCard::show(ui, |ui| {
+            indexed_row(
+                ui,
+                tr("масштаб", "scale"),
+                tr("размер интерфейса в обычном окне", "interface size in a regular window"),
                 None,
                 |ui| {
                     let options: Vec<(u32, String)> = [80_u32, 90, 100, 110, 125, 150]
@@ -2234,27 +2243,27 @@ impl App {
             ui_kit::SettingCard::divider(ui);
             indexed_row(
                 ui,
-                "подстраивать масштаб под окно",
-                "узкое окно — мельче, развёрнутое — крупнее; выключено — фиксированный масштаб",
+                tr("подстраивать масштаб под окно", "scale to window size"),
+                tr("узкое окно — мельче, развёрнутое — крупнее; выключено — фиксированный масштаб", "narrow window — smaller ui, maximized window — larger ui; off — fixed scale"),
                 None,
                 |ui| {
                     ui_kit::Switch::show(ui, &mut self.s.auto_scale);
                 },
             );
         });
-        section(ui, SettingsTab::Appearance, "оформление");
+        section(ui, SettingsTab::Appearance, tr("оформление", "appearance"));
         self.ui_appearance(ui);
         self.ui_integrations(ui);
-        section(ui, SettingsTab::Appearance, "обновления");
+        section(ui, SettingsTab::Appearance, tr("обновления", "updates"));
         ui_kit::SettingCard::show(ui, |ui| {
             let version = format!("yt-dlp {}", self.ytdlp);
             indexed_row(
                 ui,
                 &version,
-                "если видео перестали скачиваться, обновите yt-dlp",
+                tr("если видео перестали скачиваться, обновите yt-dlp", "if videos stop downloading, update yt-dlp"),
                 None,
                 |ui| {
-                    if small_button("обновить")
+                    if small_button(tr("обновить", "update"))
                         .enabled(!self.side_task && !self.busy())
                         .show(ui)
                         .clicked()
@@ -2271,10 +2280,11 @@ impl App {
 // ---------- QR пары с телефоном ----------
 
 /// Матрица QR на egui Painter: тихая зона 4 модуля, палитра темы. Без PNG и сети.
-fn lan_qr_painter(ui: &mut egui::Ui, json: &str, side: f32) {
-    let Ok(code) = qrcode::QrCode::new(json.as_bytes()) else {
+/// `payload` — URI `vgd://pair?d=…` (системная камера откроет его приложением).
+fn lan_qr_painter(ui: &mut egui::Ui, payload: &str, side: f32) {
+    let Ok(code) = qrcode::QrCode::new(payload.as_bytes()) else {
         ui.label(ui_kit::caption(
-            "не удалось построить qr",
+            tr("не удалось построить qr", "couldn't generate QR code"),
             ui_kit::CaptionTone::Muted,
         ));
         return;

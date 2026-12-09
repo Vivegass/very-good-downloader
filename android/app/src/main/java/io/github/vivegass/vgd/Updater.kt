@@ -87,10 +87,10 @@ object Updater {
                     skipped -> State.Idle
                     else -> State.Found(found)
                 }
-                if (found != null && !skipped) Vgd.addLog("Доступна версия ${found.version} (сейчас ${current()})")
+                if (found != null && !skipped) Vgd.addLog(T("Доступна версия ${found.version} (сейчас ${current()})", "Version ${found.version} available (current version ${current()})"))
             } catch (e: Throwable) {
-                if (manual) _state.value = State.Error("Не удалось проверить: ${e.text()}", null)
-                Vgd.addLog("Внимание: проверка обновлений: ${e.text()}")
+                if (manual) _state.value = State.Error(T("Не удалось проверить: ${e.text()}", "Couldn't check for updates: ${e.text()}"), null)
+                Vgd.addLog(T("Внимание: проверка обновлений: ${e.text()}", "Caution: Update check: ${e.text()}"))
             }
         }.start()
     }
@@ -174,12 +174,12 @@ object Updater {
                     }
                 })
                 nm.cancel(NOTIFICATION_ID)
-                Vgd.addLog("Обновление ${info.version} скачано, контрольная сумма совпала")
+                Vgd.addLog(T("Обновление ${info.version} скачано, контрольная сумма совпала", "Update ${info.version} downloaded, checksum verified"))
                 install(app, info, File(path))
             } catch (e: Throwable) {
                 nm.cancel(NOTIFICATION_ID)
-                _state.value = State.Error("Не скачалось: ${e.text()}", info)
-                Vgd.addLog("Ошибка: обновление ${info.version}: ${e.text()}")
+                _state.value = State.Error(T("Не скачалось: ${e.text()}", "Download failed: ${e.text()}"), info)
+                Vgd.addLog(T("Ошибка: обновление ${info.version}: ${e.text()}", "Error: Update ${info.version}: ${e.text()}"))
             }
         }.start()
     }
@@ -187,8 +187,8 @@ object Updater {
     private fun progressNotification(ctx: Context, info: UpdateInfo, done: Long, total: Long) =
         NotificationCompat.Builder(ctx, CH)
             .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle("Обновление ${info.version}")
-            .setContentText(if (total > 0) "${done * 100 / total}% · ${done / 1_048_576} из ${total / 1_048_576} МБ" else "скачиваю…")
+            .setContentTitle(T("Обновление ${info.version}", "Update ${info.version}"))
+            .setContentText(if (total > 0) T("${done * 100 / total}% · ${done / 1_048_576} из ${total / 1_048_576} МБ", "${done * 100 / total}% · ${done / 1_048_576} of ${total / 1_048_576} MB") else T("скачиваю…", "Downloading…"))
             .setProgress(if (total > 0) 100 else 0, if (total > 0) (done * 100 / total).toInt() else 0, total <= 0)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -225,10 +225,10 @@ object Updater {
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
                 s.commit(PendingIntent.getBroadcast(app, id, intent, flags).intentSender)
             }
-            Vgd.addLog("Ставлю обновление ${info.version}…")
+            Vgd.addLog(T("Ставлю обновление ${info.version}…", "Installing update ${info.version}…"))
         } catch (e: Throwable) {
-            _state.value = State.Error("Не установилось: ${e.text()}", info)
-            Vgd.addLog("Ошибка: установка обновления: ${e.text()}")
+            _state.value = State.Error(T("Не установилось: ${e.text()}", "Installation failed: ${e.text()}"), info)
+            Vgd.addLog(T("Ошибка: установка обновления: ${e.text()}", "Error: Update installation: ${e.text()}"))
         }
     }
 
@@ -246,17 +246,17 @@ object Updater {
                 val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
                 ctx.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
-            PackageInstaller.STATUS_SUCCESS -> Vgd.addLog("Обновление установлено")
+            PackageInstaller.STATUS_SUCCESS -> Vgd.addLog(T("Обновление установлено", "Update installed"))
             else -> {
-                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "код $status"
+                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: T("код $status", "Code $status")
                 val info = (_state.value as? State.Installing)?.info
                 _state.value = State.Error(
                     if (status == PackageInstaller.STATUS_FAILURE_CONFLICT || status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE)
-                        "Не установилось: APK подписан другим ключом — удалите старую версию и поставьте новую вручную"
-                    else "Не установилось: $msg",
+                        T("Не установилось: APK подписан другим ключом — удалите старую версию и поставьте новую вручную", "Installation failed: APK signed with a different key — uninstall the old version and install the new one manually")
+                    else T("Не установилось: $msg", "Installation failed: $msg"),
                     info,
                 )
-                Vgd.addLog("Ошибка: установка обновления: $msg")
+                Vgd.addLog(T("Ошибка: установка обновления: $msg", "Error: Update installation: $msg"))
             }
         }
     }
@@ -283,8 +283,8 @@ object Updater {
         )
         val n = NotificationCompat.Builder(ctx, "done")
             .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle("Доступна версия ${info.version}")
-            .setContentText("Very Good Downloader — нажмите, чтобы обновить")
+            .setContentTitle(T("Доступна версия ${info.version}", "Version ${info.version} available"))
+            .setContentText(T("Very Good Downloader — нажмите, чтобы обновить", "Very Good Downloader — Update ready, tap to install"))
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()

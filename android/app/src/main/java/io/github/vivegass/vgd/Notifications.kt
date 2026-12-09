@@ -57,17 +57,17 @@ object Notifications {
                 running.item.takeIf { it.isNotEmpty() },
                 running.message.takeIf { it.isNotEmpty() } ?: "${running.percent.toInt()}%",
                 running.speed.takeIf { it.isNotEmpty() },
-                if (waiting > 0) "ещё $waiting в очереди" else null,
+                if (waiting > 0) T("ещё $waiting в очереди", "$waiting more in queue") else null,
             )
             b.setContentText(parts.joinToString(" · "))
             if (running.percent > 0f) b.setProgress(100, running.percent.toInt(), false) else b.setProgress(0, 0, true)
         } else {
             b.setContentTitle(ctx.getString(R.string.app_name))
-            b.setContentText(if (waiting > 0) "в очереди: $waiting" else "готовлюсь…")
+            b.setContentText(if (waiting > 0) T("в очереди: $waiting", "Queued: $waiting") else T("готовлюсь…", "Preparing…"))
             b.setProgress(0, 0, true)
         }
         b.addAction(
-            0, "пауза",
+            0, T("пауза", "Paused"),
             PendingIntent.getService(
                 ctx, 1, Intent(ctx, DownloadService::class.java).setAction(DownloadService.ACTION_PAUSE_ALL),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -83,9 +83,9 @@ object Notifications {
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
         val text = if (job.state == JobState.DONE) {
-            if (job.files.isEmpty()) "уже было скачано раньше" else "файлов: ${job.files.size}"
+            if (job.files.isEmpty()) T("уже было скачано раньше", "Already downloaded") else T("файлов: ${job.files.size}", "Files: ${job.files.size}")
         } else {
-            job.error.ifEmpty { "ошибка" }
+            job.error.ifEmpty { T("ошибка", "Error") }
         }
         val n = NotificationCompat.Builder(ctx, CH_DONE)
             .setSmallIcon(R.drawable.ic_stat_download)

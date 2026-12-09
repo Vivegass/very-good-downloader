@@ -21,6 +21,8 @@ use std::thread::JoinHandle;
 
 use crate::downloader::{CancelHandle, CascadeAttempt, DlError, Downloader, Progress};
 use crate::settings::{JobOpts, Settings};
+use crate::i18n::tr;
+use crate::tr_format;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -318,7 +320,7 @@ impl Queue {
                 self.sync();
             }
             State::Running => {
-                j.message = "ставлю на паузу…".into();
+                j.message = tr("ставлю на паузу…", "pausing…").into();
                 self.pausing.insert(id);
                 self.cancel_running(id);
             }
@@ -505,9 +507,9 @@ impl Queue {
                     j.item.clear();
                     j.message = if state == State::Done {
                         if files.is_empty() {
-                            "уже скачано раньше".into()
+                            tr("уже скачано раньше", "already downloaded").into()
                         } else {
-                            format!("файлов: {}", files.len())
+                            tr_format!("файлов: {}", "files: {}", files.len())
                         }
                     } else {
                         String::new()
@@ -554,10 +556,10 @@ impl Queue {
         match mine.iter().find(|j| j.state == State::Error) {
             Some(j) if files == 0 => TicketState::Error(j.error.clone()),
             _ if mine.iter().all(|j| j.state == State::Cancelled) => {
-                TicketState::Error("отменено".into())
+                TicketState::Error(tr("отменено", "canceled").into())
             }
-            _ if files == 0 => TicketState::Done("уже было скачано раньше".into()),
-            _ => TicketState::Done(format!("файлов: {files}")),
+            _ if files == 0 => TicketState::Done(tr("уже было скачано раньше", "already downloaded").into()),
+            _ => TicketState::Done(tr_format!("файлов: {}", "files: {}", files)),
         }
     }
 }
@@ -611,7 +613,7 @@ fn work(shared: Arc<Mutex<Shared>>, sink: Sink, side: bool) {
                 )
             }
             Err(DlError::Failed(m)) => {
-                sink(Event::Log(format!("Ошибка ({url}): {m}")));
+                sink(Event::Log(tr_format!("Ошибка ({url}): {m}", "error ({url}): {m}")));
                 Event::Finish(id, State::Error, Vec::new(), Some(m))
             }
         };
@@ -767,7 +769,7 @@ mod tests {
         ));
         assert_eq!(q.ticket_state(&[a, b]), TicketState::Running(55.0));
         q.handle(Event::Finish(a, State::Done, vec!["x.mkv".into()], None));
-        assert_eq!(q.job(a).unwrap().message, "файлов: 1");
+        assert_eq!(q.job(a).unwrap().message, tr_format!("файлов: {}", "files: {}", 1));
         assert_eq!(q.job(a).unwrap().percent, 100.0);
         q.handle(Event::Finish(
             b,
@@ -778,7 +780,7 @@ mod tests {
         assert_eq!(q.job(b).unwrap().error, "HTTP 403");
         assert_eq!(
             q.ticket_state(&[a, b]),
-            TicketState::Done("файлов: 1".into())
+            TicketState::Done(tr("файлов: 1", "files: 1").into())
         );
         assert_eq!(q.ticket_state(&[b]), TicketState::Error("HTTP 403".into()));
         q.retry(b);

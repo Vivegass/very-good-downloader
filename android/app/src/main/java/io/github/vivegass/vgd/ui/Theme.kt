@@ -1,5 +1,7 @@
 package io.github.vivegass.vgd.ui
 
+import io.github.vivegass.vgd.T
+
 import android.content.Context
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -52,7 +54,7 @@ object Style {
         HYPEROS -> "HyperOS"
         HARMONY -> "HarmonyOS"
         IOS -> "iOS"
-        else -> "По марке телефона"
+        else -> T("По марке телефона", "Match phone brand")
     }
 
     fun hint(key: String): String = when (key) {

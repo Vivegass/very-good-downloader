@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::downloader::free_gb;
+use crate::i18n::tr;
 
 const ANSI_CLEAR: &str = "\x1b[2J\x1b[H";
 
@@ -127,10 +128,10 @@ pub fn render(root: &Path, text: &str) -> String {
     }
     out.push(String::new());
     if !done.is_empty() {
-        out.push("Последние:".into());
+        out.push(tr("Последние:", "recent:").into());
         for l in done.iter().rev().take(5).rev() {
             let p = l
-                .trim_start_matches("Скачано:")
+                .trim_start_matches(tr("Скачано:", "downloaded:"))
                 .trim()
                 .split("  [")
                 .next()
@@ -144,7 +145,7 @@ pub fn render(root: &Path, text: &str) -> String {
     }
     if let Some(e) = errors.last() {
         out.push(String::new());
-        out.push("Последняя ошибка:".into());
+        out.push(tr("Последняя ошибка:", "last error:").into());
         out.push(format!("  {}", e.chars().take(200).collect::<String>()));
     }
     let tail_start = lines.len().saturating_sub(3);
@@ -153,9 +154,9 @@ pub fn render(root: &Path, text: &str) -> String {
         .any(|l| l.starts_with("Готово:") || l.starts_with("Новых видео нет"));
     out.push(String::new());
     out.push(if finished {
-        "Загрузка завершена.".into()
+        tr("Загрузка завершена.", "download complete.").into()
     } else {
-        "Обновляется каждые 2 с · Ctrl+C — закрыть просмотр (загрузка продолжится)".into()
+        tr("Обновляется каждые 2 с · Ctrl+C — закрыть просмотр (загрузка продолжится)", "refreshes every 2 s · ctrl+c — close this view (downloads keep running)").into()
     });
     out.join("\n")
 }

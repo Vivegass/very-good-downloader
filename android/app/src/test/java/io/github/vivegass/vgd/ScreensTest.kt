@@ -36,6 +36,7 @@ import io.github.vivegass.vgd.ui.ThumbLoader
 import io.github.vivegass.vgd.ui.VgdTheme
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -60,6 +61,22 @@ class ScreensTest(private val style: String, private val dark: Boolean) {
 
     @get:Rule
     val rule = createComposeRule()
+
+    /** Стабильная локаль скриншотов: русский интерфейс, как в эталонных снимках. */
+    @Before
+    fun stableLocale() {
+        I18n.forceLang("ru")
+    }
+
+    /** Переключение на English меняет строки через T() без перезапуска. */
+    @Test
+    fun languageSwitchToEnglish() {
+        I18n.forceLang("en")
+        assertEquals("Done", T("Готово", "Done"))
+        assertEquals("Settings", T("Настройки", "Settings"))
+        I18n.forceLang("ru")
+        assertEquals("Готово", T("Готово", "Done"))
+    }
 
     private val out = File(System.getProperty("vgd.screens") ?: "build/screens").also { it.mkdirs() }
     private val name = "$style-${if (dark) "dark" else "light"}"

@@ -1,5 +1,6 @@
 package io.github.vivegass.vgd.ui
 
+import io.github.vivegass.vgd.T
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.foundation.Image
@@ -47,7 +48,7 @@ fun platformOf(url: String, audio: Boolean = false): Platform {
         "soundcloud.com" in u -> p("SoundCloud", 0xFFFF5500, true, Icons.Rounded.GraphicEq)
         "vk.com" in u || "vk.ru" in u || "vkvideo" in u -> p("VK", 0xFF0077FF, "audio" in u || audio)
         "spotify" in u -> p("Spotify", 0xFF1DB954, true)
-        "music.yandex" in u -> p("Яндекс Музыка", 0xFFFFBC0D, true)
+        "music.yandex" in u -> p(T("Яндекс Музыка", "Yandex Music"), 0xFFFFBC0D, true)
         "music.apple.com" in u -> p("Apple Music", 0xFFFA2D48, true)
         "deezer.com" in u -> p("Deezer", 0xFFA238FF, true)
         "tiktok.com" in u -> p("TikTok", 0xFF111111, audio)
@@ -56,8 +57,8 @@ fun platformOf(url: String, audio: Boolean = false): Platform {
         "vimeo.com" in u -> p("Vimeo", 0xFF1AB7EA, audio)
         "rutube.ru" in u -> p("RUTUBE", 0xFF100943, audio)
         "twitch.tv" in u -> p("Twitch", 0xFF9146FF, audio)
-        u.startsWith("vgdlist:") -> p("Список", 0xFF5E5CE6, true, Icons.Rounded.QueueMusic)
-        else -> p("Ссылка", 0xFF6E6E73, audio, if (audio) Icons.Rounded.MusicNote else Icons.Rounded.Link)
+        u.startsWith("vgdlist:") -> p(T("Список", "List"), 0xFF5E5CE6, true, Icons.Rounded.QueueMusic)
+        else -> p(T("Ссылка", "Link"), 0xFF6E6E73, audio, if (audio) Icons.Rounded.MusicNote else Icons.Rounded.Link)
     }
 }
 

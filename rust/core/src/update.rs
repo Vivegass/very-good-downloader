@@ -32,6 +32,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::appinfo::data_dir;
+use crate::i18n::tr;
+use crate::tr_format;
 
 /// Репозиторий с релизами.
 pub const REPO: &str = "Vivegass/very-good-downloader";
@@ -377,15 +379,14 @@ fn check_at(
         .retries(2)
         .send()?;
     let json: Value = serde_json::from_slice(&r.body).map_err(|_| {
-        format!(
-            "непонятный ответ от {} (код {})",
+        tr_format!("непонятный ответ от {} (код {})", "unexpected response from {} (code {})",
             crate::http::host(&r.url),
             r.status
         )
     })?;
     if r.status != 200 || !json.is_array() {
-        let msg = json["message"].as_str().unwrap_or("нет списка релизов");
-        return Err(format!("github ответил {}: {msg}", r.status));
+        let msg = json["message"].as_str().unwrap_or(tr("нет списка релизов", "no release list"));
+        return Err(tr_format!("github ответил {}: {msg}", "GitHub returned {}: {msg}", r.status));
     }
     let Some(mut rel) = pick(&parse_releases(&json, platform), current, beta) else {
         return Ok(None);
@@ -401,8 +402,7 @@ fn check_at(
         }
     }
     if rel.sha256.is_empty() {
-        return Err(format!(
-            "у версии {} нет контрольной суммы SHA-256 — обновление не ставится",
+        return Err(tr_format!("у версии {} нет контрольной суммы SHA-256 — обновление не ставится", "version {} has no SHA-256 checksum — update won't install",
             rel.version
         ));
     }
@@ -411,7 +411,7 @@ fn check_at(
 
 /// [`check`] для строки версии (`"1.11.0"`, `"0.3.0"`) — удобно из Kotlin.
 pub fn check_str(current: &str, platform: Platform, beta: bool) -> Result<Option<Release>, String> {
-    let v = Version::parse(current).ok_or_else(|| format!("непонятная версия «{current}»"))?;
+    let v = Version::parse(current).ok_or_else(|| tr_format!("непонятная версия «{current}»", "unrecognized version «{current}»"))?;
     check(&v, platform, beta)
 }
 
@@ -434,14 +434,14 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
 
 /// Файл совпадает с ожидаемым размером (0 — не проверять) и SHA-256.
 pub fn verify(path: &Path, size: u64, sha256: &str) -> Result<(), String> {
-    let want = norm_hex(sha256).ok_or("нет контрольной суммы SHA-256")?;
+    let want = norm_hex(sha256).ok_or(tr("нет контрольной суммы SHA-256", "no SHA-256 checksum"))?;
     let len = fs::metadata(path).map_err(|e| e.to_string())?.len();
     if size > 0 && len != size {
-        return Err(format!("размер не совпал: {len} байт вместо {size}"));
+        return Err(tr_format!("размер не совпал: {len} байт вместо {size}", "size mismatch: got {len} bytes instead of {size}"));
     }
     let got = sha256_file(path).map_err(|e| e.to_string())?;
     if got != want {
-        return Err("контрольная сумма не совпала — файл повреждён или подменён".into());
+        return Err(tr("контрольная сумма не совпала — файл повреждён или подменён", "checksum mismatch — file is corrupted or was tampered with").into());
     }
     Ok(())
 }
@@ -501,17 +501,17 @@ fn download_impl(
     on_progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<PathBuf, String> {
     let sha =
-        norm_hex(&rel.sha256).ok_or("нет контрольной суммы SHA-256 — обновление не ставится")?;
+        norm_hex(&rel.sha256).ok_or(tr("нет контрольной суммы SHA-256 — обновление не ставится", "no SHA-256 checksum — update won't install"))?;
     let name = rel.asset_name.trim();
     if name.is_empty() || name.contains(['/', '\\', ':']) || name.starts_with('.') {
-        return Err(format!("странное имя файла обновления «{name}»"));
+        return Err(tr_format!("странное имя файла обновления «{name}»", "unexpected update filename «{name}»"));
     }
     if !(rel.asset_url.starts_with("https://")
         || (allow_http && rel.asset_url.starts_with("http://")))
     {
-        return Err("ссылка на обновление не https".into());
+        return Err(tr("ссылка на обновление не https", "update link isn't https").into());
     }
-    fs::create_dir_all(dir).map_err(|e| format!("папка {}: {e}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|e| tr_format!("папка {}: {e}", "folder {}: {e}", dir.display()))?;
     let path = dir.join(name);
     if path.is_file() && verify(&path, rel.size, &sha).is_ok() {
         on_progress(rel.size, rel.size);
@@ -525,7 +525,7 @@ fn download_impl(
         let before = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         match fetch(&agent, &ua, rel, &part, on_progress) {
             Ok(()) => break,
-            Err(Fail::Cancel) => return Err("отменено".into()),
+            Err(Fail::Cancel) => return Err(tr("отменено", "canceled").into()),
             Err(Fail::Fatal(e)) => return Err(e),
             Err(Fail::Retry(e)) => {
                 let after = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -536,7 +536,7 @@ fn download_impl(
                 // 1, 2, 4… до 30 с; сразу после обрыва с прогрессом — секунда
                 std::thread::sleep(Duration::from_secs((1u64 << stalls.min(5)).min(30)));
                 if !on_progress(after, rel.size) {
-                    return Err("отменено".into());
+                    return Err(tr("отменено", "canceled").into());
                 }
             }
         }
@@ -547,7 +547,7 @@ fn download_impl(
     }
     let _ = fs::remove_file(&path);
     fs::rename(&part, &path)
-        .map_err(|e| format!("не удалось сохранить {}: {e}", path.display()))?;
+        .map_err(|e| tr_format!("не удалось сохранить {}: {e}", "couldn't save {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -574,7 +574,7 @@ fn fetch(
     if have > 0 {
         req = req.header("Range", &format!("bytes={have}-"));
     }
-    let mut resp = req.call().map_err(|e| Fail::Retry(format!("сеть: {e}")))?;
+    let mut resp = req.call().map_err(|e| Fail::Retry(tr_format!("сеть: {e}", "network: {e}")))?;
     let code = resp.status().as_u16();
     let append = match code {
         206 if have > 0 => true,
@@ -583,13 +583,12 @@ fn fetch(
         416 => {
             let _ = fs::remove_file(part);
             return Err(Fail::Retry(
-                "сервер не принял докачку — начинаю заново".into(),
+                tr("сервер не принял докачку — начинаю заново", "server refused to resume — restarting the download").into(),
             ));
         }
-        408 | 425 | 429 | 500..=599 => return Err(Fail::Retry(format!("сервер ответил {code}"))),
+        408 | 425 | 429 | 500..=599 => return Err(Fail::Retry(tr_format!("сервер ответил {code}", "server returned {code}"))),
         _ => {
-            return Err(Fail::Fatal(format!(
-                "сервер ответил {code} на {}",
+            return Err(Fail::Fatal(tr_format!("сервер ответил {code} на {}", "server returned {code} for {}",
                 crate::http::host(&rel.asset_url)
             )))
         }
@@ -617,15 +616,14 @@ fn fetch(
             Ok(n) => n,
             Err(e) => {
                 let _ = f.flush();
-                return Err(Fail::Retry(format!(
-                    "сеть: обрыв на {} из {} МБ ({e})",
+                return Err(Fail::Retry(tr_format!("сеть: обрыв на {} из {} МБ ({e})", "network: connection lost at {} of {} MB ({e})",
                     have >> 20,
                     total >> 20
                 )));
             }
         };
         f.write_all(&buf[..n])
-            .map_err(|e| Fail::Fatal(format!("запись {}: {e}", part.display())))?;
+            .map_err(|e| Fail::Fatal(tr_format!("запись {}: {e}", "writing {}: {e}", part.display())))?;
         have += n as u64;
         if !on_progress(have, total) {
             let _ = f.flush();
@@ -634,8 +632,7 @@ fn fetch(
     }
     f.flush().map_err(|e| Fail::Fatal(e.to_string()))?;
     if rel.size > 0 && have < rel.size {
-        return Err(Fail::Retry(format!(
-            "сеть: соединение закрылось на {} из {} МБ",
+        return Err(Fail::Retry(tr_format!("сеть: соединение закрылось на {} из {} МБ", "network: connection closed at {} of {} MB",
             have >> 20,
             rel.size >> 20
         )));
@@ -946,8 +943,10 @@ mod tests {
         assert_eq!(sha256_file(&p).unwrap(), abc);
         assert!(verify(&p, 3, abc).is_ok());
         assert!(verify(&p, 0, &abc.to_ascii_uppercase()).is_ok());
-        assert!(verify(&p, 4, abc).unwrap_err().contains("размер"));
-        assert!(verify(&p, 3, H1).unwrap_err().contains("контрольная сумма"));
+        assert!(verify(&p, 4, abc).unwrap_err().contains(tr("размер", "size")));
+        assert!(verify(&p, 3, H1)
+            .unwrap_err()
+            .contains(tr("контрольная сумма", "checksum")));
         assert!(verify(&p, 3, "").is_err());
         let _ = fs::remove_dir_all(&d);
     }
@@ -1095,7 +1094,7 @@ mod tests {
             ..Default::default()
         };
         let e = dl(&rel, &d, &mut |_, _| true).unwrap_err();
-        assert!(e.contains("контрольная сумма"), "{e}");
+        assert!(e.contains(tr("контрольная сумма", "checksum")), "{e}");
         assert!(!d.join("x.exe").exists() && !d.join("x.exe.part").exists());
         rel.sha256.clear();
         assert!(download(&rel, &d, &mut |_, _| true)
@@ -1121,7 +1120,7 @@ mod tests {
             ..Default::default()
         };
         let e = dl(&rel, &d, &mut |a, _| a < 50_000).unwrap_err();
-        assert_eq!(e, "отменено");
+        assert_eq!(e, tr("отменено", "canceled"));
         assert!(d.join("c.zip.part").exists());
         let _ = fs::remove_dir_all(&d);
     }

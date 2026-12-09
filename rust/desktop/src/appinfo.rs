@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(windows)]
 use std::sync::OnceLock;
+use crate::i18n::tr;
 
 /// Папка с расширением для браузера: рядом с программой (установка) или в исходниках (разработка).
 pub fn extension_dir() -> Option<PathBuf> {
@@ -27,7 +28,7 @@ pub fn browsers() -> Vec<(&'static str, PathBuf, &'static str)> {
     );
     let candidates: [(&str, Vec<PathBuf>, &'static str, &str); 4] = [
         (
-            "Яндекс.Браузер",
+            tr("Яндекс.Браузер", "yandex.browser"),
             vec![
                 la.join(r"Yandex\YandexBrowser\Application\browser.exe"),
                 pf.join(r"Yandex\YandexBrowser\Application\browser.exe"),

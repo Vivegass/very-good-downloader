@@ -5,6 +5,27 @@
 
 const APP = "http://127.0.0.1:38517";
 
+// Язык интерфейса: синхронизируется с полем "lang" из GET /status десктопной
+// программы; пока она закрыта — язык браузера. Строки показываем парой ru/en.
+let vgdLang = (navigator.language || "en").toLowerCase().startsWith("ru") ? "ru" : "en";
+const t = (ru, en) => (vgdLang === "ru" ? ru : en);
+
+/** Забрать язык из работающей программы (и запомнить для content-скриптов). */
+async function syncLang() {
+  try {
+    const r = await fetch(APP + "/status", { headers: { "X-VGD": "1" } });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (j.lang === "ru" || j.lang === "en") {
+      vgdLang = j.lang;
+      await chrome.storage.local.set({ vgdLang });
+    }
+  } catch {
+    /* программа закрыта — остаётся язык браузера */
+  }
+}
+syncLang();
+
 /** Чистая ссылка: для YouTube — без «микса», времени и меток. */
 function cleanUrl(raw) {
   try {
@@ -90,17 +111,17 @@ function isScShowcase(rawUrl) {
 /** Отправить ссылку; если программа не отвечает — запустить её через vgd://. */
 async function download(rawUrl, tabId) {
   const url = cleanUrl(rawUrl);
-  if (!/^https?:\/\//i.test(url)) return { ok: false, error: "это не ссылка на страницу" };
+  if (!/^https?:\/\//i.test(url)) return { ok: false, error: t("это не ссылка на страницу", "this is not a page link") };
   // Окно входа в аккаунт (программа открывает сайт с меткой #vgd-login, чтобы взять куки) —
   // не загрузка: никогда не идёт в очередь.
-  if (url.includes("#vgd-login")) return { ok: false, error: "это окно входа, а не загрузка" };
+  if (url.includes("#vgd-login")) return { ok: false, error: t("это окно входа, а не загрузка", "this is a sign-in window, not a download") };
   // Главная bandcamp.com без трека/альбома — тоже не загрузка (иначе «Unsupported URL» в очереди).
   if (/^https?:\/\/(www\.)?bandcamp\.com\/?([?#].*)?$/i.test(url)) {
-    return { ok: false, error: "откройте на Bandcamp трек или альбом" };
+    return { ok: false, error: t("откройте на Bandcamp трек или альбом", "open a track or album on Bandcamp") };
   }
   // Витрины SoundCloud — то же самое: контент только у трека, плейлиста или профиля артиста.
   if (isScShowcase(url)) {
-    return { ok: false, error: "откройте на SoundCloud трек, плейлист или профиль" };
+    return { ok: false, error: t("откройте на SoundCloud трек, плейлист или профиль", "open a track, playlist or profile on SoundCloud") };
   }
   const res = await postJson({ url });
   if (res) {
@@ -126,20 +147,22 @@ chrome.action.onClicked.addListener((tab) => {
 });
 
 // Меню правой кнопки: ссылка, видео на странице или сама страница.
-chrome.runtime.onInstalled.addListener(() => {
+function createMenus() {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: "vgd-link",
-      title: "Скачать ссылку в Very Good Downloader",
+      title: t("Скачать ссылку в Very Good Downloader", "Download link with Very Good Downloader"),
       contexts: ["link"],
     });
     chrome.contextMenus.create({
       id: "vgd-page",
-      title: "Скачать видео со страницы в Very Good Downloader",
+      title: t("Скачать видео со страницы в Very Good Downloader", "Download page video with Very Good Downloader"),
       contexts: ["page", "video", "image"],
     });
   });
-});
+}
+chrome.runtime.onInstalled.addListener(() => syncLang().then(createMenus));
+chrome.runtime.onStartup.addListener(() => syncLang().then(createMenus));
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   const url = info.menuItemId === "vgd-link" ? info.linkUrl : info.pageUrl || (tab && tab.url);
@@ -187,7 +210,7 @@ async function askApp(method, path, body) {
 
 async function syncCookies(service, force) {
   const domains = COOKIE_SITES[service];
-  if (!domains || !chrome.cookies) return { state: "error", error: "браузер не дал доступ к кукам" };
+  if (!domains || !chrome.cookies) return { state: "error", error: t("браузер не дал доступ к кукам", "the browser denied cookie access") };
   const key = "cookies-next-" + service;
   const now = Date.now();
   if (!force) {

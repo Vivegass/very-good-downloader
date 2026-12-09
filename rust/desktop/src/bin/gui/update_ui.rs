@@ -3,6 +3,8 @@
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+use vgd::i18n::tr;
+use vgd::tr_format;
 use vgd::update::{self, Platform, Prefs, Release, Version};
 use vgd::updater::{self, AfterUpdate, Ready};
 
@@ -116,7 +118,7 @@ fn plain_notes(md: &str) -> String {
     let s = out.join("\n");
     let s = s.trim();
     if s.is_empty() {
-        "описания нет — подробности на странице релиза.".into()
+        tr("описания нет — подробности на странице релиза.", "no release notes — see the release page for details.").into()
     } else {
         s.to_string()
     }
@@ -132,17 +134,16 @@ impl App {
         let keep = self.upd.prefs.known.as_ref().map(|r| r.version.clone());
         match updater::after_start(keep.as_deref()) {
             Some(AfterUpdate::Updated { from, to }) => {
-                self.add_log(format!("Программа обновлена: {from} → {to}"));
-                self.status = format!("обновлено до версии {to}");
+                self.add_log(tr_format!("Программа обновлена: {from} → {to}", "app updated: {from} → {to}"));
+                self.status = tr_format!("обновлено до версии {to}", "updated to {to}");
             }
             Some(AfterUpdate::Failed { to, log }) => {
-                self.add_log(format!(
-                    "Ошибка: обновление до {to} не установилось. Журнал {}:\n{log}",
+                self.add_log(tr_format!("Ошибка: обновление до {to} не установилось. Журнал {}:\\n{log}", "error: update to {to} failed to install. log {}:\\n{log}",
                     updater::log_file().display()
                 ));
                 self.upd.phase = Phase::Failed {
                     rel: None,
-                    err: format!("версия {to} не установилась — подробности в журнале"),
+                    err: tr_format!("версия {to} не установилась — подробности в журнале", "version {to} didn't install — see the log for details"),
                 };
             }
             None => {}
@@ -163,7 +164,7 @@ impl App {
         }
         self.upd.phase = Phase::Checking;
         self.upd.msg = if manual {
-            "проверяю…".into()
+            tr("проверяю…", "checking…").into()
         } else {
             String::new()
         };
@@ -189,21 +190,20 @@ impl App {
                     self.upd.prefs.save();
                     match found {
                         Some(r) if manual || !self.upd.prefs.skipped(&r) => {
-                            self.upd.msg = format!("доступна версия {}", r.version);
+                            self.upd.msg = tr_format!("доступна версия {}", "version {} available", r.version);
                             self.upd.later = false;
                             if self.hidden && self.upd.toasted != r.version {
                                 self.upd.toasted = r.version.clone();
                                 self.toast_update(&r);
                             }
-                            self.add_log(format!(
-                                "Доступна новая версия: {} (сейчас {APP_VERSION})",
+                            self.add_log(tr_format!("Доступна новая версия: {} (сейчас {APP_VERSION})", "new version available: {} (current version {APP_VERSION})",
                                 r.version
                             ));
                             self.upd.phase = Phase::Available(r);
                         }
                         _ => {
                             self.upd.msg = if manual {
-                                "установлена последняя версия".into()
+                                tr("установлена последняя версия", "up to date").into()
                             } else {
                                 String::new()
                             };
@@ -214,9 +214,9 @@ impl App {
                 Err(e) => {
                     self.upd.phase = Phase::Idle;
                     if manual {
-                        self.upd.msg = format!("не удалось проверить: {e}");
+                        self.upd.msg = tr_format!("не удалось проверить: {e}", "couldn't check for updates: {e}");
                     } else {
-                        self.add_log(format!("Проверка обновлений: {e}"));
+                        self.add_log(tr_format!("Проверка обновлений: {e}", "update check: {e}"));
                     }
                 }
             },
@@ -236,8 +236,7 @@ impl App {
                 };
                 match result {
                     Ok(ready) => {
-                        self.add_log(format!(
-                            "Обновление {} скачано, контрольная сумма совпала",
+                        self.add_log(tr_format!("Обновление {} скачано, контрольная сумма совпала", "update {} downloaded, checksum verified",
                             rel.version
                         ));
                         self.upd.phase = Phase::Ready { rel, ready };
@@ -247,7 +246,7 @@ impl App {
                     }
                     Err(e) if e == "отменено" => self.upd.phase = Phase::Available(rel),
                     Err(e) => {
-                        self.add_log(format!("Ошибка: обновление {}: {e}", rel.version));
+                        self.add_log(tr_format!("Ошибка: обновление {}: {e}", "error: update {}: {e}", rel.version));
                         self.upd.phase = Phase::Failed {
                             rel: Some(rel),
                             err: e,
@@ -273,9 +272,8 @@ impl App {
             uri
         };
         vgd::appinfo::toast_uri(
-            &format!("Доступна версия {}", r.version),
-            &format!(
-                "{APP_NAME} {APP_VERSION} → {}. Откройте окно программы, чтобы обновить.",
+            &tr_format!("Доступна версия {}", "version {} available", r.version),
+            &tr_format!("{APP_NAME} {APP_VERSION} → {}. Откройте окно программы, чтобы обновить.", "{APP_NAME} {APP_VERSION} → {}. to update, open the app window.",
                 r.version
             ),
             &uri,
@@ -314,8 +312,7 @@ impl App {
             self.upd.cancel.clone(),
             self.upd.platform,
         );
-        self.add_log(format!(
-            "Скачиваю обновление {}: {}",
+        self.add_log(tr_format!("Скачиваю обновление {}: {}", "downloading update {}: {}",
             rel.version, rel.asset_name
         ));
         std::thread::spawn(move || {
@@ -344,8 +341,7 @@ impl App {
         };
         match updater::launch(&ready, &rel.version, self.hidden) {
             Ok(()) => {
-                self.add_log(format!(
-                    "Устанавливаю обновление {} — программа перезапустится",
+                self.add_log(tr_format!("Устанавливаю обновление {} — программа перезапустится", "installing update {} — the app will restart",
                     rel.version
                 ));
                 self.upd.phase = Phase::Installing(rel);
@@ -355,7 +351,7 @@ impl App {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Err(e) => {
-                self.add_log(format!("Ошибка: {e}"));
+                self.add_log(tr_format!("Ошибка: {e}", "error: {e}"));
                 self.upd.phase = Phase::Failed {
                     rel: Some(rel),
                     err: e,
@@ -406,7 +402,7 @@ impl App {
                     Phase::Available(rel) => {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(format!("доступна версия {}", rel.version))
+                                RichText::new(tr_format!("доступна версия {}", "version {} available", rel.version))
                                     .size(12.5)
                                     .color(c.text),
                             );
@@ -414,9 +410,9 @@ impl App {
                             if link(
                                 ui,
                                 if self.upd.notes_open {
-                                    "скрыть"
+                                    tr("скрыть", "hide")
                                 } else {
-                                    "что нового"
+                                    tr("что нового", "what's new")
                                 },
                             )
                             .clicked()
@@ -424,15 +420,15 @@ impl App {
                                 self.upd.notes_open = !self.upd.notes_open;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(ui, I_CLOSE, "позже").clicked() {
+                                if icon_button(ui, I_CLOSE, tr("позже", "later")).clicked() {
                                     self.upd.later = true;
                                     self.upd.notes_open = false;
                                 }
-                                if small_pill(ui, "позже").clicked() {
+                                if small_pill(ui, tr("позже", "later")).clicked() {
                                     self.upd.later = true;
                                     self.upd.notes_open = false;
                                 }
-                                if small_pill(ui, "обновить")
+                                if small_pill(ui, tr("обновить", "update"))
                                     .on_hover_text(format!("{} · {}", rel.asset_name, mb(rel.size)))
                                     .clicked()
                                 {
@@ -457,12 +453,12 @@ impl App {
                                 });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                if !rel.page_url.is_empty() && link(ui, "страница релиза").clicked()
+                                if !rel.page_url.is_empty() && link(ui, tr("страница релиза", "release page")).clicked()
                                 {
                                     vgd::appinfo::open_url(&rel.page_url);
                                 }
                                 ui.label(RichText::new("·").color(c.faint));
-                                if link(ui, "пропустить эту версию").clicked() {
+                                if link(ui, tr("пропустить эту версию", "skip version")).clicked() {
                                     self.upd.prefs.skip = rel.version.clone();
                                     self.upd.prefs.save();
                                     self.upd.phase = Phase::Idle;
@@ -479,8 +475,7 @@ impl App {
                                 0.0
                             };
                             ui.label(
-                                RichText::new(format!(
-                                    "скачиваю версию {} — {pct:.0}% ({} из {})",
+                                RichText::new(tr_format!("скачиваю версию {} — {pct:.0}% ({} из {})", "downloading version {} — {pct:.0}% ({} of {})",
                                     rel.version,
                                     mb(done),
                                     mb(total)
@@ -489,7 +484,7 @@ impl App {
                                 .color(c.text),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if small_pill(ui, "отменить").clicked() {
+                                if small_pill(ui, tr("отменить", "cancel")).clicked() {
                                     self.upd.cancel.store(true, Ordering::Relaxed);
                                     self.upd.after_downloads = false;
                                     self.upd.phase = Phase::Available(rel.clone());
@@ -508,21 +503,20 @@ impl App {
                     Phase::Ready { rel, .. } => {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "версия {} скачана — установится, когда закончатся загрузки",
+                                RichText::new(tr_format!("версия {} скачана — установится, когда закончатся загрузки", "version {} downloaded — installs after the current downloads finish",
                                     rel.version
                                 ))
                                 .size(12.5)
                                 .color(c.text),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if small_pill(ui, "отменить").clicked() {
+                                if small_pill(ui, tr("отменить", "cancel")).clicked() {
                                     self.upd.after_downloads = false;
                                     self.upd.phase = Phase::Available(rel.clone());
                                 }
-                                if small_pill(ui, "обновить сейчас")
+                                if small_pill(ui, tr("обновить сейчас", "update now"))
                                     .on_hover_text(
-                                        "загрузки прервутся и докачаются после перезапуска",
+                                        tr("загрузки прервутся и докачаются после перезапуска", "downloads pause and resume after restart"),
                                     )
                                     .clicked()
                                 {
@@ -534,8 +528,7 @@ impl App {
                     }
                     Phase::Installing(rel) => {
                         ui.label(
-                            RichText::new(format!(
-                                "устанавливаю версию {} — программа перезапустится…",
+                            RichText::new(tr_format!("устанавливаю версию {} — программа перезапустится…", "installing version {} — the app will restart…",
                                 rel.version
                             ))
                             .size(12.5)
@@ -545,16 +538,16 @@ impl App {
                     Phase::Failed { rel, err } => {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(format!("не удалось обновить: {err}"))
+                                RichText::new(tr_format!("не удалось обновить: {err}", "couldn't update: {err}"))
                                     .size(12.5)
                                     .color(c.err),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(ui, I_CLOSE, "скрыть").clicked() {
+                                if icon_button(ui, I_CLOSE, tr("скрыть", "hide")).clicked() {
                                     self.upd.later = true;
                                 }
                                 if let Some(rel) = rel {
-                                    if small_pill(ui, "повторить").clicked() {
+                                    if small_pill(ui, tr("повторить", "retry")).clicked() {
                                         self.upd.phase = Phase::Available(rel.clone());
                                         self.begin_update(rel);
                                     }
@@ -579,11 +572,11 @@ impl App {
         };
         egui::Modal::new(egui::Id::unique("update_ask")).show(ctx, |ui| {
             ui.set_width(360.0);
-            ui.label(heading(&format!("обновление до {}", rel.version), 18.0));
+            ui.label(heading(&tr_format!("обновление до {}", "update to {}", rel.version), 18.0));
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new("сейчас идут загрузки. обновление скачается сразу, а установится, когда они закончатся. можно и сейчас — прерванное докачается после перезапуска.")
+                    RichText::new(tr("сейчас идут загрузки. обновление скачается сразу, а установится, когда они закончатся. можно и сейчас — прерванное докачается после перезапуска.", "downloads are in progress. the update downloads now, then installs later, once they finish. you can install now — interrupted downloads resume after restart."))
                         .size(12.5)
                         .color(pal().muted),
                 )
@@ -591,17 +584,17 @@ impl App {
             );
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pill(ui, None, "после загрузок", true, true).clicked() {
+                if pill(ui, None, tr("после загрузок", "after downloads"), true, true).clicked() {
                     self.upd.ask = false;
                     self.upd.after_downloads = true;
                     self.download_update(rel.clone());
                 }
-                if pill(ui, None, "сейчас", false, true).clicked() {
+                if pill(ui, None, tr("сейчас", "now"), false, true).clicked() {
                     self.upd.ask = false;
                     self.upd.after_downloads = false;
                     self.download_update(rel.clone());
                 }
-                if pill(ui, None, "отмена", false, true).clicked() {
+                if pill(ui, None, tr("отмена", "cancel"), false, true).clicked() {
                     self.upd.ask = false;
                 }
             });
@@ -612,20 +605,19 @@ impl App {
     pub(crate) fn ui_update_rows(&mut self, ui: &mut egui::Ui) {
         let title = format!("{APP_NAME} {APP_VERSION}");
         let kind = match self.upd.platform {
-            Platform::WindowsSetup => "установленная версия: обновление ставится установщиком, тихо, без вопросов.",
-            _ => "версия без установки (portable): новые файлы распаковываются и заменяют старые после выхода программы.",
+            Platform::WindowsSetup => tr("установленная версия: обновление ставится установщиком, тихо, без вопросов.", "installed version: updates run through the installer, in the background, with no prompts."),
+            _ => tr("версия без установки (portable): новые файлы распаковываются и заменяют старые после выхода программы.", "standalone version (portable): new files are unpacked and replace the old ones after the app exits."),
         };
-        let tip = format!(
-            "{kind} программа скачивает обновление с github ({}), проверяет контрольную сумму sha-256 и перезапускается. настройки и очередь сохраняются.",
+        let tip = tr_format!("{kind} программа скачивает обновление с github ({}), проверяет контрольную сумму sha-256 и перезапускается. настройки и очередь сохраняются.", "{kind} the app downloads the update from github ({}), verifies the sha-256 checksum and restarts. your settings and queue are kept.",
             update::REPO
         );
         ui_kit::SettingCard::divider(ui);
         settings_ui::indexed_row(ui, &title, &tip, None, |ui| {
             let busy = self.upd.busy();
             let label = if matches!(self.upd.phase, Phase::Checking) {
-                "проверяю…"
+                tr("проверяю…", "checking…")
             } else {
-                "проверить обновления"
+                tr("проверить обновления", "check updates")
             };
             if ui_kit::Button::new(label)
                 .size(ui_kit::ButtonSize::Small)
@@ -641,7 +633,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(ui_kit::caption(&self.upd.msg, ui_kit::CaptionTone::Muted));
                 if let Phase::Available(rel) = self.upd.phase.clone() {
-                    if link(ui, "обновить").clicked() {
+                    if link(ui, tr("обновить", "update")).clicked() {
                         self.upd.later = false;
                         self.begin_update(rel);
                     }
@@ -650,13 +642,13 @@ impl App {
             ui.add_space(4.0);
         }
         ui_kit::SettingCard::divider(ui);
-        settings_ui::indexed_row(ui, "проверять обновления автоматически", "при запуске программы, не чаще раза в 6 часов. найдётся новая версия — на главной появится плашка, а если окно спрятано в трей — уведомление windows.", None, |ui| {
+        settings_ui::indexed_row(ui, tr("проверять обновления автоматически", "check for updates automatically"), tr("при запуске программы, не чаще раза в 6 часов. найдётся новая версия — на главной появится плашка, а если окно спрятано в трей — уведомление windows.", "at startup, no more than once every 6 hours. if there's an update — look for a banner on the main screen, or if the app is in the tray — a windows notification."), None, |ui| {
             if ui_kit::Switch::show(ui, &mut self.upd.prefs.auto) {
                 self.upd.prefs.save();
             }
         });
         ui_kit::SettingCard::divider(ui);
-        settings_ui::indexed_row(ui, "бета-версии", "предлагать и предварительные версии (pre-release на github): новое раньше, но возможны ошибки.", None, |ui| {
+        settings_ui::indexed_row(ui, tr("бета-версии", "beta releases"), tr("предлагать и предварительные версии (pre-release на github): новое раньше, но возможны ошибки.", "include preview builds (pre-release on github): get new features sooner, with a higher chance of bugs."), None, |ui| {
             if ui_kit::Switch::show(ui, &mut self.upd.prefs.beta) {
                 // другой набор версий — следующая проверка не ждёт 6 часов
                 self.upd.prefs.last_check = 0;

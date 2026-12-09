@@ -10,6 +10,8 @@ use vgd::appinfo::{APP_NAME, APP_VERSION};
 use vgd::downloader::{plan_existing, update_ytdlp, DlError, Downloader, Progress};
 use vgd::settings::{Settings, BROWSERS, EDIT_FORMATS};
 use vgd::sort::apply_plan;
+use vgd::i18n::tr;
+use vgd::tr_format;
 
 fn help(s: &Settings) -> String {
     format!(
@@ -162,7 +164,7 @@ fn parse() -> Result<Args, lexopt::Error> {
                 let v = p.value()?.string()?;
                 if !EDIT_FORMATS.iter().any(|(k, _)| *k == v) {
                     return Err(
-                        format!("--edit: ожидается none, h264 или prores, а не «{v}»").into(),
+                        tr_format!("--edit: ожидается none, h264 или prores, а не «{v}»", "--edit: expected none, h264 or prores, not «{v}»").into(),
                     );
                 }
                 a.edit = Some(v);
@@ -221,6 +223,7 @@ fn main() -> ExitCode {
     vgd::vk_web::install();
     vgd::khinsider_web::install();
     let mut s = Settings::load();
+    vgd::i18n::set(s.language);
     let a = match parse() {
         Ok(a) => a,
         Err(e) => {
@@ -229,15 +232,25 @@ fn main() -> ExitCode {
         }
     };
     if a.yandex {
-        return match vgd::yandex_acc::login(&|code, url| {
-            println!("Откройте {url} и введите код: {code}");
+        return match vgd::yandex_acc::login(&|code, url, _expires| {
+            println!(
+                "{}",
+                vgd::i18n::trf(
+                    "Откройте {url} и введите код: {code}",
+                    "open {url} and enter code: {code}",
+                    &[("url", url), ("code", code)],
+                )
+            );
             vgd::appinfo::open_url(url);
         }) {
             Ok(()) => {
                 let mut s2 = s.clone();
                 s2.yandex_acc = true;
                 s2.save();
-                println!("Вход в Яндекс Музыку выполнен.");
+                println!(
+                    "{}",
+                    tr("Вход в Яндекс Музыку выполнен.", "signed in to yandex music.")
+                );
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -295,7 +308,13 @@ fn main() -> ExitCode {
         return bench_run(&s, &a);
     }
     if a.bench_sources.is_some() || a.bench_format.is_some() || a.bench_keep_files {
-        eprintln!("vgd: --sources/--format/--keep-files работают только с подкомандой bench");
+        eprintln!(
+            "{}",
+            tr(
+                "vgd: --sources/--format/--keep-files работают только с подкомандой bench",
+                "vgd: --sources/--format/--keep-files are only valid with the bench subcommand"
+            )
+        );
         return ExitCode::from(2);
     }
     if let Some(dir) = &a.watch {
@@ -304,7 +323,7 @@ fn main() -> ExitCode {
     }
     if a.update {
         if let Err(e) = update_ytdlp(&|m| println!("{m}")) {
-            eprintln!("Не удалось обновить yt-dlp: {e}");
+            eprintln!("{}: {e}", tr("Не удалось обновить yt-dlp", "couldn't update yt-dlp"));
             return ExitCode::FAILURE;
         }
         if a.urls.is_empty() {
@@ -335,7 +354,14 @@ fn main() -> ExitCode {
         let mut order = Vec::new();
         for key in list.split(',').map(str::trim).filter(|k| !k.is_empty()) {
             if !vgd::accounts::SOURCES.iter().any(|(k, _)| *k == key) {
-                eprintln!("vgd: неизвестный источник «{key}»");
+                eprintln!(
+                    "{}",
+                    vgd::i18n::trf(
+                        "vgd: неизвестный источник «{key}»",
+                        "vgd: unknown source «{key}»",
+                        &[("key", key)],
+                    )
+                );
                 return ExitCode::from(2);
             }
             if !order.iter().any(|k| k == key) {
@@ -343,7 +369,13 @@ fn main() -> ExitCode {
             }
         }
         if order.is_empty() {
-            eprintln!("vgd: --source-priority: список источников пуст");
+            eprintln!(
+                "{}",
+                tr(
+                    "vgd: --source-priority: список источников пуст",
+                    "vgd: --source-priority: empty source list"
+                )
+            );
             return ExitCode::from(2);
         }
         s.music_order = order;
@@ -429,7 +461,7 @@ fn main() -> ExitCode {
                 println!(
                     "\n{}",
                     if m.is_empty() {
-                        "Отменено.".to_string()
+                        tr("Отменено.", "canceled.").to_string()
                     } else {
                         m
                     }
@@ -454,11 +486,24 @@ fn main() -> ExitCode {
 /// путём, что и основной режим скачивания, поэтому здесь повторно не нужны.
 fn bench_run(s: &Settings, a: &Args) -> ExitCode {
     let Some(url) = a.urls.first() else {
-        eprintln!("vgd bench: нужна ссылка на плейлист или vgdlist:путь");
+        eprintln!(
+            "{}",
+            tr(
+                "vgd bench: нужна ссылка на плейлист или vgdlist:путь",
+                "vgd bench: enter a playlist link or vgdlist:path"
+            )
+        );
         return ExitCode::from(2);
     };
     if a.urls.len() > 1 {
-        eprintln!("vgd bench: беру только первую ссылку — «{url}»");
+        eprintln!(
+            "{}",
+            vgd::i18n::trf(
+                "vgd bench: беру только первую ссылку — «{url}»",
+                "vgd bench: using only the first link — «{url}»",
+                &[("url", url)],
+            )
+        );
     }
     let sources = match &a.bench_sources {
         Some(csv) => match vgd::bench::parse_sources(csv) {

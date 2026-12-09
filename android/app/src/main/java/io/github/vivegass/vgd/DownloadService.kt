@@ -97,12 +97,12 @@ class DownloadService : Service() {
     /** Лимит службы (dataSync 6 ч/сутки; specialUse — по решению системы): очередь не трогаем —
      *  планирование живёт в ядре; восстановление FGS через персистентный WorkManager-запрос. */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Vgd.addLog("Android ограничил фоновую службу — восстановление загрузок поставлено в очередь WorkManager.")
+        Vgd.addLog(T("Android ограничил фоновую службу — восстановление загрузок поставлено в очередь WorkManager.", "Android limited the background service — download recovery was queued in WorkManager."))
         try {
             DownloadRecovery.schedule(this)
         } catch (e: Throwable) {
             // WorkManager недоступен/не готов — загрузки в ядре продолжатся, но без FGS; не роняем службу.
-            Vgd.addLog("Ошибка: восстановление после лимита: ${e.text()}")
+            Vgd.addLog(T("Ошибка: восстановление после лимита: ${e.text()}", "Error: Recovery after service limit: ${e.text()}"))
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

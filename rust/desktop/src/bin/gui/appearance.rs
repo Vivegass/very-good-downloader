@@ -1,7 +1,9 @@
 //! Настройки → «оформление»: выбор темы и редактор своих тем (файлы в папке themes).
 
 use super::*;
+use vgd::i18n::tr;
 use vgd::theme::{free_stem_in, read_from, slug, write_to, FILE_PREFIX, FONTS, ICON_SETS};
+use vgd::tr_format;
 
 /// Состояние редактора тем.
 #[derive(Default)]
@@ -96,7 +98,7 @@ impl App {
             Ok(t) => {
                 self.theme = t;
                 self.themes.name_for.clear();
-                self.themes.msg = "файл темы изменён — применено".into();
+                self.themes.msg = tr("файл темы изменён — применено", "theme file changed — applied").into();
                 apply_theme(ctx, &self.theme);
             }
             Err(e) => self.themes.msg = e,
@@ -134,7 +136,7 @@ impl App {
         }
 
         card(ui, |ui| {
-            row(ui, "тема", "встроенные темы не меняются. своя тема — файл в папке тем: им можно поделиться (кнопка «экспорт») или взять чужой («импорт»).", |ui| {
+            row(ui, tr("тема", "theme"), tr("встроенные темы не меняются. своя тема — файл в папке тем: им можно поделиться (кнопка «экспорт») или взять чужой («импорт»).", "built-in themes can't be edited. a custom theme — a file in the themes folder: share yours (click «export») or add someone else's (click «import»)."), |ui| {
                 let mut pick: Option<(String, Theme)> = None;
                 let r = egui::ComboBox::from_id_salt("theme_pick")
                     .selected_text(RichText::new(&self.theme.name).size(12.5))
@@ -165,35 +167,35 @@ impl App {
                 }
             });
             divider(ui);
-            row(ui, "свои темы", "«создать» — копия текущей темы: в ней можно менять цвета, скругление, шрифт и значки. раскладка (навигация сверху/снизу, вид карточек и кнопок, фон-градиент, размер шрифта) задаётся в файле темы — в папке тем лежит пример со всеми полями и пояснениями. «импорт» — добавить тему из файла .json.", |ui| {
-                if small_pill(ui, "папка тем").clicked() {
+            row(ui, tr("свои темы", "custom themes"), tr("«создать» — копия текущей темы: в ней можно менять цвета, скругление, шрифт и значки. раскладка (навигация сверху/снизу, вид карточек и кнопок, фон-градиент, размер шрифта) задаётся в файле темы — в папке тем лежит пример со всеми полями и пояснениями. «импорт» — добавить тему из файла .json.", "«create» — copies the active theme: change its colors, corner radius, font and icons. layout (top/bottom navigation, card and button style, background gradient, font size) is defined in the theme file — the themes folder has an annotated example with every field. «import» — add a theme from a .json file."), |ui| {
+                if small_pill(ui, tr("папка тем", "themes folder")).clicked() {
                     let dir = theme::dir();
                     theme::ensure_example(&dir);
                     if let Err(e) = theme::guide::ensure(&dir) {
-                        self.themes.msg = format!("не записать инструкцию: {e}");
+                        self.themes.msg = tr_format!("не записать инструкцию: {e}", "couldn't write the guide: {e}");
                     }
                     open_path(&dir);
                     self.themes.customs = None;
                 }
-                if small_pill(ui, "импорт…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("тема", &["json"]).pick_file() {
+                if small_pill(ui, tr("импорт…", "import…")).clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter(tr("тема", "theme"), &["json"]).pick_file() {
                         match read_from(&p) {
                             Ok(t) => {
-                                self.themes.msg = format!("тема «{}» добавлена", t.name);
+                                self.themes.msg = tr_format!("тема «{}» добавлена", "theme «{}» added", t.name);
                                 self.add_custom_theme(&ctx, t);
                             }
                             Err(e) => self.themes.msg = e,
                         }
                     }
                 }
-                if small_pill(ui, "создать").clicked() {
+                if small_pill(ui, tr("создать", "create")).clicked() {
                     let mut t = self.theme.clone();
                     t.name = if custom.is_some() { format!("{} копия", t.name) } else { format!("моя {}", t.name) };
                     self.themes.msg.clear();
                     self.add_custom_theme(&ctx, t);
                 }
                 if let Some(stem) = custom.as_deref() {
-                    let del = if self.themes.confirm_delete { "точно удалить?" } else { "удалить" };
+                    let del = if self.themes.confirm_delete { tr("точно удалить?", "delete?") } else { tr("удалить", "delete") };
                     if small_pill(ui, del).clicked() {
                         if self.themes.confirm_delete {
                             self.delete_theme(&ctx, stem);
@@ -210,7 +212,7 @@ impl App {
             ui.add(egui::Label::new(RichText::new(e).size(11.5).color(pal().err)).wrap());
         }
         if !self.themes.errors.is_empty() {
-            hint(ui, "исправьте файл и нажмите на список тем — он перечитается. как читать ошибку — в «КАК СДЕЛАТЬ ТЕМУ.html» в папке тем.");
+            hint(ui, tr("исправьте файл и нажмите на список тем — он перечитается. как читать ошибку — в «КАК СДЕЛАТЬ ТЕМУ.html» в папке тем.", "fix the file and click the theme list — it will reload. for help reading errors — see «КАК СДЕЛАТЬ ТЕМУ.html» in the themes folder."));
         }
 
         // Живая песочница ui_kit: все состояния локальны и не попадают в Settings.
@@ -218,7 +220,7 @@ impl App {
         ui_kit::Disclosure::show(
             ui,
             egui::Id::unique("ui-kit-sandbox"),
-            "показать песочницу компонентов",
+            tr("показать песочницу компонентов", "show component sandbox"),
             &mut self.themes.sandbox_open,
             |ui| {
                 ui_kit::SettingCard::show(ui, |ui| {
@@ -244,15 +246,15 @@ impl App {
                     });
                     ui_kit::SettingCard::divider(ui);
                     ui.label(ui_kit::text(
-                        "заголовок раздела",
+                        tr("заголовок раздела", "section heading"),
                         ui_kit::TextRole::SectionHeader,
                     ));
                     ui.label(ui_kit::text(
-                        "основной текст · 13,5 px",
+                        tr("основной текст · 13,5 px", "body text · 13,5 px"),
                         ui_kit::TextRole::Body,
                     ));
                     ui.label(ui_kit::caption(
-                        "подпись и метаданные · 12 px",
+                        tr("подпись и метаданные · 12 px", "caption and metadata · 12 px"),
                         ui_kit::CaptionTone::Muted,
                     ));
                 });
@@ -260,39 +262,39 @@ impl App {
 
                 ui_kit::SettingCard::show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui_kit::Button::new("главная")
+                        ui_kit::Button::new(tr("главная", "primary"))
                             .icon(I_DOWNLOAD)
                             .variant(ui_kit::ButtonVariant::Primary)
                             .size(ui_kit::ButtonSize::Hero)
                             .show(ui);
-                        ui_kit::Button::new("обычная")
+                        ui_kit::Button::new(tr("обычная", "secondary"))
                             .icon(I_PASTE)
                             .variant(ui_kit::ButtonVariant::Secondary)
                             .show(ui);
-                        ui_kit::Button::new("тональная")
+                        ui_kit::Button::new(tr("тональная", "tonal"))
                             .variant(ui_kit::ButtonVariant::Tonal)
                             .show(ui);
-                        ui_kit::Button::new("незаметная")
+                        ui_kit::Button::new(tr("незаметная", "ghost"))
                             .variant(ui_kit::ButtonVariant::Ghost)
                             .show(ui);
-                        ui_kit::Button::new("контурная")
+                        ui_kit::Button::new(tr("контурная", "outline"))
                             .variant(ui_kit::ButtonVariant::Outline)
                             .show(ui);
-                        ui_kit::Button::new("маленькая")
+                        ui_kit::Button::new(tr("маленькая", "small"))
                             .size(ui_kit::ButtonSize::Small)
                             .show(ui);
-                        ui_kit::Button::new("недоступно").enabled(false).show(ui);
-                        ui_kit::Button::new("закрыть")
+                        ui_kit::Button::new(tr("недоступно", "disabled")).enabled(false).show(ui);
+                        ui_kit::Button::new(tr("закрыть", "close"))
                             .icon(I_CLOSE)
                             .variant(ui_kit::ButtonVariant::IconSmall)
-                            .tooltip("закрыть")
+                            .tooltip(tr("закрыть", "close"))
                             .show(ui);
                     });
                     ui_kit::SettingCard::divider(ui);
                     let search_output = ui_kit::SearchBar::new(
                         egui::Id::unique("ui-kit-preview-search"),
                         &mut self.themes.preview_search,
-                        "поиск по настройкам",
+                        tr("поиск по настройкам", "search settings"),
                     )
                     .icon(I_SEARCH)
                     .show(ui);
@@ -301,26 +303,26 @@ impl App {
                     let omnibox_output = ui_kit::SearchBar::omnibox(
                         egui::Id::unique("ui-kit-preview-omnibox"),
                         &mut self.themes.preview_omnibox,
-                        "ссылка или название трека",
+                        tr("ссылка или название трека", "link or track name"),
                     )
                     .icon(I_LINK)
                     .show(ui);
                     let _ = omnibox_output.response.changed() || omnibox_output.cleared;
                     ui_kit::SettingCard::divider(ui);
                     let options = vec![
-                        (0_u32, "макс".to_string()),
+                        (0_u32, tr("макс", "max").to_string()),
                         (2160_u32, "4k".to_string()),
                         (1080_u32, "1080p".to_string()),
                     ];
-                    ui_kit::SettingRow::new("качество видео").show_segmented(
+                    ui_kit::SettingRow::new(tr("качество видео", "video quality")).show_segmented(
                         ui,
                         &mut self.themes.preview_segment,
                         &options,
                     );
                     let mut chips = [
-                        ("видео", self.themes.preview_chips[0]),
-                        ("музыка", self.themes.preview_chips[1]),
-                        ("готовые", self.themes.preview_chips[2]),
+                        (tr("видео", "video"), self.themes.preview_chips[0]),
+                        (tr("музыка", "music"), self.themes.preview_chips[1]),
+                        (tr("готовые", "done"), self.themes.preview_chips[2]),
                     ];
                     ui_kit::FilterChips::show(ui, &mut chips);
                     self.themes.preview_chips = [chips[0].1, chips[1].1, chips[2].1];
@@ -328,54 +330,54 @@ impl App {
                 ui.add_space(ui_kit::Spacing::current().md);
 
                 ui_kit::SettingCard::show(ui, |ui| {
-                    ui_kit::SettingRow::new("папка загрузок")
+                    ui_kit::SettingRow::new(tr("папка загрузок", "download folder"))
                         .caption("E:\\music")
-                        .help("путь к папке и действия выровнены по общей оси строки")
+                        .help(tr("путь к папке и действия выровнены по общей оси строки", "the folder path and actions line up on the same axis"))
                         .show(ui, |ui| {
-                            ui_kit::Button::new("открыть")
+                            ui_kit::Button::new(tr("открыть", "open"))
                                 .size(ui_kit::ButtonSize::Small)
                                 .show(ui);
-                            ui_kit::Button::new("выбрать")
+                            ui_kit::Button::new(tr("выбрать", "choose"))
                                 .size(ui_kit::ButtonSize::Small)
                                 .show(ui);
                         });
                     ui_kit::SettingCard::divider(ui);
-                    ui_kit::SettingRow::new("автоматическая проверка")
-                        .caption("спокойный M3 Switch без дополнительного акцента")
+                    ui_kit::SettingRow::new(tr("автоматическая проверка", "auto-check"))
+                        .caption(tr("спокойный M3 Switch без дополнительного акцента", "subtle m3 switch with no extra accent"))
                         .show_switch(ui, &mut self.themes.preview_switch);
                     ui_kit::SettingCard::divider(ui);
                     ui.horizontal_wrapped(|ui| {
-                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, "готово").show(ui);
-                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Warn, "внимание").show(ui);
-                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Error, "ошибка").show(ui);
-                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "ожидание").show(ui);
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, tr("готово", "done")).show(ui);
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Warn, tr("внимание", "caution")).show(ui);
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Error, tr("ошибка", "error")).show(ui);
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, tr("ожидание", "waiting")).show(ui);
                     });
                 });
                 ui.add_space(ui_kit::Spacing::current().xl);
 
                 ui.label(ui_kit::text(
-                    "навигация m3 pill",
+                    tr("навигация m3 pill", "m3 pill navigation"),
                     ui_kit::TextRole::SectionHeader,
                 ));
-                let labels = ["скачать", "подписки", "настройки", "журнал"];
+                let labels = [tr("скачать", "download"), tr("подписки", "subscriptions"), tr("настройки", "settings"), tr("журнал", "log")];
                 let safe_width = ui_kit::nav_safe_width(ui, pal().lay.nav_width, &labels);
                 ui.label(ui_kit::caption(
                     format!("safe zone: {safe_width:.0} px"),
                     ui_kit::CaptionTone::Faint,
                 ));
                 ui.horizontal_wrapped(|ui| {
-                    ui_kit::NavPillItem::new(I_DOWNLOAD, "скачать", true).show(ui);
-                    ui_kit::NavPillItem::new(I_SUBS, "подписки", false).show(ui);
-                    ui_kit::NavPillItem::new(I_SETTINGS, "настройки", false).show(ui);
+                    ui_kit::NavPillItem::new(I_DOWNLOAD, tr("скачать", "download"), true).show(ui);
+                    ui_kit::NavPillItem::new(I_SUBS, tr("подписки", "subscriptions"), false).show(ui);
+                    ui_kit::NavPillItem::new(I_SETTINGS, tr("настройки", "settings"), false).show(ui);
                 });
                 ui.add_space(ui_kit::Spacing::current().md);
 
                 ui.label(ui_kit::text(
-                    "перетаскиваемый список",
+                    tr("перетаскиваемый список", "reorderable list"),
                     ui_kit::TextRole::SectionHeader,
                 ));
                 if self.themes.preview_reorder.is_empty() {
-                    self.themes.preview_reorder = ["видео", "музыка", "подписки", "архив"]
+                    self.themes.preview_reorder = [tr("видео", "video"), tr("музыка", "music"), tr("подписки", "subscriptions"), tr("архив", "archive")]
                         .into_iter()
                         .map(String::from)
                         .collect();
@@ -403,14 +405,14 @@ impl App {
         ui.add_space(6.0);
         let mut changed = false;
         card(ui, |ui| {
-            row(ui, "название", "", |ui| {
-                if small_pill(ui, "сохранить").clicked() {
+            row(ui, tr("название", "name"), "", |ui| {
+                if small_pill(ui, tr("сохранить", "save")).clicked() {
                     self.rename_theme(&stem);
                 }
                 ui_kit::CompactInput::new(
                     egui::Id::unique("theme-name"),
                     &mut self.themes.name_edit,
-                    "название",
+                    tr("название", "name"),
                 )
                 .width(180.0)
                 .show(ui);
@@ -418,8 +420,8 @@ impl App {
             divider(ui);
             row(
                 ui,
-                "скругление углов",
-                "0 — квадратные углы, 1 — как в тёмной теме, 3 — совсем круглые.",
+                tr("скругление углов", "corner radius"),
+                tr("0 — квадратные углы, 1 — как в тёмной теме, 3 — совсем круглые.", "0 — square corners, 1 — like the dark theme, 3 — fully rounded."),
                 |ui| {
                     // справа налево: число, левее — ползунок
                     ui.label(
@@ -433,7 +435,7 @@ impl App {
                 },
             );
             divider(ui);
-            row(ui, "шрифт", "", |ui| {
+            row(ui, tr("шрифт", "font"), "", |ui| {
                 let opts: Vec<(String, String)> = FONTS
                     .iter()
                     .map(|(k, l)| (k.to_string(), l.to_string()))
@@ -445,8 +447,8 @@ impl App {
             divider(ui);
             row(
                 ui,
-                "значки",
-                "«тонкие» — значки windows (segoe mdl2), «символы» — обычные знаки ↓ ⚙ ☰ ✕.",
+                tr("значки", "icons"),
+                tr("«тонкие» — значки windows (segoe mdl2), «символы» — обычные знаки ↓ ⚙ ☰ ✕.", "«thin» — windows icons (segoe mdl2), «symbols» — plain characters ↓ ⚙ ☰ ✕."),
                 |ui| {
                     let opts: Vec<(String, String)> = ICON_SETS
                         .iter()
@@ -460,7 +462,7 @@ impl App {
             divider(ui);
             ui.add_space(8.0);
             ui.label(
-                RichText::new("цвета — щелчок по квадратику открывает пипетку")
+                RichText::new(tr("цвета — щелчок по квадратику открывает пипетку", "colors — click a swatch to open the color picker"))
                     .size(12.0)
                     .color(pal().muted),
             );
@@ -485,16 +487,16 @@ impl App {
                 });
             ui.add_space(6.0);
             divider(ui);
-            row(ui, "файл темы", "одна тема — один файл .json: его можно отправить другу, а он добавит его кнопкой «импорт».", |ui| {
-                if small_pill(ui, "экспорт…").clicked() {
+            row(ui, tr("файл темы", "theme file"), tr("одна тема — один файл .json: его можно отправить другу, а он добавит его кнопкой «импорт».", "one theme — one .json file: send it to a friend, who can add it with «import»."), |ui| {
+                if small_pill(ui, tr("экспорт…", "export…")).clicked() {
                     self.flush_theme();
                     if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("тема", &["json"])
+                        .add_filter(tr("тема", "theme"), &["json"])
                         .set_file_name(format!("{}.json", slug(&self.theme.name)))
                         .save_file()
                     {
                         self.themes.msg = match write_to(&p, &self.theme) {
-                            Ok(()) => format!("сохранено: {}", p.display()),
+                            Ok(()) => tr_format!("сохранено: {}", "saved: {}", p.display()),
                             Err(e) => e,
                         };
                     }
@@ -547,11 +549,11 @@ impl App {
         let path = theme::dir().join(format!("{stem}.json"));
         match std::fs::remove_file(&path) {
             Ok(()) => {
-                self.themes.msg = format!("тема «{}» удалена", self.theme.name);
+                self.themes.msg = tr_format!("тема «{}» удалена", "theme «{}» deleted", self.theme.name);
                 self.themes.customs = None;
                 self.select_theme(ctx, "", theme::dark());
             }
-            Err(e) => self.themes.msg = format!("не удалить {}: {e}", path.display()),
+            Err(e) => self.themes.msg = tr_format!("не удалить {}: {e}", "couldn't delete {}: {e}", path.display()),
         }
     }
 }
