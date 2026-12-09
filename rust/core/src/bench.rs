@@ -27,6 +27,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::accounts;
 use crate::music::Track;
 use crate::settings::Settings;
+use crate::i18n::tr;
+use crate::tr_format;
 
 // ---------------------------------------------------------------------------
 // Конфигурация и фазы
@@ -45,8 +47,7 @@ impl BenchFormat {
         match s.trim().to_ascii_lowercase().as_str() {
             "flac" => Ok(Self::Flac),
             "as-is" | "best" | "asis" => Ok(Self::AsIs),
-            other => Err(format!(
-                "--format: ожидается flac или as-is, а не «{other}»"
+            other => Err(tr_format!("--format: ожидается flac или as-is, а не «{other}»", "--format: expected flac or as-is, not «{other}»"
             )),
         }
     }
@@ -452,21 +453,21 @@ pub fn source_available(s: &Settings, key: &str) -> bool {
 
 pub fn inactive_reason(s: &Settings, key: &str) -> String {
     match key {
-        "vk" => "не выполнен вход VK или поиск VK выключен".to_string(),
-        "yandex" => "не выполнен вход Яндекс Музыки или источник выключен".to_string(),
-        "zvuk" => "нет токена «Звука» (zvuk_token)".to_string(),
-        "khinsider" => "проверка Cloudflare не пройдена (state != ready)".to_string(),
+        "vk" => tr("не выполнен вход VK или поиск VK выключен", "not signed in to VK or VK search is off").to_string(),
+        "yandex" => tr("не выполнен вход Яндекс Музыки или источник выключен", "not signed in to Yandex Music or source is off").to_string(),
+        "zvuk" => tr("нет токена «Звука» (zvuk_token)", "no «Zvuk» token (zvuk_token)").to_string(),
+        "khinsider" => tr("проверка Cloudflare не пройдена (state != ready)", "Cloudflare check incomplete (state != ready)").to_string(),
         "soulseek" => {
             if cfg!(feature = "p2p") {
-                "нет входа Soulseek (username/password)".to_string()
+                tr("нет входа Soulseek (username/password)", "not signed in to Soulseek (username/password)").to_string()
             } else {
-                "P2P нет в этой сборке".to_string()
+                tr("P2P нет в этой сборке", "P2P unavailable in this build").to_string()
             }
         }
-        "trackers" => "P2P нет в этой сборке".to_string(),
+        "trackers" => tr("P2P нет в этой сборке", "P2P unavailable in this build").to_string(),
         _ => {
             let _ = s;
-            "источник недоступен в этой конфигурации".to_string()
+            tr("источник недоступен в этой конфигурации", "source unavailable in this configuration").to_string()
         }
     }
 }
@@ -476,8 +477,7 @@ pub fn parse_sources(csv: &str) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for k in csv.split(',').map(str::trim).filter(|k| !k.is_empty()) {
         if !accounts::SOURCES.iter().any(|(key, _)| *key == k) {
-            return Err(format!(
-                "неизвестный источник «{k}»; доступные: {}",
+            return Err(tr_format!("неизвестный источник «{k}»; доступные: {}", "unknown source «{k}»; available: {}",
                 accounts::SOURCES
                     .iter()
                     .map(|(key, _)| *key)
@@ -490,7 +490,7 @@ pub fn parse_sources(csv: &str) -> Result<Vec<String>, String> {
         }
     }
     if out.is_empty() {
-        return Err("--sources: список источников пуст".into());
+        return Err(tr("--sources: список источников пуст", "--sources: empty source list").into());
     }
     Ok(out)
 }
@@ -997,8 +997,7 @@ fn fmt_ms(v: &Value) -> String {
 pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
     let mut md = String::new();
     md.push_str("# Бенчмарк источников Very Good Downloader\n\n");
-    md.push_str(&format!(
-        "- Список: `{}`\n- Режим запроса: **{}**\n- Треков в прогоне: {}\n- Записей: {}\n\n",
+    md.push_str(&tr_format!("- Список: `{}`\\n- Режим запроса: **{}**\\n- Треков в прогоне: {}\\n- Записей: {}\\n\\n", "- List: `{}`\\n- Requested format: **{}**\\n- Tracks tested: {}\\n- Records: {}\\n\\n",
         summary["label"].as_str().unwrap_or(""),
         summary["format"].as_str().unwrap_or(""),
         fmt_num(&summary["tracks_total"]),
@@ -1101,10 +1100,10 @@ pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
     }
     md.push_str("| Фаза | p50 | p90 | max |\n|---|---:|---:|---:|\n");
     for (label, key) in [
-        ("Спектральная анти-фейк проверка", "anti_fake"),
-        ("Сверка отпечатка кандидата", "fingerprint"),
-        ("Перекодирование/ремукс ffmpeg", "remux_encode"),
-        ("Вшивание тегов и .lrc", "tagging"),
+        (tr("Спектральная анти-фейк проверка", "Spectrum check"), "anti_fake"),
+        (tr("Сверка отпечатка кандидата", "Verify candidate fingerprint"), "fingerprint"),
+        (tr("Перекодирование/ремукс ffmpeg", "ffmpeg encode/remux"), "remux_encode"),
+        (tr("Вшивание тегов и .lrc", "Embed tags and .lrc"), "tagging"),
     ] {
         let p = &cpu[key];
         md.push_str(&format!(
@@ -1115,15 +1114,13 @@ pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
             fmt_ms(&p["max_ms"]),
         ));
     }
-    md.push_str(&format!(
-        "\nДоля CPU-постобработки от активного времени скачанных файлов: **{:.1}%** (сеть и поиск — остальное).\n\n",
+    md.push_str(&tr_format!("\\nДоля CPU-постобработки от активного времени скачанных файлов: **{:.1}%** (сеть и поиск — остальное).\\n\\n", "\\nCPU post-processing share of active time for downloaded files: **{:.1}%** (the rest is network and search time — combined).\\n\\n",
         cpu["cpu_share_pct_of_downloaded"].as_f64().unwrap_or(0.0)
     ));
 
     let ex = &summary["exclusivity"];
     md.push_str("## 3. Эксклюзивность и пересечения (Exclusivity & Tournament)\n\n");
-    md.push_str(&format!(
-        "- Треков, найденных хотя бы где-то честно: **{}** из {}\n- Треков, где источники отдали разное качество (разные битность/частота): **{}** — турнирный режим Hi-Res здесь окупается.\n",
+    md.push_str(&tr_format!("- Треков, найденных хотя бы где-то честно: **{}** из {}\\n- Треков, где источники отдали разное качество (разные битность/частота): **{}** — турнирный режим Hi-Res здесь окупается.\\n", "- Tracks with a genuine match, on at least one source: **{}** of {}\\n- Tracks where quality varied, depending on the source (bit depth/sample rate): **{}** — the Hi-Res shootout pays off here.\\n",
         fmt_num(&ex["tracks_with_any_ok"]),
         fmt_num(&summary["tracks_total"]),
         fmt_num(&ex["tracks_with_divergent_quality"]),
@@ -1153,12 +1150,10 @@ pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
             .unwrap_or_default()
     };
     md.push_str("## 4. Рекомендации по каскаду (по цифрам прогона)\n\n");
-    md.push_str(&format!(
-        "- **Пресет «Высокий» (`music_order`)** — сортировка по `AuthenticHitRate / p50_active_sec`:\n\n  `{}`\n",
+    md.push_str(&tr_format!("- **Пресет «Высокий» (`music_order`)** — сортировка по `AuthenticHitRate / p50_active_sec`:\\n\\n  `{}`\\n", "- **«high» preset (`music_order`)** — ranked by `AuthenticHitRate / p50_active_sec`:\\n\\n  `{}`\\n",
         join_keys(&rec["high_order"])
     ));
-    md.push_str(&format!(
-        "- **Пресет «Средний»** (преимущественно lossy-источники с ненулевым hit, до 6):\n\n  `{}`\n",
+    md.push_str(&tr_format!("- **Пресет «Средний»** (преимущественно lossy-источники с ненулевым hit, до 6):\\n\\n  `{}`\\n", "- **«medium» preset** (mostly lossy sources with at least one hit, up to 6):\\n\\n  `{}`\\n",
         join_keys(&rec["medium_pool"])
     ));
     if rec["hires_fallback_lossless_only"]
@@ -1275,7 +1270,7 @@ pub fn run_bench(
         tracks.truncate(lim);
     }
     if tracks.is_empty() {
-        return Err("в списке нет треков".into());
+        return Err(tr("в списке нет треков", "no tracks in the list").into());
     }
     std::fs::create_dir_all(&opts.out_dir).map_err(|e| format!("--out: {e}"))?;
     let tmp_root = opts.out_dir.join("tmp");
@@ -1344,8 +1339,7 @@ pub fn run_bench(
     for key in &active_sources {
         let rtt = measure_baseline_rtt_ms(key);
         baselines.insert(key.clone(), rtt);
-        log(format!(
-            "[bench] baseline RTT {key} ({}): {} мс",
+        log(tr_format!("[bench] baseline RTT {key} ({}): {} мс", "[bench] baseline RTT {key} ({}): {} ms",
             baseline_host(key),
             rtt.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
         ));
@@ -1492,11 +1486,10 @@ pub fn run_bench(
 
                     if fake {
                         rec.outcome = OUT_FAKE.into();
-                        rec.fail_reason = "flac пережат из lossy (спектр)".into();
+                        rec.fail_reason = tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)").into();
                     } else if sim.is_some_and(|s| s < crate::fingerprint::SAME_MIN) {
                         rec.outcome = OUT_FP.into();
-                        rec.fail_reason = format!(
-                            "звук не совпал с оригиналом (сходство {:.0}%)",
+                        rec.fail_reason = tr_format!("звук не совпал с оригиналом (сходство {:.0}%)", "audio didn't match the original (similarity {:.0}%)",
                             sim.unwrap() * 100.0
                         );
                     } else {
@@ -1560,8 +1553,7 @@ pub fn run_bench(
         } else {
             format!(" | ETA {eta}")
         };
-        log(format!(
-            "[Трек {track_idx}/{total_tracks}: {}] {}{eta_part}",
+        log(tr_format!("[Трек {track_idx}/{total_tracks}: {}] {}{eta_part}", "[track {track_idx}/{total_tracks}: {}] {}{eta_part}",
             want.display(),
             track_notes.join(" | ")
         ));

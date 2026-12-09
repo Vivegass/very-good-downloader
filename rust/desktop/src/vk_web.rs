@@ -19,6 +19,8 @@ use vgd_core::vk::VkBackend;
 pub use vgd_core::vk::VkHit;
 
 use vgd_core::vk::AGENT_JS;
+use crate::i18n::tr;
+use crate::tr_format;
 
 fn webview_dir() -> PathBuf {
     data_dir().join("webview2")
@@ -53,7 +55,7 @@ fn gui_exe() -> Option<PathBuf> {
 
 /// Открыть окно входа в VK (пользователь входит сам, на странице vk.com).
 pub fn open_login() -> Result<(), String> {
-    let exe = gui_exe().ok_or("не найдено окно программы")?;
+    let exe = gui_exe().ok_or(tr("не найдено окно программы", "app window not found"))?;
     std::process::Command::new(exe)
         .arg("--vk-login")
         .spawn()
@@ -75,14 +77,14 @@ static AGENT: Mutex<Option<Agent>> = Mutex::new(None);
 static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
 fn start_agent() -> Result<Agent, String> {
-    let exe = gui_exe().ok_or("не найдено окно программы для поиска в VK")?;
+    let exe = gui_exe().ok_or(tr("не найдено окно программы для поиска в VK", "app window for vk search not found"))?;
     let mut child = command(exe)
         .arg("--vk-agent")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("не запустился поиск VK: {e}"))?;
+        .map_err(|e| tr_format!("не запустился поиск VK: {e}", "couldn't start vk search: {e}"))?;
     let stdin = child.stdin.take().ok_or("нет stdin")?;
     let stdout = child.stdout.take().ok_or("нет stdout")?;
     let (tx, rx) = channel();
@@ -112,13 +114,13 @@ fn start_agent() -> Result<Agent, String> {
                 }
                 if v["logged"].as_bool() == Some(false) {
                     let _ = a.child.kill();
-                    return Err("нет входа в VK — «настройки → музыка → войти в VK»".into());
+                    return Err(tr("нет входа в VK — «настройки → музыка → войти в VK»", "not signed in to vk — «settings → music → vk sign-in»").into());
                 }
             }
             Ok(_) => {}
             Err(_) => {
                 let _ = a.child.kill();
-                return Err("страница VK не загрузилась (нет связи или нужен WebView2)".into());
+                return Err(tr("страница VK не загрузилась (нет связи или нужен WebView2)", "vk page didn't load (offline or webview2 required)").into());
             }
         }
     }
@@ -185,7 +187,7 @@ fn call(mut req: Value) -> Result<Vec<VkHit>, String> {
         .is_err()
     {
         *guard = None;
-        return Err("поиск VK прервался".into());
+        return Err(tr("поиск VK прервался", "vk search was interrupted").into());
     }
     let end = Instant::now() + Duration::from_secs(30);
     loop {
@@ -216,7 +218,7 @@ fn call(mut req: Value) -> Result<Vec<VkHit>, String> {
             Err(_) => {
                 let _ = a.child.kill();
                 *guard = None;
-                return Err("VK не ответил за 30 с".into());
+                return Err(tr("VK не ответил за 30 с", "vk didn't respond within 30 s").into());
             }
         }
     }
@@ -239,7 +241,7 @@ pub fn run_window(login: bool) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
-        .with_title("Вход в VK — Very Good Downloader")
+        .with_title(tr("Вход в VK — Very Good Downloader", "vk sign-in — very good downloader"))
         .with_inner_size(tao::dpi::LogicalSize::new(960.0, 760.0))
         .with_visible(login)
         .build(&event_loop)

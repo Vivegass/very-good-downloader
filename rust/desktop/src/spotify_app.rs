@@ -11,6 +11,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::appinfo::{command, vtuple};
+use crate::i18n::tr;
+use crate::tr_format;
 
 /// Само расширение (вшито в программу).
 pub const EXTENSION_JS: &str = include_str!("../../../spicetify/vgd.js");
@@ -94,7 +96,7 @@ fn run(exe: &Path, args: &[&str], log: &dyn Fn(String)) -> Result<String, String
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("не удалось запустить spicetify: {e}"))?;
+        .map_err(|e| tr_format!("не удалось запустить spicetify: {e}", "couldn't start spicetify: {e}"))?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&o.stdout),
@@ -112,7 +114,7 @@ fn run(exe: &Path, args: &[&str], log: &dyn Fn(String)) -> Result<String, String
             .lines()
             .rev()
             .find(|l| !l.trim().is_empty())
-            .unwrap_or("ошибка")
+            .unwrap_or(tr("ошибка", "error"))
             .trim()
             .to_string())
     }
@@ -142,7 +144,7 @@ fn latest_spicetify() -> Result<(String, String), String> {
         .ua("VeryGoodDownloader")
         .timeout(30)
         .json()
-        .map_err(|_| "GitHub не ответил".to_string())?;
+        .map_err(|_| tr("GitHub не ответил", "github didn't respond").to_string())?;
     let ver = v["tag_name"]
         .as_str()
         .unwrap_or("")
@@ -154,7 +156,7 @@ fn latest_spicetify() -> Result<(String, String), String> {
         .flatten()
         .filter_map(|a| a["browser_download_url"].as_str())
         .find(|u| u.ends_with("windows-x64.zip"))
-        .ok_or("на GitHub нет сборки Spicetify для Windows")?
+        .ok_or(tr("на GitHub нет сборки Spicetify для Windows", "no windows build of spicetify on github"))?
         .to_string();
     Ok((ver, url))
 }
@@ -174,8 +176,7 @@ fn ensure_spicetify(log: &dyn Fn(String)) -> Result<PathBuf, String> {
     match (&have, &latest) {
         (Some((exe, v)), Ok((lv, _))) if vtuple(v) >= vtuple(lv) => return Ok(exe.clone()),
         (Some((exe, v)), Err(e)) => {
-            log(format!(
-                "Не узнал, есть ли новый Spicetify ({e}) — оставляю {v}."
+            log(tr_format!("Не узнал, есть ли новый Spicetify ({e}) — оставляю {v}.", "Spicetify update status unknown, couldn't check for a newer release ({e}) — keeping {v}."
             ));
             return Ok(exe.clone());
         }
@@ -184,9 +185,9 @@ fn ensure_spicetify(log: &dyn Fn(String)) -> Result<PathBuf, String> {
     let (ver, url) = latest?;
     log(match &have {
         Some((_, v)) => {
-            format!("Обновляю Spicetify {v} → {ver} (новые версии Spotify нужен свежий Spicetify)…")
+            tr_format!("Обновляю Spicetify {v} → {ver} (новые версии Spotify нужен свежий Spicetify)…", "updating Spicetify {v} → {ver} (newer Spotify builds need a newer Spicetify)…")
         }
-        None => format!("Ставлю Spicetify {ver}…"),
+        None => tr_format!("Ставлю Spicetify {ver}…", "installing Spicetify {ver}…"),
     });
     let dir = env_dir("LOCALAPPDATA").join("spicetify");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -197,7 +198,7 @@ fn ensure_spicetify(log: &dyn Fn(String)) -> Result<PathBuf, String> {
         .download(&zip)
         .is_ok_and(|code| code < 400);
     if !ok {
-        return Err("не удалось скачать Spicetify".into());
+        return Err(tr("не удалось скачать Spicetify", "couldn't download spicetify").into());
     }
     // tar в Windows 10+ умеет zip.
     // Именно tar из Windows (bsdtar): GNU tar из Git принимает «C:» за сетевой адрес.
@@ -215,9 +216,9 @@ fn ensure_spicetify(log: &dyn Fn(String)) -> Result<PathBuf, String> {
     .is_ok_and(|s| s.success());
     let _ = std::fs::remove_file(&zip);
     if !ok {
-        return Err("не удалось распаковать Spicetify".into());
+        return Err(tr("не удалось распаковать Spicetify", "couldn't extract spicetify").into());
     }
-    spicetify_exe().ok_or_else(|| "spicetify.exe не появился".into())
+    spicetify_exe().ok_or_else(|| tr("spicetify.exe не появился", "spicetify.exe not found after extraction").into())
 }
 
 /// Значение ключа в config-xpui.ini.
@@ -274,12 +275,12 @@ pub fn install(restart: bool, log: &dyn Fn(String)) -> Result<(), String> {
     let spotify =
         match status() {
             Status::NoSpotify => return Err(
-                "Spotify для Windows не найден (нужна версия с spotify.com, не из Microsoft Store)"
+                tr("Spotify для Windows не найден (нужна версия с spotify.com, не из Microsoft Store)", "spotify for windows not found (use the version from spotify.com, not the microsoft store)")
                     .into(),
             ),
             Status::Store => {
                 return Err(
-                    "Spotify из Microsoft Store не поддерживается — поставьте версию с spotify.com"
+                    tr("Spotify из Microsoft Store не поддерживается — поставьте версию с spotify.com", "microsoft store spotify isn't supported — install the version from spotify.com")
                         .into(),
                 );
             }
@@ -325,10 +326,10 @@ pub fn install(restart: bool, log: &dyn Fn(String)) -> Result<(), String> {
     }
     run(&exe, &args, log).map_err(|e| format!("spicetify apply: {e}"))?;
     if status() == Status::On {
-        log("Кнопки «скачать» в Spotify готовы.".into());
+        log(tr("Кнопки «скачать» в Spotify готовы.", "Spotify «download» buttons are ready.").into());
         Ok(())
     } else {
-        Err("Spicetify отработал, но кнопок в Spotify не видно — подробности в журнале".into())
+        Err(tr("Spicetify отработал, но кнопок в Spotify не видно — подробности в журнале", "spicetify ran, but the buttons aren't visible in spotify — see the log for details").into())
     }
 }
 
@@ -344,9 +345,9 @@ pub fn repair(log: &dyn Fn(String)) -> Option<Result<(), String>> {
         return None;
     }
     log(if outdated {
-        "Обновляю кнопки «скачать» в Spotify…".into()
+        tr("Обновляю кнопки «скачать» в Spotify…", "refreshing «download» buttons in Spotify…").into()
     } else {
-        "Spotify обновился — возвращаю кнопки «скачать»…".into()
+        tr("Spotify обновился — возвращаю кнопки «скачать»…", "Spotify updated — restoring «download» buttons…").into()
     });
     Some(install(false, log))
 }
@@ -384,7 +385,7 @@ pub fn extension_match() -> Option<bool> {
 /// (полная установка — `install`).
 pub fn refresh_extension(log: &dyn Fn(String)) -> Result<(), String> {
     let exe = spicetify_exe()
-        .ok_or("spicetify не найден — сначала установите кнопки «скачать» в spotify")?;
+        .ok_or(tr("spicetify не найден — сначала установите кнопки «скачать» в spotify", "spicetify not found — install the «download» buttons in spotify first"))?;
     let ext_dir = config_dir().join("Extensions");
     std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
     std::fs::write(ext_dir.join(EXT_NAME), EXTENSION_JS)
@@ -393,7 +394,7 @@ pub fn refresh_extension(log: &dyn Fn(String)) -> Result<(), String> {
         "Записываю свежий {EXT_NAME} в папку расширений Spicetify…"
     ));
     run(&exe, &["apply"], log).map_err(|e| format!("spicetify apply: {e}"))?;
-    log("Аддон spicetify обновлён.".into());
+    log(tr("Аддон spicetify обновлён.", "Spicetify add-on updated.").into());
     Ok(())
 }
 

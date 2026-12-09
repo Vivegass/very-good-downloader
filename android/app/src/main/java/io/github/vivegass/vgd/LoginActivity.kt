@@ -71,11 +71,11 @@ class LoginActivity : ComponentActivity() {
         site = intent.getStringExtra(EXTRA_SITE) ?: VK
         val mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_DEFAULT
         val title = when (site) {
-            VK -> "Вход в VK"
-            SOUNDCLOUD -> "Вход в SoundCloud"
-            BANDCAMP -> "Вход в Bandcamp"
-            KHINSIDER -> "Проверка KHInsider"
-            else -> "Вход в YouTube"
+            VK -> T("Вход в VK", "Sign in to VK")
+            SOUNDCLOUD -> T("Вход в SoundCloud", "Sign in to SoundCloud")
+            BANDCAMP -> T("Вход в Bandcamp", "Sign in to Bandcamp")
+            KHINSIDER -> T("Проверка KHInsider", "Verify KHInsider")
+            else -> T("Вход в YouTube", "Sign in to YouTube")
         }
         val start = when (site) {
             VK -> if (mode == MODE_VK_APP) {
@@ -113,10 +113,10 @@ class LoginActivity : ComponentActivity() {
                                 title = { Text(title) },
                                 navigationIcon = {
                                     IconButton(onClick = { finish() }) {
-                                        Icon(Icons.Default.ArrowBack, contentDescription = "Закрыть")
+                                        Icon(Icons.Default.ArrowBack, contentDescription = T("Закрыть", "Close"))
                                     }
                                 },
-                                actions = { TextButton(onClick = { done(site) }) { Text("готово") } },
+                                actions = { TextButton(onClick = { done(site) }) { Text(T("готово", "Done")) } },
                             )
                             if (progress in 1..99) {
                                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -393,24 +393,24 @@ class LoginActivity : ComponentActivity() {
                     "https://secure.soundcloud.com" to ".soundcloud.com",
                     "https://api-v2.soundcloud.com" to ".soundcloud.com",
                 ), "SoundCloud")
-                Vgd.addLog(if (text != null && saveAccount("soundcloud", text)) "SoundCloud: вход выполнен" else "SoundCloud: вход не найден — куки не сохранены")
+                Vgd.addLog(if (text != null && saveAccount("soundcloud", text)) T("SoundCloud: вход выполнен", "SoundCloud: Signed in") else T("SoundCloud: вход не найден — куки не сохранены", "SoundCloud: Not signed in — cookies weren't saved"))
             }
             BANDCAMP -> {
                 val text = netscape(listOf(
                     "https://bandcamp.com" to ".bandcamp.com",
                     "https://secure.bandcamp.com" to ".bandcamp.com",
                 ), "Bandcamp")
-                Vgd.addLog(if (text != null && saveAccount("bandcamp", text)) "Bandcamp: вход выполнен" else "Bandcamp: вход не найден — куки не сохранены")
+                Vgd.addLog(if (text != null && saveAccount("bandcamp", text)) T("Bandcamp: вход выполнен", "Bandcamp: Signed in") else T("Bandcamp: вход не найден — куки не сохранены", "Bandcamp: Not signed in — cookies weren't saved"))
             }
             KHINSIDER -> {
                 // куки остаются в WebView (общий CookieManager) — их возьмёт скрытый агент;
                 // агент перезагрузит страницу уже с чистой сессией
                 KhinsiderAgent.reset()
-                Vgd.addLog("KHInsider: проверка cloudflare пройдена")
+                Vgd.addLog(T("KHInsider: проверка cloudflare пройдена", "KHInsider: Cloudflare check passed"))
             }
             else -> {
                 val n = saveYoutubeCookies(this)
-                Vgd.addLog(if (n > 0) "YouTube: сохранено кук — $n (cookies.txt)" else "YouTube: вход не найден — куки не сохранены")
+                Vgd.addLog(if (n > 0) T("YouTube: сохранено кук — $n (cookies.txt)", "YouTube: Cookies saved — $n (cookies.txt)") else T("YouTube: вход не найден — куки не сохранены", "YouTube: Not signed in — cookies weren't saved"))
             }
         }
         setResult(RESULT_OK)
@@ -496,7 +496,7 @@ class LoginActivity : ComponentActivity() {
         fun netscape(sites: List<Pair<String, String>>, name: String): String? {
             val cm = CookieManager.getInstance()
             val expires = System.currentTimeMillis() / 1000 + 365L * 24 * 3600
-            val lines = mutableListOf("# Netscape HTTP Cookie File", "# Very Good Downloader: вход в $name на телефоне")
+            val lines = mutableListOf("# Netscape HTTP Cookie File", T("# Very Good Downloader: вход в $name на телефоне", "# Very Good Downloader: $name sign-in on phone"))
             val seen = mutableSetOf<Pair<String, String>>()
             for ((url, domain) in sites) {
                 val raw = cm.getCookie(url) ?: continue
@@ -515,7 +515,7 @@ class LoginActivity : ComponentActivity() {
             Vgd.core()
             io.github.vivegass.vgd.core.accountSaveNetscape(key, text)
         } catch (e: Throwable) {
-            Vgd.addLog("Ошибка: вход: ${e.text()}")
+            Vgd.addLog(T("Ошибка: вход: ${e.text()}", "Error: Sign-in: ${e.text()}"))
             false
         }
     }

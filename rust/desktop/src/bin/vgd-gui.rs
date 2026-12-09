@@ -7,7 +7,6 @@ use egui::{
     Margin, RichText, Sense, Stroke, StrokeKind, TextStyle, Vec2,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +14,9 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use vgd::appinfo::{open_path, reveal, APP_NAME, APP_VERSION};
 use vgd::downloader::{plan_existing, update_ytdlp, ytdlp_version};
+use vgd::i18n::tr;
 use vgd::ipc;
+use vgd::tr_format;
 use vgd::queue::{Event as QEvent, Job, Outcome, Queue, State, TicketState};
 use vgd::settings::{
     JobOpts, MainMode, MusicFileFormat, MusicFolderLayout, MusicPreset, NoFlacAction, ProxyMode,
@@ -386,8 +387,8 @@ fn browser_name(b: &str) -> &'static str {
         "opera" => "opera",
         "vivaldi" => "vivaldi",
         "chromium" => "chromium",
-        "file" => "файл…",
-        _ => "нет",
+        "file" => tr("файл…", "file…"),
+        _ => tr("нет", "none"),
     }
 }
 
@@ -398,24 +399,24 @@ fn height_short(h: u32) -> &'static str {
         1080 => "1080p",
         720 => "720p",
         480 => "480p",
-        _ => "макс",
+        _ => tr("макс", "max"),
     }
 }
 
 fn stage_name(s: &str) -> &'static str {
     match s {
-        "video" => "видео",
-        "audio" => "звук",
-        "merge" => "склейка",
-        "edit" => "перекодирование",
-        "subs" => "субтитры",
-        "done" => "готово",
-        "error" => "ошибка",
-        "wait" => "ожидание",
-        "cancel" => "отменено",
-        "queued" => "в очереди",
-        "paused" => "на паузе",
-        _ => "подготовка",
+        "video" => tr("видео", "video"),
+        "audio" => tr("звук", "audio"),
+        "merge" => tr("склейка", "merging"),
+        "edit" => tr("перекодирование", "encoding"),
+        "subs" => tr("субтитры", "subtitles"),
+        "done" => tr("готово", "done"),
+        "error" => tr("ошибка", "error"),
+        "wait" => tr("ожидание", "waiting"),
+        "cancel" => tr("отменено", "canceled"),
+        "queued" => tr("в очереди", "queued"),
+        "paused" => tr("на паузе", "paused"),
+        _ => tr("подготовка", "preparing"),
     }
 }
 
@@ -438,10 +439,8 @@ enum Event {
     External(ipc::Incoming),
     /// установка кнопок в Spotify закончилась: успех / текст ошибки
     SpotifyDone(Result<(), String>),
-    /// вход в Яндекс: код и страница (Some) или вход закончился (None)
-    YandexCode(Option<(String, String)>),
-    /// вход в Яндекс «по коду»: код получен (Some) или не вышел (None)
-    YaDeviceAuth(Option<Result<YaPrompt, String>>),
+    /// вход в Яндекс: код, страница и дедлайн кода (unix, сек) (Some) или вход закончился (None)
+    YandexCode(Option<(String, String, u64)>),
     /// обновление программы: проверка, прогресс скачивания (gui/update_ui.rs)
     Update(update_ui::UpdEvent),
     /// выбор по названию: запрос и что нашлось в каталоге
@@ -467,28 +466,6 @@ struct CatState {
     closed: String,
 }
 
-/// Подсказка входа в Яндекс «по коду» от ядра (`vgd::yandex_acc::start_device_auth`).
-#[derive(Clone)]
-struct YaPrompt {
-    user_code: String,
-    device_code: String,
-    url: String,
-    interval: u64,
-    /// unix, сек — до когда код действителен
-    expires: u64,
-}
-
-/// Карточка входа «по коду»: код на экране и фоновый поллинг в отдельной нити.
-/// `poll` — последний ответ нити: None — ждём подтверждения, Ok — вошли (токен
-/// записан ядром), Err — вход не удался или код истёк (нить остановилась).
-#[derive(Clone)]
-struct YaDevice {
-    prompt: YaPrompt,
-    poll: Arc<Mutex<Option<Result<(), String>>>>,
-    /// нить поллинга заканчивается, когда карточка закрыта
-    open: Arc<AtomicBool>,
-}
-
 /// Окно дискографии.
 struct Disco {
     /// номер открытия: ответ от прошлого окна не попадёт в новое
@@ -503,12 +480,14 @@ struct Disco {
     nodup: bool,
 }
 
-const DISCO_KINDS: [(&str, &str); 4] = [
-    ("album", "альбомы"),
-    ("ep", "EP"),
-    ("single", "синглы"),
-    ("compile", "сборники"),
-];
+fn disco_kinds() -> [(&'static str, &'static str); 4] {
+    [
+        ("album", tr("альбомы", "albums")),
+        ("ep", "EP"),
+        ("single", tr("синглы", "singles")),
+        ("compile", tr("сборники", "compilations")),
+    ]
+}
 
 impl Disco {
     fn new(token: u64, name: String, picture: String) -> Self {
@@ -531,7 +510,7 @@ impl Disco {
                 .releases
                 .iter()
                 .map(|r| {
-                    let k = DISCO_KINDS
+                    let k = disco_kinds()
                         .iter()
                         .position(|(x, _)| *x == r.kind)
                         .unwrap_or(0);
@@ -595,7 +574,7 @@ impl MusicDraft {
     /// Папка музыки для черновика: та же формула, что `music::music_root`.
     fn music_root(&self, s: &Settings) -> PathBuf {
         if self.out_dir.trim().is_empty() {
-            PathBuf::from(&s.out_dir).join("Музыка")
+            PathBuf::from(&s.out_dir).join(tr("Музыка", "music"))
         } else {
             PathBuf::from(self.out_dir.trim())
         }
@@ -652,10 +631,8 @@ struct App {
     edit_job: Option<u64>,
     /// поле «название нового пресета»
     preset_new: String,
-    /// вход в Яндекс идёт: код и страница для ввода
-    ya_code: Option<(String, String)>,
-    /// вход в Яндекс «по коду»: карточка с кодом и фоновый поллинг (gui/settings_ui.rs)
-    ya_device: Option<YaDevice>,
+    /// вход в Яндекс идёт: код, страница и дедлайн кода (unix, сек)
+    ya_code: Option<(String, String, u64)>,
     /// выбор по названию под полем ссылок
     cat: CatState,
     /// окно дискографии
@@ -671,6 +648,12 @@ struct App {
     /// журнал: строка поиска и «поставить в неё курсор» (Ctrl+F)
     log_find: String,
     log_find_focus: bool,
+    /// журнал: кэш единственного TextEdit — собранный текст под (число строк, запрос, ширина)
+    log_cache_text: String,
+    log_cache_key: Option<(usize, String, u32)>,
+    log_cache_job: Arc<egui::text::LayoutJob>,
+    /// журнал: липнуть к низу, пока пользователь сам не отмотал вверх (и нет выделения)
+    log_stick: bool,
     status: String,
     sort_plan: Option<Vec<(PathBuf, PathBuf)>>,
     sort_root: PathBuf,
@@ -761,6 +744,8 @@ impl App {
             vgd::appinfo::fix_autostart(&exe);
         }
         let mut s = Settings::load();
+        // Язык интерфейса: системный определяется ОС, явный выбор из settings.json.
+        vgd::i18n::set(s.language);
         // «параметры» на главной развёрнуты, пока их не свернули (запоминается в settings.json → collapsed)
         let opts_open = !s.collapsed.iter().any(|c| c == OPTS_COLLAPSED);
         // Своей темы больше нет в папке — тёмная.
@@ -791,7 +776,7 @@ impl App {
             let ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
                 let _ = tx.send(Event::YtdlpVersion(
-                    ytdlp_version().unwrap_or_else(|| "не найден".into()),
+                    ytdlp_version().unwrap_or_else(|| tr("не найден", "not found").into()),
                 ));
                 ctx.request_repaint();
             });
@@ -811,7 +796,7 @@ impl App {
                 if let Some(Err(e)) = vgd::spotify_app::repair(&|m| {
                     let _ = ltx.send(Event::Log(m));
                 }) {
-                    let _ = tx.send(Event::Log(format!("Ошибка: Spotify: {e}")));
+                    let _ = tx.send(Event::Log(tr_format!("Ошибка: Spotify: {e}", "error: spotify: {e}")));
                 }
             });
         }
@@ -854,7 +839,6 @@ impl App {
             edit_job: None,
             preset_new: String::new(),
             ya_code: None,
-            ya_device: None,
             cat: CatState::default(),
             disco: None,
             disco_seq: 0,
@@ -865,6 +849,10 @@ impl App {
             log: Vec::new(),
             log_find: String::new(),
             log_find_focus: false,
+            log_cache_text: String::new(),
+            log_cache_key: None,
+            log_cache_job: Arc::new(egui::text::LayoutJob::default()),
+            log_stick: true,
             status: String::new(),
             sort_plan: None,
             sort_root: PathBuf::new(),
@@ -1034,11 +1022,11 @@ impl App {
                 self.urls.clear();
                 self.open_disco(
                     ctx,
-                    "исполнитель".into(),
+                    tr("исполнитель", "artist").into(),
                     String::new(),
                     move || {
                         vgd::music::artist_link(&link)
-                            .unwrap_or_else(|| Err("не понял ссылку на исполнителя".into()))
+                            .unwrap_or_else(|| Err(tr("не понял ссылку на исполнителя", "couldn't read the artist link").into()))
                     },
                 );
                 return;
@@ -1162,20 +1150,20 @@ impl App {
                 }
                 ui.label(
                     RichText::new(if res.is_none() {
-                        "ищу в каталоге…"
+                        tr("ищу в каталоге…", "searching catalog…")
                     } else {
-                        "что скачать?"
+                        tr("что скачать?", "what do you want to download?")
                     })
                     .size(12.0)
                     .color(pal().muted),
                 );
                 ui.label(
-                    RichText::new("ctrl+enter — сразу лучший трек")
+                    RichText::new(tr("ctrl+enter — сразу лучший трек", "ctrl+enter — download the best match"))
                         .size(11.0)
                         .color(pal().faint),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, I_CLOSE, "скрыть список").clicked() {
+                    if icon_button(ui, I_CLOSE, tr("скрыть список", "hide list")).clicked() {
                         close = true;
                     }
                 });
@@ -1185,12 +1173,12 @@ impl App {
                 Err(e) => {
                     hint(
                         ui,
-                        &format!("каталог не ответил: {e}. ctrl+enter всё равно найдёт трек."),
+                        &tr_format!("каталог не ответил: {e}. ctrl+enter всё равно найдёт трек.", "catalog didn't respond: {e}. ctrl+enter can still find the track."),
                     );
                     return;
                 }
                 Ok(c) if c.is_empty() => {
-                    hint(ui, "в каталоге ничего не нашлось — ctrl+enter поищет трек по названию на youtube music и других.");
+                    hint(ui, tr("в каталоге ничего не нашлось — ctrl+enter поищет трек по названию на youtube music и других.", "no catalog matches — ctrl+enter will search by track name on youtube music and other sources."));
                     return;
                 }
                 Ok(c) => c,
@@ -1201,9 +1189,9 @@ impl App {
                 (1, 3, 4)
             };
             let sections: [(&str, &[vgd::catalog::Hit], usize); 3] = [
-                ("исполнители", &c.artists, na),
-                ("альбомы", &c.albums, nb),
-                ("треки", &c.tracks, nt),
+                (tr("исполнители", "artists"), &c.artists, na),
+                (tr("альбомы", "albums"), &c.albums, nb),
+                (tr("треки", "tracks"), &c.tracks, nt),
             ];
             for (title, hits, n) in sections {
                 if hits.is_empty() {
@@ -1243,9 +1231,9 @@ impl App {
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let tip = if h.kind == "artist" {
-                        "дискография — выбрать, что скачать"
+                        tr("дискография — выбрать, что скачать", "discography — browse releases, then pick what to download")
                     } else {
-                        "скачать"
+                        tr("скачать", "download")
                     };
                     let r = r.on_hover_text(tip);
                     if r.hovered() {
@@ -1255,9 +1243,9 @@ impl App {
                             pal().text.gamma_multiply(0.05),
                         );
                         let t = if h.kind == "artist" {
-                            "дискография ›"
+                            tr("дискография ›", "discography ›")
                         } else {
-                            "↓ скачать"
+                            tr("↓ скачать", "↓ download")
                         };
                         ui.painter().text(
                             r.rect.right_center() - Vec2::new(8.0, 0.0),
@@ -1281,7 +1269,7 @@ impl App {
                 + c.tracks.len().saturating_sub(4);
             if !more && hidden > 0 {
                 ui.add_space(4.0);
-                if small_pill(ui, &format!("ещё {hidden}")).clicked() {
+                if small_pill(ui, &tr_format!("ещё {hidden}", "{hidden} more")).clicked() {
                     more = true;
                 }
             }
@@ -1335,13 +1323,13 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(heading(&d.name.to_lowercase(), 16.0));
                     ui.label(
-                        RichText::new("дискография · папки «год - альбом»")
+                        RichText::new(tr("дискография · папки «год - альбом»", "discography · «year - album» folders"))
                             .size(11.5)
                             .color(pal().muted),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    if icon_button(ui, I_CLOSE, "закрыть").clicked() {
+                    if icon_button(ui, I_CLOSE, tr("закрыть", "close")).clicked() {
                         close = true;
                     }
                 });
@@ -1352,7 +1340,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new("загружаю релизы…")
+                            RichText::new(tr("загружаю релизы…", "loading releases…"))
                                 .size(12.5)
                                 .color(pal().muted),
                         );
@@ -1360,7 +1348,7 @@ impl App {
                     return;
                 }
                 Some(Err(e)) => {
-                    hint(ui, &format!("не вышло: {e}"));
+                    hint(ui, &tr_format!("не вышло: {e}", "couldn't load releases: {e}"));
                     return;
                 }
                 Some(Ok(a)) => a.clone(),
@@ -1368,7 +1356,7 @@ impl App {
             // Фильтры: типы релизов, концертные, без повторов.
             let mut changed = false;
             ui.horizontal_wrapped(|ui| {
-                for (i, (k, label)) in DISCO_KINDS.iter().enumerate() {
+                for (i, (k, label)) in disco_kinds().iter().enumerate() {
                     let n = a.releases.iter().filter(|r| r.kind == *k).count();
                     if n == 0 {
                         continue;
@@ -1383,7 +1371,7 @@ impl App {
                     d.live = !d.live;
                     changed = true;
                 }
-                if chip(ui, "без повторов", d.nodup)
+                if chip(ui, tr("без повторов", "hide duplicates"), d.nodup)
                     .on_hover_text("deluxe, remaster, anniversary, clean — одна версия")
                     .clicked()
                 {
@@ -1406,7 +1394,7 @@ impl App {
                                 ui.checkbox(p, "");
                             }
                             cover_img(ui, covers.get(i).and_then(|c| c.as_ref()), 28.0, false);
-                            let kind = DISCO_KINDS
+                            let kind = disco_kinds()
                                 .iter()
                                 .find(|(k, _)| *k == r.kind)
                                 .map(|(_, l)| *l)
@@ -1414,10 +1402,10 @@ impl App {
                             let mut marks =
                                 vec![kind.trim_end_matches('ы').trim_end_matches('и').to_string()];
                             if r.live {
-                                marks.push("концертный".into());
+                                marks.push(tr("концертный", "live").into());
                             }
                             if r.dup {
-                                marks.push("другая версия".into());
+                                marks.push(tr("другая версия", "alt version").into());
                             }
                             ui.label(RichText::new(&r.year).size(12.0).color(pal().faint));
                             // Название обрезается «…» до пометок справа, а не наезжает на них.
@@ -1447,7 +1435,7 @@ impl App {
                         .color(pal().muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if pill(ui, Some(I_DOWNLOAD), "скачать", true, n > 0).clicked() && n > 0
+                    if pill(ui, Some(I_DOWNLOAD), tr("скачать", "download"), true, n > 0).clicked() && n > 0
                     {
                         let ids: Vec<i64> = a
                             .releases
@@ -1458,16 +1446,16 @@ impl App {
                             .collect();
                         go = Some(vgd::catalog::pick_url(a.id, &ids));
                     }
-                    if small_pill(ui, "популярное")
+                    if small_pill(ui, tr("популярное", "top tracks"))
                         .on_hover_text("50 самых популярных треков одной папкой")
                         .clicked()
                     {
                         go = Some(vgd::catalog::top_url(a.id));
                     }
                     if !subscribed
-                        && small_pill(ui, "подписаться")
+                        && small_pill(ui, tr("подписаться", "subscribe"))
                             .on_hover_text(
-                                "новые релизы исполнителя будут качаться сами (вкладка «подписки»)",
+                                tr("новые релизы исполнителя будут качаться сами (вкладка «подписки»)", "new releases by this artist will download automatically («subscriptions» tab)"),
                             )
                             .clicked()
                     {
@@ -1570,7 +1558,7 @@ impl App {
         match a {
             Action::Cancel(id) => {
                 if self.q.cancel(id) {
-                    self.status = "отменяю загрузку…".into();
+                    self.status = tr("отменяю загрузку…", "canceling download…").into();
                 }
                 self.after_sync();
             }
@@ -1612,7 +1600,7 @@ impl App {
             vgd::opener::Target::File(f) => reveal(&f),
             vgd::opener::Target::Folder(d) => open_path(&d),
             vgd::opener::Target::Missing(m) => {
-                self.add_log(format!("Ошибка: {m}"));
+                self.add_log(tr_format!("Ошибка: {m}", "error: {m}"));
                 self.status = m;
             }
         }
@@ -1624,11 +1612,11 @@ impl App {
 
     fn update_ytdlp(&mut self, ctx: &egui::Context) {
         if self.busy() || self.side_task {
-            info("Обновление", "Дождитесь окончания загрузок.");
+            info(tr("Обновление", "update"), tr("Дождитесь окончания загрузок.", "wait for downloads to finish."));
             return;
         }
         self.side_task = true;
-        self.status = "обновляю yt-dlp…".into();
+        self.status = tr("обновляю yt-dlp…", "updating yt-dlp…").into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1638,7 +1626,7 @@ impl App {
             });
             let _ = tx.send(match r {
                 Ok(v) => Event::YtdlpVersion(v),
-                Err(e) => Event::Status(format!("не удалось обновить yt-dlp: {e}")),
+                Err(e) => Event::Status(tr_format!("не удалось обновить yt-dlp: {e}", "couldn't update yt-dlp: {e}")),
             });
             ctx.request_repaint();
         });
@@ -1708,9 +1696,9 @@ impl App {
                 );
                 if from.is_dir() && !to.exists() {
                     match std::fs::rename(&from, &to) {
-                        Ok(_) => self.add_log(format!("Папка «{orig}» переименована в «{name}».")),
+                        Ok(_) => self.add_log(tr_format!("Папка «{orig}» переименована в «{name}».", "folder «{orig}» renamed to «{name}».")),
                         Err(e) => {
-                            self.add_log(format!("Не удалось переименовать папку «{orig}»: {e}"))
+                            self.add_log(tr_format!("Не удалось переименовать папку «{orig}»: {e}", "couldn't rename folder «{orig}»: {e}"))
                         }
                     }
                 }
@@ -1725,7 +1713,7 @@ impl App {
 
     fn sort_existing(&mut self, ctx: &egui::Context) {
         if self.busy() || self.side_task {
-            info("Разложить", "Дождитесь окончания загрузок.");
+            info(tr("Разложить", "organize"), tr("Дождитесь окончания загрузок.", "wait for downloads to finish."));
             return;
         }
         self.save_settings();
@@ -1735,7 +1723,7 @@ impl App {
         }
         self.side_task = true;
         self.sort_root = root.clone();
-        self.status = "ищу скачанные видео и узнаю их каналы…".into();
+        self.status = tr("ищу скачанные видео и узнаю их каналы…", "scanning downloaded videos and looking up their channels…").into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1749,7 +1737,7 @@ impl App {
             );
             let _ = tx.send(match r {
                 Ok(plan) => Event::SortPlan(plan),
-                Err(e) => Event::Status(format!("не удалось: {e}")),
+                Err(e) => Event::Status(tr_format!("не удалось: {e}", "failed: {e}")),
             });
             ctx.request_repaint();
         });
@@ -1767,7 +1755,7 @@ impl App {
                             && !self.q.jobs.iter().any(|j| j.state == State::Error)
                             && !self.q.jobs.is_empty()
                         {
-                            self.status = "все загрузки завершены".into();
+                            self.status = tr("все загрузки завершены", "all downloads complete").into();
                         }
                         if !active && self.status.starts_with("отменяю") {
                             self.status.clear();
@@ -1807,75 +1795,6 @@ impl App {
                     }
                     self.ya_code = c;
                 }
-                Event::YaDeviceAuth(r) => {
-                    self.side_task = false;
-                    match r {
-                        Some(Ok(prompt)) => {
-                            // фоновый поллинг: раз в interval сек (нить), результат — в Arc<Mutex>,
-                            // UI читает его каждый кадр; ни один путь не блокирует интерфейс
-                            let open = Arc::new(AtomicBool::new(true));
-                            let poll = Arc::new(Mutex::new(None));
-                            let (device_code, interval, expires) =
-                                (prompt.device_code.clone(), prompt.interval, prompt.expires);
-                            // prompt.expires — длительность (сек); карточка ждёт абсолютный дедлайн
-                            let now_unix = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            let prompt = YaPrompt {
-                                expires: now_unix + expires,
-                                ..prompt
-                            };
-                            let (p2, o2, ctx2) = (poll.clone(), open.clone(), ctx.clone());
-                            std::thread::spawn(move || {
-                                let end = std::time::Instant::now()
-                                    + std::time::Duration::from_secs(expires);
-                                while std::time::Instant::now() < end
-                                    && o2.load(Ordering::Relaxed)
-                                {
-                                    std::thread::sleep(std::time::Duration::from_secs(
-                                        interval.max(2),
-                                    ));
-                                    if !o2.load(Ordering::Relaxed) {
-                                        return;
-                                    }
-                                    match vgd::yandex_acc::poll_device_auth(&device_code) {
-                                        vgd::yandex_acc::DevicePollStatus::Pending => {}
-                                        vgd::yandex_acc::DevicePollStatus::Success => {
-                                            *p2.lock().unwrap() = Some(Ok(()));
-                                            ctx2.request_repaint();
-                                            return;
-                                        }
-                                        vgd::yandex_acc::DevicePollStatus::Expired => {
-                                            *p2.lock().unwrap() = Some(Err(
-                                                "время на вход вышло — попробуйте ещё раз".into(),
-                                            ));
-                                            ctx2.request_repaint();
-                                            return;
-                                        }
-                                        vgd::yandex_acc::DevicePollStatus::Error(e) => {
-                                            *p2.lock().unwrap() = Some(Err(e));
-                                            ctx2.request_repaint();
-                                            return;
-                                        }
-                                    }
-                                }
-                                // код истёк сам (нить дожила до конца)
-                                *p2.lock().unwrap() = Some(Err(
-                                    "время на вход вышло — попробуйте ещё раз".into(),
-                                ));
-                                ctx2.request_repaint();
-                            });
-                            self.ya_device = Some(YaDevice {
-                                prompt,
-                                poll,
-                                open,
-                            });
-                        }
-                        Some(Err(error)) => self.status = format!("яндекс музыка: {error}"),
-                        None => self.ya_device = None,
-                    }
-                }
                 Event::SpotifyDone(r) => {
                     self.side_task = false;
                     match r {
@@ -1885,10 +1804,10 @@ impl App {
                             if let Ok(exe) = std::env::current_exe() {
                                 vgd::spotify_app::set_autorepair(true, &exe);
                             }
-                            self.status = "кнопки «скачать» в spotify готовы".into();
+                            self.status = tr("кнопки «скачать» в spotify готовы", "spotify «download» buttons are ready").into();
                         }
                         Err(e) => {
-                            self.add_log(format!("Ошибка: Spotify: {e}"));
+                            self.add_log(tr_format!("Ошибка: Spotify: {e}", "error: spotify: {e}"));
                             self.status = format!("spotify: {e}");
                         }
                     }
@@ -1919,16 +1838,16 @@ impl App {
                             self.tickets.push((t, ids));
                         }
                         self.start_worker(ctx);
-                        self.add_log(format!("Из браузера: ссылок {n}"));
+                        self.add_log(tr_format!("Из браузера: ссылок {n}", "from browser: {n} links"));
                     }
                 }
                 Event::SortPlan(plan) => {
                     self.side_task = false;
                     if plan.is_empty() {
-                        self.status = "раскладывать нечего".into();
+                        self.status = tr("раскладывать нечего", "nothing to organize").into();
                         info(
-                            "Разложить",
-                            "В корне папки нет неразложенных видео, скачанных программой.",
+                            tr("Разложить", "organize"),
+                            tr("В корне папки нет неразложенных видео, скачанных программой.", "no unsorted videos from this app in the top-level downloads folder."),
                         );
                     } else {
                         self.status = format!("найдено файлов для раскладки: {}", plan.len());
@@ -1972,7 +1891,7 @@ impl App {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from(&self.s.out_dir));
             vgd::appinfo::toast(
-                "Скачано",
+                tr("Скачано", "downloaded"),
                 &format!("{title} · файлов: {}", files.len()),
                 &dir,
             );
@@ -1980,7 +1899,7 @@ impl App {
         // Окно спрятано — без уведомления об ошибке никто бы не узнал, что не скачалось.
         if self.s.notify_done && st == State::Error && self.hidden {
             vgd::appinfo::toast(
-                "Не скачалось",
+                tr("Не скачалось", "download failed"),
                 &format!("{title} · {err}"),
                 Path::new(&self.s.out_dir),
             );
@@ -2026,10 +1945,10 @@ impl App {
             .count();
         let badge = (running > 0).then_some(running);
         [
-            (Page::Download, I_DOWNLOAD, "скачать", badge),
-            (Page::Settings, I_SETTINGS, "настройки", None),
-            (Page::Subs, I_SUBS, "подписки", None),
-            (Page::Log, I_LOG, "журнал", None),
+            (Page::Download, I_DOWNLOAD, tr("скачать", "download"), badge),
+            (Page::Settings, I_SETTINGS, tr("настройки", "settings"), None),
+            (Page::Subs, I_SUBS, tr("подписки", "subscriptions"), None),
+            (Page::Log, I_LOG, tr("журнал", "log"), None),
         ]
     }
 
@@ -2154,9 +2073,9 @@ downloader"
                         ui.scope(|ui| {
                             ui.set_max_width(omni_w);
                             let hint: &str = if mode_before == MainMode::Music {
-                                "вставь ссылку, плейлист или название трека"
+                                tr("вставь ссылку, плейлист или название трека", "paste a link, a playlist or a track name")
                             } else {
-                                "вставь ссылку на видео или плейлист"
+                                tr("вставь ссылку на видео или плейлист", "paste a video or playlist link")
                             };
                             ui_kit::SearchBar::omnibox(
                                 egui::Id::unique("urls"),
@@ -2193,17 +2112,17 @@ downloader"
                         // Верхняя панель не меняется при раскрытии «параметров».
                         // Ширины считаем заранее: при узком окне прячем второстепенное
                         // (чип «? гид» → кнопка папки → подпись «вставить»), чтобы ничего не налезало.
-                        let dl_w = pill_width(ui, "скачать");
-                        let paste_w = pill_width(ui, "вставить");
+                        let dl_w = pill_width(ui, tr("скачать", "download"));
+                        let paste_w = pill_width(ui, tr("вставить", "paste"));
                         let paste_icon_w = dens(22.0) + pad(28.0);
                         let folder_w = dens(34.0);
                         // резерв под чип «? гид»: ширину рисует music_guide — считаем по подписи
                         let chip_w =
-                            text_size(ui, "? гид", &FontId::monospace(12.0)).x + 2.0 * pad(10.0);
-                        let mut preset_labels: Vec<&str> = vec!["высокий", "средний", "hi-res"];
+                            text_size(ui, tr("? гид", "? guide"), &FontId::monospace(12.0)).x + 2.0 * pad(10.0);
+                        let mut preset_labels: Vec<&str> = vec![tr("высокий", "high"), tr("средний", "medium"), "hi-res"];
                         if self.s.custom_source_priority || self.s.music_preset == MusicPreset::Custom
                         {
-                            preset_labels.push("свой");
+                            preset_labels.push(tr("свой", "custom"));
                         }
                         let presets_w = segmented_width(ui, &preset_labels, 13.0, true);
                         let avail = ui.available_width();
@@ -2272,18 +2191,18 @@ downloader"
                                 let mut opts: Vec<(MusicPreset, String, &str)> = vec![
                                     (
                                         MusicPreset::High,
-                                        "высокий".into(),
-                                        "честный CD/Studio FLAC с быстрым фоллбэком",
+                                        tr("высокий", "high").into(),
+                                        tr("честный CD/Studio FLAC с быстрым фоллбэком", "genuine CD- or studio-quality FLAC with fast fallback"),
                                     ),
                                     (
                                         MusicPreset::Medium,
-                                        "средний".into(),
-                                        "быстрый MP3/AAC/Opus за ~5 сек",
+                                        tr("средний", "medium").into(),
+                                        tr("быстрый MP3/AAC/Opus за ~5 сек", "MP3/AAC/opus in ~5 sec"),
                                     ),
                                     (
                                         MusicPreset::HiRes,
                                         "hi-res".into(),
-                                        "турнир всех FLAC-источников на 24-bit/96–192 кГц без lossy",
+                                        tr("турнир всех FLAC-источников на 24-bit/96–192 кГц без lossy", "24-bit/96–192 kHz hi-res shootout across all FLAC sources. no lossy fallback."),
                                     ),
                                 ];
                                 if self.s.custom_source_priority
@@ -2291,8 +2210,8 @@ downloader"
                                 {
                                     opts.push((
                                         MusicPreset::Custom,
-                                        "свой".into(),
-                                        "свой порядок источников из «настройки → музыка и источники»",
+                                        tr("свой", "custom").into(),
+                                        tr("свой порядок источников из «настройки → музыка и источники»", "set your own source order under settings → music"),
                                     ));
                                 }
                                 if segmented_tips(ui, &mut preset, &opts) {
@@ -2320,11 +2239,11 @@ downloader"
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = gap;
-                            if pill(ui, Some(I_DOWNLOAD), "скачать", true, true).on_hover_text("Ctrl+Enter").clicked() {
+                            if pill(ui, Some(I_DOWNLOAD), tr("скачать", "download"), true, true).on_hover_text("Ctrl+Enter").clicked() {
                                 self.add_and_start(&ctx);
                             }
                             let paste_r = if paste_text {
-                                pill(ui, Some(I_PASTE), "вставить", false, true)
+                                pill(ui, Some(I_PASTE), tr("вставить", "paste"), false, true)
                             } else {
                                 // места мало: остаётся только значок
                                 pill(ui, Some(I_PASTE), "", false, true)
@@ -2379,13 +2298,13 @@ downloader"
                     egui::Frame::new().fill(pal().warn_bg).corner_radius(rad(10)).inner_margin(margin(12.0, 8.0)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(egui::Label::new(RichText::new(
-                            "spotify отдаёт программе только первые 100 треков плейлиста. если треков больше — откройте плейлист                              в браузере и нажмите там кнопку «скачать плейлист» (расширение very good downloader): она передаст весь список.",
+                            tr("spotify отдаёт программе только первые 100 треков плейлиста. если треков больше — откройте плейлист                              в браузере и нажмите там кнопку «скачать плейлист» (расширение very good downloader): она передаст весь список.", "spotify only gives the app the first 100 tracks in a playlist. for longer playlists, open the playlist in your browser and choose \"download playlist\" in the very good downloader extension to send the full list."),
                         ).size(11.5).color(pal().warn)).wrap());
                     });
                     ui.add_space(6.0);
                 }
                 if self.s.ext_version.is_empty() && ipc::extension_version().is_none() {
-                    if link(ui, "↓ кнопки скачивания прямо на сайтах — установить расширение для браузера").clicked() {
+                    if link(ui, tr("↓ кнопки скачивания прямо на сайтах — установить расширение для браузера", "↓ download buttons right on supported sites — install the browser extension")).clicked() {
                         self.page = Page::Settings;
                     }
                     ui.add_space(4.0);
@@ -2395,16 +2314,16 @@ downloader"
                     egui::Frame::new().fill(pal().surface).stroke(Stroke::new(1.0, pal().border)).corner_radius(rad(10)).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("скопирована ссылка:").size(12.0).color(pal().muted));
+                            ui.label(RichText::new(tr("скопирована ссылка:", "link copied:")).size(12.0).color(pal().muted));
                             let w = ui.available_width() - 150.0;
                             ui.allocate_ui(Vec2::new(w.max(60.0), 20.0), |ui| {
                                 ui.add(egui::Label::new(RichText::new(&url).size(12.0).color(pal().text)).truncate());
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(ui, I_CLOSE, "не надо").clicked() {
+                                if icon_button(ui, I_CLOSE, tr("не надо", "dismiss")).clicked() {
                                     self.clip_offer = None;
                                 }
-                                if small_pill(ui, "скачать").clicked() {
+                                if small_pill(ui, tr("скачать", "download")).clicked() {
                                     self.clip_offer = None;
                                     self.urls = url.clone();
                                     self.add_and_start(&ctx);
@@ -2428,22 +2347,22 @@ downloader"
                             parts.push(format!("пресет «{}»", self.next_opts.preset));
                         }
                         if !self.next_opts.over.is_empty() {
-                            parts.push("свои настройки".into());
+                            parts.push(tr("свои настройки", "custom settings").into());
                         }
                         if self.next_opts.has_section() {
-                            parts.push(format!("фрагмент {}–{}", self.next_opts.from.trim().if_empty("начало"), self.next_opts.to.trim().if_empty("конец")));
+                            parts.push(format!("фрагмент {}–{}", self.next_opts.from.trim().if_empty(tr("начало", "start")), self.next_opts.to.trim().if_empty(tr("конец", "end"))));
                         }
                         if self.next_opts.audio_only {
-                            parts.push("только звук".into());
+                            parts.push(tr("только звук", "audio only").into());
                         }
                         if self.next_opts.split_tracks {
-                            parts.push("микс → треки".into());
+                            parts.push(tr("микс → треки", "mix → tracks").into());
                         }
                         if self.next_opts.force_redownload {
-                            parts.push("скачивать заново".into());
+                            parts.push(tr("скачивать заново", "re-download").into());
                         }
                         if music_custom {
-                            parts.push("свои настройки музыки".into());
+                            parts.push(tr("свои настройки музыки", "custom music settings").into());
                         }
                         format!("параметры: {}", parts.join(" · "))
                     } else {
@@ -2455,11 +2374,11 @@ downloader"
                         .add(egui::Label::new(RichText::new(head).size(13.5).strong().color(pal().text)).sense(Sense::click()))
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(if self.show_opts {
-                            "свернуть"
+                            tr("свернуть", "collapse")
                         } else if music {
-                            "формат, тексты песен, микс → треки, папка и структура для следующих ссылок"
+                            tr("формат, тексты песен, микс → треки, папка и структура для следующих ссылок", "format, lyrics, mix splitting, folder, and layout for the next links")
                         } else {
-                            "фрагмент, только звук, микс → треки, качество и формат для следующих ссылок"
+                            tr("фрагмент, только звук, микс → треки, качество и формат для следующих ссылок", "clip, audio only, mix splitting, quality, and format for the next links")
                         });
                     if r.hovered() {
                         let y = r.rect.bottom();
@@ -2476,7 +2395,7 @@ downloader"
                     if custom {
                         ui.label(RichText::new(label.trim_start_matches("параметры: ")).size(12.0).color(pal().muted));
                     }
-                    if custom && link(ui, "сбросить").clicked() {
+                    if custom && link(ui, tr("сбросить", "reset")).clicked() {
                         self.next_opts = JobOpts::default();
                         // Музыкальные карточки — тоже разовые: возвращаем их к общим настройкам.
                         self.music_draft = MusicDraft::from_settings(&self.s);
@@ -2491,11 +2410,11 @@ downloader"
                         self.ui_music_opts(ui);
                     } else {
                     card(ui, |ui| {
-                        row(ui, "фрагмент", "скачать только часть видео: время «с» и «до» — 1:30, 01:02:03 или секунды. пустое поле — с начала / до конца. края режутся точно по кадру.", |ui| {
+                        row(ui, tr("фрагмент", "clip"), tr("скачать только часть видео: время «с» и «до» — 1:30, 01:02:03 или секунды. пустое поле — с начала / до конца. края режутся точно по кадру.", "download a clip: enter start and end times like 1:30, 01:02:03, or seconds. leave either blank to use the start or end of the video. cuts are frame-accurate."), |ui| {
                             ui_kit::CompactInput::new(
                                 egui::Id::unique("next-opt-to"),
                                 &mut self.next_opts.to,
-                                "до",
+                                tr("до", "to"),
                             )
                             .width(70.0)
                             .align(Align2::CENTER_CENTER)
@@ -2504,22 +2423,22 @@ downloader"
                             ui_kit::CompactInput::new(
                                 egui::Id::unique("next-opt-from"),
                                 &mut self.next_opts.from,
-                                "с",
+                                tr("с", "from"),
                             )
                             .width(70.0)
                             .align(Align2::CENTER_CENTER)
                             .show(ui);
                         });
                         divider(ui);
-                        row(ui, "только звук", "для видео — сохранить только звук (формат как в «музыка»).", |ui| {
+                        row(ui, tr("только звук", "audio only"), tr("для видео — сохранить только звук (формат как в «музыка»).", "for video — save audio only (uses the «music» format)."), |ui| {
                             toggle(ui, &mut self.next_opts.audio_only);
                         });
                         divider(ui);
-                        row(ui, "микс → отдельные треки", "микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>», формат как в настройках музыки, теги: альбом — название видео, номер, название трека, обложка.", |ui| {
+                        row(ui, tr("микс → отдельные треки", "mix → tracks"), "микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>», формат как в настройках музыки, теги: альбом — название видео, номер, название трека, обложка.", |ui| {
                             toggle(ui, &mut self.next_opts.split_tracks);
                         });
                         divider(ui);
-                        row(ui, "скачивать заново", "игнорирует историю скачанного и перезаписывает файл, даже если он уже есть в папке (удалённые файлы и другие форматы качаются сами и без этой галочки)", |ui| {
+                        row(ui, tr("скачивать заново", "re-download"), tr("игнорирует историю скачанного и перезаписывает файл, даже если он уже есть в папке (удалённые файлы и другие форматы качаются сами и без этой галочки)", "ignores download history and overwrites the file, even if it already exists (missing files and other formats are downloaded even when this is off)"), |ui| {
                             toggle(ui, &mut self.next_opts.force_redownload);
                         });
                     });
@@ -2574,8 +2493,8 @@ downloader"
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if is_current {
-                                            ui_kit::StatusBadge::ok("сейчас").show(ui);
-                                        } else if small_pill(ui, "выбрать").clicked() {
+                                            ui_kit::StatusBadge::ok(tr("сейчас", "current")).show(ui);
+                                        } else if small_pill(ui, tr("выбрать", "choose")).clicked() {
                                             pick = Some(d.clone());
                                         }
                                     });
@@ -2588,10 +2507,10 @@ downloader"
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = ui_kit::Spacing::current().sm;
-                                if small_pill(ui, "другая папка…").clicked() {
+                                if small_pill(ui, tr("другая папка…", "other folder…")).clicked() {
                                     other = true;
                                 }
-                                if small_pill(ui, "открыть").clicked() {
+                                if small_pill(ui, tr("открыть", "open")).clicked() {
                                     let _ = std::fs::create_dir_all(&current);
                                     open_path(Path::new(&current));
                                 }
@@ -2610,10 +2529,10 @@ downloader"
 
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("очередь").size(14.0).color(pal().text));
+                    ui.label(RichText::new(tr("очередь", "queue")).size(14.0).color(pal().text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.q.jobs.iter().any(|j| !matches!(j.state, State::Queued | State::Running))
-                            && link(ui, "убрать готовые").clicked()
+                            && link(ui, tr("убрать готовые", "clear done")).clicked()
                         {
                             self.clear_done();
                         }
@@ -2623,7 +2542,7 @@ downloader"
                 if self.q.jobs.is_empty() {
                     egui::Frame::new().stroke(Stroke::new(1.0, pal().outline)).corner_radius(rad(12)).inner_margin(margin(14.0, 14.0)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("пусто — вставь ссылку выше или нажми «скачать» в браузере").size(12.0).color(pal().faint));
+                        ui.label(RichText::new(tr("пусто — вставь ссылку выше или нажми «скачать» в браузере", "empty — paste a link above or click «download» in your browser")).size(12.0).color(pal().faint));
                     });
                 }
                 let mut actions = Vec::new();
@@ -2658,10 +2577,10 @@ downloader"
 
     fn music_summary(&self) -> String {
         let preset = match self.s.effective_music_preset() {
-            MusicPreset::High => "высокий",
-            MusicPreset::Medium => "средний",
+            MusicPreset::High => tr("высокий", "high"),
+            MusicPreset::Medium => tr("средний", "medium"),
             MusicPreset::HiRes => "hi-res",
-            MusicPreset::Custom => "свой",
+            MusicPreset::Custom => tr("свой", "custom"),
         };
         let root = vgd::music::music_root(&self.s);
         format!(
@@ -2680,19 +2599,19 @@ downloader"
 
         // Карточка 1: формат файла, тексты песен, микс → треки.
         card(ui, |ui| {
-            row(ui, "формат файла", "формат готового файла. «авто» — нативный поток источника без перекодирования; flac — честный lossless; mp3 320 и opus — если нужен маленький файл. набор зависит от пресета.", |ui| {
+            row(ui, tr("формат файла", "file format"), tr("формат готового файла. «авто» — нативный поток источника без перекодирования; flac — честный lossless; mp3 320 и opus — если нужен маленький файл. набор зависит от пресета.", "\"auto\" keeps the source format without re-encoding. choose FLAC for lossless audio, or MP3 320 or opus for smaller files. available formats depend on your preset."), |ui| {
                 let opts: Vec<(MusicFileFormat, String)> = match preset {
                     MusicPreset::HiRes => vec![
-                        (MusicFileFormat::Auto, "авто".into()),
+                        (MusicFileFormat::Auto, tr("авто", "auto").into()),
                         (MusicFileFormat::Flac, "flac".into()),
                     ],
                     MusicPreset::Medium => vec![
-                        (MusicFileFormat::Auto, "авто".into()),
+                        (MusicFileFormat::Auto, tr("авто", "auto").into()),
                         (MusicFileFormat::Mp3, "mp3".into()),
                         (MusicFileFormat::Opus, "opus".into()),
                     ],
                     _ => vec![
-                        (MusicFileFormat::Auto, "авто".into()),
+                        (MusicFileFormat::Auto, tr("авто", "auto").into()),
                         (MusicFileFormat::Flac, "flac".into()),
                         (MusicFileFormat::Mp3, "mp3".into()),
                         (MusicFileFormat::Opus, "opus".into()),
@@ -2701,15 +2620,15 @@ downloader"
                 segmented(ui, &mut draft.file_format, &opts);
             });
             divider(ui);
-            row(ui, "тексты песен (.lrc)", "найденный текст сохраняется рядом с треком (.lrc) и записывается внутрь файла, если формат это поддерживает.", |ui| {
+            row(ui, tr("тексты песен (.lrc)", "lyrics (.lrc)"), tr("найденный текст сохраняется рядом с треком (.lrc) и записывается внутрь файла, если формат это поддерживает.", "saves lyrics alongside the track as an .lrc file and embeds them if the format supports it."), |ui| {
                 toggle(ui, &mut draft.lyrics_lrc);
             });
             divider(ui);
-            row(ui, "микс → отдельные треки", "микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>».", |ui| {
+            row(ui, tr("микс → отдельные треки", "mix → tracks"), "микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>».", |ui| {
                 toggle(ui, &mut self.next_opts.split_tracks);
             });
             divider(ui);
-            row(ui, "скачивать заново", "игнорирует историю скачанного и перезаписывает файл, даже если он уже есть в папке (удалённые файлы и другие форматы качаются сами и без этой галочки)", |ui| {
+            row(ui, tr("скачивать заново", "re-download"), tr("игнорирует историю скачанного и перезаписывает файл, даже если он уже есть в папке (удалённые файлы и другие форматы качаются сами и без этой галочки)", "ignores download history and overwrites the file, even if it already exists (missing files and other formats are downloaded even when this is off)"), |ui| {
                 toggle(ui, &mut self.next_opts.force_redownload);
             });
         });
@@ -2722,38 +2641,38 @@ downloader"
             match preset {
                 MusicPreset::Medium => {
                     // В «средний» потери не ищутся: строка честно неактивна.
-                    row(ui, "если нет flac", "пресет «средний» всегда берёт лучший lossy без перекодирования — отдельно выбирать нечего.", |ui| {
-                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, "как у пресета")
+                    row(ui, tr("если нет flac", "if no flac"), tr("пресет «средний» всегда берёт лучший lossy без перекодирования — отдельно выбирать нечего.", "the medium preset already picks the best lossy format without re-encoding."), |ui| {
+                        ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, tr("как у пресета", "preset default"))
                             .show(ui);
                     });
                 }
                 _ => {
                     let tip = if preset == MusicPreset::HiRes {
-                        "hi-res по умолчанию — «пропускать»: честный отказ «честный FLAC не найден». для этой загрузки можно разрешить «лучший lossy» — тогда при неудаче поиска возьмётся лучший нативный mp3/aac без фейкового апконверта во FLAC."
+                        tr("hi-res по умолчанию — «пропускать»: честный отказ «честный FLAC не найден». для этой загрузки можно разрешить «лучший lossy» — тогда при неудаче поиска возьмётся лучший нативный mp3/aac без фейкового апконверта во FLAC.", "hi-res skips the track by default if genuine FLAC isn’t available. choose \"best lossy\" to save the best MP3/AAC source as is instead of upscaling it to FLAC.")
                     } else {
-                        "честного FLAC нигде нет: «лучший lossy» — забрать лучший нативный mp3/aac без фейкового апконверта во FLAC; «пропускать» — не качать и написать об этом в журнале."
+                        tr("честного FLAC нигде нет: «лучший lossy» — забрать лучший нативный mp3/aac без фейкового апконверта во FLAC; «пропускать» — не качать и написать об этом в журнале.", "if genuine FLAC isn’t available anywhere, \"best lossy\" keeps the best source MP3/AAC as is. \"skip\" skips the download and logs why.")
                     };
-                    row(ui, "если нет flac", tip, |ui| {
+                    row(ui, tr("если нет flac", "if no flac"), tip, |ui| {
                         segmented(
                             ui,
                             &mut draft.no_flac_action,
                             &[
-                                (NoFlacAction::BestLossy, "лучший lossy".to_string()),
-                                (NoFlacAction::Skip, "пропускать".to_string()),
+                                (NoFlacAction::BestLossy, tr("лучший lossy", "best lossy").to_string()),
+                                (NoFlacAction::Skip, tr("пропускать", "skip").to_string()),
                             ],
                         );
                     });
                 }
             }
             divider(ui);
-            row(ui, "проверка звука и спектра", "отпечаток (~0,7 с на трек) отсекает каверы и чужие записи, спектральная проверка — фейковые «FLAC», собранные из mp3.", |ui| {
+            row(ui, tr("проверка звука и спектра", "audio & spectrum check"), tr("отпечаток (~0,7 с на трек) отсекает каверы и чужие записи, спектральная проверка — фейковые «FLAC», собранные из mp3.", "audio fingerprinting takes about 0.7 seconds per track and filters out covers and mismatches. the spectrum check flags FLAC upscaled from lossy audio."), |ui| {
                 toggle(ui, &mut draft.verify_audio);
             });
             divider(ui);
             row(
                 ui,
-                "фиты, ремиксы и каверы",
-                "если выключено — строго пропускает чужие фиты (with/feat), ремиксы, slowed и каверы, которых не было в запросе.",
+                tr("фиты, ремиксы и каверы", "feats, remixes & covers"),
+                tr("если выключено — строго пропускает чужие фиты (with/feat), ремиксы, slowed и каверы, которых не было в запросе.", "turn this off to skip unrequested features (with/feat), remixes, slowed versions, and covers."),
                 |ui| {
                     toggle(ui, &mut draft.allow_variants);
                 },
@@ -2761,27 +2680,27 @@ downloader"
             divider(ui);
             row(
                 ui,
-                "оригинал без цензуры",
-                "для русских треков ищет версии без запикиваний мата в p2p и ранних заливах в обход цензуры стримингов.",
+                tr("оригинал без цензуры", "uncensored original"),
+                tr("для русских треков ищет версии без запикиваний мата в p2p и ранних заливах в обход цензуры стримингов.", "looks for unbleeped versions of russian tracks on P2P sources and in early uploads that predate streaming edits."),
                 |ui| {
                     toggle(ui, &mut draft.prefer_uncensored);
                 },
             );
             divider(ui);
-            row(ui, "структура папки", "как раскладывать скачанные треки: «плейлист» — <музыка>/<плейлист>, «артист / альбом» — <музыка>/<артист>/<альбом>, «в одну» — всё прямо в папку музыки.", |ui| {
+            row(ui, tr("структура папки", "folder layout"), tr("как раскладывать скачанные треки: «плейлист» — <музыка>/<плейлист>, «артист / альбом» — <музыка>/<артист>/<альбом>, «в одну» — всё прямо в папку музыки.", "how to organize downloaded tracks: «playlist» — <музыка>/<плейлист>, «artist / album» — <музыка>/<артист>/<альбом>, «flat» — everything goes straight into the music folder."), |ui| {
                 segmented(
                     ui,
                     &mut draft.folder_layout,
                     &[
-                        (MusicFolderLayout::Playlist, "плейлист".to_string()),
-                        (MusicFolderLayout::ArtistAlbum, "артист / альбом".to_string()),
-                        (MusicFolderLayout::Flat, "в одну".to_string()),
+                        (MusicFolderLayout::Playlist, tr("плейлист", "playlist").to_string()),
+                        (MusicFolderLayout::ArtistAlbum, tr("артист / альбом", "artist / album").to_string()),
+                        (MusicFolderLayout::Flat, tr("в одну", "flat").to_string()),
                     ],
                 );
             });
             divider(ui);
-            row(ui, "папка", "куда складывать музыку для этих ссылок. «другая…» меняет папку только для них; пусто — подпапка «Музыка» в папке загрузок.", |ui| {
-                if small_pill(ui, "другая…").clicked() {
+            row(ui, tr("папка", "folder"), tr("куда складывать музыку для этих ссылок. «другая…» меняет папку только для них; пусто — подпапка «Музыка» в папке загрузок.", "choose where to save music for these links. \"other…\" changes only this batch. leave it blank to use the \"music\" subfolder in downloads."), |ui| {
+                if small_pill(ui, tr("другая…", "other…")).clicked() {
                     pick_music = true;
                 }
                 ui.add(
@@ -2795,7 +2714,7 @@ downloader"
             ui.add_space(dens(6.0));
             ui.label(
                 RichText::new(
-                    "эти настройки — только для ссылок, добавленных сейчас; общие не меняются.",
+                    tr("эти настройки — только для ссылок, добавленных сейчас; общие не меняются.", "applies only to this batch. your default settings stay the same."),
                 )
                 .size(11.0)
                 .color(pal().faint),
@@ -2814,15 +2733,15 @@ downloader"
     fn summary(&self) -> String {
         let mut parts = Vec::new();
         parts.push(match self.s.edit.as_str() {
-            "h264" => "копия h.264".to_string(),
-            "prores" => "копия prores".to_string(),
-            _ => "без копии для монтажа".to_string(),
+            "h264" => tr("копия h.264", "h.264 copy").to_string(),
+            "prores" => tr("копия prores", "prores copy").to_string(),
+            _ => tr("без копии для монтажа", "no editing copy").to_string(),
         });
         if self.s.max_fps > 0 {
             parts.push(format!("до {} fps", self.s.max_fps));
         }
         if self.s.sort {
-            parts.push("категория / канал".into());
+            parts.push(tr("категория / канал", "category / channel").into());
         }
         parts.join("  ·  ")
     }
@@ -2836,8 +2755,8 @@ downloader"
         egui::ScrollArea::vertical().id_salt("subs").auto_shrink([false, false]).show(ui, |ui| {
             centered(ui, |ui| {
                 ui.add_space(ui_kit::Spacing::current().xl);
-                ui_kit::PageHeader::new("подписки").show(ui, |ui| {
-                    if small_pill_enabled(ui, "проверить все", !self.s.subscriptions.is_empty()).clicked() {
+                ui_kit::PageHeader::new(tr("подписки", "subscriptions")).show(ui, |ui| {
+                    if small_pill_enabled(ui, tr("проверить все", "check all"), !self.s.subscriptions.is_empty()).clicked() {
                         self.check_subs(None);
                     }
                 });
@@ -2849,7 +2768,7 @@ downloader"
                     |ui| {
                         ui.spacing_mut().item_spacing.x = ui_kit::Spacing::current().sm;
                         let url = self.sub_new.trim().to_string();
-                        if ui_kit::Button::new("добавить")
+                        if ui_kit::Button::new(tr("добавить", "add"))
                             .enabled(ipc::is_web_url(&url))
                             .size(ui_kit::ButtonSize::Hero)
                             .show(ui)
@@ -2866,7 +2785,7 @@ downloader"
                         ui_kit::SearchBar::omnibox(
                             egui::Id::unique("subscription-url"),
                             &mut self.sub_new,
-                            "ссылка на канал или плейлист",
+                            tr("ссылка на канал или плейлист", "channel or playlist link"),
                         )
                         .show(ui);
                     },
@@ -2931,10 +2850,10 @@ downloader"
                     divider(ui);
                     let exe = std::env::current_exe().unwrap_or_default().with_file_name("vgd.exe");
                     let cmd = format!("schtasks /create /tn \"Very Good Downloader\" /sc hourly /tr \"\\\"{}\\\" sync\"", exe.display());
-                    row(ui, "проверять каждый час, даже без окна", "консольная vgd.exe sync проверяет подписки без окна. кнопка копирует команду для планировщика заданий windows: вставьте её в «командную строку» и нажмите enter. удалить задание: schtasks /delete /tn \"Very Good Downloader\"", |ui| {
-                        if small_pill(ui, "скопировать команду").clicked() {
+                    row(ui, tr("проверять каждый час, даже без окна", "check hourly, even with the window closed"), "консольная vgd.exe sync проверяет подписки без окна. кнопка копирует команду для планировщика заданий windows: вставьте её в «командную строку» и нажмите enter. удалить задание: schtasks /delete /tn \"Very Good Downloader\"", |ui| {
+                        if small_pill(ui, tr("скопировать команду", "copy command")).clicked() {
                             ui.ctx().copy_text(cmd.clone());
-                            self.status = "команда скопирована — вставьте её в командную строку".into();
+                            self.status = tr("команда скопирована — вставьте её в командную строку", "command copied — paste it into command prompt").into();
                         }
                     });
                 });
@@ -2967,8 +2886,7 @@ downloader"
         let _ = std::process::Command::new(browser).arg(page).spawn();
         // Проводник на уровень выше, с выделенной папкой extension — её сразу видно и можно перетащить.
         reveal(&dst);
-        self.status = format!(
-            "адрес {page} в буфере обмена — вставьте его в адресную строку браузера, включите «режим разработчика» и перетащите папку extension (путь — кнопкой «папка»)"
+        self.status = tr_format!("адрес {page} в буфере обмена — вставьте его в адресную строку браузера, включите «режим разработчика» и перетащите папку extension (путь — кнопкой «папка»)", "copied {page}. paste it into your browser’s address bar, turn on developer mode, and drag in the extension folder. click \"folder\" to get its path."
         )
         .into();
         self.ext_steps = Some(name);
@@ -2978,7 +2896,7 @@ downloader"
     fn install_firefox(&mut self, browser: &Path) {
         let Some(xpi) = vgd::appinfo::firefox_xpi() else {
             self.status =
-                "расширение для firefox не найдено рядом с программой — переустановите программу"
+                tr("расширение для firefox не найдено рядом с программой — переустановите программу", "firefox extension not found next to the app — reinstall the app")
                     .into();
             return;
         };
@@ -2992,10 +2910,113 @@ downloader"
     // ---------- журнал ----------
 
     fn ui_log(&mut self, ui: &mut egui::Ui) {
+        // Раскраска строк журнала — как было у прежнего Label-рендера (1-в-1 по цветам).
+        fn line_color(line: &str) -> Color32 {
+            // Журнал двуязычный: строка могла быть написана до переключения языка
+            // или прийти из ядра на другом языке. Красным — ошибки обоих языков,
+            // жёлтым — предупреждения обоих.
+            let line = line.trim_start();
+            let lower = line.to_lowercase();
+            if line.starts_with("Ошибка") || lower.starts_with("error") {
+                pal().err
+            } else if line.starts_with("Внимание")
+                || line.starts_with("Предупреждение")
+                || lower.starts_with("warning")
+            {
+                pal().warn
+            } else if line.starts_with("Скачано")
+                || line.starts_with("Готово")
+                || lower.starts_with("downloaded")
+                || lower.starts_with("done")
+            {
+                pal().text
+            } else {
+                pal().muted
+            }
+        }
+        // Строка → сегменты (текст, совпало_с_запросом): поиск без учёта регистра, посимвольно.
+        fn split_segments<'a>(line: &'a str, q: &[char]) -> Vec<(&'a str, bool)> {
+            if q.is_empty() || line.is_empty() {
+                return vec![(line, false)];
+            }
+            let chars: Vec<(usize, char)> = line.char_indices().collect();
+            let byte_at = |ci: usize| chars.get(ci).map(|(b, _)| *b).unwrap_or(line.len());
+            let lower = |c: char| c.to_lowercase().collect::<Vec<_>>();
+            let mut segs = Vec::new();
+            let mut start = 0usize;
+            let mut i = 0usize;
+            while i + q.len() <= chars.len() {
+                let hit = (0..q.len()).all(|k| lower(chars[i + k].1) == lower(q[k]));
+                if hit {
+                    if start < i {
+                        segs.push((&line[byte_at(start)..byte_at(i)], false));
+                    }
+                    segs.push((&line[byte_at(i)..byte_at(i + q.len())], true));
+                    i += q.len();
+                    start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            if start < chars.len() {
+                segs.push((&line[byte_at(start)..], false));
+            }
+            if segs.is_empty() {
+                segs.push((line, false));
+            }
+            segs
+        }
+        // LayoutJob единственного TextEdit: цвета строк + фон совпадений из поиска.
+        fn build_cache(lines: &[&str], query: &str) -> egui::text::LayoutJob {
+            let p = pal();
+            let font = FontId::monospace(12.0);
+            let find_bg = p.surface.lerp_to_gamma(p.accent, 0.30);
+            let q: Vec<char> = query.chars().collect();
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.break_anywhere = true;
+            for (idx, line) in lines.iter().enumerate() {
+                let color = line_color(line);
+                for (seg, hit) in split_segments(line, &q) {
+                    job.append(
+                        seg,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font.clone(),
+                            color,
+                            background: if hit { find_bg } else { Color32::TRANSPARENT },
+                            ..Default::default()
+                        },
+                    );
+                }
+                if idx + 1 < lines.len() {
+                    job.append(
+                        "\n",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font.clone(),
+                            color,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            job
+        }
+        // Выделенный фрагмент текста по диапазону курсоров (индексы — символы).
+        fn selected_text(text: &str, range: &egui::text_selection::CCursorRange) -> Option<String> {
+            let pa: usize = range.primary.index.into();
+            let sa: usize = range.secondary.index.into();
+            let (a, b) = (pa.min(sa), pa.max(sa));
+            if a == b {
+                return None;
+            }
+            Some(text.chars().skip(a).take(b - a).collect())
+        }
+
         centered(ui, |ui| {
             let spacing = ui_kit::Spacing::current();
             ui.add_space(spacing.xl);
-            ui_kit::PageHeader::new("журнал").show(ui, |_| {});
+            ui_kit::PageHeader::new(tr("журнал", "log")).show(ui, |_| {});
             let query = self.log_find.trim().to_lowercase();
             let found = if query.is_empty() {
                 self.log.len()
@@ -3009,7 +3030,7 @@ downloader"
             let field = ui_kit::SearchBar::new(
                 egui::Id::unique("log-search"),
                 &mut self.log_find,
-                "поиск в журнале — ctrl+f",
+                tr("поиск в журнале — ctrl+f", "search log — ctrl+f"),
             )
             .show(ui)
             .response;
@@ -3021,6 +3042,20 @@ downloader"
                 self.log_find.clear();
             }
             ui.add_space(spacing.sm);
+
+            // Единый стабильный Id текста журнала: выделение живёт в состоянии TextEdit
+            // и не зависит от виртуализации строк при скролле/новых событиях.
+            let log_id = ui.make_persistent_id("log-text");
+            if self
+                .log_cache_key
+                .as_ref()
+                .map(|(_, q, _)| q != &query)
+                .unwrap_or(false)
+            {
+                // Новый запрос — выделение в старом тексте больше не про тот фрагмент.
+                egui::text_edit::TextEditState::default().store(ui.ctx(), log_id);
+                self.log_cache_key = None;
+            }
 
             if self.log.is_empty() {
                 let height = dens(52.0);
@@ -3037,7 +3072,7 @@ downloader"
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.label(ui_kit::caption(
-                                    "пока пусто — здесь появятся события и ошибки загрузки",
+                                    tr("пока пусто — здесь появятся события и ошибки загрузки", "nothing yet — download activity and errors will show up here"),
                                     ui_kit::CaptionTone::Muted,
                                 ));
                             },
@@ -3086,21 +3121,43 @@ downloader"
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = spacing.sm;
-                                        if small_pill(ui, "очистить").clicked() {
+                                        if small_pill(ui, tr("очистить", "clear")).clicked() {
                                             self.log.clear();
+                                            self.log_cache_text.clear();
+                                            self.log_cache_job =
+                                                Arc::new(egui::text::LayoutJob::default());
+                                            self.log_cache_key = None;
+                                            self.log_stick = true;
+                                            egui::text_edit::TextEditState::default()
+                                                .store(ui.ctx(), log_id);
                                         }
-                                        // С поиском копируется то, что найдено.
-                                        if small_pill(ui, "копировать").clicked() {
-                                            let lines: Vec<&str> = self
-                                                .log
-                                                .iter()
-                                                .filter(|l| {
-                                                    query.is_empty()
-                                                        || l.to_lowercase().contains(&query)
-                                                })
-                                                .map(String::as_str)
-                                                .collect();
-                                            ui.ctx().copy_text(lines.join("\n"));
+                                        // С выделением копируется выделенное, без — весь видимый журнал.
+                                        if small_pill(ui, tr("копировать", "copy")).clicked() {
+                                            let selected = egui::text_edit::TextEditState::load(
+                                                ui.ctx(),
+                                                log_id,
+                                            )
+                                            .and_then(|st| st.cursor.char_range())
+                                            .and_then(|r| selected_text(&self.log_cache_text, &r));
+                                            match selected {
+                                                Some(t) => {
+                                                    ui.ctx().copy_text(t);
+                                                    self.status = tr("скопировано выделенное", "selection copied").into();
+                                                }
+                                                None => {
+                                                    let lines: Vec<&str> = self
+                                                        .log
+                                                        .iter()
+                                                        .filter(|l| {
+                                                            query.is_empty()
+                                                                || l.to_lowercase().contains(&query)
+                                                        })
+                                                        .map(String::as_str)
+                                                        .collect();
+                                                    ui.ctx().copy_text(lines.join("\n"));
+                                                    self.status = tr("скопировано", "copied").into();
+                                                }
+                                            }
                                         }
                                     });
                                 },
@@ -3117,48 +3174,90 @@ downloader"
                         .inner_margin(14)
                         .show(&mut content_ui, |ui| {
                             ui.set_min_size(ui.available_size());
-                            egui::ScrollArea::vertical()
-                                .id_salt("log")
-                                .auto_shrink([false, false])
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                        ui.set_min_size(ui.available_size());
-                                        ui.set_width(ui.available_width());
-                                        if found == 0 {
-                                            ui.label(ui_kit::caption(
-                                                "ничего не найдено",
-                                                ui_kit::CaptionTone::Muted,
-                                            ));
-                                        }
-                                        for l in self.log.iter().filter(|l| {
+                            if found == 0 {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("log")
+                                    .auto_shrink([false, false])
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        ui.label(ui_kit::caption(
+                                            tr("ничего не найдено", "no matches"),
+                                            ui_kit::CaptionTone::Muted,
+                                        ));
+                                    });
+                            } else {
+                                // Кэш текста и раскраски: пересборка только при новых строках,
+                                // смене запроса или ширины области.
+                                let width = ui.available_width();
+                                let key = (self.log.len(), query.clone(), width.to_bits());
+                                if self.log_cache_key.as_ref() != Some(&key) {
+                                    let lines: Vec<&str> = self
+                                        .log
+                                        .iter()
+                                        .filter(|l| {
                                             query.is_empty() || l.to_lowercase().contains(&query)
-                                        }) {
-                                            let color = if l.starts_with("Ошибка") {
-                                                pal().err
-                                            } else if l.starts_with("Внимание")
-                                                || l.starts_with("Предупреждение")
-                                            {
-                                                pal().warn
-                                            } else if l.starts_with("Скачано")
-                                                || l.starts_with("Готово")
-                                            {
-                                                pal().text
-                                            } else {
-                                                pal().muted
+                                        })
+                                        .map(String::as_str)
+                                        .collect();
+                                    let job = build_cache(&lines, &query);
+                                    self.log_cache_text = job.text.clone();
+                                    self.log_cache_job = Arc::new(job);
+                                    self.log_cache_key = Some(key);
+                                }
+                                // Автоскролл вниз — только пока пользователь не выделил текст,
+                                // не зажал ЛКМ и сам не отмотал журнал вверх от дна.
+                                let pointer_down = ui.input(|i| i.pointer.primary_down());
+                                let has_selection =
+                                    egui::text_edit::TextEditState::load(ui.ctx(), log_id)
+                                        .and_then(|st| st.cursor.char_range())
+                                        .is_some_and(|r| r.primary.index != r.secondary.index);
+                                let stick = self.log_stick && !pointer_down && !has_selection;
+                                let text_slice: &str = &self.log_cache_text;
+                                let job = self.log_cache_job.clone();
+                                let out = egui::ScrollArea::vertical()
+                                    .id_salt("log")
+                                    .auto_shrink([false, false])
+                                    .stick_to_bottom(stick)
+                                    .show(ui, |ui| {
+                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                            ui.set_min_size(ui.available_size());
+                                            ui.set_width(ui.available_width());
+                                            let mut slice: &str = text_slice;
+                                            let mut layouter = |ui: &egui::Ui,
+                                                                _buf: &dyn egui::TextBuffer,
+                                                                wrap_width: f32| {
+                                                let mut j = (*job).clone();
+                                                j.wrap.max_width = wrap_width;
+                                                ui.fonts_mut(|f| f.layout_job(j))
                                             };
                                             ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(l)
-                                                        .family(FontFamily::Monospace)
-                                                        .size(12.0)
-                                                        .color(color),
-                                                )
-                                                .wrap(),
+                                                egui::TextEdit::multiline(&mut slice)
+                                                    .id(log_id)
+                                                    .interactive(true)
+                                                    .frame(egui::Frame::NONE)
+                                                    .margin(Margin::ZERO)
+                                                    .desired_width(ui.available_width())
+                                                    .desired_rows(1)
+                                                    .layouter(&mut layouter),
                                             );
-                                        }
+                                        });
                                     });
-                                });
+                                // Состояние «у дна» на следующий кадр: новые фоновые строки
+                                // не должны сдёргивать экран, пока идёт выделение/чтение вверх.
+                                let st = &out.state;
+                                let viewport_h = out.inner_rect.height();
+                                let at_bottom = out.content_size.y <= viewport_h
+                                    || ((out.content_size.y - viewport_h).max(0.0)
+                                        - st.clamped_offset().y)
+                                        .abs()
+                                        < 2.0;
+                                let sel_after =
+                                    egui::text_edit::TextEditState::load(ui.ctx(), log_id)
+                                        .and_then(|s| s.cursor.char_range())
+                                        .is_some_and(|r| r.primary.index != r.secondary.index);
+                                let down_after = ui.input(|i| i.pointer.primary_down());
+                                self.log_stick = at_bottom && !sel_after && !down_after;
+                            }
                         });
                 });
         });
@@ -3178,7 +3277,7 @@ downloader"
             ));
             ui.add_space(4.0);
             ui.label(
-                RichText::new("сначала посмотрите, куда что переедет")
+                RichText::new(tr("сначала посмотрите, куда что переедет", "preview the moves, then confirm"))
                     .size(12.0)
                     .color(pal().muted),
             );
@@ -3215,10 +3314,10 @@ downloader"
                 });
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pill(ui, None, "переместить", true, true).clicked() {
+                if pill(ui, None, tr("переместить", "move"), true, true).clicked() {
                     go = true;
                 }
-                if pill(ui, None, "отмена", false, true).clicked() {
+                if pill(ui, None, tr("отмена", "cancel"), false, true).clicked() {
                     close = true;
                 }
             });
@@ -3229,7 +3328,7 @@ downloader"
             let n = apply_plan(&plan, &|m| {
                 let _ = tx.send(Event::Log(m));
             });
-            self.status = format!("разложено файлов: {n}");
+            self.status = tr_format!("разложено файлов: {n}", "files organized: {n}");
         } else if close {
             self.sort_plan = None;
         }
@@ -3246,7 +3345,7 @@ downloader"
         let mut up = None;
         egui::Modal::new(egui::Id::unique("topics")).show(ctx, |ui| {
             ui.set_width(620.0);
-            ui.label(heading("категории", 18.0));
+            ui.label(heading(tr("категории", "categories"), 18.0));
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(
                 "категория — это папка в папке загрузок. видео попадает в неё, если в названии, тегах, нике канала или плейлисте есть её слова. \
@@ -5017,6 +5116,7 @@ fn main() -> eframe::Result {
     drop(inbox_tx);
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../app.png")).ok();
     let saved = Settings::load();
+    vgd::i18n::set(saved.language);
     let size = if saved.win_w >= 560.0 && saved.win_h >= 420.0 {
         [saved.win_w, saved.win_h]
     } else {

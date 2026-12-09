@@ -46,11 +46,11 @@ class DownloadRecovery(ctx: Context, params: WorkerParameters) : CoroutineWorker
             val core = Vgd.core()
             core.resumeAll()
             val active = core.active()
-            Vgd.addLog(if (active) "Восстановление загрузок: очередь продолжена." else "Восстановление загрузок: очередь пуста.")
+            Vgd.addLog(if (active) T("Восстановление загрузок: очередь продолжена.", "Download recovery: Queue resumed.") else T("Восстановление загрузок: очередь пуста.", "Download recovery: Queue is empty."))
             if (active) DownloadService.start(applicationContext)
             Result.success()
         } catch (e: Throwable) {
-            Vgd.addLog("Ошибка: восстановление загрузок: ${e.text()}")
+            Vgd.addLog(T("Ошибка: восстановление загрузок: ${e.text()}", "Error: Download recovery: ${e.text()}"))
             Result.failure()
         }
     }

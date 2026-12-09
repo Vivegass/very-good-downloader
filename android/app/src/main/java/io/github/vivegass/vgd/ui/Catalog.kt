@@ -2,6 +2,8 @@
 
 package io.github.vivegass.vgd.ui
 
+import io.github.vivegass.vgd.T
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -135,8 +137,8 @@ fun CatalogResults(text: String, onUrl: (String) -> Unit, onArtist: (DiscoReq) -
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 Spacer(Modifier.width(8.dp))
             }
-            Text(if (loading) "Ищу в каталоге…" else "Что скачать?", style = ty.labelLarge, color = c.onSurfaceVariant, modifier = Modifier.weight(1f))
-            IconButton(onClick = { closed = q }) { Icon(Icons.Rounded.Close, contentDescription = "Скрыть", tint = c.onSurfaceVariant) }
+            Text(if (loading) T("Ищу в каталоге…", "Searching catalog…") else T("Что скачать?", "What do you want to download?"), style = ty.labelLarge, color = c.onSurfaceVariant, modifier = Modifier.weight(1f))
+            IconButton(onClick = { closed = q }) { Icon(Icons.Rounded.Close, contentDescription = T("Скрыть", "Hide"), tint = c.onSurfaceVariant) }
         }
         if (shownFor != q) return@Column
         val r = res
@@ -146,14 +148,14 @@ fun CatalogResults(text: String, onUrl: (String) -> Unit, onArtist: (DiscoReq) -
                 return@Column
             }
             r.artists.isEmpty() && r.albums.isEmpty() && r.tracks.isEmpty() -> {
-                Text("В каталоге ничего не нашлось — «Скачать» поищет трек по названию.", style = ty.bodySmall, color = c.onSurfaceVariant)
+                Text(T("В каталоге ничего не нашлось — «Скачать» поищет трек по названию.", "No catalog matches — «Download» will search by track name."), style = ty.bodySmall, color = c.onSurfaceVariant)
                 return@Column
             }
         }
         val sections = listOf(
-            Triple("Исполнители", r!!.artists, if (more) 99 else 1),
-            Triple("Альбомы", r.albums, if (more) 99 else 3),
-            Triple("Треки", r.tracks, if (more) 99 else 4),
+            Triple(T("Исполнители", "Artists"), r!!.artists, if (more) 99 else 1),
+            Triple(T("Альбомы", "Albums"), r.albums, if (more) 99 else 3),
+            Triple(T("Треки", "Tracks"), r.tracks, if (more) 99 else 4),
         )
         sections.forEach { (title, list, n) ->
             if (list.isEmpty()) return@forEach
@@ -161,7 +163,7 @@ fun CatalogResults(text: String, onUrl: (String) -> Unit, onArtist: (DiscoReq) -
             list.take(n).forEach { h -> HitRow(h) { if (h.kind == "artist") onArtist(DiscoReq(h.id, null, h.title, h.cover)) else onUrl(h.url) } }
         }
         val hidden = (r.artists.size - 1).coerceAtLeast(0) + (r.albums.size - 3).coerceAtLeast(0) + (r.tracks.size - 4).coerceAtLeast(0)
-        if (!more && hidden > 0) TextButton(onClick = { more = true }) { Text("Ещё $hidden") }
+        if (!more && hidden > 0) TextButton(onClick = { more = true }) { Text(T("Ещё $hidden", "$hidden more")) }
     }
 }
 
@@ -180,18 +182,18 @@ private fun HitRow(h: CatalogHit, onClick: () -> Unit) {
         }
         Icon(
             if (h.kind == "artist") Icons.Rounded.ChevronRight else Icons.Rounded.Download,
-            contentDescription = if (h.kind == "artist") "Дискография" else "Скачать",
+            contentDescription = if (h.kind == "artist") T("Дискография", "Discography") else T("Скачать", "Download"),
             tint = c.primary,
         )
     }
 }
 
-private val KINDS = listOf("album" to "Альбомы", "ep" to "EP", "single" to "Синглы", "compile" to "Сборники")
+private val KINDS = listOf("album" to T("Альбомы", "Albums"), "ep" to "EP", "single" to T("Синглы", "Singles"), "compile" to T("Сборники", "Compilations"))
 private fun kindName(k: String) = when (k) {
     "ep" -> "EP"
-    "single" -> "Сингл"
-    "compile" -> "Сборник"
-    else -> "Альбом"
+    "single" -> T("Сингл", "Single")
+    "compile" -> T("Сборник", "Compilation")
+    else -> T("Альбом", "Album")
 }
 
 /** Лист дискографии: типы релизов, концертные, без повторов, галочки у каждого релиза. */
@@ -216,7 +218,7 @@ fun DiscoSheet(req: DiscoReq, onDismiss: () -> Unit, onDownload: (String) -> Uni
         val r = withContext(Dispatchers.IO) {
             runCatching {
                 Vgd.core()
-                val id = req.id ?: req.link?.let { artistLinkId(it) } ?: error("не понял ссылку на исполнителя")
+                val id = req.id ?: req.link?.let { artistLinkId(it) } ?: error(T("не понял ссылку на исполнителя", "Couldn't read the artist link"))
                 artistInfo(id)
             }
         }
@@ -232,15 +234,15 @@ fun DiscoSheet(req: DiscoReq, onDismiss: () -> Unit, onDownload: (String) -> Uni
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(a?.name ?: req.name, style = ty.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("Дискография · папки «год - альбом»", style = ty.bodySmall, color = c.onSurfaceVariant)
+                    Text(T("Дискография · папки «год - альбом»", "Discography · «Year - album» folders"), style = ty.bodySmall, color = c.onSurfaceVariant)
                 }
             }
             when {
-                a == null && err != null -> Text("Не вышло: $err", color = c.error, style = ty.bodyMedium)
+                a == null && err != null -> Text(T("Не вышло: $err", "Couldn't load releases: $err"), color = c.error, style = ty.bodyMedium)
                 a == null -> Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
-                    Text("Загружаю релизы…", style = ty.bodyMedium, color = c.onSurfaceVariant)
+                    Text(T("Загружаю релизы…", "Loading releases…"), style = ty.bodyMedium, color = c.onSurfaceVariant)
                 }
                 else -> {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -254,8 +256,8 @@ fun DiscoSheet(req: DiscoReq, onDismiss: () -> Unit, onDownload: (String) -> Uni
                             }
                         }
                         val nl = a.releases.count { it.live }
-                        if (nl > 0) FilterChip(live, onClick = { live = !live; apply() }, label = { Text("Концертные $nl") })
-                        FilterChip(nodup, onClick = { nodup = !nodup; apply() }, label = { Text("Без повторов") })
+                        if (nl > 0) FilterChip(live, onClick = { live = !live; apply() }, label = { Text(T("Концертные $nl", "Live $nl")) })
+                        FilterChip(nodup, onClick = { nodup = !nodup; apply() }, label = { Text(T("Без повторов", "Dedupe")) })
                     }
                     LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 460.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
                         itemsIndexed(a.releases, key = { _, r -> r.id }) { i, r ->
@@ -271,7 +273,7 @@ fun DiscoSheet(req: DiscoReq, onDismiss: () -> Unit, onDownload: (String) -> Uni
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(r.title, style = ty.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    val marks = listOfNotNull(r.year.ifEmpty { null }, kindName(r.kind), "концертный".takeIf { r.live }, "другая версия".takeIf { r.dup })
+                                    val marks = listOfNotNull(r.year.ifEmpty { null }, kindName(r.kind), T("концертный", "Live").takeIf { r.live }, T("другая версия", "Alt version").takeIf { r.dup })
                                     Text(marks.joinToString(" · "), style = ty.bodySmall, color = c.onSurfaceVariant)
                                 }
                             }
@@ -279,12 +281,12 @@ fun DiscoSheet(req: DiscoReq, onDismiss: () -> Unit, onDownload: (String) -> Uni
                     }
                     val n = picked.count { it }
                     val subUrl = "https://www.deezer.com/artist/${a.id}"
-                    Text("Выбрано: $n из ${a.releases.size}", style = ty.bodyMedium, color = c.onSurfaceVariant)
+                    Text(T("Выбрано: $n из ${a.releases.size}", "Selected: $n of ${a.releases.size}"), style = ty.bodyMedium, color = c.onSurfaceVariant)
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { onSubscribe(subUrl, a.name) }) { Text("Подписаться") }
-                        TextButton(onClick = { onDownload(artistTopUrl(a.id)) }) { Text("Популярное") }
+                        TextButton(onClick = { onSubscribe(subUrl, a.name) }) { Text(T("Подписаться", "Subscribe")) }
+                        TextButton(onClick = { onDownload(artistTopUrl(a.id)) }) { Text(T("Популярное", "Top tracks")) }
                         Spacer(Modifier.weight(1f))
-                        KitButton("Скачать", {
+                        KitButton(T("Скачать", "Download"), {
                             val ids = a.releases.filterIndexed { i, _ -> picked.getOrElse(i) { false } }.map { it.id }
                             onDownload(discographyUrl(a.id, ids))
                         }, icon = Icons.Rounded.Download, enabled = n > 0)

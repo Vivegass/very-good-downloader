@@ -5,7 +5,10 @@
 //! * `GET /lan/sync-bundle` — куки аккаунтов и секретные настройки ПК в конверте
 //!   `{"v":1,"nonce":base64,"ciphertext":base64}`: AES-256-GCM, ключ = SHA256(paired_token),
 //!   случайный 12-байтный nonce, AAD = `vgd-lan-sync-v1`. Расшифровывает телефон.
-//! * QR: `{"type":"vgd-lan-v1","ips":[…],"port":38517,"one_time_code":"…","device_name":"…"}` —
+//! * QR: компактный URI `vgd://pair?d=<base64url-no-pad JSON>` — системная камера
+//!   телефона распознаёт его как deep link в своё приложение (сырой JSON камера
+//!   показывает как «приложение не найдено»). Внутри JSON — прежний контракт
+//!   `{"type":"vgd-lan-v1","ips":[…],"port":38517,"one_time_code":"…","device_name":"…"}`;
 //!   матрица рисуется egui Painter'ом, без PNG и сети (`gui::lan_qr`).
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -14,6 +17,7 @@ use base64::Engine as _;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+use crate::i18n::tr;
 
 pub const PORT: u16 = crate::ipc::PORT;
 /// Срок жизни одноразового кода пары, секунд.
@@ -74,6 +78,7 @@ pub fn take_pair_code(codes: &mut PairCodes, code: &str, now: u64) -> bool {
 pub const SYNC_SETTINGS: &[&str] = &[
     "deezer_arl",
     "zvuk_token",
+    "netease_music_u",
     "slsk_username",
     "slsk_password",
     "slsk_listen_port",
@@ -82,14 +87,20 @@ pub const SYNC_SETTINGS: &[&str] = &[
     "p2p_socks",
     "music_order",
     "custom_source_priority",
+    "vk_search",
+    "yandex_acc",
+    "ytm_acc",
+    "sc_acc",
+    "bc_acc",
 ];
 
-/// Файлы в папке данных, которые переезжают (куки аккаунтов и токен Яндекса).
+/// Файлы в папке данных, которые переезжают (куки аккаунтов, токен Яндекса и состояние VK).
 pub const SYNC_FILES: &[&str] = &[
     "accounts/youtube.txt",
     "accounts/soundcloud.txt",
     "accounts/bandcamp.txt",
     "yandex_token.json",
+    "vk_state.json",
 ];
 
 /// Содержимое bundle до шифрования: whitelisted настройки и файлы. Ничего постороннего:
@@ -133,7 +144,7 @@ pub fn seal(token: &str, plaintext: &[u8]) -> Result<String, &'static str> {
                 aad: SYNC_AAD,
             },
         )
-        .map_err(|_| "не удалось зашифровать")?;
+        .map_err(|_| tr("не удалось зашифровать", "encryption failed"))?;
     let b64 = base64::engine::general_purpose::STANDARD;
     Ok(serde_json::json!({
         "v": 1,
@@ -145,20 +156,20 @@ pub fn seal(token: &str, plaintext: &[u8]) -> Result<String, &'static str> {
 
 /// Расшифровка (roundtrip-тесты и проверка формата телефона): tag неверный → ошибка.
 pub fn open(token: &str, envelope: &str) -> Result<Vec<u8>, &'static str> {
-    let v: Value = serde_json::from_str(envelope).map_err(|_| "не json")?;
+    let v: Value = serde_json::from_str(envelope).map_err(|_| tr("не json", "not json"))?;
     if v["v"].as_u64() != Some(1) {
-        return Err("неизвестная версия");
+        return Err(tr("неизвестная версия", "unknown version"));
     }
     let b64 = base64::engine::general_purpose::STANDARD;
     let nonce = b64
         .decode(v["nonce"].as_str().unwrap_or(""))
-        .map_err(|_| "nonce: не base64")?;
+        .map_err(|_| tr("nonce: не base64", "nonce: not base64"))?;
     if nonce.len() != 12 {
-        return Err("nonce: не 12 байт");
+        return Err(tr("nonce: не 12 байт", "nonce: expected 12 bytes"));
     }
     let ciphertext = b64
         .decode(v["ciphertext"].as_str().unwrap_or(""))
-        .map_err(|_| "ciphertext: не base64")?;
+        .map_err(|_| tr("ciphertext: не base64", "ciphertext: not base64"))?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&sync_key(token)));
     cipher
         .decrypt(
@@ -168,7 +179,7 @@ pub fn open(token: &str, envelope: &str) -> Result<Vec<u8>, &'static str> {
                 aad: SYNC_AAD,
             },
         )
-        .map_err(|_| "неверный tag или ключ")
+        .map_err(|_| tr("неверный tag или ключ", "invalid tag or key"))
 }
 
 // ---------- адреса ПК для QR ----------
@@ -221,10 +232,12 @@ pub fn device_name() -> String {
         .map(|n| n.trim().to_string())
         .ok()
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "ПК".into())
+        .unwrap_or_else(|| tr("ПК", "pc").into())
 }
 
 /// Данные для QR (`{"type":"vgd-lan-v1",…}`). `one_time_code` — свежий код от UI.
+/// Это внутренний формат: в сам QR кодируется URI (см. [`qr_uri`]), сырой JSON
+/// системная камера телефона не умеет открывать как ссылку приложения.
 pub fn qr_json(ips: &[String], one_time_code: &str) -> String {
     serde_json::json!({
         "type": QR_TYPE,
@@ -234,6 +247,27 @@ pub fn qr_json(ips: &[String], one_time_code: &str) -> String {
         "device_name": device_name(),
     })
     .to_string()
+}
+
+/// Что реально кодируется в QR: `vgd://pair?d=<base64url_no_pad_json>`.
+/// Системная камера Android/iOS открывает такую строку как deep link
+/// установленного приложения (intent-filter со схемой `vgd`, host `pair`),
+/// а не пишет «не удалось найти это приложение на устройстве».
+pub fn qr_uri(ips: &[String], one_time_code: &str) -> String {
+    let json = qr_json(ips, one_time_code);
+    let d = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes());
+    format!("vgd://pair?d={d}")
+}
+
+/// Обратное преобразование [`qr_uri`] → исходный JSON (для UI и тестов).
+/// Лишний хвост после значения `d` (`&…`, `#…`) и паддинг на входе допустимы.
+pub fn qr_json_from_uri(uri: &str) -> Option<String> {
+    let d = uri.split("?d=").nth(1)?;
+    let d = d.split(['&', '#']).next()?.trim().trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(d)
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// Телефон может назвать ПК своим именем в `POST /pair` — в журнал, без секретов.
@@ -378,6 +412,32 @@ mod tests {
         assert_eq!(v["ips"], serde_json::json!(["192.168.1.5"]));
         assert!(v["device_name"].as_str().unwrap().len() > 0);
         assert!(v.as_object().unwrap().keys().len() == 5);
+    }
+
+    #[test]
+    fn qr_uri_wraps_json_for_system_camera() {
+        let code = new_token();
+        let ips = vec!["192.168.1.5".to_string()];
+        let uri = qr_uri(&ips, &code);
+        // Deep link, который системная камера открывает приложением, а не сырой JSON.
+        assert!(uri.starts_with("vgd://pair?d="), "{uri}");
+        assert!(!uri.contains('{'), "в QR не должно быть сырого JSON: {uri}");
+        assert!(
+            !uri.split("?d=").nth(1).unwrap().contains('='),
+            "base64url без паддинга: {uri}"
+        );
+        // Обратно: тот же JSON, что раньше лежал в QR напрямую.
+        let back = qr_json_from_uri(&uri).expect("uri разбирается");
+        assert_eq!(back, qr_json(&ips, &code));
+        let v: Value = serde_json::from_str(&back).unwrap();
+        assert_eq!(v["one_time_code"], code.as_str());
+        // Хвосты после d= терпимы; мусор — нет.
+        assert_eq!(
+            qr_json_from_uri(&format!("{uri}&extra=1")).unwrap(),
+            qr_json(&ips, &code)
+        );
+        assert!(qr_json_from_uri("vgd://pair?d=%%%").is_none());
+        assert!(qr_json_from_uri("vgd://pair").is_none());
     }
 
     #[test]

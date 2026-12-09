@@ -107,6 +107,7 @@ import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import io.github.vivegass.vgd.DownloadService
+import io.github.vivegass.vgd.T
 import io.github.vivegass.vgd.LoginActivity
 import io.github.vivegass.vgd.ScanActivity
 import io.github.vivegass.vgd.Updater
@@ -143,10 +144,10 @@ fun App(style: String, colors: String, onStyle: (String) -> Unit, onColors: (Str
 fun MainNav(page: Int, active: Int, onSelect: (Int) -> Unit) {
     VgdNavBar(
         listOf(
-            NavItem("Скачать", Icons.Outlined.Download, Icons.Filled.Download, active),
-            NavItem("Подписки", Icons.Outlined.Subscriptions, Icons.Filled.Subscriptions),
-            NavItem("Журнал", Icons.Outlined.Description, Icons.Filled.Description),
-            NavItem("Настройки", Icons.Outlined.Settings, Icons.Filled.Settings),
+            NavItem(T("Скачать", "Download"), Icons.Outlined.Download, Icons.Filled.Download, active),
+            NavItem(T("Подписки", "Subscriptions"), Icons.Outlined.Subscriptions, Icons.Filled.Subscriptions),
+            NavItem(T("Журнал", "Log"), Icons.Outlined.Description, Icons.Filled.Description),
+            NavItem(T("Настройки", "Settings"), Icons.Outlined.Settings, Icons.Filled.Settings),
         ),
         page,
         onSelect,
@@ -203,7 +204,7 @@ internal fun act(f: (io.github.vivegass.vgd.core.Core) -> Unit) {
         try {
             f(Vgd.core())
         } catch (e: Throwable) {
-            Vgd.addLog("Ошибка: $e")
+            Vgd.addLog(T("Ошибка: $e", "Error: $e"))
         }
     }.start()
 }
@@ -287,13 +288,13 @@ private fun DownloadScreen(
             Thread {
                 val o = runCatching { JSONObject(io.github.vivegass.vgd.core.settingsJson()) }.getOrNull()
                 if (!io.github.vivegass.vgd.Lan.paired(o)) {
-                    Vgd.addLog("Мост с пк: не настроен — подключите пк в настройках")
+                    Vgd.addLog(T("Мост с пк: не настроен — подключите пк в настройках", "PC bridge: Not set up — connect a PC in settings"))
                 } else {
                     val base = io.github.vivegass.vgd.Lan.base(o)
                     val token = o!!.optString("lan_paired_token")
                     for (u in urls) {
                         val err = io.github.vivegass.vgd.Lan.addToPc(base, token, u)
-                        Vgd.addLog(if (err == null) "Мост с пк: ссылка отправлена на $base" else "Мост с пк: $err")
+                        Vgd.addLog(if (err == null) T("Мост с пк: ссылка отправлена на $base", "PC bridge: Link sent to $base") else "Мост с пк: $err")
                     }
                 }
             }.start()
@@ -526,7 +527,7 @@ fun DownloadContent(
     fun start() {
         // Ссылка на исполнителя — сначала выбрать, какие релизы качать.
         if (isArtistLink(text)) {
-            disco = DiscoReq(null, text.trim(), "Исполнитель", "")
+            disco = DiscoReq(null, text.trim(), T("Исполнитель", "Artist"), "")
             text = ""
             return
         }
@@ -567,7 +568,7 @@ fun DownloadContent(
     fun remove(j: JobInfo) {
         hidden = hidden + j.id
         scope.launch {
-            val r = snack.showSnackbar("Загрузка убрана из очереди", actionLabel = "Отменить", duration = SnackbarDuration.Short)
+            val r = snack.showSnackbar(T("Загрузка убрана из очереди", "Download removed from the queue"), actionLabel = T("Отменить", "Undo"), duration = SnackbarDuration.Short)
             if (r == SnackbarResult.ActionPerformed) {
                 hidden = hidden - j.id
             } else {
@@ -577,8 +578,8 @@ fun DownloadContent(
     }
 
     VgdScaffold(
-        title = "Скачать",
-        subtitle = if (active > 0) "Загрузок: $active" else "Видео и музыка по ссылке",
+        title = T("Скачать", "Download"),
+        subtitle = if (active > 0) "Загрузок: $active" else T("Видео и музыка по ссылке", "Download video and music by link"),
         bottomBar = nav,
         snackbar = snack,
     ) { inner ->
@@ -602,7 +603,7 @@ fun DownloadContent(
                         KitTextField(
                             value = text,
                             onChange = { text = it; autoSwitchMusic(it) },
-                            placeholder = if (mode == "music") "Вставь ссылку, плейлист или название трека" else "Вставь ссылку на видео или плейлист",
+                            placeholder = if (mode == "music") T("Вставь ссылку, плейлист или название трека", "Paste a link, a playlist or a track name") else T("Вставь ссылку на видео или плейлист", "Paste a video or playlist link"),
                             minLines = 2,
                             trailing = {
                                 IconButton(onClick = {
@@ -613,7 +614,7 @@ fun DownloadContent(
                                         text = newText
                                         autoSwitchMusic(newText)
                                     }
-                                }) { Icon(Icons.Rounded.ContentPaste, contentDescription = "Вставить") }
+                                }) { Icon(Icons.Rounded.ContentPaste, contentDescription = T("Вставить", "Paste")) }
                             },
                         )
                         CatalogResults(
@@ -628,7 +629,7 @@ fun DownloadContent(
                         if (mode == "music") {
                             val presetKeys = if (customPresetAvailable) listOf("high", "medium", "hi_res", "custom") else listOf("high", "medium", "hi_res")
                             KitSegmented(
-                                listOf("Высокий", "Средний", "Hi-Res") + if (customPresetAvailable) listOf("Свой") else emptyList(),
+                                listOf(T("Высокий", "High"), T("Средний", "Medium"), "Hi-Res") + if (customPresetAvailable) listOf(T("Свой", "Custom")) else emptyList(),
                                 presetKeys.indexOf(mPreset),
                                 onSelect = { i -> pickMusicPreset(presetKeys[i]) },
                             )
@@ -648,7 +649,7 @@ fun DownloadContent(
                         } else {
                             val heightOptions = listOf(0, 2160, 1440, 1080, 720)
                             KitSegmented(
-                                listOf("Макс", "4K", "1440p", "1080p", "720p"),
+                                listOf(T("Макс", "Max"), "4K", "1440p", "1080p", "720p"),
                                 heightOptions.indexOf(height),
                                 onSelect = { i ->
                                     height = heightOptions[i]
@@ -658,7 +659,7 @@ fun DownloadContent(
                         }
                         if (showOpts) {
                             if (mode == "music") {
-                                Text("Формат файла", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(T("Формат файла", "File format"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 val formatKeys = when (mPreset) {
                                     "hi_res" -> listOf("auto", "flac")
                                     "medium" -> listOf("auto", "mp3", "opus")
@@ -670,10 +671,10 @@ fun DownloadContent(
                                 if (mPreset == "medium") {
                                     // В «средний» потери не ищутся: строка честно неактивна (как на пк).
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("Если нет FLAC", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(T("Если нет FLAC", "If no FLAC"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         Spacer(Modifier.weight(1f))
                                         Text(
-                                            "как у пресета",
+                                            T("как у пресета", "Preset default"),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier
@@ -683,96 +684,96 @@ fun DownloadContent(
                                         )
                                     }
                                 } else {
-                                    Text("Если нет FLAC", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(T("Если нет FLAC", "If no FLAC"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     KitSegmented(listOf("Лучший lossy", "Пропускать"), if (noFlac == "skip") 1 else 0, onSelect = { i ->
                                         noFlac = if (i == 1) "skip" else "best_lossy"
                                     })
                                 }
-                                Text("Структура папки", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(T("Структура папки", "Folder layout"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 val folderKeys = listOf("playlist", "artist_album", "flat")
                                 KitSegmented(
-                                    listOf("Плейлист", "Артист/Альбом", "В одну"),
+                                    listOf(T("Плейлист", "Playlist"), T("Артист/Альбом", "Artist/album"), T("В одну", "Flat")),
                                     folderKeys.indexOf(folder).coerceAtLeast(0),
                                     onSelect = { i -> folder = folderKeys[i] },
                                 )
                                 KitRow(
-                                    "Тексты песен (.lrc)",
+                                    T("Тексты песен (.lrc)", "Lyrics (.lrc)"),
                                     modifier = Modifier.clip(RoundedCornerShape(12.dp)),
                                     onClick = { lrc = !lrc },
                                 ) { KitSwitch(lrc) }
                                 KitRow(
-                                    "Микс → отдельные треки",
-                                    subtitle = "По главам или таймкодам в описании",
+                                    T("Микс → отдельные треки", "Mix → tracks"),
+                                    subtitle = T("По главам или таймкодам в описании", "Uses chapters or timestamps in the description"),
                                     modifier = Modifier.clip(RoundedCornerShape(12.dp)),
                                     onClick = { split = !split },
                                 ) { KitSwitch(split) }
                                 KitRow(
-                                    "Проверка звука и спектра",
+                                    T("Проверка звука и спектра", "Audio & spectrum check"),
                                     modifier = Modifier.clip(RoundedCornerShape(12.dp)),
                                     onClick = { verify = !verify },
                                 ) { KitSwitch(verify) }
                                 KitRow(
-                                    "Фиты, ремиксы и каверы",
-                                    subtitle = "Версии с feat/remix/cover не из запроса",
+                                    T("Фиты, ремиксы и каверы", "Feats, remixes & covers"),
+                                    subtitle = T("Версии с feat/remix/cover не из запроса", "Unrequested feat/remix/cover versions"),
                                     modifier = Modifier.clip(RoundedCornerShape(12.dp)),
                                     onClick = { variants = !variants },
                                 ) { KitSwitch(variants) }
                                 KitRow(
-                                    "Оригинал без цензуры",
-                                    subtitle = "Русские треки без запикиваний мата",
+                                    T("Оригинал без цензуры", "Uncensored original"),
+                                    subtitle = T("Русские треки без запикиваний мата", "Russian tracks without bleeped swearing"),
                                     modifier = Modifier.clip(RoundedCornerShape(12.dp)),
                                     onClick = { unc = !unc },
                                 ) { KitSwitch(unc) }
                                 KitRow(
-                                    "Скачивать заново",
-                                    subtitle = "Игнорирует архив и перезаписывает файл",
+                                    T("Скачивать заново", "Re-download"),
+                                    subtitle = T("Игнорирует архив и перезаписывает файл", "Ignores history and overwrites the file"),
                                     modifier = Modifier.clip(RoundedCornerShape(12.dp)),
                                     onClick = { force = !force },
                                 ) { KitSwitch(force) }
                                 Text(
-                                    "Действует на ссылки, добавленные сейчас",
+                                    T("Действует на ссылки, добавленные сейчас", "Applies to the links added now, not future links"),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             } else {
-                                Text("Фрагмент — пусто, чтобы целиком", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(T("Фрагмент — пусто, чтобы целиком", "Clip — if blank, download the whole video"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    KitTextField(from, { from = it }, "С 1:30", Modifier.weight(1f), singleLine = true)
-                                    KitTextField(to, { to = it }, "До 2:45", Modifier.weight(1f), singleLine = true)
+                                    KitTextField(from, { from = it }, T("С 1:30", "From 1:30"), Modifier.weight(1f), singleLine = true)
+                                    KitTextField(to, { to = it }, T("До 2:45", "To 2:45"), Modifier.weight(1f), singleLine = true)
                                 }
                                 KitRow(
-                                    "Микс или альбом → отдельные треки",
-                                    subtitle = "По главам или таймкодам в описании",
+                                    T("Микс или альбом → отдельные треки", "Mix or album → tracks"),
+                                    subtitle = T("По главам или таймкодам в описании", "Uses chapters or timestamps in the description"),
                                     modifier = Modifier.clip(RoundedCornerShape(12.dp)),
                                     onClick = { split = !split },
                                 ) { KitSwitch(split) }
                                 if (presets.isNotEmpty()) {
-                                    KitRow("Пресет", value = preset.ifEmpty { "Обычные настройки" }, nav = true, onClick = { presetSheet = true })
+                                    KitRow(T("Пресет", "Preset"), value = preset.ifEmpty { T("Обычные настройки", "Default settings") }, nav = true, onClick = { presetSheet = true })
                                 }
                                 KitRow(
-                                    "Скачивать заново",
-                                    subtitle = "Игнорирует архив и перезаписывает файл",
+                                    T("Скачивать заново", "Re-download"),
+                                    subtitle = T("Игнорирует архив и перезаписывает файл", "Ignores history and overwrites the file"),
                                     modifier = Modifier.clip(RoundedCornerShape(12.dp)),
                                     onClick = { force = !force },
                                 ) { KitSwitch(force) }
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            KitButton(if (showOpts) "Скрыть" else "Параметры", { showOpts = !showOpts }, kind = Btn.TEXT, icon = Icons.Rounded.Tune)
+                            KitButton(if (showOpts) T("Скрыть", "Hide") else T("Параметры", "Options"), { showOpts = !showOpts }, kind = Btn.TEXT, icon = Icons.Rounded.Tune)
                             Spacer(Modifier.weight(1f))
                             if (lanPc) {
-                                KitButton("На пк", {
+                                KitButton(T("На пк", "To PC"), {
                                     toPcUrls()?.let(onToPc)
                                 }, kind = Btn.TEXT, icon = Icons.Rounded.Computer, enabled = text.isNotBlank())
                             }
-                            KitButton("Скачать", { start() }, icon = Icons.Rounded.Download, enabled = text.isNotBlank())
+                            KitButton(T("Скачать", "Download"), { start() }, icon = Icons.Rounded.Download, enabled = text.isNotBlank())
                         }
                     }
                 }
             }
             if (!allFiles) {
                 item(key = "files") {
-                    Notice("Нужен «Доступ ко всем файлам»: видео сохраняются в Download/Very Good Downloader и раскладываются по папкам.", "Разрешить", onAllFiles)
+                    Notice(T("Нужен «Доступ ко всем файлам»: видео сохраняются в Download/Very Good Downloader и раскладываются по папкам.", "«All files access» is required: videos are saved to Download/Very Good Downloader and organized into folders."), T("Разрешить", "Allow"), onAllFiles)
                 }
             }
             when {
@@ -780,7 +781,7 @@ fun DownloadContent(
                     Row(Modifier.padding(horizontal = pad + 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         KitProgress(null, Modifier.width(48.dp))
                         Spacer(Modifier.width(12.dp))
-                        Text("Готовлю yt-dlp и ffmpeg — первый запуск занимает несколько секунд", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(T("Готовлю yt-dlp и ffmpeg — первый запуск занимает несколько секунд", "Setting up yt-dlp and ffmpeg — first launch takes a few seconds"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 ready.isNotEmpty() -> item(key = "ready") { Notice("Не удалось подготовить yt-dlp: $ready", null) {} }
@@ -788,14 +789,14 @@ fun DownloadContent(
             if (jobs.isNotEmpty()) {
                 item(key = "head") {
                     Box(Modifier.padding(horizontal = st.hPad.coerceAtLeast(4.dp) - 4.dp)) {
-                        SectionHeader("Очередь") {
+                        SectionHeader(T("Очередь", "Queue")) {
                             if (jobs.any { it.state == JobState.PAUSED }) {
-                                KitButton("Продолжить всё", { actions.resumeAll() }, kind = Btn.TEXT)
+                                KitButton(T("Продолжить всё", "Resume all"), { actions.resumeAll() }, kind = Btn.TEXT)
                             } else if (active > 0) {
-                                KitButton("Пауза", { actions.pauseAll() }, kind = Btn.TEXT)
+                                KitButton(T("Пауза", "Paused"), { actions.pauseAll() }, kind = Btn.TEXT)
                             }
                             if (jobs.any { !it.isActive() }) {
-                                KitButton("Убрать готовые", { actions.clearDone() }, kind = Btn.TEXT)
+                                KitButton(T("Убрать готовые", "Clear done"), { actions.clearDone() }, kind = Btn.TEXT)
                             }
                         }
                     }
@@ -804,9 +805,9 @@ fun DownloadContent(
                 item(key = "empty") {
                     EmptyState(
                         Icons.Rounded.Download,
-                        "Здесь появятся загрузки",
-                        "Вставьте ссылку выше или в YouTube нажмите «Поделиться» → «VGD: скачать».",
-                    ) { KitButton("Как скачивать в одно касание", { shareHint = true }, kind = Btn.TONAL, icon = Icons.Rounded.IosShare) }
+                        T("Здесь появятся загрузки", "Your downloads will appear here"),
+                        T("Вставьте ссылку выше или в YouTube нажмите «Поделиться» → «VGD: скачать».", "Paste a link above or tap «Share» → «VGD: Download» in YouTube."),
+                    ) { KitButton(T("Как скачивать в одно касание", "One-tap downloads"), { shareHint = true }, kind = Btn.TONAL, icon = Icons.Rounded.IosShare) }
                 }
             }
             items(shown, key = { it.id.toLong() }) { j ->
@@ -842,7 +843,7 @@ fun DownloadContent(
                 ) {
                     SwipeToRemove(onRemove = { remove(j) }) {
                         JobCard(j, actions, lifted, onRemove = { remove(j) }, onMissing = {
-                            scope.launch { snack.showSnackbar("Файл перемещён или удалён") }
+                            scope.launch { snack.showSnackbar(T("Файл перемещён или удалён", "File moved or deleted")) }
                         })
                     }
                 }
@@ -850,7 +851,7 @@ fun DownloadContent(
             if (jobs.size > 1) {
                 item(key = "hint") {
                     Text(
-                        "Порядок — перетащите карточку, удерживая её. Убрать — смахните влево.",
+                        T("Порядок — перетащите карточку, удерживая её. Убрать — смахните влево.", "Reorder — touch and hold a card, then drag it. Remove — swipe left."),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = pad + 8.dp),
@@ -861,8 +862,8 @@ fun DownloadContent(
     }
     if (presetSheet) {
         ChoiceSheet(
-            "Пресет",
-            listOf(Choice("", "Обычные настройки")) + presets.map { Choice(it, it) },
+            T("Пресет", "Preset"),
+            listOf(Choice("", T("Обычные настройки", "Default settings"))) + presets.map { Choice(it, it) },
             preset,
             onSelect = { preset = it; presetSheet = false },
             onDismiss = { presetSheet = false },
@@ -902,10 +903,10 @@ private fun JobInfo.isActive() = state == JobState.QUEUED || state == JobState.R
 
 /** Подпись под музыкальными пресетами (одна строка). */
 private fun musicPresetCaption(k: String): String = when (k) {
-    "medium" -> "Быстрый MP3/AAC/Opus без ожидания P2P"
-    "hi_res" -> "Турнир 24-bit Hi-Res со всех FLAC-сетей"
-    "custom" -> "Свой порядок источников из настроек"
-    else -> "Честный FLAC · быстрый поиск с резервом"
+    "medium" -> T("Быстрый MP3/AAC/Opus без ожидания P2P", "Quick MP3/AAC/Opus without waiting for P2P")
+    "hi_res" -> T("Турнир 24-bit Hi-Res со всех FLAC-сетей", "24-bit Hi-Res shootout across all FLAC sources")
+    "custom" -> T("Свой порядок источников из настроек", "Custom source order from settings")
+    else -> T("Честный FLAC · быстрый поиск с резервом", "Genuine FLAC · fast search with fallback")
 }
 
 /** Лейбл сегмента формата файла. */
@@ -913,7 +914,7 @@ private fun musicFormatLabel(k: String): String = when (k) {
     "flac" -> "FLAC"
     "mp3" -> "MP3"
     "opus" -> "Opus"
-    else -> "Авто"
+    else -> T("Авто", "Auto")
 }
 
 @Composable
@@ -931,29 +932,29 @@ private fun SwipeToRemove(onRemove: () -> Unit, content: @Composable () -> Unit)
             Box(
                 Modifier.fillMaxSize().padding(horizontal = pad).clip(RoundedCornerShape(LocalVgdStyle.current.groupRadius)).background(c.errorContainer).padding(end = 24.dp),
                 contentAlignment = Alignment.CenterEnd,
-            ) { Icon(Icons.Rounded.Delete, contentDescription = "Убрать", tint = c.onErrorContainer) }
+            ) { Icon(Icons.Rounded.Delete, contentDescription = T("Убрать", "Remove"), tint = c.onErrorContainer) }
         },
     ) { content() }
 }
 
 private fun stageName(s: String): String = when (s) {
-    "queued" -> "В очереди"
-    "info" -> "Получаю сведения"
-    "video" -> "Видео"
-    "audio" -> "Звук"
-    "merge" -> "Склеиваю"
-    "edit" -> "Копия для монтажа"
-    "subs" -> "Субтитры"
-    "wait" -> "Жду связь"
-    "done" -> "Готово"
-    "error" -> "Ошибка"
-    "cancel" -> "Отменено"
-    "paused" -> "Пауза"
+    "queued" -> T("В очереди", "Queued")
+    "info" -> T("Получаю сведения", "Getting info")
+    "video" -> T("Видео", "Video")
+    "audio" -> T("Звук", "Audio")
+    "merge" -> T("Склеиваю", "Merging")
+    "edit" -> T("Копия для монтажа", "Editing copy")
+    "subs" -> T("Субтитры", "Subtitles")
+    "wait" -> T("Жду связь", "Reconnecting")
+    "done" -> T("Готово", "Done")
+    "error" -> T("Ошибка", "Error")
+    "cancel" -> T("Отменено", "Canceled")
+    "paused" -> T("Пауза", "Paused")
     else -> s.replaceFirstChar { it.uppercase() }
 }
 
 /** «2/72» → «2 из 72»; «00:27» → «0:27». */
-private fun itemOf(s: String) = s.split('/').takeIf { it.size == 2 }?.let { "${it[0]} из ${it[1]}" } ?: s
+private fun itemOf(s: String) = s.split('/').takeIf { it.size == 2 }?.let { T("${it[0]} из ${it[1]}", "${it[0]} of ${it[1]}") } ?: s
 private fun eta(s: String) = s.replace(Regex("^0+(\\d:)"), "$1").replace(Regex("^0(\\d)"), "$1")
 
 /** Короткая строка статуса: «YouTube · 2 из 72 · 3.7 МБ · 166 КБ/с · 0:27». */
@@ -961,11 +962,11 @@ fun statusLine(j: JobInfo): String {
     val pf = platformOf(j.url, j.audioOnly)
     val parts = mutableListOf(pf.name)
     when (j.state) {
-        JobState.QUEUED -> parts += "В очереди"
-        JobState.PAUSED -> parts += "Пауза"
-        JobState.CANCELLED -> parts += "Отменено"
-        JobState.ERROR -> parts += "Не скачалось"
-        JobState.DONE -> parts += j.message.ifEmpty { "Готово" }.replaceFirstChar { it.uppercase() }
+        JobState.QUEUED -> parts += T("В очереди", "Queued")
+        JobState.PAUSED -> parts += T("Пауза", "Paused")
+        JobState.CANCELLED -> parts += T("Отменено", "Canceled")
+        JobState.ERROR -> parts += T("Не скачалось", "Failed")
+        JobState.DONE -> parts += j.message.ifEmpty { T("Готово", "Done") }.replaceFirstChar { it.uppercase() }
         JobState.RUNNING -> {
             if (j.item.isNotEmpty()) parts += itemOf(j.item)
             if ((j.stage == "video" || j.stage == "audio") && j.speed.isNotEmpty()) {
@@ -1010,7 +1011,7 @@ private fun CascadeSheet(chain: List<Attempt>, onDismiss: () -> Unit) {
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
         Text(
-            "Попытки источников",
+            T("Попытки источников", "Source attempts"),
             style = MaterialTheme.typography.titleLarge,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 12.dp),
         )
@@ -1019,8 +1020,8 @@ private fun CascadeSheet(chain: List<Attempt>, onDismiss: () -> Unit) {
                 if (i > 0) Spacer(Modifier.height(10.dp))
                 val (mark, color) = when (a.status) {
                     "ok" -> "OK" to c.tertiary
-                    "failed" -> "не вышло" to c.error
-                    else -> "пропущен" to c.onSurfaceVariant
+                    "failed" -> T("не вышло", "Failed") to c.error
+                    else -> T("пропущен", "Skipped") to c.onSurfaceVariant
                 }
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1107,39 +1108,39 @@ fun JobCard(j: JobInfo, actions: QueueActions, lifted: Boolean, onRemove: () -> 
             }
             val tint = if (st.kind == Kind.IOS || st.kind == Kind.HARMONY) c.primary else c.onSurfaceVariant
             when (j.state) {
-                JobState.QUEUED, JobState.RUNNING -> IconButton(onClick = { actions.pause(j.id) }) { Icon(Icons.Rounded.Pause, "Пауза", tint = tint) }
-                JobState.PAUSED -> IconButton(onClick = { actions.resume(j.id) }) { Icon(Icons.Rounded.PlayArrow, "Продолжить", tint = tint) }
-                JobState.ERROR, JobState.CANCELLED -> IconButton(onClick = { actions.retry(j.id) }) { Icon(Icons.Rounded.Refresh, "Повторить", tint = tint) }
+                JobState.QUEUED, JobState.RUNNING -> IconButton(onClick = { actions.pause(j.id) }) { Icon(Icons.Rounded.Pause, T("Пауза", "Paused"), tint = tint) }
+                JobState.PAUSED -> IconButton(onClick = { actions.resume(j.id) }) { Icon(Icons.Rounded.PlayArrow, T("Продолжить", "Resume"), tint = tint) }
+                JobState.ERROR, JobState.CANCELLED -> IconButton(onClick = { actions.retry(j.id) }) { Icon(Icons.Rounded.Refresh, T("Повторить", "Retry"), tint = tint) }
                 JobState.DONE -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.CheckCircle, "Готово", tint = c.tertiary)
+                    Icon(Icons.Rounded.CheckCircle, T("Готово", "Done"), tint = c.tertiary)
                 }
             }
             Box {
                 IconButton(onClick = { menu = true }) {
-                    Icon(if (st.kind == Kind.IOS) Icons.Rounded.MoreHoriz else Icons.Rounded.MoreVert, "Ещё", tint = c.onSurfaceVariant)
+                    Icon(if (st.kind == Kind.IOS) Icons.Rounded.MoreHoriz else Icons.Rounded.MoreVert, T("Ещё", "More"), tint = c.onSurfaceVariant)
                 }
                 DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(if (st.kind == Kind.YOU) 16.dp else 14.dp)) {
                     when (j.state) {
-                        JobState.QUEUED, JobState.RUNNING -> DropdownMenuItem({ Text("Пауза") }, { menu = false; actions.pause(j.id) }, leadingIcon = { Icon(Icons.Rounded.Pause, null) })
-                        JobState.PAUSED -> DropdownMenuItem({ Text("Продолжить") }, { menu = false; actions.resume(j.id) }, leadingIcon = { Icon(Icons.Rounded.PlayArrow, null) })
-                        else -> DropdownMenuItem({ Text("Скачать ещё раз") }, { menu = false; actions.retry(j.id) }, leadingIcon = { Icon(Icons.Rounded.Refresh, null) })
+                        JobState.QUEUED, JobState.RUNNING -> DropdownMenuItem({ Text(T("Пауза", "Paused")) }, { menu = false; actions.pause(j.id) }, leadingIcon = { Icon(Icons.Rounded.Pause, null) })
+                        JobState.PAUSED -> DropdownMenuItem({ Text(T("Продолжить", "Resume")) }, { menu = false; actions.resume(j.id) }, leadingIcon = { Icon(Icons.Rounded.PlayArrow, null) })
+                        else -> DropdownMenuItem({ Text(T("Скачать ещё раз", "Re-download")) }, { menu = false; actions.retry(j.id) }, leadingIcon = { Icon(Icons.Rounded.Refresh, null) })
                     }
                     if (j.state == JobState.DONE && j.files.isNotEmpty()) {
-                        DropdownMenuItem({ Text("Открыть") }, {
+                        DropdownMenuItem({ Text(T("Открыть", "Open")) }, {
                             menu = false
                             if (Files.main(j.files)?.let { Files.openFile(ctx, it) } != true) onMissing()
                         }, leadingIcon = { Icon(Icons.Rounded.PlayArrow, null) })
-                        DropdownMenuItem({ Text("Перейти к папке") }, {
+                        DropdownMenuItem({ Text(T("Перейти к папке", "Open folder")) }, {
                             menu = false
                             if (Files.folder(j.files)?.let { Files.openFolder(ctx, it) } != true) onMissing()
                         }, leadingIcon = { Icon(Icons.Rounded.FolderOpen, null) })
                     }
-                    DropdownMenuItem({ Text("Копировать ссылку") }, {
+                    DropdownMenuItem({ Text(T("Копировать ссылку", "Copy link")) }, {
                         menu = false
-                        (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("ссылка", j.url))
+                        (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(T("ссылка", "Link"), j.url))
                     }, leadingIcon = { Icon(Icons.Rounded.Share, null) })
                     DropdownMenuItem(
-                        { Text(if (j.isActive()) "Отменить и убрать" else "Убрать", color = c.error) },
+                        { Text(if (j.isActive()) T("Отменить и убрать", "Cancel and remove") else T("Убрать", "Remove"), color = c.error) },
                         { menu = false; onRemove() },
                         leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = c.error) },
                     )
@@ -1163,12 +1164,12 @@ fun UpdateBanner(st: Updater.State) {
         val mb = "%.1f".format(ask.size.toLong() / 1_048_576.0)
         AlertDialog(
             onDismissRequest = { Updater.deferForWifi(ctx, ask) },
-            title = { Text("Доступна версия ${ask.version} (${mb} МБ)") },
+            title = { Text(T("Доступна версия ${ask.version} (${mb} МБ)", "Version ${ask.version} available (${mb} MB)")) },
             text = {
-                Text("Телефон сейчас в лимитной сети — мобильный интернет или точка доступа. Чтобы не потратить мобильный трафик, скачивание можно отложить до Wi-Fi.")
+                Text(T("Телефон сейчас в лимитной сети — мобильный интернет или точка доступа. Чтобы не потратить мобильный трафик, скачивание можно отложить до Wi-Fi.", "You're on a metered network — mobile data or a hotspot. To save mobile data, wait for Wi-Fi."))
             },
-            confirmButton = { KitButton("Дождаться Wi-Fi", { Updater.deferForWifi(ctx, ask) }, kind = Btn.PRIMARY) },
-            dismissButton = { KitButton("Скачать сейчас ($mb МБ)", { Updater.downloadNow(ctx, ask) }, kind = Btn.TEXT) },
+            confirmButton = { KitButton(T("Дождаться Wi-Fi", "Wait for Wi-Fi"), { Updater.deferForWifi(ctx, ask) }, kind = Btn.PRIMARY) },
+            dismissButton = { KitButton(T("Скачать сейчас ($mb МБ)", "Download now ($mb MB)"), { Updater.downloadNow(ctx, ask) }, kind = Btn.TEXT) },
         )
     }
     val info = when (st) {
@@ -1187,9 +1188,9 @@ fun UpdateBanner(st: Updater.State) {
                 Text(
                     when (st) {
                         is Updater.State.Error -> st.message
-                        is Updater.State.Installing -> "Ставлю версию ${info?.version}…"
-                        is Updater.State.NeedPermission -> "Разрешите установку обновлений в открывшейся настройке и вернитесь"
-                        else -> "Доступна версия ${info?.version}"
+                        is Updater.State.Installing -> T("Ставлю версию ${info?.version}…", "Installing version ${info?.version}…")
+                        is Updater.State.NeedPermission -> T("Разрешите установку обновлений в открывшейся настройке и вернитесь", "Allow update installation in the settings that opened and come back")
+                        else -> T("Доступна версия ${info?.version}", "Version ${info?.version} available")
                     },
                     style = MaterialTheme.typography.titleSmall,
                     color = if (st is Updater.State.Error) c.error else c.onPrimaryContainer,
@@ -1209,7 +1210,7 @@ fun UpdateBanner(st: Updater.State) {
             if (st is Updater.State.Downloading) {
                 KitProgress(if (st.total > 0) st.done.toFloat() / st.total else null)
                 Text(
-                    "${st.done / 1_048_576} из ${st.total / 1_048_576} МБ",
+                    T("${st.done / 1_048_576} из ${st.total / 1_048_576} МБ", "${st.done / 1_048_576} of ${st.total / 1_048_576} MB"),
                     style = MaterialTheme.typography.bodySmall,
                     color = c.onPrimaryContainer,
                 )
@@ -1217,17 +1218,17 @@ fun UpdateBanner(st: Updater.State) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 when (st) {
                     is Updater.State.Found -> {
-                        KitButton("Обновить", { Updater.download(ctx, st.info) }, icon = Icons.Rounded.Download)
-                        KitButton("Позже", { Updater.dismiss() }, kind = Btn.TEXT)
-                        KitButton("Пропустить", {
+                        KitButton(T("Обновить", "Update"), { Updater.download(ctx, st.info) }, icon = Icons.Rounded.Download)
+                        KitButton(T("Позже", "Later"), { Updater.dismiss() }, kind = Btn.TEXT)
+                        KitButton(T("Пропустить", "Skip"), {
                             io.github.vivegass.vgd.core.updateSkip(st.info.version)
                             Updater.dismiss()
                         }, kind = Btn.TEXT)
                     }
-                    is Updater.State.NeedPermission -> KitButton("Открыть настройку", { Updater.install(ctx, st.info, st.file) })
+                    is Updater.State.NeedPermission -> KitButton(T("Открыть настройку", "Open settings"), { Updater.install(ctx, st.info, st.file) })
                     is Updater.State.Error -> {
-                        if (info != null) KitButton("Ещё раз", { Updater.download(ctx, info) }, kind = Btn.TONAL)
-                        KitButton("Закрыть", { Updater.dismiss() }, kind = Btn.TEXT)
+                        if (info != null) KitButton(T("Ещё раз", "Retry"), { Updater.download(ctx, info) }, kind = Btn.TONAL)
+                        KitButton(T("Закрыть", "Close"), { Updater.dismiss() }, kind = Btn.TEXT)
                     }
                     else -> {}
                 }
@@ -1245,7 +1246,7 @@ private fun ShareHintDialog(onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Rounded.IosShare, null) },
-        title = { Text("Скачивать прямо из YouTube") },
+        title = { Text(T("Скачивать прямо из YouTube", "Download right from YouTube")) },
         text = {
             Text(
                 "1. В YouTube: «Поделиться» → «Ещё».\n" +
@@ -1254,7 +1255,7 @@ private fun ShareHintDialog(onDismiss: () -> Unit) {
                     "В короткий ряд самого YouTube (Telegram, Discord…) сторонние приложения не попадают — его составляет YouTube.",
             )
         },
-        confirmButton = { KitButton("Понятно", onDismiss, kind = Btn.TEXT) },
+        confirmButton = { KitButton(T("Понятно", "Got it"), onDismiss, kind = Btn.TEXT) },
     )
 }
 
@@ -1275,14 +1276,14 @@ fun LogContent(log: List<String>, nav: @Composable () -> Unit) {
     LaunchedEffect(shown.size) { if (shown.isNotEmpty()) state.scrollToItem(shown.size) }
     val c = MaterialTheme.colorScheme
     VgdScaffold(
-        title = "Журнал",
+        title = T("Журнал", "Log"),
         bottomBar = nav,
         actions = {
             // отправить журнал (например, в Telegram — разобраться, что не скачалось)
             IconButton(onClick = {
                 val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, shown.takeLast(500).joinToString("\n"))
-                ctx.startActivity(Intent.createChooser(send, "Журнал Very Good Downloader"))
-            }) { Icon(Icons.Rounded.Share, contentDescription = "Отправить журнал") }
+                ctx.startActivity(Intent.createChooser(send, T("Журнал Very Good Downloader", "Very Good Downloader log")))
+            }) { Icon(Icons.Rounded.Share, contentDescription = T("Отправить журнал", "Share log")) }
         },
     ) { inner ->
         SelectionContainer {
@@ -1293,7 +1294,7 @@ fun LogContent(log: List<String>, nav: @Composable () -> Unit) {
             ) {
                 item(key = "find") {
                     KitTextField(
-                        find, { find = it }, "Поиск в журнале",
+                        find, { find = it }, T("Поиск в журнале", "Search log"),
                         Modifier.padding(horizontal = cardPad()).padding(bottom = 8.dp),
                         singleLine = true,
                         trailing = { Icon(Icons.Rounded.Search, null) },

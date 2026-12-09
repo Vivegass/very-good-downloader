@@ -13,6 +13,7 @@ import android.os.Environment
 import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.Settings as AndroidSettings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Category
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CloudDownload
@@ -97,6 +99,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -125,6 +128,8 @@ import io.github.vivegass.vgd.VkAgent
 import io.github.vivegass.vgd.core.MovePlan
 import io.github.vivegass.vgd.core.Topic
 import io.github.vivegass.vgd.core.defaultTopics
+import io.github.vivegass.vgd.I18n
+import io.github.vivegass.vgd.T
 import io.github.vivegass.vgd.core.saveSettingsJson
 import io.github.vivegass.vgd.core.saveTopics
 import io.github.vivegass.vgd.core.settingsJson
@@ -140,10 +145,7 @@ import io.github.vivegass.vgd.core.khinsiderState
 import io.github.vivegass.vgd.core.yandexLoggedIn
 import io.github.vivegass.vgd.core.yandexLogout
 import io.github.vivegass.vgd.core.yandexPoll
-import io.github.vivegass.vgd.core.yandexPollDeviceAuth
 import io.github.vivegass.vgd.core.yandexStart
-import io.github.vivegass.vgd.core.yandexStartDeviceAuth
-import io.github.vivegass.vgd.core.YandexDevicePollStatus
 import io.github.vivegass.vgd.core.ytdlpVersion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -160,7 +162,6 @@ data class SettingsEnv(
     val checking: Boolean = false,
     val vkLogged: Boolean = false,
     val yaLogged: Boolean = false,
-    val yaCode: String? = null,
     val hasCookies: Boolean = false,
     /** вход в YouTube / SoundCloud / Bandcamp (accounts/<сервис>.txt в ядре) */
     val ytLogged: Boolean = false,
@@ -184,8 +185,6 @@ interface SettingsHandler {
     fun vkLogin(mode: String = LoginActivity.MODE_DEFAULT) {}
     fun vkLogout() {}
     fun yandex() {}
-    /** Вход в Яндекс Музыку «по коду» (диалог кода устройства). */
-    fun yandexCodeLogin() {}
     fun youtubeLogin() {}
     fun soundcloud() {}
     fun bandcamp() {}
@@ -208,37 +207,37 @@ interface SettingsHandler {
     fun lanSync() {}
 }
 
-private val HEIGHTS = listOf(0 to "Максимальное", 2160 to "2160p (4K)", 1440 to "1440p", 1080 to "1080p", 720 to "720p", 480 to "480p")
-private val MUSIC = listOf("best" to "Как есть", "mp3" to "MP3 320", "m4a" to "M4A", "flac" to "FLAC")
+private val HEIGHTS = listOf(0 to T("Максимальное", "Max"), 2160 to "2160p (4K)", 1440 to "1440p", 1080 to "1080p", 720 to "720p", 480 to "480p")
+private val MUSIC = listOf("best" to T("Как есть", "As is"), "mp3" to "MP3 320", "m4a" to "M4A", "flac" to "FLAC")
 
 /** Источники звука (как accounts::SOURCES в ядре): ключ и название. */
 private val SOURCES = listOf(
     "vk" to "VK",
-    "yandex" to "Яндекс Музыка",
+    "yandex" to T("Яндекс Музыка", "Yandex Music"),
     "ytmusic" to "YouTube Music",
     "soundcloud" to "SoundCloud",
     "audius" to "Audius",
     "youtube" to "YouTube",
     "soulseek" to "Soulseek",
-    "trackers" to "Трекеры",
+    "trackers" to T("Трекеры", "Trackers"),
     "deezer" to "Deezer",
     "hires" to "Hi-Res (Tidal/Qobuz)",
     "khinsider" to "KHInsider",
     "ia" to "Internet Archive",
     "netease" to "NetEase",
-    "zvuk" to "Звук",
+    "zvuk" to T("Звук", "Zvuk"),
     "bandcamp" to "Bandcamp",
-    "hitmoz" to "Hitmoz (MP3) — из коробки / только lossy",
+    "hitmoz" to T("Hitmoz (MP3) — из коробки / только lossy", "Hitmoz (MP3) — ready to use / lossy only"),
 )
 
 /** Сервисы, у которых программа берёт только список треков (звук защищён): название, что даёт, сайт. */
 private val LIST_ONLY = listOf(
-    Triple("Spotify", "Плейлисты и «Любимые треки» — ссылкой «Поделиться»", "https://open.spotify.com/"),
-    Triple("Deezer", "Плейлисты и альбомы — ссылкой «Поделиться»", "https://www.deezer.com/"),
-    Triple("Tidal", "Треки и альбомы — ссылкой «Поделиться»", "https://tidal.com/"),
-    Triple("Qobuz", "Введите «исполнитель — название» или передайте список расширением", "https://www.qobuz.com/"),
-    Triple("Звук", "Свой токен (Настройки → Аккаунты) — FLAC и плейлисты по ссылке", "https://zvuk.com/"),
-    Triple("Splice", "Название, BPM и тональность сэмпла; сами сэмплы — только в приложении Splice", "https://splice.com/sounds"),
+    Triple("Spotify", T("Плейлисты и «Любимые треки» — ссылкой «Поделиться»", "Playlists and «Liked songs» — use the «Share» link"), "https://open.spotify.com/"),
+    Triple("Deezer", T("Плейлисты и альбомы — ссылкой «Поделиться»", "Playlists and albums — use the «Share» link"), "https://www.deezer.com/"),
+    Triple("Tidal", T("Треки и альбомы — ссылкой «Поделиться»", "Tracks and albums — use the «Share» link"), "https://tidal.com/"),
+    Triple("Qobuz", T("Введите «исполнитель — название» или передайте список расширением", "Enter «artist — title» or send a list from the extension"), "https://www.qobuz.com/"),
+    Triple(T("Звук", "Zvuk"), T("Свой токен (Настройки → Аккаунты) — FLAC и плейлисты по ссылке", "Your token (Settings → Accounts) — FLAC and playlists by link"), "https://zvuk.com/"),
+    Triple("Splice", T("Название, BPM и тональность сэмпла; сами сэмплы — только в приложении Splice", "Sample name, BPM and key; audio — only in the Splice app"), "https://splice.com/sounds"),
 )
 
 /** Порядок источников из настроек: неизвестное отброшено, недостающее — в конце. */
@@ -308,6 +307,7 @@ fun SettingsContent(
         h.save(change)
     }
     val dark = MaterialTheme.colorScheme.isDark()
+    val ctx = LocalContext.current
     VgdScaffold(title = "Настройки", bottomBar = nav) { inner ->
         CompositionLocalProvider(LocalGroupFilter provides query) {
         LazyColumn(
@@ -319,10 +319,10 @@ fun SettingsContent(
                 KitTextField(
                     value = query,
                     onChange = { query = it },
-                    placeholder = "Поиск по настройкам",
+                    placeholder = T("Поиск по настройкам", "Search settings"),
                     singleLine = true,
                     leading = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    trailing = if (query.isEmpty()) null else ({ IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, contentDescription = "Очистить") } }),
+                    trailing = if (query.isEmpty()) null else ({ IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, contentDescription = T("Очистить", "Clear")) } }),
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 )
             }
@@ -337,29 +337,29 @@ fun SettingsContent(
                 }
             }
             if (o == null) {
-                item { Text("Загружаю…", modifier = Modifier.padding(24.dp)) }
+                item { Text(T("Загружаю…", "Loading…"), modifier = Modifier.padding(24.dp)) }
                 return@LazyColumn
             }
             if (shown("save")) item(key = "save") {
-                Group("Сохранение") {
-                    nav("Папка", value = shortPath(o.optString("out_dir")), icon = Icons.Rounded.Folder, tint = Tint.BLUE) { h.pickFolder() }
+                Group(T("Сохранение", "Saving")) {
+                    nav(T("Папка", "Folder"), value = shortPath(o.optString("out_dir")), icon = Icons.Rounded.Folder, tint = Tint.BLUE) { h.pickFolder() }
                     toggle("Плейлисты и каналы целиком", o.optBoolean("playlist", true), icon = Icons.Rounded.PlaylistPlay, tint = Tint.PURPLE) { v -> save { it.put("playlist", v) } }
                     toggle("Раскладывать по папкам", o.optBoolean("sort"), "Тема / Канал", Icons.Rounded.FolderSpecial, Tint.ORANGE) { v -> save { it.put("sort", v) } }
-                    nav("Разложить папку", subtitle = "По «Тема / Канал» — сначала покажу план", icon = Icons.Rounded.AutoFixHigh, tint = Tint.INDIGO) { h.sortFolder() }
-                    nav("Категории", subtitle = "Ключевые слова тем", icon = Icons.Rounded.Category, tint = Tint.ORANGE) { h.topics() }
+                    nav(T("Разложить папку", "Organize folder"), subtitle = T("По «Тема / Канал» — сначала покажу план", "By «Category / channel» — preview the moves first"), icon = Icons.Rounded.AutoFixHigh, tint = Tint.INDIGO) { h.sortFolder() }
+                    nav(T("Категории", "Categories"), subtitle = T("Ключевые слова тем", "Category keywords"), icon = Icons.Rounded.Category, tint = Tint.ORANGE) { h.topics() }
                     toggle("Файл «_откуда скачано.txt»", o.optBoolean("source_log", true), "Ссылки рядом с файлами", Icons.Rounded.Description, Tint.GRAY) { v -> save { it.put("source_log", v) } }
                 }
             }
             if (shown("video")) item(key = "video") {
                 val h264 = o.optString("edit", "none") == "h264"
-                Group("Видео", footer = "H.264 MP4 + AAC для After Effects и Premiere: VP9, AV1 и Opus они не открывают. ProRes на телефоне не делаем — медленно, телефон греется.") {
-                    nav("Качество видео", value = HEIGHTS.firstOrNull { it.first == o.optInt("max_height") }?.second ?: "${o.optInt("max_height")}p", icon = Icons.Rounded.HighQuality, tint = Tint.RED) { sheet = "height" }
+                Group(T("Видео", "Video"), footer = T("H.264 MP4 + AAC для After Effects и Premiere: VP9, AV1 и Opus они не открывают. ProRes на телефоне не делаем — медленно, телефон греется.", "H.264 MP4 + AAC for After Effects and Premiere: They can't open VP9, AV1 or Opus. ProRes isn't available on mobile — it's slow, and it heats up the phone.")) {
+                    nav(T("Качество видео", "Video quality"), value = HEIGHTS.firstOrNull { it.first == o.optInt("max_height") }?.second ?: "${o.optInt("max_height")}p", icon = Icons.Rounded.HighQuality, tint = Tint.RED) { sheet = "height" }
                     custom("Кадров в секунду fps частота") {
                         val fps = listOf(0, 60, 30, 24)
                         Column {
-                            KitRow("Кадров в секунду", subtitle = "Если такой частоты нет — пересчёт", icon = Icons.Rounded.SlowMotionVideo, tint = Tint.ORANGE)
+                            KitRow(T("Кадров в секунду", "Frame rate"), subtitle = T("Если такой частоты нет — пересчёт", "Re-encode if unavailable — to this frame rate"), icon = Icons.Rounded.SlowMotionVideo, tint = Tint.ORANGE)
                             KitSegmented(
-                                listOf("Макс.", "60", "30", "24"),
+                                listOf(T("Макс.", "Max."), "60", "30", "24"),
                                 fps.indexOf(o.optInt("max_fps")).coerceAtLeast(0),
                                 { i -> save { it.put("max_fps", fps[i]) } },
                                 Modifier.padding(start = rowPad(), end = rowPad(), bottom = 12.dp),
@@ -377,12 +377,12 @@ fun SettingsContent(
             if (shown("music")) item(key = "music") {
                 val replace = !o.optBoolean("music_no_replace")
                 val footer = if (o.optBoolean("custom_source_priority")) {
-                    "Свой порядок — истина в последней инстанции: источники используются строго сверху вниз, выключенные пропускаются, аккаунты и P2P автоматически не поднимаются."
+                    T("Свой порядок — истина в последней инстанции: источники используются строго сверху вниз, выключенные пропускаются, аккаунты и P2P автоматически не поднимаются.", "Custom order takes precedence — sources are tried from top to bottom: Disabled sources are skipped, signed-in accounts stay put, and P2P doesn't move up automatically.")
                 } else {
-                    "В автоматическом режиме сервисы с входом идут первыми; Soulseek и трекеры поднимаются для «Как есть» и FLAC."
+                    T("В автоматическом режиме сервисы с входом идут первыми; Soulseek и трекеры поднимаются для «Как есть» и FLAC.", "In auto mode signed-in services go first; Soulseek and trackers move up for «As is» and FLAC.")
                 }
-                Group("Музыка и источники", footer = footer) {
-                    nav("Формат", value = MUSIC.firstOrNull { it.first == o.optString("music_format", "best") }?.second ?: "Как есть", icon = Icons.Rounded.MusicNote, tint = Tint.PINK) { sheet = "music" }
+                Group(T("Музыка и источники", "Music and sources"), footer = footer) {
+                    nav(T("Формат", "Format"), value = MUSIC.firstOrNull { it.first == o.optString("music_format", "best") }?.second ?: T("Как есть", "As is"), icon = Icons.Rounded.MusicNote, tint = Tint.PINK) { sheet = "music" }
                     custom("Свой порядок источников порядок источник отключение deezer arl токен flac netease music_u звук zvuk " + SOURCES.joinToString(" ") { "${it.first} ${it.second}" }) {
                         SourcePriorityCard(o, env, ::save)
                     }
@@ -396,39 +396,39 @@ fun SettingsContent(
             }
             if (shown("accounts")) item(key = "accounts") {
                 val footer = if (o.optBoolean("custom_source_priority")) {
-                    "При своём порядке приоритет задаёт только список источников. Пароли программа не видит: вход — на страницах самих сервисов."
+                    T("При своём порядке приоритет задаёт только список источников. Пароли программа не видит: вход — на страницах самих сервисов.", "With a custom order only the source list sets priority. The app never sees your passwords: You're signing in to the services directly — on their own pages.")
                 } else {
-                    "Где вы вошли — оттуда звук берётся первым и в лучшем качестве (при формате «Как есть»). Пароли программа не видит: вход — на страницах самих сервисов."
+                    T("Где вы вошли — оттуда звук берётся первым и в лучшем качестве (при формате «Как есть»). Пароли программа не видит: вход — на страницах самих сервисов.", "Signed-in services are tried first — at the best quality available (when the format is «As is»). The app never sees your passwords: You're signing in to the services directly — on their own pages.")
                 }
-                Group("Аккаунты", footer = footer) {
+                Group(T("Аккаунты", "Accounts"), footer = footer) {
                     custom("? какие аккаунты нужны гид шпаргалка источники") {
                         Row(Modifier.fillMaxWidth().padding(horizontal = rowPad(), vertical = 10.dp)) {
-                            KitButton("? Какие аккаунты нужны", { guide = true }, kind = Btn.TONAL)
+                            KitButton(T("? Какие аккаунты нужны", "? Which accounts do I need"), { guide = true }, kind = Btn.TONAL)
                         }
                     }
                     nav(
                         "VK",
-                        value = if (env.vkLogged) "Вход выполнен" else "Войти",
-                        subtitle = "Быстрый вход через VK ID или по паролю",
+                        value = if (env.vkLogged) T("Вход выполнен", "Signed in") else T("Войти", "Sign in"),
+                        subtitle = T("Быстрый вход через VK ID или по паролю", "Quick sign-in with VK ID or your password"),
                         icon = Icons.Rounded.People,
                         tint = Tint.BLUE,
                     ) { sheet = "vk" }
                     nav(
-                        "Яндекс Музыка",
-                        value = if (env.yaLogged) "Вход выполнен" else "Войти по коду",
-                        subtitle = if (env.yaLogged) "Звук прямо с Яндекса и поиск замены" else "Код устройства: пароль программа не видит",
+                        T("Яндекс Музыка", "Yandex Music"),
+                        value = if (env.yaLogged) T("Вход выполнен", "Signed in") else T("Войти в Яндекс", "Yandex sign-in"),
+                        subtitle = if (env.yaLogged) T("Звук прямо с Яндекса и поиск замены", "Direct audio and replacement search on Yandex") else T("Код устройства: пароль программа не видит", "Device code: The app never sees your password"),
                         icon = Icons.Rounded.Album,
                         tint = Tint.YELLOW,
                     ) {
-                        if (env.yaLogged) h.yandex() else h.yandexCodeLogin()
+                        h.yandex()
                     }
                     if (env.yaLogged) {
                         toggle("Звук прямо с Яндекса", o.optBoolean("yandex_acc"), "FLAC и поиск замены там") { v -> save { it.put("yandex_acc", v) } }
                     }
                     nav(
-                        "YouTube и YouTube Music",
-                        value = if (env.ytLogged) "Вход выполнен" else if (env.hasCookies) "Куки есть" else "Без входа",
-                        subtitle = "Premium — AAC 256 в музыке; 18+ и закрытые видео",
+                        T("YouTube и YouTube Music", "YouTube and YouTube Music"),
+                        value = if (env.ytLogged) T("Вход выполнен", "Signed in") else if (env.hasCookies) T("Куки есть", "Cookies set") else T("Без входа", "Signed out"),
+                        subtitle = T("Premium — AAC 256 в музыке; 18+ и закрытые видео", "Premium — AAC 256 for music; access to 18+ and private videos"),
                         icon = Icons.Rounded.SmartDisplay,
                         tint = Tint.RED,
                     ) { sheet = "youtube" }
@@ -437,8 +437,8 @@ fun SettingsContent(
                     }
                     nav(
                         "SoundCloud",
-                        value = if (env.scLogged) "Выйти" else "Войти",
-                        subtitle = "Go+ — AAC 256 и полные треки Go+",
+                        value = if (env.scLogged) T("Выйти", "Sign out") else T("Войти", "Sign in"),
+                        subtitle = T("Go+ — AAC 256 и полные треки Go+", "Go+ — AAC 256 and full Go+ tracks"),
                         icon = Icons.Rounded.Cloud,
                         tint = Tint.ORANGE,
                     ) { h.soundcloud() }
@@ -447,54 +447,54 @@ fun SettingsContent(
                     }
                     nav(
                         "Bandcamp",
-                        value = if (env.bcLogged) "Выйти" else "Войти",
-                        subtitle = "Прямой FLAC бесплатных ($0) и купленных релизов",
+                        value = if (env.bcLogged) T("Выйти", "Sign out") else T("Войти", "Sign in"),
+                        subtitle = T("Прямой FLAC бесплатных ($0) и купленных релизов", "Direct FLAC from free ($0) and purchased releases"),
                         icon = Icons.Rounded.Album,
                         tint = Tint.TEAL,
                     ) { h.bandcamp() }
                     nav(
                         "Soulseek",
-                        value = if (o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()) "Настроен" else "Нужен вход",
-                        subtitle = "P2P: отдельные FLAC-треки; magnet работает и без входа",
+                        value = if (o.optString("slsk_username").isNotBlank() && o.optString("slsk_password").isNotEmpty()) T("Настроен", "Set up") else T("Нужен вход", "Sign-in needed"),
+                        subtitle = T("P2P: отдельные FLAC-треки; magnet работает и без входа", "P2P: individual FLAC tracks; magnet links work without signing in"),
                         icon = Icons.Rounded.People,
                         tint = Tint.GRAY,
                     ) { sheet = "soulseek" }
                     nav(
                         "Deezer (ARL)",
-                        value = if (o.optString("deezer_arl").isNotBlank()) "Задан" else "Не задан",
-                        subtitle = "Токен своего аккаунта: FLAC вместо MP3 320",
+                        value = if (o.optString("deezer_arl").isNotBlank()) T("Задан", "Set") else T("Не задан", "Not set"),
+                        subtitle = T("Токен своего аккаунта: FLAC вместо MP3 320", "Your account token: FLAC instead of MP3 320"),
                         icon = Icons.Rounded.Key,
                         tint = Tint.PURPLE,
                     ) { sheet = "deezer_arl" }
                     nav(
                         "NetEase (MUSIC_U)",
-                        value = if (o.optString("netease_music_u").isNotBlank()) "Задана" else "Не задана",
-                        subtitle = "Необязательная VIP-cookie: резерв после пула публичных шлюзов",
+                        value = if (o.optString("netease_music_u").isNotBlank()) T("Задана", "Set") else T("Не задана", "Not set"),
+                        subtitle = T("Необязательная VIP-cookie: резерв после пула публичных шлюзов", "Optional VIP cookie: fallback after the public gateway pool"),
                         icon = Icons.Rounded.Key,
                         tint = Tint.RED,
                     ) { sheet = "netease_music_u" }
                     nav(
                         "KHInsider",
                         value = when (env.khiState) {
-                            "ready" -> "Активен"
-                            "expired" -> "Нужно обновить"
-                            else -> "Не пройдена"
+                            "ready" -> T("Активен", "Active")
+                            "expired" -> T("Нужно обновить", "Update needed")
+                            else -> T("Не пройдена", "Unverified")
                         },
-                        subtitle = "Осты игр: FLAC/MP3 с khinsider.com — после проверки Cloudflare в окне входа",
+                        subtitle = T("Осты игр: FLAC/MP3 с khinsider.com — после проверки Cloudflare в окне входа", "Game soundtracks: FLAC/MP3 from khinsider.com — complete the Cloudflare check in the sign-in window first"),
                         icon = Icons.Rounded.MusicNote,
                         tint = Tint.PURPLE,
                     ) { h.khinsider() }
                     nav(
-                        "Звук (токен)",
-                        value = if (o.optString("zvuk_token").isNotBlank()) "Задан" else "Не задан",
-                        subtitle = "x-auth-token своего аккаунта: прямой FLAC без DRM",
+                        T("Звук (токен)", "Zvuk (token)"),
+                        value = if (o.optString("zvuk_token").isNotBlank()) T("Задан", "Set") else T("Не задан", "Not set"),
+                        subtitle = T("x-auth-token своего аккаунта: прямой FLAC без DRM", "Your account's x-auth-token: direct FLAC without DRM"),
                         icon = Icons.Rounded.Key,
                         tint = Tint.BLUE,
                     ) { sheet = "zvuk_token" }
                     nav(
-                        "P2P через SOCKS",
-                        value = if (o.optString("p2p_socks").isNotBlank()) "Задан" else "Напрямую",
-                        subtitle = "Прокси для P2P: обходит резку peer-протокола провайдером",
+                        T("P2P через SOCKS", "P2P over SOCKS"),
+                        value = if (o.optString("p2p_socks").isNotBlank()) T("Задан", "Set") else T("Напрямую", "Direct"),
+                        subtitle = T("Прокси для P2P: обходит резку peer-протокола провайдером", "Proxy for P2P: Keeps your ISP from blocking peer traffic"),
                         icon = Icons.Rounded.VpnKey,
                         tint = Tint.GRAY,
                     ) { sheet = "p2p_socks" }
@@ -502,13 +502,13 @@ fun SettingsContent(
                         val modes = listOf("auto_selective", "global", "direct")
                         Column {
                             KitRow(
-                                "Прокси для сервисов",
-                                "YouTube — через прокси; Soulseek-пиеры и российские сервисы — напрямую",
+                                T("Прокси для сервисов", "Proxy for services"),
+                                T("YouTube — через прокси; Soulseek-пиеры и российские сервисы — напрямую", "YouTube — via proxy; Soulseek peers and Russian services — direct"),
                                 Icons.Rounded.VpnKey,
                                 Tint.BLUE,
                             )
                             KitSegmented(
-                                listOf("Авто по доменам", "Весь трафик", "Напрямую"),
+                                listOf(T("Авто по доменам", "By domain"), T("Весь трафик", "All traffic"), T("Напрямую", "Direct")),
                                 modes.indexOf(o.optString("proxy_mode", "auto_selective").ifEmpty { "auto_selective" }).coerceAtLeast(0),
                                 { i -> save { it.put("proxy_mode", modes[i]) } },
                                 Modifier.padding(start = rowPad(), end = rowPad(), bottom = 12.dp),
@@ -517,26 +517,26 @@ fun SettingsContent(
                     }
                     nav(
                         "Torznab (Prowlarr/Jackett)",
-                        value = if (o.optString("torznab_url").isNotBlank()) "Задан" else "Не задан",
-                        subtitle = "Поиск FLAC на приватных трекерах через Prowlarr или Jackett",
+                        value = if (o.optString("torznab_url").isNotBlank()) T("Задан", "Set") else T("Не задан", "Not set"),
+                        subtitle = T("Поиск FLAC на приватных трекерах через Prowlarr или Jackett", "Find FLAC on private trackers through Prowlarr or Jackett"),
                         icon = Icons.Rounded.Cloud,
                         tint = Tint.TEAL,
                     ) { sheet = "torznab" }
                     toggle(
-                        "Искать в DHT (Bitsearch)",
+                        T("Искать в DHT (Bitsearch)", "Search DHT (Bitsearch)"),
                         o.optBoolean("dht_fallback_enabled"),
-                        "Тихий fallback после трекеров: медленнее, ошибки — пусто",
+                        T("Тихий fallback после трекеров: медленнее, ошибки — пусто", "Background fallback after trackers: Slower search, failures are silent — no results on error"),
                         icon = Icons.Rounded.Search,
                         tint = Tint.GRAY,
                     ) { v -> save { it.put("dht_fallback_enabled", v) } }
                     nav(
-                        "Компьютер по сети",
+                        T("Компьютер по сети", "PC bridge"),
                         value = when {
                             o.optString("lan_pc_url").isNotBlank() && o.optString("lan_paired_token").isNotEmpty() ->
-                                o.optString("lan_device_name").ifBlank { "пк" }
-                            else -> "Подключить"
+                                o.optString("lan_device_name").ifBlank { T("пк", "PC") }
+                            else -> T("Подключить", "Connect")
                         },
-                        subtitle = "«Скачать на пк» из «Поделиться» и куки аккаунтов пк — по Wi-Fi, после QR",
+                        subtitle = T("«Скачать на пк» из «Поделиться» и куки аккаунтов пк — по Wi-Fi, после QR", "«Download to PC» from «Share» and PC account cookies — over Wi-Fi, after QR pairing"),
                         icon = Icons.Rounded.Computer,
                         tint = Tint.BLUE,
                     ) { sheet = "lan" }
@@ -544,16 +544,16 @@ fun SettingsContent(
             }
             if (shown("accounts")) item(key = "account-lists") {
                 val expanded = listsOpen || query.isNotEmpty()
-                Group(footer = if (expanded && query.isEmpty()) "Звук этих сервисов защищён — программа находит тот же трек в источниках выше. Поделитесь плейлистом или треком, и названия возьмутся автоматически." else null) {
+                Group(footer = if (expanded && query.isEmpty()) T("Звук этих сервисов защищён — программа находит тот же трек в источниках выше. Поделитесь плейлистом или треком, и названия возьмутся автоматически.", "These services protect their audio — the app finds the same tracks on the sources above. Share a playlist or track, and the titles are picked up automatically.") else null) {
                     custom("Только списки треков Spotify Deezer Tidal Qobuz Звук Splice " + LIST_ONLY.joinToString(" ") { "${it.first} ${it.second}" }) {
                         Column {
                             KitRow(
-                                "Только списки треков (Spotify, Deezer и др.)",
+                                T("Только списки треков (Spotify, Deezer и др.)", "Tracklists only (Spotify, Deezer etc.)"),
                                 icon = Icons.Rounded.QueueMusic,
                                 tint = Tint.GRAY,
                                 divider = expanded,
                                 onClick = { listsOpen = !listsOpen },
-                            ) { Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown, contentDescription = if (expanded) "Свернуть" else "Развернуть") }
+                            ) { Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown, contentDescription = if (expanded) T("Свернуть", "Collapse") else T("Развернуть", "Expand")) }
                             AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                                 Column {
                                     LIST_ONLY.forEachIndexed { i, row ->
@@ -568,26 +568,52 @@ fun SettingsContent(
             }
             if (shown("system")) item(key = "look") {
                 val colorsLabel = when {
-                    colors == Palette.WALLPAPER -> "Из обоев"
-                    colors.startsWith(Palette.THEME_PREFIX) -> env.themes.firstOrNull { it.first == colors.removePrefix(Palette.THEME_PREFIX) }?.second ?: "Тема с ПК"
-                    else -> "Как в стиле"
+                    colors == Palette.WALLPAPER -> T("Из обоев", "From wallpaper")
+                    colors.startsWith(Palette.THEME_PREFIX) -> env.themes.firstOrNull { it.first == colors.removePrefix(Palette.THEME_PREFIX) }?.second ?: T("Тема с ПК", "PC theme")
+                    else -> T("Как в стиле", "Match style")
                 }
-                Group("Оформление") {
+                Group(T("Оформление", "Appearance")) {
+                    // Язык интерфейса: применяется сразу, без перезапуска и без остановки DownloadService.
+                    custom("язык language интерфейс interface русский russian english localization системный system") {
+                        Column {
+                            KitRow(
+                                T("Язык", "Language"),
+                                subtitle = T("Системный — по языку телефона", "System follows your phone language"),
+                                icon = Icons.Rounded.Language,
+                                tint = Tint.BLUE,
+                            )
+                            // «Русский» и «English» всегда на родном языке: переключатель легко найти обратно.
+                            val languages = listOf(
+                                "system" to T("Системный", "System"),
+                                "ru" to "Русский",
+                                "en" to "English",
+                            )
+                            KitSegmented(
+                                languages.map { it.second },
+                                languages.indexOfFirst { it.first == I18n.choice() }.coerceAtLeast(0),
+                                { i ->
+                                    I18n.set(ctx, languages[i].first)
+                                    rev++ // перерисовать экран на новом языке в том же кадре
+                                },
+                                Modifier.padding(start = rowPad(), end = rowPad(), bottom = 12.dp),
+                            )
+                        }
+                    }
                     nav(
-                        "Стиль",
-                        value = if (style == Style.AUTO) "По марке (${Style.label(Style.brandStyle())})" else Style.label(style),
+                        T("Стиль", "Style"),
+                        value = if (style == Style.AUTO) T("По марке (${Style.label(Style.brandStyle())})", "Match phone brand (${Style.label(Style.brandStyle())})") else Style.label(style),
                         icon = Icons.Rounded.Palette,
                         tint = Tint.PURPLE,
                     ) { sheet = "style" }
-                    nav("Цвета", value = colorsLabel, icon = Icons.Rounded.ColorLens, tint = Tint.PINK) { sheet = "colors" }
+                    nav(T("Цвета", "Colors"), value = colorsLabel, icon = Icons.Rounded.ColorLens, tint = Tint.PINK) { sheet = "colors" }
                 }
             }
             if (shown("system")) item(key = "phone") {
-                Group("Телефон") {
+                Group(T("Телефон", "Phone")) {
                     nav(
-                        "Не оптимизировать батарею",
-                        value = if (env.battery) "Готово" else null,
-                        subtitle = if (env.battery) "Система не остановит долгие загрузки" else "Чтобы система не останавливала долгие загрузки",
+                        T("Не оптимизировать батарею", "Disable battery optimization"),
+                        value = if (env.battery) T("Готово", "Done") else null,
+                        subtitle = if (env.battery) T("Система не остановит долгие загрузки", "Android won't stop long downloads") else T("Чтобы система не останавливала долгие загрузки", "Keeps Android from stopping long downloads"),
                         icon = Icons.Rounded.BatteryChargingFull,
                         tint = Tint.GREEN,
                         enabled = !env.battery,
@@ -596,36 +622,36 @@ fun SettingsContent(
             }
             if (shown("system")) item(key = "update") {
                 val ust by io.github.vivegass.vgd.Updater.state.collectAsState()
-                Group("Обновления", footer = "С GitHub (общий релиз с ПК), файл сверяется по SHA-256. Ставится поверх, если APK подписан тем же ключом.") {
+                Group(T("Обновления", "Updates"), footer = T("С GitHub (общий релиз с ПК), файл сверяется по SHA-256. Ставится поверх, если APK подписан тем же ключом.", "From GitHub (same release as PC), verified with SHA-256. To install over the current version, the APK must use the same signing key.")) {
                     nav(
-                        "Проверить обновления",
+                        T("Проверить обновления", "Check for updates"),
                         value = when (val u = ust) {
-                            is io.github.vivegass.vgd.Updater.State.Checking -> "Проверяю…"
-                            is io.github.vivegass.vgd.Updater.State.Latest -> "Последняя версия"
-                            is io.github.vivegass.vgd.Updater.State.Found -> "Есть ${u.info.version}"
-                            is io.github.vivegass.vgd.Updater.State.Downloading -> "Скачиваю…"
-                            is io.github.vivegass.vgd.Updater.State.Error -> "Ошибка"
-                            else -> "Версия ${env.appVersion}"
+                            is io.github.vivegass.vgd.Updater.State.Checking -> T("Проверяю…", "Checking…")
+                            is io.github.vivegass.vgd.Updater.State.Latest -> T("Последняя версия", "Up to date")
+                            is io.github.vivegass.vgd.Updater.State.Found -> T("Есть ${u.info.version}", "${u.info.version} available")
+                            is io.github.vivegass.vgd.Updater.State.Downloading -> T("Скачиваю…", "Downloading…")
+                            is io.github.vivegass.vgd.Updater.State.Error -> T("Ошибка", "Error")
+                            else -> T("Версия ${env.appVersion}", "Version ${env.appVersion}")
                         },
                         subtitle = (ust as? io.github.vivegass.vgd.Updater.State.Error)?.message,
                         icon = Icons.Rounded.SystemUpdate,
                         tint = Tint.BLUE,
                     ) { h.checkUpdate() }
-                    toggle("Проверять автоматически", env.updAuto, "Раз в 6 часов", icon = Icons.Rounded.Schedule, tint = Tint.GREEN) { h.updatePrefs(it, env.updBeta) }
-                    toggle("Бета-версии", env.updBeta, "Предлагать предварительные выпуски", icon = Icons.Rounded.Science, tint = Tint.ORANGE) { h.updatePrefs(env.updAuto, it) }
+                    toggle(T("Проверять автоматически", "Check automatically"), env.updAuto, T("Раз в 6 часов", "Every 6 hours"), icon = Icons.Rounded.Schedule, tint = Tint.GREEN) { h.updatePrefs(it, env.updBeta) }
+                    toggle(T("Бета-версии", "Beta releases"), env.updBeta, T("Предлагать предварительные выпуски", "Include preview releases"), icon = Icons.Rounded.Science, tint = Tint.ORANGE) { h.updatePrefs(env.updAuto, it) }
                     toggle(
-                        "Экономия мобильного трафика",
+                        T("Экономия мобильного трафика", "Save mobile data"),
                         o.optBoolean("mobile_data_saver", true),
-                        "Обновления не качаются по мобильному интернету и точке доступа — откладываются до Wi-Fi",
+                        T("Обновления не качаются по мобильному интернету и точке доступа — откладываются до Wi-Fi", "Skip updates on mobile data and hotspots — wait for Wi-Fi"),
                         icon = Icons.Rounded.CloudDownload,
                         tint = Tint.PURPLE,
                     ) { v -> save { it.put("mobile_data_saver", v) } }
                 }
             }
             if (shown("system")) item(key = "ytdlp") {
-                Group("yt-dlp", footer = "YouTube регулярно ломает старые версии yt-dlp — если видео перестали качаться, обновите.") {
-                    nav(if (env.updating) "Обновляю…" else "Обновить yt-dlp", value = env.ytdlp, icon = Icons.Rounded.SystemUpdate, tint = Tint.BLUE, enabled = !env.updating) { h.updateYtdlp() }
-                    nav(if (env.checking) "Проверяю…" else "Проверка", subtitle = "yt-dlp, ffmpeg, форматы YouTube — результат в «Журнале»", icon = Icons.Rounded.FactCheck, tint = Tint.GREEN, enabled = !env.checking) { h.check() }
+                Group("yt-dlp", footer = T("YouTube регулярно ломает старые версии yt-dlp — если видео перестали качаться, обновите.", "YouTube regularly breaks older yt-dlp versions — if videos stop downloading, update yt-dlp.")) {
+                    nav(if (env.updating) T("Обновляю…", "Updating…") else T("Обновить yt-dlp", "Update yt-dlp"), value = env.ytdlp, icon = Icons.Rounded.SystemUpdate, tint = Tint.BLUE, enabled = !env.updating) { h.updateYtdlp() }
+                    nav(if (env.checking) T("Проверяю…", "Checking…") else T("Проверка", "Run check"), subtitle = T("yt-dlp, ffmpeg, форматы YouTube — результат в «Журнале»", "yt-dlp, ffmpeg, YouTube formats — results in «Log»"), icon = Icons.Rounded.FactCheck, tint = Tint.GREEN, enabled = !env.checking) { h.check() }
                 }
             }
             if (query.isEmpty()) item(key = "ver") {
@@ -645,18 +671,18 @@ fun SettingsContent(
     val obj = o ?: return
     when (sheet) {
         "height" -> ChoiceSheet(
-            "Качество видео",
-            HEIGHTS.map { Choice(it.first.toString(), it.second, if (it.first == 0) "Лучшее, что есть у ролика" else null) },
+            T("Качество видео", "Video quality"),
+            HEIGHTS.map { Choice(it.first.toString(), it.second, if (it.first == 0) T("Лучшее, что есть у ролика", "Best quality, as provided by the source") else null) },
             obj.optInt("max_height").toString(),
             onSelect = { k -> save { it.put("max_height", k.toInt()) }; sheet = null },
             onDismiss = { sheet = null },
         )
         "music" -> ChoiceSheet(
-            "Формат музыки",
+            T("Формат музыки", "Audio format"),
             MUSIC.map {
                 Choice(it.first, it.second, when (it.first) {
-                    "best" -> "Без перекодирования (обычно Opus или M4A)"
-                    "flac" -> "Только из lossless-источников; lossy остаётся в исходном формате без пережатия"
+                    "best" -> T("Без перекодирования (обычно Opus или M4A)", "No re-encoding (usually Opus or M4A)")
+                    "flac" -> T("Только из lossless-источников; lossy остаётся в исходном формате без пережатия", "Lossless sources only; lossy files keep their original format without re-encoding")
                     else -> null
                 })
             },
@@ -692,7 +718,7 @@ fun SettingsContent(
         )
         "netease_music_u" -> TokenDialog(
             title = "NetEase (MUSIC_U)",
-            hint = "необязательная VIP-cookie NetEase Cloud Music: резерв после пула публичных шлюзов — с ней NetEase отдаёт FLAC, который шлюзы недодали",
+            hint = T("необязательная VIP-cookie NetEase Cloud Music: резерв после пула публичных шлюзов — с ней NetEase отдаёт FLAC, который шлюзы недодали", "Optional VIP cookie for NetEase Cloud Music: fallback after the public gateway pool — NetEase may provide FLAC, even when the gateways don't"),
             initial = obj.optString("netease_music_u"),
             onSave = { value ->
                 save { it.put("netease_music_u", value.trim()) }
@@ -705,8 +731,8 @@ fun SettingsContent(
             onDismiss = { sheet = null },
         )
         "zvuk_token" -> TokenDialog(
-            title = "Звук (токен)",
-            hint = "x-auth-token своего аккаунта: без него источник «Звук» пропускается, с ним — прямой FLAC без DRM и свои плейлисты по ссылке. Взять: zvuk.com → войти → F12 → Network → любой запрос → заголовок x-auth-token",
+            title = T("Звук (токен)", "Zvuk (token)"),
+            hint = T("x-auth-token своего аккаунта: без него источник «Звук» пропускается, с ним — прямой FLAC без DRM и свои плейлисты по ссылке. Взять: zvuk.com → войти → F12 → Network → любой запрос → заголовок x-auth-token", "Your account's x-auth-token: without it «Zvuk» is skipped, with it — download FLAC without DRM or access your playlist links. To get it: zvuk.com → sign in → F12 → Network → any request → x-auth-token header"),
             initial = obj.optString("zvuk_token"),
             onSave = { value ->
                 save { it.put("zvuk_token", value.trim()) }
@@ -758,30 +784,30 @@ fun SettingsContent(
             onDismiss = { sheet = null },
         )
         "style" -> ChoiceSheet(
-            "Стиль",
-            listOf(Choice(Style.AUTO, "По марке телефона", "${Style.brandName()}: ${Style.label(Style.brandStyle())}")) +
+            T("Стиль", "Style"),
+            listOf(Choice(Style.AUTO, T("По марке телефона", "Match phone brand"), "${Style.brandName()}: ${Style.label(Style.brandStyle())}")) +
                 Style.ALL.map { k -> Choice(k, Style.label(k), Style.hint(k)) { StylePreview(k, dark) } },
             style,
             onSelect = { onStyle(it); sheet = null },
             onDismiss = { sheet = null },
         )
         "colors" -> ChoiceSheet(
-            "Цвета",
+            T("Цвета", "Colors"),
             buildList {
-                add(Choice(Palette.AUTO, "Как в стиле", "Material You — из обоев, у марок — фирменные"))
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(Choice(Palette.WALLPAPER, "Из обоев", "Material You для любого стиля"))
-                env.themes.forEach { (k, name, c) -> add(Choice(Palette.THEME_PREFIX + k, name, "Тема с ПК") { Swatch(c) }) }
+                add(Choice(Palette.AUTO, T("Как в стиле", "Match style"), T("Material You — из обоев, у марок — фирменные", "Material You — colors from your wallpaper, brand styles — their own palettes")))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(Choice(Palette.WALLPAPER, T("Из обоев", "From wallpaper"), T("Material You для любого стиля", "Material You with any style")))
+                env.themes.forEach { (k, name, c) -> add(Choice(Palette.THEME_PREFIX + k, name, T("Тема с ПК", "PC theme")) { Swatch(c) }) }
             },
             colors,
             onSelect = { onColors(it); sheet = null },
             onDismiss = { sheet = null },
         )
         "vk" -> ChoiceSheet(
-            "Вход в VK",
+            T("Вход в VK", "Sign in to VK"),
             buildList {
-                add(Choice("app", "Быстрый вход через VK ID", "Через приложение VK на телефоне"))
-                add(Choice("web", "Войти по номеру или QR", "Страница входа m.vk.com"))
-                if (env.vkLogged) add(Choice("logout", "Выйти из аккаунта"))
+                add(Choice("app", T("Быстрый вход через VK ID", "Quick sign-in with VK ID"), T("Через приложение VK на телефоне", "Uses the VK app on your phone")))
+                add(Choice("web", T("Войти по номеру или QR", "Use phone number or QR"), T("Страница входа m.vk.com", "Sign-in page at m.vk.com")))
+                if (env.vkLogged) add(Choice("logout", T("Выйти из аккаунта", "Sign out")))
             },
             "",
             onSelect = { k ->
@@ -797,9 +823,9 @@ fun SettingsContent(
         "youtube" -> ChoiceSheet(
             "YouTube",
             buildList {
-                add(Choice("login", "Быстрый вход через Google", "Введите почту и нажмите «Да» в уведомлении на телефоне"))
-                add(Choice("file", "Выбрать cookies.txt", "Выгрузите на ПК расширением «Get cookies.txt»"))
-                if (env.hasCookies || env.ytLogged) add(Choice("clear", "Убрать куки"))
+                add(Choice("login", T("Быстрый вход через Google", "Quick sign-in with Google"), T("Введите почту и нажмите «Да» в уведомлении на телефоне", "Enter your email and tap «Yes» in the prompt on your phone")))
+                add(Choice("file", T("Выбрать cookies.txt", "Pick cookies.txt"), T("Выгрузите на ПК расширением «Get cookies.txt»", "Export on your PC with the «Get cookies.txt» extension")))
+                if (env.hasCookies || env.ytLogged) add(Choice("clear", T("Убрать куки", "Clear cookies")))
             },
             "",
             onSelect = { k ->
@@ -910,8 +936,8 @@ private fun SourcePriorityCard(
 
     Column {
         KitRow(
-            "Свой порядок источников",
-            "Удерживайте строку и перетаскивайте; выключенные источники пропускаются",
+            T("Свой порядок источников", "Custom source order"),
+            T("Удерживайте строку и перетаскивайте; выключенные источники пропускаются", "Touch and hold a row to drag it; disabled sources are skipped"),
             Icons.Rounded.FormatListNumbered,
             Tint.PURPLE,
             divider = custom,
@@ -931,16 +957,16 @@ private fun SourcePriorityCard(
                         val sourceEnabled = key in enabledSet
                         val p2p = key == "soulseek" || key == "trackers"
                         val status = when {
-                            !sourceEnabled -> "Отключён"
-                            key == "soulseek" && !soulseek -> "Без логина пропускается"
-                            p2p && !lossless -> "Только «Как есть» и FLAC"
-                            (key == "hires" || key == "ia" || key == "netease" || key == "bandcamp") && !lossless -> "Только lossless"
-                            key == "zvuk" && !lossless -> "Только lossless"
-                            key == "zvuk" && !zvukToken -> "Нужен токен"
+                            !sourceEnabled -> T("Отключён", "Off")
+                            key == "soulseek" && !soulseek -> T("Без логина пропускается", "Sign-in needed")
+                            p2p && !lossless -> T("Только «Как есть» и FLAC", "«As is» and FLAC only")
+                            (key == "hires" || key == "ia" || key == "netease" || key == "bandcamp") && !lossless -> T("Только lossless", "Lossless only")
+                            key == "zvuk" && !lossless -> T("Только lossless", "Lossless only")
+                            key == "zvuk" && !zvukToken -> T("Нужен токен", "Token needed")
                             // Hitmoz — только lossy: в FLAC-проходах пропускается
-                            key == "hitmoz" && lossless -> "Только lossy"
-                            active[key] == true -> "Доступен"
-                            key == "vk" || key == "yandex" -> "Без входа пропускается"
+                            key == "hitmoz" && lossless -> T("Только lossy", "Lossy only")
+                            active[key] == true -> T("Доступен", "Available")
+                            key == "vk" || key == "yandex" -> T("Без входа пропускается", "Sign-in needed")
                             else -> null
                         }
 
@@ -1053,21 +1079,21 @@ private fun SoulseekDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    "Логин и пароль нужны для поиска отдельных FLAC-треков. Без них продолжают работать трекеры и magnet-ссылки. После смены учётных данных перезапустите приложение.",
+                    T("Логин и пароль нужны для поиска отдельных FLAC-треков. Без них продолжают работать трекеры и magnet-ссылки. После смены учётных данных перезапустите приложение.", "Username and password are needed to find individual FLAC tracks. Trackers and magnet links still work without them. Restart the app after updating your credentials."),
                     style = MaterialTheme.typography.bodySmall,
                 )
-                KitTextField(username, { username = it }, "Логин", singleLine = true)
+                KitTextField(username, { username = it }, T("Логин", "Username"), singleLine = true)
                 androidx.compose.material3.OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Пароль") },
+                    label = { Text(T("Пароль", "Password")) },
                     singleLine = true,
                     visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                 )
-                KitTextField(portText, { portText = it.filter(Char::isDigit).take(5) }, "Входящий порт", singleLine = true)
+                KitTextField(portText, { portText = it.filter(Char::isDigit).take(5) }, T("Входящий порт", "Incoming port"), singleLine = true)
                 Text(
-                    if (validPort) "0 — выбрать свободный порт автоматически" else "Порт должен быть от 0 до 65535",
+                    if (validPort) T("0 — выбрать свободный порт автоматически", "0 — pick a free port automatically") else T("Порт должен быть от 0 до 65535", "Port must be between 0 and 65535"),
                     color = if (validPort) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -1075,62 +1101,62 @@ private fun SoulseekDialog(
         },
         confirmButton = {
             KitButton(
-                "Сохранить",
+                T("Сохранить", "Save"),
                 { onSave(username.trim(), password, port ?: 0) },
                 kind = Btn.TEXT,
                 enabled = validPort,
             )
         },
-        dismissButton = { KitButton("Отмена", onDismiss, kind = Btn.TEXT) },
+        dismissButton = { KitButton(T("Отмена", "Cancel"), onDismiss, kind = Btn.TEXT) },
     )
 }
 
-/** Вход в Яндекс Музыку «по коду» (OAuth Device Flow): код устройства, подтверждение на ya.ru/device и поллинг. */
+/** Единственный вход в Яндекс Музыку: код устройства (ya.ru/device), поллинг и обратный отсчёт кода. */
 @Composable
-private fun YandexCodeDialog(onLoggedIn: () -> Unit, onDismiss: () -> Unit) {
+private fun YandexLoginDialog(onLoggedIn: () -> Unit, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     var code by remember { mutableStateOf<String?>(null) }
     var url by remember { mutableStateOf("https://ya.ru/device") }
-    var intervalSec by remember { mutableIntStateOf(5) }
-    var status by remember { mutableStateOf("Получаю код…") }
+    var status by remember { mutableStateOf(T("Получаю код…", "Getting code…")) }
+    var expiresAt by remember { mutableLongStateOf(0L) }
+    var remainSec by remember { mutableIntStateOf(-1) }
+    // Обратный отсчёт кода: подпись живёт, пока код не подтверждён и не истёк.
+    LaunchedEffect(expiresAt) {
+        if (expiresAt > 0L) {
+            while (true) {
+                remainSec = ((expiresAt - System.currentTimeMillis() + 999) / 1000).toInt().coerceAtLeast(0)
+                if (remainSec <= 0) break
+                delay(500)
+            }
+        }
+    }
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             try {
-                val d = yandexStartDeviceAuth()
+                val d = yandexStart()
                 code = d.userCode
-                url = d.verificationUrl
-                intervalSec = d.intervalSec.toInt()
-                status = "Введите код на $url"
-                val end = System.currentTimeMillis() + d.expiresInSec.toLong() * 1000
+                url = d.url
+                expiresAt = System.currentTimeMillis() + d.expiresIn.toLong() * 1000
+                status = T("Введите код на ya.ru/device", "Enter the code at ya.ru/device")
+                val end = expiresAt
                 while (System.currentTimeMillis() < end) {
-                    delay(intervalSec.toLong() * 1000)
-                    when (val r = yandexPollDeviceAuth(d.deviceCode)) {
-                        YandexDevicePollStatus.Pending -> {}
-                        YandexDevicePollStatus.Success -> {
-                            onLoggedIn()
-                            return@withContext
-                        }
-                        YandexDevicePollStatus.Expired -> {
-                            status = "Время на вход вышло — попробуйте ещё раз"
-                            return@withContext
-                        }
-                        is YandexDevicePollStatus.Error -> {
-                            status = "Вход не удался: ${r.reason}"
-                            return@withContext
-                        }
+                    delay(d.interval.toLong() * 1000)
+                    if (yandexPoll(d.deviceCode)) {
+                        onLoggedIn()
+                        return@withContext
                     }
                 }
-                status = "Время на вход вышло — попробуйте ещё раз"
+                status = T("Время на вход вышло — попробуйте ещё раз", "Sign-in timed out — try again")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                status = "Ошибка: ${e.text()}"
+                status = T("Ошибка: ${e.text()}", "Error: ${e.text()}")
             }
         }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Яндекс Музыка") },
+        title = { Text(T("Яндекс Музыка", "Yandex Music")) },
         text = {
             Column(Modifier.heightIn(max = 460.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(status, style = MaterialTheme.typography.bodySmall)
@@ -1144,15 +1170,22 @@ private fun YandexCodeDialog(onLoggedIn: () -> Unit, onDismiss: () -> Unit) {
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+                if (remainSec >= 0) {
+                    Text(
+                        "код действует ещё ${remainSec / 60}:${"%02d".format(remainSec % 60)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         },
         confirmButton = {
             KitButton(
-                "Скопировать и открыть ya.ru/device",
+                T("Скопировать и открыть ya.ru/device", "Copy and open ya.ru/device"),
                 {
                     code?.let { c ->
                         (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                            .setPrimaryClip(ClipData.newPlainText("код яндекса", c))
+                            .setPrimaryClip(ClipData.newPlainText(T("код яндекса", "Yandex code"), c))
                         runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
                     }
                 },
@@ -1160,9 +1193,10 @@ private fun YandexCodeDialog(onLoggedIn: () -> Unit, onDismiss: () -> Unit) {
                 enabled = code != null,
             )
         },
-        dismissButton = { KitButton("Закрыть", onDismiss, kind = Btn.TEXT) },
+        dismissButton = { KitButton(T("Закрыть", "Close"), onDismiss, kind = Btn.TEXT) },
     )
 }
+
 
 /** Диалог токена ARL Deezer: со своим аккаунтом источник отдаёт FLAC, без него — общедоступные токены. */
 @Composable
@@ -1182,17 +1216,17 @@ private fun DeezerArlDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    "Токен своего аккаунта Deezer: с ним Deezer отдаёт FLAC. Взять: deezer.com → войти → F12 → Application → Cookies → arl",
+                    T("Токен своего аккаунта Deezer: с ним Deezer отдаёт FLAC. Взять: deezer.com → войти → F12 → Application → Cookies → arl", "Your Deezer account token: Allows Deezer to serve FLAC. To get it: deezer.com → sign in → F12 → Application → Cookies → arl"),
                     style = MaterialTheme.typography.bodySmall,
                 )
                 KitTextField(arl, { arl = it }, "ARL (192 hex)", singleLine = true)
             }
         },
-        confirmButton = { KitButton("Сохранить", { onSave(arl) }, kind = Btn.TEXT) },
+        confirmButton = { KitButton(T("Сохранить", "Save"), { onSave(arl) }, kind = Btn.TEXT) },
         dismissButton = {
             Row {
-                KitButton("Очистить", onClear, kind = Btn.TEXT)
-                KitButton("Отмена", onDismiss, kind = Btn.TEXT)
+                KitButton(T("Очистить", "Clear"), onClear, kind = Btn.TEXT)
+                KitButton(T("Отмена", "Cancel"), onDismiss, kind = Btn.TEXT)
             }
         },
     )
@@ -1218,14 +1252,14 @@ private fun TokenDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(hint, style = MaterialTheme.typography.bodySmall)
-                KitTextField(token, { token = it }, "токен", singleLine = true)
+                KitTextField(token, { token = it }, T("токен", "Token"), singleLine = true)
             }
         },
-        confirmButton = { KitButton("Сохранить", { onSave(token) }, kind = Btn.TEXT) },
+        confirmButton = { KitButton(T("Сохранить", "Save"), { onSave(token) }, kind = Btn.TEXT) },
         dismissButton = {
             Row {
-                KitButton("Очистить", onClear, kind = Btn.TEXT)
-                KitButton("Отмена", onDismiss, kind = Btn.TEXT)
+                KitButton(T("Очистить", "Clear"), onClear, kind = Btn.TEXT)
+                KitButton(T("Отмена", "Cancel"), onDismiss, kind = Btn.TEXT)
             }
         },
     )
@@ -1242,29 +1276,29 @@ private fun P2pSocksDialog(
     var socks by remember(initialSocks) { mutableStateOf(initialSocks) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("P2P через SOCKS") },
+        title = { Text(T("P2P через SOCKS", "P2P over SOCKS")) },
         text = {
             Column(
                 Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    "Прокси для P2P-трафика (Soulseek + BitTorrent): прячет peer-рукопожатия от провайдера. Укажите адрес локального прокси вашего VPN-приложения — обычно 127.0.0.1:10808 (порт смотрите в настройках Happ/v2rayNG, SOCKS, не HTTP). Пустое поле — работает напрямую. Применяется после перезапуска приложения.",
+                    T("Прокси для P2P-трафика (Soulseek + BitTorrent): прячет peer-рукопожатия от провайдера. Укажите адрес локального прокси вашего VPN-приложения — обычно 127.0.0.1:10808 (порт смотрите в настройках Happ/v2rayNG, SOCKS, не HTTP). Пустое поле — работает напрямую. Применяется после перезапуска приложения.", "Proxy for P2P traffic (Soulseek + BitTorrent): Hides peer handshakes from your ISP. Enter your VPN app's local proxy address — usually 127.0.0.1:10808 (check the port in Happ/v2rayNG settings, use SOCKS, not HTTP). Leave blank — connect directly. Takes effect after restarting the app."),
                     style = MaterialTheme.typography.bodySmall,
                 )
                 KitTextField(socks, { socks = it }, "127.0.0.1:10808", singleLine = true)
                 Text(
-                    "Формат: host:port или socks5://логин:пароль@host:port. На ПК пустое поле ищет прокси автоматически.",
+                    T("Формат: host:port или socks5://логин:пароль@host:port. На ПК пустое поле ищет прокси автоматически.", "Format: host:port or socks5://логин:пароль@host:port. On PC leaving this blank finds the proxy automatically."),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
         },
-        confirmButton = { KitButton("Сохранить", { onSave(socks) }, kind = Btn.TEXT) },
+        confirmButton = { KitButton(T("Сохранить", "Save"), { onSave(socks) }, kind = Btn.TEXT) },
         dismissButton = {
             Row {
-                KitButton("Очистить", onClear, kind = Btn.TEXT)
-                KitButton("Отмена", onDismiss, kind = Btn.TEXT)
+                KitButton(T("Очистить", "Clear"), onClear, kind = Btn.TEXT)
+                KitButton(T("Отмена", "Cancel"), onDismiss, kind = Btn.TEXT)
             }
         },
     )
@@ -1308,20 +1342,20 @@ private fun TorznabDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    "Адреса API индексаторов: Prowlarr (/api/v1/search) или Jackett (/api). Несколько — через запятую или с новой строки. Ключ — общий apikey; пусто, если ключ уже внутри адреса.",
+                    T("Адреса API индексаторов: Prowlarr (/api/v1/search) или Jackett (/api). Несколько — через запятую или с новой строки. Ключ — общий apikey; пусто, если ключ уже внутри адреса.", "Indexer API endpoints: Prowlarr (/api/v1/search) or Jackett (/api). For multiple endpoints — use commas or newlines. One apikey — for all endpoints; leave blank, if the key is already in the URL."),
                     style = MaterialTheme.typography.bodySmall,
                 )
-                KitTextField(url, { url = it }, "Адрес Torznab", singleLine = true)
+                KitTextField(url, { url = it }, T("Адрес Torznab", "Torznab URL"), singleLine = true)
                 androidx.compose.material3.OutlinedTextField(
                     value = key,
                     onValueChange = { key = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Ключ (apikey)") },
+                    label = { Text(T("Ключ (apikey)", "Key (apikey)")) },
                     singleLine = true,
                     visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    KitButton(if (checking) "Проверяю…" else "Проверить", { check() }, kind = Btn.TEXT, enabled = !checking && url.isNotBlank())
+                    KitButton(if (checking) T("Проверяю…", "Checking…") else T("Проверить", "Check"), { check() }, kind = Btn.TEXT, enabled = !checking && url.isNotBlank())
                     checkResult?.let {
                         Text(
                             it,
@@ -1333,11 +1367,11 @@ private fun TorznabDialog(
                 }
             }
         },
-        confirmButton = { KitButton("Сохранить", { onSave(url, key) }, kind = Btn.TEXT) },
+        confirmButton = { KitButton(T("Сохранить", "Save"), { onSave(url, key) }, kind = Btn.TEXT) },
         dismissButton = {
             Row {
-                KitButton("Очистить", onClear, kind = Btn.TEXT)
-                KitButton("Отмена", onDismiss, kind = Btn.TEXT)
+                KitButton(T("Очистить", "Clear"), onClear, kind = Btn.TEXT)
+                KitButton(T("Отмена", "Cancel"), onDismiss, kind = Btn.TEXT)
             }
         },
     )
@@ -1359,7 +1393,7 @@ private fun LanSheet(
     var code by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (paired) "Компьютер: ${o.optString("lan_device_name").ifBlank { "пк" }}" else "Компьютер по сети") },
+        title = { Text(if (paired) "Компьютер: ${o.optString("lan_device_name").ifBlank { "пк" }}" else T("Компьютер по сети", "PC bridge")) },
         text = {
             Column(
                 Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
@@ -1367,22 +1401,22 @@ private fun LanSheet(
             ) {
                 if (paired && !manual) {
                     Text(
-                        "Пк: ${io.github.vivegass.vgd.Lan.base(o)}\nКуки аккаунтов и секретные настройки пк можно забрать на телефон, телефон может отправлять ему ссылки из «Поделиться».",
+                        T("Пк: ${io.github.vivegass.vgd.Lan.base(o)}\\nКуки аккаунтов и секретные настройки пк можно забрать на телефон, телефон может отправлять ему ссылки из «Поделиться».", "PC: ${io.github.vivegass.vgd.Lan.base(o)}\\nCopy account cookies and private settings from the PC to your phone, or send links to the PC from «Share»."),
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    KitRow("Забрать аккаунты с пк", subtitle = "YouTube, SoundCloud, Bandcamp, Яндекс, ARL, Soulseek, прокси", icon = Icons.Rounded.CloudDownload, tint = Tint.BLUE, nav = true, onClick = onSync)
-                    KitRow("Подключить другой пк", icon = Icons.Rounded.QrCodeScanner, tint = Tint.GRAY, nav = true, onClick = { manual = true })
-                    KitRow("Отключить", icon = Icons.Rounded.LinkOff, tint = Tint.RED, nav = true, onClick = onUnpair)
+                    KitRow(T("Забрать аккаунты с пк", "Import PC accounts"), subtitle = T("YouTube, SoundCloud, Bandcamp, Яндекс, ARL, Soulseek, прокси", "YouTube, SoundCloud, Bandcamp, Yandex, ARL, Soulseek, proxies"), icon = Icons.Rounded.CloudDownload, tint = Tint.BLUE, nav = true, onClick = onSync)
+                    KitRow(T("Подключить другой пк", "Switch PC"), icon = Icons.Rounded.QrCodeScanner, tint = Tint.GRAY, nav = true, onClick = { manual = true })
+                    KitRow(T("Отключить", "Disconnect"), icon = Icons.Rounded.LinkOff, tint = Tint.RED, nav = true, onClick = onUnpair)
                 } else {
                     Text(
-                        "На пк откройте «Настройки → аккаунты и доступ → мост с телефоном», включите «приём с телефона» и покажите QR.",
+                        T("На пк откройте «Настройки → аккаунты и доступ → мост с телефоном», включите «приём с телефона» и покажите QR.", "On your PC open «settings → accounts → phone bridge», turn on «receive from phone» and show the QR code."),
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    KitRow("Сканировать QR", icon = Icons.Rounded.QrCodeScanner, tint = Tint.BLUE, nav = true, onClick = onScan)
-                    KitTextField(base, { base = it }, "Адрес пк (192.168.1.5:38517)", singleLine = true)
-                    KitTextField(code, { code = it }, "Одноразовый код с пк", singleLine = true)
+                    KitRow(T("Сканировать QR", "Scan QR"), icon = Icons.Rounded.QrCodeScanner, tint = Tint.BLUE, nav = true, onClick = onScan)
+                    KitTextField(base, { base = it }, T("Адрес пк (192.168.1.5:38517)", "PC address (192.168.1.5:38517)"), singleLine = true)
+                    KitTextField(code, { code = it }, T("Одноразовый код с пк", "One-time PC code"), singleLine = true)
                     Text(
-                        "Ручной ввод — вместо камеры: адрес и код те же, что в QR.",
+                        T("Ручной ввод — вместо камеры: адрес и код те же, что в QR.", "Manual entry — instead of the camera: Use the PC address and pairing code, as shown in the QR code."),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -1391,10 +1425,10 @@ private fun LanSheet(
         },
         confirmButton = {
             if (manual) {
-                KitButton("Спариться", { onManual(base.trim(), code.trim()) }, kind = Btn.TEXT, enabled = base.isNotBlank() && code.isNotBlank())
+                KitButton(T("Спариться", "Pair"), { onManual(base.trim(), code.trim()) }, kind = Btn.TEXT, enabled = base.isNotBlank() && code.isNotBlank())
             }
         },
-        dismissButton = { KitButton("Закрыть", onDismiss, kind = Btn.TEXT) },
+        dismissButton = { KitButton(T("Закрыть", "Close"), onDismiss, kind = Btn.TEXT) },
     )
 }
 
@@ -1413,8 +1447,8 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
     var readiness by remember { mutableStateOf<io.github.vivegass.vgd.core.ReadinessInfo?>(null) }
     var plan by remember { mutableStateOf<List<MovePlan>?>(null) }
     var topicsOpen by remember { mutableStateOf(false) }
-    // вход в Яндекс Музыку «по коду»: окно с кодом устройства и поллингом
-    var yaDeviceOpen by remember { mutableStateOf(false) }
+    // вход в Яндекс Музыку: единственный диалог с кодом устройства и поллингом
+    var yaLoginOpen by remember { mutableStateOf(false) }
     val dark = MaterialTheme.colorScheme.isDark()
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -1429,17 +1463,17 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
                     appVersion = BuildConfig.VERSION_NAME,
                     updAuto = up?.auto ?: true,
                     updBeta = up?.beta ?: false,
-                    ytdlp = ytdlpVersion() ?: "не найден",
+                    ytdlp = ytdlpVersion() ?: T("не найден", "Not found"),
                     yaLogged = runCatching { yandexLoggedIn() }.getOrDefault(false),
                     ytLogged = runCatching { accountLoggedIn("youtube") }.getOrDefault(false),
                     scLogged = runCatching { accountLoggedIn("soundcloud") }.getOrDefault(false),
                     bcLogged = runCatching { accountLoggedIn("bandcamp") }.getOrDefault(false),
                     khiState = khiStateNow(),
                     themes = themes,
-                    version = "Very Good Downloader для Android ${BuildConfig.VERSION_NAME} · ядро ${io.github.vivegass.vgd.core.version()}\n${ctx.packageName}",
+                    version = T("Very Good Downloader для Android ${BuildConfig.VERSION_NAME} · ядро ${io.github.vivegass.vgd.core.version()}\\n${ctx.packageName}", "Very Good Downloader for Android ${BuildConfig.VERSION_NAME} · core ${io.github.vivegass.vgd.core.version()}\\n${ctx.packageName}"),
                 )
             } catch (e: Throwable) {
-                env = env.copy(ytdlp = "ошибка: ${e.text()}")
+                env = env.copy(ytdlp = T("ошибка: ${e.text()}", "Error: ${e.text()}"))
             }
         }
     }
@@ -1484,6 +1518,29 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
         scLogged = runCatching { accountLoggedIn("soundcloud") }.getOrDefault(false),
         bcLogged = runCatching { accountLoggedIn("bandcamp") }.getOrDefault(false),
     )
+    /** Критично после LAN-синка: перечитать настройки и готовность из ядра в Compose state,
+     *  чтобы галочки/токены/порядок обновились на экране сразу, без перезапуска. */
+    suspend fun refreshSettingsFromCore() {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                json = JSONObject(settingsJson())
+                readiness = runCatching { io.github.vivegass.vgd.core.sourcesReadiness() }.getOrNull()
+                env = accounts().copy(
+                    yaLogged = runCatching { yandexLoggedIn() }.getOrDefault(false),
+                    vkLogged = VkAgent.loggedIn(),
+                    khiState = khiStateNow(),
+                )
+            }
+        }
+    }
+    suspend fun showLanToast(msg: String) {
+        withContext(Dispatchers.Main) { Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show() }
+    }
+    // Deep link из системной камеры (MainActivity) уже применил синк на диск — освежаем экран.
+    val settingsTick by Vgd.settingsTick.collectAsState()
+    LaunchedEffect(settingsTick) {
+        if (settingsTick > 0) refreshSettingsFromCore()
+    }
     val ytLogin = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         env = accounts()
         if (cookies.isFile) useCookies()
@@ -1508,22 +1565,28 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
             env = accounts()
             Vgd.addLog("YouTube: cookies.txt загружен" + if (env.ytLogged) " — вход для музыки тоже" else "")
         } catch (e: Exception) {
-            Vgd.addLog("Ошибка: cookies.txt: ${e.text()}")
+            Vgd.addLog(T("Ошибка: cookies.txt: ${e.text()}", "Error: cookies.txt: ${e.text()}"))
         }
     }
-    // QR с пк: камера вернула строку → спариться и запомнить адрес пк и токен.
+    // QR с пк (или ручной ввод): pair → тут же sync-bundle → применить настройки и файлы,
+    // затем мгновенно перечитать ядро в Compose state и показать результат тостом.
     fun lanPairNow(base: String, code: String) {
         if (base.isBlank() || code.isBlank()) return
         scope.launch(Dispatchers.IO) {
-            io.github.vivegass.vgd.Lan.pair(base, code)
-                .onSuccess { token ->
-                    saveNow {
-                        it.put("lan_pc_url", base.trim())
-                        it.put("lan_paired_token", token)
-                    }
-                    Vgd.addLog("Мост с пк: спарено (${base.trim()}) — «Забрать аккаунты с пк» перенесёт куки и секреты")
+            io.github.vivegass.vgd.Lan.pairAndSync(ctx, base, code)
+                .onSuccess { out ->
+                    refreshSettingsFromCore()
+                    val msg = T("Подключено к ${out.deviceName} · синхронизировано аккаунтов: ${out.accountFiles}", "Connected to ${out.deviceName} · accounts synced: ${out.accountFiles}")
+                    Vgd.addLog(T("Мост с пк: $msg", "PC bridge: $msg"))
+                    showLanToast(msg)
                 }
-                .onFailure { Vgd.addLog("Ошибка: мост с пк: ${it.text()}") }
+                .onFailure { e ->
+                    // Пара могла успеть сохраниться до упавшего синка — экран всё равно освежаем.
+                    refreshSettingsFromCore()
+                    val msg = e.text()
+                    Vgd.addLog(T("Ошибка: мост с пк: $msg", "Error: PC bridge: $msg"))
+                    showLanToast(msg)
+                }
         }
     }
     val lanScan = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
@@ -1598,30 +1661,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
                 saveNow { it.put("yandex_acc", false) }
                 return
             }
-            if (env.yaCode != null) return
-            scope.launch(Dispatchers.IO) {
-                try {
-                    val d = yandexStart()
-                    env = env.copy(yaCode = d.userCode)
-                    withContext(Dispatchers.Main) { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(d.url))) } }
-                    val end = System.currentTimeMillis() + d.expiresIn.toLong() * 1000
-                    while (System.currentTimeMillis() < end) {
-                        delay(d.interval.toLong() * 1000)
-                        if (yandexPoll(d.deviceCode)) {
-                            env = env.copy(yaLogged = true)
-                            break
-                        }
-                    }
-                } catch (e: Throwable) {
-                    Vgd.addLog("Ошибка: вход в Яндекс: ${e.text()}")
-                }
-                env = env.copy(yaCode = null)
-                if (env.yaLogged) saveNow { it.put("yandex_acc", true) }
-            }
-        }
-
-        override fun yandexCodeLogin() {
-            yaDeviceOpen = true
+            yaLoginOpen = true
         }
 
         override fun updateYtdlp() {
@@ -1630,7 +1670,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
                 val v = try {
                     io.github.vivegass.vgd.core.updateYtdlp()
                 } catch (e: Throwable) {
-                    Vgd.addLog("Ошибка: обновление yt-dlp: ${e.text()}")
+                    Vgd.addLog(T("Ошибка: обновление yt-dlp: ${e.text()}", "Error: yt-dlp update: ${e.text()}"))
                     ytdlpVersion() ?: "?"
                 }
                 env = env.copy(updating = false, ytdlp = v)
@@ -1640,7 +1680,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
         override fun check() {
             env = env.copy(checking = true)
             scope.launch(Dispatchers.IO) {
-                Vgd.addLog("Проверка: ролик 240p (Me at the zoo) и ролик 4K (Big Buck Bunny)…")
+                Vgd.addLog(T("Проверка: ролик 240p (Me at the zoo) и ролик 4K (Big Buck Bunny)…", "Testing: 240p video (Me at the zoo) and 4K video (Big Buck Bunny)…"))
                 try {
                     Vgd.core()
                     for (url in listOf("https://www.youtube.com/watch?v=jNQXAC9IVRw", "https://www.youtube.com/watch?v=aqz-KE-bpKQ")) {
@@ -1648,7 +1688,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
                         io.github.vivegass.vgd.core.diagnose(url).forEach { Vgd.addLog(it) }
                     }
                 } catch (e: Throwable) {
-                    Vgd.addLog("Ошибка: проверка: ${e.text()}")
+                    Vgd.addLog(T("Ошибка: проверка: ${e.text()}", "Error: Check failed: ${e.text()}"))
                 }
                 env = env.copy(checking = false)
             }
@@ -1660,11 +1700,11 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
                 plan = try {
                     Vgd.core()
                     sortPlan(root).ifEmpty {
-                        Vgd.addLog("Разложить: в корне папки нет неразложенных видео, скачанных программой.")
+                        Vgd.addLog(T("Разложить: в корне папки нет неразложенных видео, скачанных программой.", "Organize: In the top-level folder, there are no unsorted videos from this app."))
                         null
                     }
                 } catch (e: Throwable) {
-                    Vgd.addLog("Ошибка: разложить: ${e.text()}")
+                    Vgd.addLog(T("Ошибка: разложить: ${e.text()}", "Error: Organize: ${e.text()}"))
                     null
                 }
             }
@@ -1695,29 +1735,38 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
             val o = json
             scope.launch(Dispatchers.IO) {
                 if (!io.github.vivegass.vgd.Lan.paired(o)) {
-                    Vgd.addLog("Мост с пк: не настроен")
+                    Vgd.addLog(T("Мост с пк: не настроен", "PC bridge: Not set up"))
                     return@launch
                 }
-                io.github.vivegass.vgd.Lan.syncBundle(io.github.vivegass.vgd.Lan.base(o), o!!.optString("lan_paired_token"))
+                val base = io.github.vivegass.vgd.Lan.base(o)
+                io.github.vivegass.vgd.Lan.syncBundle(base, o!!.optString("lan_paired_token"))
                     .onSuccess { payload ->
                         val files = io.github.vivegass.vgd.Lan.applyBundle(ctx, payload)
-                        Vgd.addLog("Мост с пк: аккаунты и секреты перенесены (файлов: $files) — перезапуск не нужен")
+                        refreshSettingsFromCore()
+                        val msg = "Подключено к ${o.optString("lan_device_name").ifBlank { "ПК" }} · синхронизировано аккаунтов: $files"
+                        Vgd.addLog(T("Мост с пк: $msg", "PC bridge: $msg"))
+                        showLanToast(msg)
                     }
-                    .onFailure { Vgd.addLog("Ошибка: мост с пк: ${it.text()}") }
+                    .onFailure { e ->
+                        val raw = e.text()
+                        val msg = if (raw.contains("пк не отвечает")) io.github.vivegass.vgd.Lan.unreachableHint(base) else raw
+                        Vgd.addLog(T("Ошибка: мост с пк: $msg", "Error: PC bridge: $msg"))
+                        showLanToast(msg)
+                    }
             }
         }
     }
     SettingsContent(json, env, handler, style, colors, onStyle, onColors, nav, readiness)
     plan?.let { p -> SortDialog(p, json?.optString("out_dir").orEmpty()) { plan = null } }
     if (topicsOpen) TopicsDialog { topicsOpen = false }
-    if (yaDeviceOpen) {
-        YandexCodeDialog(
+    if (yaLoginOpen) {
+        YandexLoginDialog(
             onLoggedIn = {
-                yaDeviceOpen = false
+                yaLoginOpen = false
                 env = env.copy(yaLogged = true)
                 saveNow { it.put("yandex_acc", true) }
             },
-            onDismiss = { yaDeviceOpen = false },
+            onDismiss = { yaLoginOpen = false },
         )
     }
 }
@@ -1742,7 +1791,7 @@ private fun SortDialog(p: List<MovePlan>, root: String, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("Разложить ${p.size} файл(ов)?") },
+        title = { Text(T("Разложить ${p.size} файл(ов)?", "Organize ${p.size} file(s)?")) },
         text = {
             Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
                 p.take(200).forEach { m ->
@@ -1751,12 +1800,12 @@ private fun SortDialog(p: List<MovePlan>, root: String, onClose: () -> Unit) {
             }
         },
         confirmButton = {
-            KitButton("Разложить", {
+            KitButton(T("Разложить", "organize"), {
                 onClose()
-                scope.launch(Dispatchers.IO) { Vgd.addLog("Разложено файлов: ${sortApply(p)}") }
+                scope.launch(Dispatchers.IO) { Vgd.addLog(T("Разложено файлов: ${sortApply(p)}", "Files organized: ${sortApply(p)}")) }
             }, kind = Btn.TEXT)
         },
-        dismissButton = { KitButton("Отмена", onClose, kind = Btn.TEXT) },
+        dismissButton = { KitButton(T("Отмена", "Cancel"), onClose, kind = Btn.TEXT) },
     )
 }
 
@@ -1767,27 +1816,27 @@ private fun TopicsDialog(onClose: () -> Unit) {
     var rows by remember { mutableStateOf(runCatching { topics() }.getOrDefault(emptyList()).map { it.name to it.keywords.joinToString(", ") }) }
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("Категории") },
+        title = { Text(T("Категории", "Categories")) },
         text = {
             Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Тема видео — по ключевым словам (название ×3, плейлист ×4, теги, ник канала). Выше — важнее.", style = MaterialTheme.typography.bodySmall)
+                Text(T("Тема видео — по ключевым словам (название ×3, плейлист ×4, теги, ник канала). Выше — важнее.", "Video categories — based on keywords (title ×3, playlist ×4, tags, channel handle). Higher on the list — higher priority."), style = MaterialTheme.typography.bodySmall)
                 rows.forEachIndexed { i, (name, kw) ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            KitTextField(name, { v -> rows = rows.toMutableList().also { it[i] = v to kw } }, "Название", singleLine = true)
-                            KitTextField(kw, { v -> rows = rows.toMutableList().also { it[i] = name to v } }, "Ключевые слова через запятую")
+                            KitTextField(name, { v -> rows = rows.toMutableList().also { it[i] = v to kw } }, T("Название", "Name"), singleLine = true)
+                            KitTextField(kw, { v -> rows = rows.toMutableList().also { it[i] = name to v } }, T("Ключевые слова через запятую", "Comma-separated keywords"))
                         }
-                        IconButton(onClick = { rows = rows.toMutableList().also { it.removeAt(i) } }) { Icon(Icons.Rounded.Close, contentDescription = "Убрать") }
+                        IconButton(onClick = { rows = rows.toMutableList().also { it.removeAt(i) } }) { Icon(Icons.Rounded.Close, contentDescription = T("Убрать", "Remove")) }
                     }
                 }
                 Row {
-                    KitButton("Добавить", { rows = rows + ("" to "") }, kind = Btn.TEXT)
-                    KitButton("Как было", { rows = defaultTopics().map { it.name to it.keywords.joinToString(", ") } }, kind = Btn.TEXT)
+                    KitButton(T("Добавить", "Add"), { rows = rows + ("" to "") }, kind = Btn.TEXT)
+                    KitButton(T("Как было", "Reset"), { rows = defaultTopics().map { it.name to it.keywords.joinToString(", ") } }, kind = Btn.TEXT)
                 }
             }
         },
         confirmButton = {
-            KitButton("Сохранить", {
+            KitButton(T("Сохранить", "Save"), {
                 try {
                     saveTopics(rows.map { (n, k) -> Topic(n, k.split(',').map { it.trim() }.filter { it.isNotEmpty() }) })
                 } catch (e: Throwable) {
@@ -1796,7 +1845,7 @@ private fun TopicsDialog(onClose: () -> Unit) {
                 onClose()
             }, kind = Btn.TEXT)
         },
-        dismissButton = { KitButton("Отмена", onClose, kind = Btn.TEXT) },
+        dismissButton = { KitButton(T("Отмена", "Cancel"), onClose, kind = Btn.TEXT) },
     )
 }
 

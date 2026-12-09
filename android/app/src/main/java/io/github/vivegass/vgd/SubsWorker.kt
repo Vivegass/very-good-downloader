@@ -33,7 +33,7 @@ class SubsWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             setForeground(getForegroundInfo())
             val core = Vgd.core()
             val n = core.checkSubscriptions(null)
-            Vgd.addLog("Подписки по расписанию: проверяю $n")
+            Vgd.addLog(T("Подписки по расписанию: проверяю $n", "Scheduled subscriptions: Checking $n"))
             // ждём, пока очередь опустеет (WorkManager сам остановит, если система попросит)
             while (core.active()) {
                 delay(5_000)
@@ -41,7 +41,7 @@ class SubsWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             }
             Result.success()
         } catch (e: Throwable) {
-            Vgd.addLog("Ошибка: подписки по расписанию: ${e.text()}")
+            Vgd.addLog(T("Ошибка: подписки по расписанию: ${e.text()}", "Error: Scheduled subscription check: ${e.text()}"))
             Result.retry()
         }
     }

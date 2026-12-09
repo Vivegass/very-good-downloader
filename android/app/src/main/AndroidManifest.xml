@@ -67,6 +67,15 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- QR пары LAN-моста с системной камеры: vgd://pair?d=… открывает приложение и парит его -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="vgd"
+                    android:host="pair" />
+            </intent-filter>
             <!-- ярлыки: долгое нажатие на значок и цели «Поделиться» (share-target) -->
             <meta-data
                 android:name="android.app.shortcuts"

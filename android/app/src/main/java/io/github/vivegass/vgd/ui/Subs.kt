@@ -1,5 +1,7 @@
 package io.github.vivegass.vgd.ui
 
+import io.github.vivegass.vgd.T
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -118,11 +120,11 @@ fun SubsContent(subs: List<Sub>?, auto: Boolean, actions: SubsActions, nav: @Com
             item(key = "add") {
                 KitCard(Modifier.fillMaxWidth().padding(horizontal = pad)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        KitTextField(url, { url = it }, "Ссылка на канал или плейлист", singleLine = true)
-                        KitSegmented(listOf("Видео", "Только звук"), if (audio) 1 else 0, { audio = it == 1 })
+                        KitTextField(url, { url = it }, T("Ссылка на канал или плейлист", "Channel or playlist link"), singleLine = true)
+                        KitSegmented(listOf(T("Видео", "Video"), T("Только звук", "Audio only")), if (audio) 1 else 0, { audio = it == 1 })
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Spacer(Modifier.weight(1f))
-                            KitButton("Подписаться", {
+                            KitButton(T("Подписаться", "Subscribe"), {
                                 val u = extractUrl(url) ?: return@KitButton
                                 url = ""
                                 actions.add(u, audio)
@@ -132,27 +134,27 @@ fun SubsContent(subs: List<Sub>?, auto: Boolean, actions: SubsActions, nav: @Com
                 }
             }
             item(key = "auto") {
-                Group(footer = "Первая проверка только запоминает, что уже есть на канале; дальше качаются новые видео.") {
-                    toggle("Проверять раз в 6 часов", auto, "Только по Wi-Fi и при заряженной батарее", Icons.Rounded.Schedule, Tint.GREEN) { actions.auto(it) }
+                Group(footer = T("Первая проверка только запоминает, что уже есть на канале; дальше качаются новые видео.", "On the first check, the app records what's already on the channel; after that only new videos are downloaded.")) {
+                    toggle(T("Проверять раз в 6 часов", "Check every 6 hours"), auto, T("Только по Wi-Fi и при заряженной батарее", "Only on Wi-Fi with enough battery"), Icons.Rounded.Schedule, Tint.GREEN) { actions.auto(it) }
                 }
             }
             val list = subs
             if (list != null && list.isNotEmpty()) {
                 item(key = "list") {
-                    Group("Подписки") {
+                    Group(T("Подписки", "Subscriptions")) {
                         list.forEach { s ->
                             item { d ->
-                                val last = if (s.lastCheck > 0) "Проверена " + SimpleDateFormat("d MMM, HH:mm", Locale.forLanguageTag("ru")).format(Date(s.lastCheck * 1000)) else "Ещё не проверялась"
+                                val last = if (s.lastCheck > 0) "Проверена " + SimpleDateFormat("d MMM, HH:mm", Locale.forLanguageTag("ru")).format(Date(s.lastCheck * 1000)) else T("Ещё не проверялась", "Never checked")
                                 KitRow(
                                     s.name.ifEmpty { s.url.substringAfter("://").removePrefix("www.") },
-                                    subtitle = listOfNotNull(last, "только звук".takeIf { s.audio }).joinToString(" · "),
+                                    subtitle = listOfNotNull(last, T("только звук", "Audio only").takeIf { s.audio }).joinToString(" · "),
                                     icon = platformOf(s.url, s.audio).icon,
                                     tint = Tint.RED,
                                     divider = d,
                                 ) {
                                     Row {
-                                        IconButton(onClick = { actions.check(s.url) }) { Icon(Icons.Rounded.Refresh, contentDescription = "Проверить", tint = MaterialTheme.colorScheme.primary) }
-                                        IconButton(onClick = { actions.remove(s.url) }) { Icon(Icons.Rounded.Close, contentDescription = "Отписаться", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+                                        IconButton(onClick = { actions.check(s.url) }) { Icon(Icons.Rounded.Refresh, contentDescription = T("Проверить", "Check"), tint = MaterialTheme.colorScheme.primary) }
+                                        IconButton(onClick = { actions.remove(s.url) }) { Icon(Icons.Rounded.Close, contentDescription = T("Отписаться", "Unsubscribe"), tint = MaterialTheme.colorScheme.onSurfaceVariant) }
                                     }
                                 }
                             }
@@ -161,12 +163,12 @@ fun SubsContent(subs: List<Sub>?, auto: Boolean, actions: SubsActions, nav: @Com
                 }
                 item(key = "check") {
                     Row(Modifier.fillMaxWidth().padding(horizontal = pad)) {
-                        KitButton("Проверить все", { actions.check(null) }, Modifier.fillMaxWidth(), kind = Btn.TONAL, icon = Icons.Rounded.Refresh)
+                        KitButton(T("Проверить все", "Check all"), { actions.check(null) }, Modifier.fillMaxWidth(), kind = Btn.TONAL, icon = Icons.Rounded.Refresh)
                     }
                 }
             } else if (list != null) {
                 item(key = "empty") {
-                    EmptyState(Icons.Rounded.Subscriptions, "Подписок пока нет", "Вставьте ссылку на канал или плейлист — новые видео будут скачиваться сами.")
+                    EmptyState(Icons.Rounded.Subscriptions, T("Подписок пока нет", "No subscriptions yet"), T("Вставьте ссылку на канал или плейлист — новые видео будут скачиваться сами.", "Paste a channel or playlist link — new videos will download automatically."))
                 }
             }
         }

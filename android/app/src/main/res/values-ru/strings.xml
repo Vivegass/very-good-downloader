@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Very Good Downloader</string>
+    <string name="share_label">VGD: скачать</string>
+    <string name="share_audio_label">VGD: звук</string>
+    <string name="sc_video_short">Видео</string>
+    <string name="sc_video_long">Скачать видео</string>
+    <string name="sc_audio_short">Звук</string>
+    <string name="sc_audio_long">Скачать только звук</string>
+    <string name="share_added">Добавлено в очередь Very Good Downloader</string>
+    <string name="share_added_audio">Добавлено в очередь: только звук</string>
+    <string name="share_no_link">Нет ссылки для скачивания</string>
+    <string name="clip_no_link">В буфере обмена нет ссылки</string>
+    <string name="tile_label">Скачать из буфера</string>
+    <string name="lan_sent_to_pc">Отправлено на пк</string>
+    <string name="lan_pc_unreachable">Пк не отвечает — качаю на телефоне</string>
+    <string name="ch_progress">Загрузки</string>
+    <string name="ch_done">Готово</string>
+    <string name="tab_download">Скачать</string>
+    <string name="tab_subs">Подписки</string>
+    <string name="tab_log">Журнал</string>
+    <string name="tab_settings">Настройки</string>
+</resources>

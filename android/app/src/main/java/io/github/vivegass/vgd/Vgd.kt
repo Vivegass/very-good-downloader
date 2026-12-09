@@ -37,6 +37,15 @@ object Vgd {
     private val _log = MutableStateFlow<List<String>>(emptyList())
     val log: StateFlow<List<String>> = _log
 
+    /** Тик «настройки на диске изменились извне» (LAN-синк по deep link): экран настроек перечитает ядро. */
+    private val _settingsTick = MutableStateFlow(0)
+    val settingsTick: StateFlow<Int> = _settingsTick
+
+    /** Поднять тик перечитывания настроек (вызывать после LAN pair+sync из deep link). */
+    fun bumpSettingsTick() {
+        _settingsTick.value += 1
+    }
+
     /** null — ещё не готово; "" — готово; иначе текст ошибки распаковки. */
     private val _ready = MutableStateFlow<String?>(null)
     val ready: StateFlow<String?> = _ready
@@ -60,6 +69,7 @@ object Vgd {
             try {
                 val paths = unpackTools(app)
                 io.github.vivegass.vgd.core.init(paths)
+                I18n.load(app)
                 // только debug: адрес mock-сервера релизов (files/update_url.txt) вместо GitHub
                 if (BuildConfig.DEBUG) {
                     File(app.filesDir, "update_url.txt").takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() }?.let {
@@ -75,7 +85,7 @@ object Vgd {
                 val c = Core(listener)
                 core = c
                 _ready.value = ""
-                addLog("Very Good Downloader для Android ${BuildConfig.VERSION_NAME} (ядро ${io.github.vivegass.vgd.core.version()})")
+                addLog(T("Very Good Downloader для Android ${BuildConfig.VERSION_NAME} (ядро ${io.github.vivegass.vgd.core.version()})", "Very Good Downloader for Android ${BuildConfig.VERSION_NAME} (core ${io.github.vivegass.vgd.core.version()})"))
                 Thread { Updater.checkIfDue(app) }.start()
                 return c
             } catch (e: Throwable) {
@@ -100,11 +110,11 @@ object Vgd {
             val built = java.time.LocalDate.of(y.toInt(), mo.toInt(), d.toInt())
             val age = java.time.temporal.ChronoUnit.DAYS.between(built, java.time.LocalDate.now())
             if (age < 45) return
-            addLog("yt-dlp $v старше 45 дней — обновляю…")
+            addLog(T("yt-dlp $v старше 45 дней — обновляю…", "yt-dlp $v is over 45 days old — updating…"))
             val nv = io.github.vivegass.vgd.core.updateYtdlp()
-            addLog("yt-dlp обновлён: $nv")
+            addLog(T("yt-dlp обновлён: $nv", "yt-dlp updated: $nv"))
         } catch (e: Throwable) {
-            addLog("Внимание: не удалось обновить yt-dlp: ${e.text()}")
+            addLog(T("Внимание: не удалось обновить yt-dlp: ${e.text()}", "Caution: Couldn't update yt-dlp: ${e.text()}"))
         }
     }
 
@@ -145,7 +155,7 @@ object Vgd {
             try {
                 core().add(url, audioOnly)
             } catch (e: Throwable) {
-                addLog("Ошибка: $e")
+                addLog(T("Ошибка: $e", "Error: $e"))
             }
         }.start()
     }
@@ -157,7 +167,7 @@ object Vgd {
             try {
                 core().addWith(url, optsJson)
             } catch (e: Throwable) {
-                addLog("Ошибка: $e")
+                addLog(T("Ошибка: $e", "Error: $e"))
             }
         }.start()
     }
@@ -169,7 +179,7 @@ object Vgd {
             try {
                 core().addWithOpts(url, opts)
             } catch (e: Throwable) {
-                addLog("Ошибка: $e")
+                addLog(T("Ошибка: $e", "Error: $e"))
             }
         }.start()
     }

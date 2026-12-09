@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 
 use crate::http;
 use crate::net::is_network_error;
+use crate::i18n::tr;
 
 /// Переменная окружения со списком шлюзов (override старого пула Meting/NCMA):
 /// через запятую или с новой строки.
@@ -206,7 +207,7 @@ impl NeteaseGatewayPool {
             gws.is_empty()
         };
         if empty {
-            return Err("шлюзы netease не заданы".into());
+            return Err(tr("шлюзы netease не заданы", "NetEase gateways not configured").into());
         }
         let snap: Vec<(usize, String)> = {
             let gws = self.lock();
@@ -217,9 +218,9 @@ impl NeteaseGatewayPool {
                 .collect()
         };
         if snap.is_empty() {
-            return Err("все шлюзы netease на кулдауне — позже попробую снова".into());
+            return Err(tr("все шлюзы netease на кулдауне — позже попробую снова", "all NetEase gateways are on cooldown — will retry later").into());
         }
-        let mut last = "ни один шлюз не ответил".to_string();
+        let mut last = tr("ни один шлюз не ответил", "none of the gateways responded").to_string();
         for (idx, base) in snap {
             match op(&base) {
                 Ok(v) => {
@@ -298,6 +299,12 @@ pub fn download_lossless(
     let override_gw = std::env::var(ENV_GATEWAYS)
         .map(|g| !g.trim().is_empty())
         .unwrap_or(false);
+    // Личная конфигурация (своя cookie или свой список шлюзов) breaker не открывает.
+    let personal = cookie.is_some() || override_gw;
+    // Публичный GD мёртв (серия 503/429/таймаутов): мгновенный пропуск без сети.
+    if !personal && crate::pool_breaker::netease_is_open() {
+        return Err("публичный NetEase (gdstudio) недоступен — пропускаю источник".into());
+    }
     let result = if override_gw {
         // Свой список — истина: поиск song_id через открытый JSON NetEase (163.com),
         // поток отдаёт пул шлюзов с кулдаунами.
@@ -313,6 +320,11 @@ pub fn download_lossless(
         // GD Studio: основной бесплатный бэкенд (netease → joox).
         gd_download(q, dst)
     };
+    match &result {
+        Ok(true) => crate::pool_breaker::record_netease_success(),
+        Err(e) => crate::pool_breaker::record_netease_failure(e, personal),
+        Ok(false) => {}
+    }
     // Резерв: VIP-cookie даёт прямой доступ к официальному API без шлюзов —
     // и когда GD/пул ничего не нашёл, и когда всё упало/на кулдауне.
     if result != Ok(true) {
@@ -1710,7 +1722,10 @@ mod tests {
         // основной бэкенд — GD Studio, а переменная включают старый Meting/NCMA-пул.
         assert!(NeteaseGatewayPool::new(Vec::new()).bases().is_empty());
         let r: Result<u32, String> = NeteaseGatewayPool::new(Vec::new()).try_each(|_| Ok(1));
-        assert_eq!(r, Err("шлюзы netease не заданы".to_string()));
+        assert_eq!(
+            r,
+            Err(tr("шлюзы netease не заданы", "NetEase gateways not configured").to_string())
+        );
     }
 
     /// Поиск song_id идёт через открытый JSON NetEase (163.com), а не через шлюзы.

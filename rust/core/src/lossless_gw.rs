@@ -66,9 +66,18 @@ const BUILTIN_GATEWAYS: &[&str] = &[
     "https://monochrome-api.samidy.com",
     "https://tracks.monochrome.st",
     "https://dabmusic.xyz",
-    // старая гвардия: могут воскреснуть, отказы гасятся кулдаунами
-    "https://tidal.monochrome.to",
 ];
+
+/// Мёртвые домены (DNS `os error 11001`): в боевом логе снова всплывали из
+/// старых кэшей/фидов. Отфильтровываются принудительно из любого списка —
+/// встроенного, фидов, env и уже собранного пула.
+const DEAD_GATEWAY_HOSTS: &[&str] = &["qobuz.squid.wtf", "tidal.monochrome.to"];
+
+/// Шлюз на мёртвом домене — в пул не попадает никогда.
+fn is_dead_gateway(base: &str) -> bool {
+    let b = base.to_ascii_lowercase();
+    DEAD_GATEWAY_HOSTS.iter().any(|h| b.contains(h))
+}
 
 /// Слова-отметки варианта записи в названии: совпадением не считаются.
 const VARIANT_WORDS: &[&str] = &[
@@ -177,6 +186,7 @@ impl GatewayPool {
     pub fn new(bases: Vec<String>) -> Self {
         let gateways = bases
             .into_iter()
+            .filter(|b| !is_dead_gateway(b))
             .map(|b| {
                 let base = normalize_base(&b);
                 Gateway {
@@ -234,6 +244,9 @@ impl GatewayPool {
     fn add_missing(&self, bases: Vec<String>) {
         let mut gateways = self.gateways.lock().unwrap();
         for b in bases {
+            if is_dead_gateway(&b) {
+                continue;
+            }
             let gw = Gateway {
                 kind: infer_kind(&b),
                 base: normalize_base(&b),
@@ -345,12 +358,14 @@ pub fn parse_instance_feed(text: &str) -> Vec<String> {
     let Ok(v) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
         return Vec::new();
     };
+    let clean = |out: Vec<String>| out.into_iter().filter(|u| !is_dead_gateway(u)).collect();
     if let Some(a) = v.as_array() {
-        return a
-            .iter()
-            .filter_map(Value::as_str)
-            .map(String::from)
-            .collect();
+        return clean(
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+        );
     }
     let mut out: Vec<String> = Vec::new();
     for key in ["api", "streaming", "tidal", "qobuz"] {
@@ -365,7 +380,7 @@ pub fn parse_instance_feed(text: &str) -> Vec<String> {
             }
         }
     }
-    out
+    clean(out)
 }
 
 /// Адрес без лишнего: префиксы `tidal:`/`qobuz:` сняты, схема добавлена, хвостовой «/» убран.
@@ -1536,13 +1551,29 @@ mod tests {
             ["https://a.x", "https://b.y", "https://c.z"]
         );
         assert!(parse_gateways("  ,  ").is_empty());
-        // Мёртвый хост (DNS os error 11001) из встроенного списка убран.
+        // Мёртвые хосты (DNS os error 11001) из встроенного списка убраны.
         assert!(
             !BUILTIN_GATEWAYS
                 .iter()
-                .any(|g| g.contains("qobuz.squid.wtf")),
+                .any(|g| g.contains("qobuz.squid.wtf") || g.contains("tidal.monochrome.to")),
             "{BUILTIN_GATEWAYS:?}"
         );
+        // Санитизация: мёртвые домены не проходят ни в пул, ни из фидов.
+        let pool = GatewayPool::new(vec![
+            "https://qobuz.squid.wtf/api".into(),
+            "https://tidal.monochrome.to".into(),
+            "qobuz:https://qobuz.squid.wtf".into(),
+            "https://alive.example".into(),
+        ]);
+        assert_eq!(pool.bases(), ["https://alive.example"]);
+        let feed = parse_instance_feed(
+            r#"{"api":["https://qobuz.squid.wtf","https://ok.example"],"tidal":["https://tidal.monochrome.to"]}"#,
+        );
+        assert_eq!(feed, ["https://ok.example"]);
+        let arr = parse_instance_feed(r#"["https://tidal.monochrome.to/x","https://a.example"]"#);
+        assert_eq!(arr, ["https://a.example"]);
+        pool.add_missing(vec!["https://tidal.monochrome.to".into()]);
+        assert_eq!(pool.bases(), ["https://alive.example"]);
         assert_eq!(infer_kind("https://qobuz.example.org"), ApiKind::Qobuz);
         assert_eq!(infer_kind("qobuz:example.org"), ApiKind::Qobuz);
         assert_eq!(infer_kind("https://hifi-api.vercel.app"), ApiKind::Tidal);

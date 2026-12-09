@@ -1,0 +1,405 @@
+{
+  "ext_manifest_description": {
+    "message": "↓ YouTube, TikTok, Spotify, SoundCloud, Yandex Music, Apple Music, VK, Deezer, Tidal, Qobuz and Zvuk: Video, audio or lists to VGD.",
+    "description": "extension/manifest.json"
+  },
+  "ext_manifest_action_default_title": {
+    "message": "Download with Very Good Downloader",
+    "description": "extension/manifest.json"
+  },
+  "ext_bg_err_not_a_link": {
+    "message": "Not a page link",
+    "description": "extension/background.js"
+  },
+  "ext_bg_err_login_window": {
+    "message": "This is a sign-in window, not a download",
+    "description": "extension/background.js"
+  },
+  "ext_bg_err_bandcamp_home": {
+    "message": "Open a track or album on Bandcamp",
+    "description": "extension/background.js"
+  },
+  "ext_bg_err_sc_showcase": {
+    "message": "Open a track, playlist or profile on SoundCloud",
+    "description": "extension/background.js"
+  },
+  "ext_bg_menu_link": {
+    "message": "Download link with Very Good Downloader",
+    "description": "extension/background.js"
+  },
+  "ext_bg_menu_page": {
+    "message": "Download page video with Very Good Downloader",
+    "description": "extension/background.js"
+  },
+  "ext_bg_err_cookies_denied": {
+    "message": "Browser denied access to cookies",
+    "description": "extension/background.js, login.js"
+  },
+  "ext_common_default_button_title": {
+    "message": "Download with Very Good Downloader",
+    "description": "extension/common.js"
+  },
+  "ext_common_toast_done": {
+    "message": "what + \" — downloaded ✓\" + (s.text ? \" (\" + s.text + \")\" : \"\")",
+    "description": "extension/common.js"
+  },
+  "ext_common_toast_error": {
+    "message": "what + \" — download failed: \" + (s.text \\|\\| \"error\")",
+    "description": "extension/common.js"
+  },
+  "ext_common_toast_send_failed": {
+    "message": "Couldn't send to the app",
+    "description": "extension/common.js"
+  },
+  "ext_common_toast_queued": {
+    "message": "what + \" — queued in Very Good Downloader\"",
+    "description": "extension/common.js"
+  },
+  "ext_common_toast_launching": {
+    "message": "Starting Very Good Downloader in the background…",
+    "description": "extension/common.js"
+  },
+  "ext_common_what_link": {
+    "message": "Link",
+    "description": "extension/common.js"
+  },
+  "ext_common_what_track": {
+    "message": "Track",
+    "description": "extension/common.js"
+  },
+  "ext_common_what_tracks_n": {
+    "message": "${tracks.length} tracks",
+    "description": "extension/common.js"
+  },
+  "ext_site_spotify_toast_collecting_total": {
+    "message": "`Collecting tracks: ${seen.size} of ${total}…`",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_toast_collecting": {
+    "message": "`Collecting tracks: ${seen.size}…`",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_toast_no_tracks": {
+    "message": "No tracks found on this page",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_toast_collected": {
+    "message": "`Collected ${tracks.length} of ${total} — sending`",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_native_btn_title": {
+    "message": "Download with Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_player_btn_title": {
+    "message": "Download this track with Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_toast_no_track_playing": {
+    "message": "No track detected in the player, so nothing was sent",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_artist_btn_title": {
+    "message": "Download the full discography with Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_what_discography": {
+    "message": "Discography",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_bar_btn_title_track": {
+    "message": "Download track with Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_bar_btn_title": {
+    "message": "Download with Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_what_track": {
+    "message": "Track",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_row_btn_title": {
+    "message": "Download track with Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_soundcloud_what_set": {
+    "message": "Playlist",
+    "description": "extension/soundcloud.js"
+  },
+  "ext_site_soundcloud_what_track": {
+    "message": "Track",
+    "description": "extension/soundcloud.js"
+  },
+  "ext_site_soundcloud_set_btn_title": {
+    "message": "Download playlist with Very Good Downloader",
+    "description": "extension/soundcloud.js"
+  },
+  "ext_site_soundcloud_btn_title": {
+    "message": "Download with Very Good Downloader",
+    "description": "extension/soundcloud.js"
+  },
+  "ext_site_vk_toast_collecting": {
+    "message": "`Collecting tracks: ${n}…`",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_taking_track": {
+    "message": "Getting track from VK…",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_taking_tracks": {
+    "message": "`Getting ${tracks.length} tracks from VK…`",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_console_streams": {
+    "message": "`[Very Good Downloader] VK: Audio links for ${n} of ${out.length}, the app will find the rest`",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_playlist_api": {
+    "message": "Getting playlist from VK…",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_no_tracks": {
+    "message": "No tracks found on this page",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_row_btn_title": {
+    "message": "Download track with Very Good Downloader",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_unknown_track": {
+    "message": "No track title found, so nothing was sent",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_menu_playlist": {
+    "message": "Download playlist",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_menu_cover": {
+    "message": "Download cover",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_no_cover": {
+    "message": "Cover art not found",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_cover_saved": {
+    "message": "Cover art saved to «Downloads»",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_cover_failed": {
+    "message": "Couldn't save cover art",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_menu_tracklist": {
+    "message": "Tracklist (.txt)",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_list_done": {
+    "message": "`Tracklist: ${tracks.length} tracks`",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_head_btn_title": {
+    "message": "Download with Very Good Downloader",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_artist_btn_title": {
+    "message": "Download the full discography with Very Good Downloader",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_no_artist_name": {
+    "message": "Couldn't read the artist name",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_what_discography": {
+    "message": "`Discography for «${name}»`",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_artist_btn_text": {
+    "message": "Discography",
+    "description": "extension/vk.js"
+  },
+  "ext_site_yandex_kind_track": {
+    "message": "Track",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_kind_album": {
+    "message": "Album",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_kind_artist": {
+    "message": "Artist",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_kind_playlist": {
+    "message": "Playlist",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_head_btn_title": {
+    "message": "`Download ${kind === \"исполнитель\" ? \"все треки исполнителя\" : kind} with Very Good Downloader`",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_head_btn_title_artist": {
+    "message": "all tracks by this artist",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_row_btn_title": {
+    "message": "Download track with Very Good Downloader",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_float_btn_title": {
+    "message": "Download with Very Good Downloader",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_what_fallback": {
+    "message": "Link",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_youtube_title_watch": {
+    "message": "Download video with Very Good Downloader",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_title_shorts": {
+    "message": "Download Short with Very Good Downloader",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_title_playlist": {
+    "message": "Download playlist with Very Good Downloader",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_title_channel": {
+    "message": "Download channel with Very Good Downloader",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_what_playlist": {
+    "message": "Playlist",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_what_channel": {
+    "message": "Channel",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_what_video": {
+    "message": "Video",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_tiktok_video_btn_title": {
+    "message": "Download video with Very Good Downloader",
+    "description": "extension/tiktok.js"
+  },
+  "ext_site_tiktok_profile_btn_title": {
+    "message": "Download all videos from this creator with Very Good Downloader",
+    "description": "extension/tiktok.js"
+  },
+  "ext_site_tiktok_what_video": {
+    "message": "Video",
+    "description": "extension/tiktok.js"
+  },
+  "ext_site_tiktok_what_profile": {
+    "message": "Profile",
+    "description": "extension/tiktok.js"
+  },
+  "ext_site_tiktok_toast_unknown_video": {
+    "message": "No video found, so nothing was sent",
+    "description": "extension/tiktok.js"
+  },
+  "ext_site_apple_kind_track": {
+    "message": "Track",
+    "description": "extension/apple.js"
+  },
+  "ext_site_apple_kind_album": {
+    "message": "Album",
+    "description": "extension/apple.js"
+  },
+  "ext_site_apple_kind_playlist": {
+    "message": "Playlist",
+    "description": "extension/apple.js"
+  },
+  "ext_site_apple_kind_artist": {
+    "message": "Artist",
+    "description": "extension/apple.js"
+  },
+  "ext_site_apple_head_btn_title": {
+    "message": "`Download ${k} with Very Good Downloader`",
+    "description": "extension/apple.js"
+  },
+  "ext_site_apple_row_btn_title": {
+    "message": "Download track with Very Good Downloader",
+    "description": "extension/apple.js"
+  },
+  "ext_lists_service_zvuk": {
+    "message": "Zvuk",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_service_fallback": {
+    "message": "Music",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_toast_collecting": {
+    "message": "`Collecting tracks: ${seen.size}…`",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_btn_title": {
+    "message": "Send tracklist to Very Good Downloader (the app will find the audio)",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_toast_no_tracks": {
+    "message": "No tracks found on this page",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_btn_text_track": {
+    "message": "↓ Track",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_btn_text_list": {
+    "message": "↓ Tracklist",
+    "description": "extension/lists.js"
+  },
+  "ext_login_toast_ok": {
+    "message": "`${site} sign-in sent to Very Good Downloader ✓`",
+    "description": "extension/login.js"
+  },
+  "ext_login_toast_not_logged": {
+    "message": "`You're not signed in to ${site} in this browser — sign in and refresh the page.`",
+    "description": "extension/login.js"
+  },
+  "ext_login_toast_unwanted": {
+    "message": "`${site} sign-in is turned off in the app — enable it in «settings → accounts».`",
+    "description": "extension/login.js"
+  },
+  "ext_login_toast_offline": {
+    "message": "Very Good Downloader isn't running — open the app and click «browser sign-in» again.",
+    "description": "extension/login.js"
+  },
+  "ext_login_toast_failed": {
+    "message": "\"Couldn't send sign-in: \" + (res.error \\|\\| \"error\")",
+    "description": "extension/login.js"
+  },
+  "ext_launch_msg_starting": {
+    "message": "Starting Very Good Downloader in the background…",
+    "description": "extension/launch.html"
+  },
+  "ext_launch_hint_open": {
+    "message": "If the browser asks «Open app?» — click «Open» and check «Always allow». This tab will close automatically.",
+    "description": "extension/launch.html"
+  },
+  "ext_launch_msg_done": {
+    "message": "Done — link queued, Windows will notify you when the download finishes ✓",
+    "description": "extension/launch.js"
+  },
+  "ext_launch_msg_failed": {
+    "message": "The app didn't start",
+    "description": "extension/launch.js"
+  },
+  "ext_launch_hint_manual": {
+    "message": "Open Very Good Downloader manually, go to «settings» → «browser extension» and click «enable launch» before trying again.",
+    "description": "extension/launch.js"
+  },
+  "ext_launch_link_retry": {
+    "message": "Retry",
+    "description": "extension/launch.js"
+  },
+  "ext_manifest_name": {
+    "message": "Very Good Downloader"
+  }
+}

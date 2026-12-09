@@ -2,6 +2,18 @@
 // Подключается в manifest.json перед скриптом сайта (у них общее пространство имён).
 
 const VGD = (() => {
+  // Язык синхронизирует background.js с полем "lang" из GET /status десктопа;
+  // пока ответа нет (или программа закрыта) — язык браузера.
+  let lang = (navigator.language || "en").toLowerCase().startsWith("ru") ? "ru" : "en";
+  try {
+    chrome.storage.local.get("vgdLang", (v) => {
+      if (v && (v.vgdLang === "ru" || v.vgdLang === "en")) lang = v.vgdLang;
+    });
+  } catch {
+    /* вне расширения (тесты) — остаётся язык браузера */
+  }
+  /** Строка на текущем языке интерфейса. */
+  const t = (ru, en) => (lang === "ru" ? ru : en);
   const ARROW =
     // Размер 24 — запасной: если стили расширения пропали, значок не растянется на пол-экрана.
     '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">' +
@@ -13,7 +25,7 @@ const VGD = (() => {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "vgd-icon " + (extra || "");
-    b.title = title || "Скачать в Very Good Downloader";
+    b.title = title || t("Скачать в Very Good Downloader", "Download with Very Good Downloader");
     b.setAttribute("aria-label", b.title);
     b.innerHTML = '<span class="vgd-glyph">' + ARROW + "</span>";
     b.addEventListener(
@@ -58,8 +70,8 @@ const VGD = (() => {
             return;
           }
           misses = 0;
-          if (s.state === "done") toast(what + " — скачано ✓" + (s.text ? " (" + s.text + ")" : ""), "ok");
-          else if (s.state === "error") toast(what + " — не скачалось: " + (s.text || "ошибка"), "err");
+          if (s.state === "done") toast(what + " — " + t("скачано ✓", "downloaded ✓") + (s.text ? " (" + s.text + ")" : ""), "ok");
+          else if (s.state === "error") toast(what + " — " + t("не скачалось: ", "download failed: ") + (s.text || t("ошибка", "error")), "err");
           else setTimeout(tick, 3000);
         });
       } catch {
@@ -71,12 +83,12 @@ const VGD = (() => {
 
   function result(res, what) {
     if (chrome.runtime.lastError || !res || !res.ok) {
-      toast("не удалось отправить в программу", "err");
+      toast(t("не удалось отправить в программу", "couldn't send to the app"), "err");
     } else if (res.via === "app") {
-      toast(what + " — в очереди Very Good Downloader", "ok");
+      toast(what + " — " + t("в очереди Very Good Downloader", "queued in Very Good Downloader"), "ok");
       if (res.ticket) watch(res.ticket, what);
     } else {
-      toast("запускаю Very Good Downloader в фоне…", "wait");
+      toast(t("запускаю Very Good Downloader в фоне…", "starting Very Good Downloader in the background…"), "wait");
     }
   }
 
@@ -89,7 +101,7 @@ const VGD = (() => {
     busy(b, true);
     chrome.runtime.sendMessage({ type: "vgd-download", url }, (res) => {
       busy(b, false);
-      result(res, what || "ссылка");
+      result(res, what || t("ссылка", "link"));
     });
   }
 
@@ -98,7 +110,7 @@ const VGD = (() => {
     busy(b, true);
     chrome.runtime.sendMessage({ type: "vgd-tracks", name, service, tracks, diag }, (res) => {
       busy(b, false);
-      result(res, tracks.length === 1 ? "трек" : `${tracks.length} треков`);
+      result(res, tracks.length === 1 ? t("трек", "track") : `${tracks.length} ${t("треков", "tracks")}`);
     });
   }
 
@@ -144,5 +156,5 @@ const VGD = (() => {
       .forEach((el) => el.remove());
   }
 
-  return { button, toast, sendUrl, sendTracks, toSeconds, every, alive };
+  return { button, toast, sendUrl, sendTracks, toSeconds, every, alive, t };
 })();

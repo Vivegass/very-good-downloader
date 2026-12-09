@@ -36,6 +36,42 @@ class LanTest {
     }
 
     @Test
+    fun parses_uri_from_system_camera() {
+        // Новый формат ПК: compact URI vgd://pair?d=<base64url-no-pad JSON>.
+        val json = qrJson().toString()
+        val d = Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray(Charsets.UTF_8))
+        val uri = "vgd://pair?d=$d"
+        val qr = Lan.parseQr(uri)!!
+        assertEquals(listOf("192.168.1.5", "10.0.0.2"), qr.ips)
+        assertEquals(38517, qr.port)
+        assertEquals("a".repeat(64), qr.oneTimeCode)
+        assertEquals("ПК-гостинная", qr.deviceName)
+        assertEquals("http://192.168.1.5:38517", qr.baseUrl)
+        // Регистр схемы/host и хвост после d= терпимы; чужой host — нет.
+        assertEquals(qr, Lan.parseQr("VGD://PAIR?d=$d&x=1"))
+        assertNull(Lan.parseQr("vgd://other?d=$d"))
+        assertNull(Lan.parseQr("vgd://pair?d=%%%"))
+        assertNull(Lan.parseQr("vgd://pair"))
+        // Сырой JSON по-прежнему разбирается (внутренний сканер, старые QR).
+        assertEquals(qr, Lan.parseQr(json))
+    }
+
+    @Test
+    fun sync_whitelist_covers_music_u_flags_and_vk_state() {
+        // Контракт синка с ПК: токены, флаги аккаунтов и файлы кук/состояния.
+        assertTrue(Lan.SYNC_SETTINGS.containsAll(setOf(
+            "music_order", "torznab_url", "torznab_api_key",
+            "slsk_username", "slsk_password", "deezer_arl",
+            "zvuk_token", "netease_music_u",
+            "vk_search", "yandex_acc", "ytm_acc", "sc_acc", "bc_acc",
+        )))
+        assertTrue(Lan.SYNC_FILES.containsAll(setOf(
+            "accounts/youtube.txt", "accounts/soundcloud.txt", "accounts/bandcamp.txt",
+            "yandex_token.json", "vk_state.json",
+        )))
+    }
+
+    @Test
     fun rejects_foreign_or_broken_qr() {
         assertNull(Lan.parseQr("https://youtube.com/watch?v=x"))
         assertNull(Lan.parseQr(qrJson().put("type", "other-app-v9").toString()))

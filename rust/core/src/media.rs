@@ -149,13 +149,18 @@ pub fn fmt_bytes(n: f64) -> String {
         return String::new();
     }
     let mut n = n;
-    for unit in ["Б", "КБ", "МБ", "ГБ"] {
+    for unit in [
+        crate::i18n::tr("Б", "B"),
+        crate::i18n::tr("КБ", "KB"),
+        crate::i18n::tr("МБ", "MB"),
+        crate::i18n::tr("ГБ", "GB"),
+    ] {
         if n < 1024.0 {
             return format!("{n:.1} {unit}");
         }
         n /= 1024.0;
     }
-    format!("{n:.1} ТБ")
+    format!("{n:.1} {}", crate::i18n::tr("ТБ", "TB"))
 }
 
 pub fn fmt_eta(s: f64) -> String {
@@ -286,13 +291,13 @@ pub fn hires_quality_text(q: &AudioQuality) -> String {
         format!("{:.1}", q.sample_rate as f64 / 1000.0)
     };
     let bits = if q.padded {
-        "padded 24-bit (реально 16 бит)".to_string()
+        crate::i18n::tr("padded 24-bit (реально 16 бит)", "padded 24-bit (actually 16-bit)").to_string()
     } else if q.upsampled {
-        format!("апсэмпл {}-bit", q.bit_depth)
+        crate::tr_format!("апсэмпл {}-bit", "upsampled {}-bit", q.bit_depth)
     } else {
-        format!("честный {}-bit", q.bit_depth)
+        crate::tr_format!("честный {}-bit", "genuine {}-bit", q.bit_depth)
     };
-    format!("{bits} / {khz} кГц")
+    format!("{bits} / {khz} {}", crate::i18n::tr("кГц", "kHz"))
 }
 
 /// Декодировать 10 секунд из середины в s32le (все каналы, без микса: микс вниз

@@ -4,6 +4,7 @@
 //! настройках, очереди и других состояниях приложения.
 
 use super::*;
+use vgd::i18n::tr;
 
 // ---------- токены ----------
 
@@ -770,7 +771,7 @@ impl<'a> SearchBar<'a> {
                             .max_rect(clear_rect)
                             .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
                     );
-                    if Button::new("очистить")
+                    if Button::new(tr("очистить", "clear"))
                         .icon(I_CLOSE)
                         .variant(ButtonVariant::IconSmall)
                         .show(&mut clear_ui)

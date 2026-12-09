@@ -58,14 +58,14 @@ class ShareActivity : ComponentActivity() {
                 VgdTheme(Style.pref(this), Style.colors(this)) {
                     AlertDialog(
                         onDismissRequest = { finish() },
-                        title = { Text("Скачать музыку") },
+                        title = { Text(T("Скачать музыку", "Download music")) },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf("high" to "Высокий", "medium" to "Средний", "hi_res" to "Hi-Res").forEach { (key, label) ->
                                     KitButton(label, { addMusic(url, key) }, modifier = Modifier.fillMaxWidth())
                                 }
                                 if (paired) {
-                                    KitButton("Отправить на ПК", {
+                                    KitButton(T("Отправить на ПК", "To PC"), {
                                         if (handled) return@KitButton
                                         handled = true
                                         if (!sendToPc(url, true)) localMusic(url) else finish()
@@ -73,7 +73,7 @@ class ShareActivity : ComponentActivity() {
                                 }
                             }
                         },
-                        confirmButton = { KitButton("Отмена", { finish() }, kind = Btn.TEXT) },
+                        confirmButton = { KitButton(T("Отмена", "Cancel"), { finish() }, kind = Btn.TEXT) },
                     )
                 }
             }
@@ -124,12 +124,12 @@ class ShareActivity : ComponentActivity() {
         val err = Lan.addToPc(base, o.optString("lan_paired_token"), url)
         if (err == null) {
             Toast.makeText(this, R.string.lan_sent_to_pc, Toast.LENGTH_SHORT).show()
-            Vgd.addLog("Мост с пк: ссылка отправлена на $base")
+            Vgd.addLog(T("Мост с пк: ссылка отправлена на $base", "PC bridge: Link sent to $base"))
             return true
         }
         // Пк недоступен — локальная загрузка не должна страдать.
         Toast.makeText(this, R.string.lan_pc_unreachable, Toast.LENGTH_LONG).show()
-        Vgd.addLog("Мост с пк: $err — скачаю на телефоне")
+        Vgd.addLog(T("Мост с пк: $err — скачаю на телефоне", "PC bridge: $err — downloading on this phone"))
         return false
     }
 

@@ -109,7 +109,7 @@ pub fn parse_device_code_response(v: &Value) -> Result<DeviceCode, String> {
 
 /// Опрос: Ok(true) — вошли (токен сохранён), Ok(false) — пользователь ещё не подтвердил.
 pub fn device_poll(device_code: &str) -> Result<bool, String> {
-    match poll_device_auth(device_code) {
+    match poll_once(device_code) {
         DevicePollStatus::Success => Ok(true),
         DevicePollStatus::Pending => Ok(false),
         DevicePollStatus::Expired => Err("код истёк — запросите новый".to_string()),
@@ -117,32 +117,11 @@ pub fn device_poll(device_code: &str) -> Result<bool, String> {
     }
 }
 
-// ---------- новый API device-flow (контракт W4): статусы, urn-grant, чистые парсеры ----------
-
-/// Первый шаг входа по коду: то же самое, что device_start(), но с контрактными полями.
-#[derive(Debug, Clone)]
-pub struct YandexDevicePrompt {
-    pub device_code: String,
-    pub user_code: String,
-    pub verification_url: String,
-    pub interval_sec: u64,
-    pub expires_in_sec: u64,
-}
-
-pub fn start_device_auth() -> Result<YandexDevicePrompt, String> {
-    let d = device_start()?;
-    Ok(YandexDevicePrompt {
-        device_code: d.device_code,
-        user_code: d.user_code,
-        verification_url: d.url,
-        interval_sec: d.interval,
-        expires_in_sec: d.expires_in,
-    })
-}
+// ---------- один опрос /token (внутренняя механика входа) ----------
 
 /// Результат одного опроса `/token`: ожидание / вошли / код истёк / ошибка.
 #[derive(Debug, Clone, PartialEq)]
-pub enum DevicePollStatus {
+enum DevicePollStatus {
     Pending,
     Success,
     Expired,
@@ -150,7 +129,7 @@ pub enum DevicePollStatus {
 }
 
 /// Чистая классификация ответа `/token` (без сети и записи файла — для тестов).
-pub fn classify_poll_response(v: &Value) -> DevicePollStatus {
+fn classify_poll_response(v: &Value) -> DevicePollStatus {
     if v["access_token"]
         .as_str()
         .is_some_and(|t| !t.is_empty())
@@ -171,7 +150,7 @@ pub fn classify_poll_response(v: &Value) -> DevicePollStatus {
 }
 
 /// Сохранить токен тем же форматом JSON, что и раньше (`yandex_token.json`).
-pub fn save_token_value(path: &std::path::Path, v: &Value) -> Result<(), String> {
+fn save_token_value(path: &std::path::Path, v: &Value) -> Result<(), String> {
     let saved = json!({
         "access_token": v["access_token"].as_str().unwrap_or(""),
         "refresh_token": v["refresh_token"],
@@ -183,7 +162,7 @@ pub fn save_token_value(path: &std::path::Path, v: &Value) -> Result<(), String>
 /// Один опрос: grant_type сначала `urn:ietf:params:oauth:grant-type:device_code`;
 /// если сервер не понимает grant (`unsupported_grant_type` / `invalid_request` про grant) —
 /// ОДИН повтор тем же запросом со старым `grant_type=device_code`. Успех сам пишет файл токена.
-pub fn poll_device_auth(device_code: &str) -> DevicePollStatus {
+fn poll_once(device_code: &str) -> DevicePollStatus {
     let attempt = |grant: &str| -> Result<Value, String> {
         send(crate::http::post(&format!("{OAUTH}/token")).form(&[
             ("grant_type", grant),
@@ -218,10 +197,11 @@ pub fn poll_device_auth(device_code: &str) -> DevicePollStatus {
     }
 }
 
-/// Войти целиком: показать код (`show`), ждать подтверждения.
-pub fn login(show: &dyn Fn(&str, &str)) -> Result<(), String> {
+/// Войти целиком: показать код (`show`: код, страница, срок жизни кода в секундах),
+/// ждать подтверждения.
+pub fn login(show: &dyn Fn(&str, &str, u64)) -> Result<(), String> {
     let d = device_start()?;
-    show(&d.user_code, &d.url);
+    show(&d.user_code, &d.url, d.expires_in);
     let end = std::time::Instant::now() + std::time::Duration::from_secs(d.expires_in);
     while std::time::Instant::now() < end {
         std::thread::sleep(std::time::Duration::from_secs(d.interval));

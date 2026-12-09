@@ -11,6 +11,7 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use vgd::accounts::ReadinessSummary;
+use vgd::i18n::tr;
 
 /// Что пользователь попросил из плашки, чипа или модального окна.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,10 +83,10 @@ pub(crate) fn readiness_banner(
             ui_kit::CaptionTone::Muted,
         ));
         ui.label(ui_kit::caption("·", ui_kit::CaptionTone::Faint));
-        if link(ui, "как выжать максимум?").clicked() {
+        if link(ui, tr("как выжать максимум?", "how do i get the best quality?")).clicked() {
             event = BannerEvent::Open;
         }
-        if icon_button(ui, I_CLOSE, "скрыть плашку").clicked() {
+        if icon_button(ui, I_CLOSE, tr("скрыть плашку", "hide banner")).clicked() {
             event = BannerEvent::Dismiss;
         }
     });
@@ -99,10 +100,10 @@ pub(crate) fn readiness_banner(
 pub(crate) fn guide_chip(ui: &mut egui::Ui) -> bool {
     // `?` в обычном тексте: в значковом шрифте Segoe MDL2 ASCII `?` отсутствует —
     // иконкой он рисуется квадратиком (тофу).
-    ui_kit::Button::new("? гид")
+    ui_kit::Button::new(tr("? гид", "? guide"))
         .variant(ui_kit::ButtonVariant::Tonal)
         .size(ui_kit::ButtonSize::Small)
-        .tooltip("шпаргалка по источникам и качеству")
+        .tooltip(tr("шпаргалка по источникам и качеству", "guide to sources and quality"))
         .show(ui)
         .clicked()
 }
@@ -113,10 +114,10 @@ pub(crate) fn guide_chip(ui: &mut egui::Ui) -> bool {
 /// `true` — открыть шпаргалку.
 pub(crate) fn accounts_button(ui: &mut egui::Ui) -> bool {
     // `?` в обычном тексте — по той же причине, что и у `guide_chip`.
-    ui_kit::Button::new("? какие аккаунты нужны")
+    ui_kit::Button::new(tr("? какие аккаунты нужны", "? which accounts do i need"))
         .variant(ui_kit::ButtonVariant::Tonal)
         .size(ui_kit::ButtonSize::Small)
-        .tooltip("шпаргалка по источникам и качеству")
+        .tooltip(tr("шпаргалка по источникам и качеству", "guide to sources and quality"))
         .show(ui)
         .clicked()
 }
@@ -170,11 +171,11 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
             // заголовок и крестик на одной оси
             ui.horizontal(|ui| {
                 ui.label(ui_kit::text(
-                    "шпаргалка по источникам и качеству",
+                    tr("шпаргалка по источникам и качеству", "guide to sources and quality"),
                     ui_kit::TextRole::PageTitle,
                 ));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, I_CLOSE, "закрыть").clicked() {
+                    if icon_button(ui, I_CLOSE, tr("закрыть", "close")).clicked() {
                         closed = true;
                     }
                 });
@@ -186,19 +187,19 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                 .auto_shrink([false, true])
                 .max_height(scroll_h)
                 .show(ui, |ui| {
-                    guide_card(ui, "база на каждый день — быстро и без заморочек (средний / высокий)", |ui| {
+                    guide_card(ui, tr("база на каждый день — быстро и без заморочек (средний / высокий)", "everyday picks — fast and easy (medium / high)"), |ui| {
                         // вк: вход есть, но галочка может быть выключена
                         let logged = vgd::vk::logged_in();
                         source_row(
                             ui,
-                            "вк",
-                            "находит 70%+ любых треков, ремиксов и русской сцены за ~8 сек. лучшая база для старта.",
+                            tr("вк", "vk"),
+                            tr("находит 70%+ любых треков, ремиксов и русской сцены за ~8 сек. лучшая база для старта.", "finds 70%+ of tracks, including remixes and russian releases in ~8 sec. start here."),
                             if vgd::accounts::active(s, "vk") {
-                                SourceStatus::Ready("✓ активен")
+                                SourceStatus::Ready(tr("✓ активен", "✓ active"))
                             } else if logged {
-                                SourceStatus::Off("выключено")
+                                SourceStatus::Off(tr("выключено", "off"))
                             } else {
-                                SourceStatus::Action("войти", "vk")
+                                SourceStatus::Action(tr("войти", "sign in"), "vk")
                             },
                             &mut target,
                         );
@@ -206,14 +207,14 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                         let logged = vgd::yandex_acc::logged_in();
                         source_row(
                             ui,
-                            "яндекс музыка",
-                            "с подпиской плюс мгновенно отдаёт официальный cd-flac за 5–8 сек.",
+                            tr("яндекс музыка", "yandex music"),
+                            tr("с подпиской плюс мгновенно отдаёт официальный cd-flac за 5–8 сек.", "with plus, get official CD-quality FLAC in 5–8 sec."),
                             if vgd::accounts::active(s, "yandex") {
-                                SourceStatus::Ready("✓ активен")
+                                SourceStatus::Ready(tr("✓ активен", "✓ active"))
                             } else if logged {
-                                SourceStatus::Off("выключено")
+                                SourceStatus::Off(tr("выключено", "off"))
                             } else {
-                                SourceStatus::Action("войти", "yandex")
+                                SourceStatus::Action(tr("войти", "sign in"), "yandex")
                             },
                             &mut target,
                         );
@@ -221,9 +222,9 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                         // netease работает бесплатно и без входа
                         source_row(
                             ui,
-                            "netease (шлюз)",
-                            "работает сразу из коробки без входа: бесплатно тянет мировой и азиатский flac.",
-                            SourceStatus::Ready("✓ из коробки"),
+                            tr("netease (шлюз)", "netease (gateway)"),
+                            tr("работает сразу из коробки без входа: бесплатно тянет мировой и азиатский flac.", "works without signing in: free FLAC from global and asian catalogs."),
+                            SourceStatus::Ready(tr("✓ из коробки", "✓ ready")),
                             &mut target,
                         );
                         ui_kit::SettingCard::divider(ui);
@@ -231,37 +232,37 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                         source_row(
                             ui,
                             "hitmoz",
-                            "в «среднем» качает русские и поп-треки за секунды из коробки, даже без аккаунтов; только lossy (mp3).",
-                            SourceStatus::Ready("✓ из коробки"),
+                            tr("в «среднем» качает русские и поп-треки за секунды из коробки, даже без аккаунтов; только lossy (mp3).", "on «medium» it grabs russian and pop tracks in seconds out of the box, no account needed; lossy only (MP3)."),
+                            SourceStatus::Ready(tr("✓ из коробки", "✓ ready")),
                             &mut target,
                         );
                     });
 
                     guide_card(
                         ui,
-                        "охота за честным flac, hi-res 24-bit и редкостями (высокий / hi-res)",
+                        tr("охота за честным flac, hi-res 24-bit и редкостями (высокий / hi-res)", "find genuine FLAC, 24-bit hi-res and rarities (high / hi-res)"),
                         |ui| {
                             source_row(
                                 ui,
                                 "soulseek",
-                                "главная p2p-сеть аудиофилов (винил-рипы 24/192, редкие японские cd, инди). регистрация не нужна — просто впиши любой придуманный логин и пароль в настройках.",
+                                tr("главная p2p-сеть аудиофилов (винил-рипы 24/192, редкие японские cd, инди). регистрация не нужна — просто впиши любой придуманный логин и пароль в настройках.", "the go-to P2P network for audiophiles (24/192 vinyl rips, rare japanese CDs, indie releases). no registration required — pick a username and password in settings."),
                                 if vgd::accounts::active(s, "soulseek") {
-                                    SourceStatus::Ready("✓ настроен")
+                                    SourceStatus::Ready(tr("✓ настроен", "✓ set up"))
                                 } else {
-                                    SourceStatus::Action("ввести логин", "soulseek")
+                                    SourceStatus::Action(tr("ввести логин", "enter login"), "soulseek")
                                 },
                                 &mut target,
                             );
                             ui_kit::SettingCard::divider(ui);
                             let status = match vgd::khinsider_web::state().as_str() {
-                                "ready" => SourceStatus::Ready("✓ активен"),
-                                "expired" => SourceStatus::Action("нужно обновить", "khinsider"),
-                                _ => SourceStatus::Action("пройти проверку", "khinsider"),
+                                "ready" => SourceStatus::Ready(tr("✓ активен", "✓ active")),
+                                "expired" => SourceStatus::Action(tr("нужно обновить", "update needed"), "khinsider"),
+                                _ => SourceStatus::Action(tr("пройти проверку", "verify"), "khinsider"),
                             };
                             source_row(
                                 ui,
                                 "khinsider",
-                                "крупнейший архив игровых саундтреков (ost) во flac. нужно один раз кликнуть галочку cloudflare.",
+                                tr("крупнейший архив игровых саундтреков (ost) во flac. нужно один раз кликнуть галочку cloudflare.", "the largest archive of game soundtracks (osts) in FLAC. just complete the cloudflare check once."),
                                 status,
                                 &mut target,
                             );
@@ -271,31 +272,31 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                             let bc_ready = s.bc_acc && vgd::accounts::logged_in("bandcamp");
                             let zv_ready = !s.zvuk_token.trim().is_empty();
                             let status = if bc_ready && zv_ready {
-                                SourceStatus::Ready("✓ готово")
+                                SourceStatus::Ready(tr("✓ готово", "✓ ready"))
                             } else if bc_ready {
-                                SourceStatus::Action("настроить", "zvuk")
+                                SourceStatus::Action(tr("настроить", "set up"), "zvuk")
                             } else {
-                                SourceStatus::Action("настроить", "bandcamp")
+                                SourceStatus::Action(tr("настроить", "set up"), "bandcamp")
                             };
                             source_row(
                                 ui,
-                                "bandcamp и звук",
-                                "бесплатные ($0) инди-релизы bandcamp и архив internet archive работают сами; вход нужен только для купленных альбомов bandcamp или русского flac по токену сберпрайма.",
+                                tr("bandcamp и звук", "bandcamp and zvuk"),
+                                tr("бесплатные ($0) инди-релизы bandcamp и архив internet archive работают сами; вход нужен только для купленных альбомов bandcamp или русского flac по токену сберпрайма.", "free ($0) indie releases from bandcamp and the internet archive work out of the box; sign in only for bandcamp purchases or russian FLAC with a sberprime token."),
                                 status,
                                 &mut target,
                             );
                         },
                     );
 
-                    guide_card(ui, "торрент-индексаторы (необязательно)", |ui| {
+                    guide_card(ui, tr("торрент-индексаторы (необязательно)", "torrent indexers (optional)"), |ui| {
                         source_row(
                             ui,
-                            "трекеры",
-                            "открытые трекеры уже встроены.",
+                            tr("трекеры", "trackers"),
+                            tr("открытые трекеры уже встроены.", "public trackers are built in."),
                             if vgd::accounts::p2p_available() {
-                                SourceStatus::Ready("✓ активны")
+                                SourceStatus::Ready(tr("✓ активны", "✓ active"))
                             } else {
-                                SourceStatus::Note("нет p2p")
+                                SourceStatus::Note(tr("нет p2p", "no P2P"))
                             },
                             &mut target,
                         );
@@ -303,11 +304,11 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                         source_row(
                             ui,
                             "torznab",
-                            "поле torznab (prowlarr / jackett) нужно только тем, у кого уже есть свой сервер для rutracker и закрытых трекеров — обычному пользователю ставить ничего не нужно.",
+                            tr("поле torznab (prowlarr / jackett) нужно только тем, у кого уже есть свой сервер для rutracker и закрытых трекеров — обычному пользователю ставить ничего не нужно.", "torznab (prowlarr / jackett) is for advanced setups, like an existing indexer for rutracker or private trackers — most users don't need to install anything."),
                             if !s.torznab_url.trim().is_empty() {
-                                SourceStatus::Ready("✓ настроен")
+                                SourceStatus::Ready(tr("✓ настроен", "✓ set up"))
                             } else {
-                                SourceStatus::Action("настроить", "trackers")
+                                SourceStatus::Action(tr("настроить", "set up"), "trackers")
                             },
                             &mut target,
                         );

@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::appinfo::data_dir;
 use crate::settings::Settings;
+use crate::i18n::tr;
+use crate::tr_format;
 
 #[derive(Clone, Debug, Default)]
 pub struct Track {
@@ -274,7 +276,7 @@ pub fn resolve(url: &str, s: &Settings, log: &dyn Fn(String)) -> Option<Result<M
 /// со страницы и поиск в других местах. Плейлисты VK — расширением браузера (ПК).
 fn vk_link(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     let how = if cfg!(target_os = "android") {
-        "Войдите в VK: «Настройки → Аккаунты → войти в VK»."
+        tr("Войдите в VK: «Настройки → Аккаунты → войти в VK».", "sign in to VK: «settings → accounts → vk sign-in».")
     } else {
         "Войдите в VK («Настройки → Музыка → войти в VK») или откройте плейлист в браузере, где вы вошли в VK, \
          и нажмите кнопку «скачать плейлист» расширения Very Good Downloader."
@@ -473,7 +475,7 @@ pub(crate) fn get_json(url: &str, headers: &[String]) -> Result<Value, String> {
         r = r.header_line(h);
     }
     let text = r.text()?;
-    serde_json::from_str(&text).map_err(|_| format!("непонятный ответ от {}", host(url)))
+    serde_json::from_str(&text).map_err(|_| tr_format!("непонятный ответ от {}", "unexpected response from {}", host(url)))
 }
 
 fn host(url: &str) -> &str {
@@ -512,7 +514,7 @@ fn spotify(url: &str, st: &Settings, log: &dyn Fn(String)) -> Result<MusicList, 
             url = u;
         }
     }
-    let (kind, id) = spotify_ref(&url).ok_or("не понял ссылку Spotify")?;
+    let (kind, id) = spotify_ref(&url).ok_or(tr("не понял ссылку Spotify", "couldn't read Spotify link"))?;
     if kind == "artist" {
         // Исполнитель — вся дискография: имя со страницы плеера, альбомы из каталога Deezer.
         let l = spotify_embed(&kind, &id)?;
@@ -532,14 +534,13 @@ fn spotify(url: &str, st: &Settings, log: &dyn Fn(String)) -> Result<MusicList, 
         match spotify_api(&kind, &id, st) {
             Ok(l) => return Ok(l),
             Err(e) => {
-                log(format!("Внимание: ключ Spotify не сработал: {e}"));
+                log(tr_format!("Внимание: ключ Spotify не сработал: {e}", "caution: Spotify key failed: {e}"));
                 let mut l = spotify_embed(&kind, &id)?;
-                l.note = Some(format!(
-                    "Ключ Spotify не сработал ({e}). {}",
+                l.note = Some(tr_format!("Ключ Spotify не сработал ({e}). {}", "Spotify key failed ({e}). {}",
                     if l.tracks.len() >= 100 {
-                        "Без него видны только первые 100 треков."
+                        tr("Без него видны только первые 100 треков.", "without it only the first 100 tracks are visible.")
                     } else {
-                        "Список взят без ключа."
+                        tr("Список взят без ключа.", "tracklist fetched without a key.")
                     }
                 ));
                 return Ok(l);
@@ -576,7 +577,7 @@ fn spotify_page() -> Option<std::sync::Arc<dyn SpotifyPage>> {
 /// Как получить весь плейлист, если программе видны только первые 100 треков.
 fn spotify_full_hint() -> &'static str {
     if cfg!(target_os = "android") {
-        "Spotify отдал программе только первые 100 треков, а собрать весь список со страницы не вышло — скачаю первые 100."
+        tr("Spotify отдал программе только первые 100 треков, а собрать весь список со страницы не вышло — скачаю первые 100.", "Spotify only gave the app the first 100 tracks, and the full list couldn't be read from the page — downloading the first 100.")
     } else {
         "Spotify отдаёт программе только первые 100 треков. Чтобы скачать плейлист целиком, откройте его в браузере \
          и нажмите кнопку расширения «скачать плейлист»."
@@ -702,8 +703,7 @@ fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
                 .find("</title>")
                 .map(|b| html[a + 7..a + 7 + b].trim().to_string())
         });
-        let why = format!(
-            "Spotify не отдал страницу плеера (HTTP {}, {} байт{})",
+        let why = tr_format!("Spotify не отдал страницу плеера (HTTP {}, {} байт{})", "Spotify didn't return the player page (HTTP {}, {} bytes{})",
             r.status,
             r.body.len(),
             page.filter(|t| !t.is_empty())
@@ -721,7 +721,7 @@ fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
                         key: format!("spotify:{id}"),
                         ..Default::default()
                     }],
-                    note: Some(format!("{why}; ищу по названию трека.")),
+                    note: Some(tr_format!("{why}; ищу по названию трека.", "{why}; searching by track title.")),
                     by_album: false,
                     single: true,
                 });
@@ -732,16 +732,16 @@ fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
     let body_start = html[start..]
         .find('>')
         .map(|i| start + i + 1)
-        .ok_or("Spotify: нет данных")?;
+        .ok_or(tr("Spotify: нет данных", "Spotify: no data"))?;
     let end = html[body_start..]
         .find("</script>")
         .map(|i| body_start + i)
-        .ok_or("Spotify: нет данных")?;
+        .ok_or(tr("Spotify: нет данных", "Spotify: no data"))?;
     let d: Value =
-        serde_json::from_str(&html[body_start..end]).map_err(|_| "Spotify: непонятные данные")?;
+        serde_json::from_str(&html[body_start..end]).map_err(|_| tr("Spotify: непонятные данные", "Spotify: unexpected data"))?;
     let e = &d["props"]["pageProps"]["state"]["data"]["entity"];
     if e.is_null() {
-        return Err("Spotify: плейлист не найден или закрыт".into());
+        return Err(tr("Spotify: плейлист не найден или закрыт", "Spotify: playlist not found or private").into());
     }
     let name = s(e, "name").to_string();
     let entity_cover = e["coverArt"]["sources"]
@@ -805,10 +805,9 @@ fn spotify_token(st: &Settings) -> Result<String, String> {
         .basic_auth(st.spotify_id.trim(), st.spotify_secret.trim())
         .form(&[("grant_type", "client_credentials")])
         .text()?;
-    let v: Value = serde_json::from_str(&text).map_err(|_| "непонятный ответ")?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| tr("непонятный ответ", "unexpected response"))?;
     v["access_token"].as_str().map(String::from).ok_or_else(|| {
-        format!(
-            "ключ не подошёл ({})",
+        tr_format!("ключ не подошёл ({})", "key rejected ({})",
             s(&v, "error_description").if_empty(&s(&v, "error"))
         )
     })
@@ -896,7 +895,7 @@ fn spotify_api(kind: &str, id: &str, st: &Settings) -> Result<MusicList, String>
         }
         // Плейлисты и исполнители через API больше не берём (февраль 2026): плейлист — плеер и страница,
         // исполнитель — дискография из Deezer.
-        _ => return Err("плейлисты и исполнители Spotify через ключ недоступны".into()),
+        _ => return Err(tr("плейлисты и исполнители Spotify через ключ недоступны", "Spotify playlists and artists aren't available with this key").into()),
     };
     Ok(MusicList {
         name,
@@ -948,14 +947,14 @@ fn apple(url: &str) -> Result<MusicList, String> {
     let rest = url
         .split("music.apple.com/")
         .nth(1)
-        .ok_or("не понял ссылку Apple Music")?;
+        .ok_or(tr("не понял ссылку Apple Music", "couldn't read Apple Music link"))?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let p: Vec<&str> = path.split(['/', '#']).filter(|x| !x.is_empty()).collect();
     // /us/album/название/123 · /us/song/название/123 · /us/playlist/название/pl.xxx · /us/artist/название/123
     let (cc, kind) = match p.as_slice() {
         [cc, kind, ..] if cc.len() == 2 => (cc.to_string(), kind.to_string()),
         [kind, ..] => ("us".to_string(), kind.to_string()),
-        _ => return Err("не понял ссылку Apple Music".into()),
+        _ => return Err(tr("не понял ссылку Apple Music", "couldn't read Apple Music link").into()),
     };
     let id = p.last().copied().unwrap_or("").to_string();
     let song_in_album = query
@@ -1021,7 +1020,7 @@ fn apple(url: &str) -> Result<MusicList, String> {
             })
         }
         "playlist" => apple_playlist(url),
-        _ => Err("Apple Music: поддерживаются трек, альбом, плейлист и исполнитель".into()),
+        _ => Err(tr("Apple Music: поддерживаются трек, альбом, плейлист и исполнитель", "Apple Music: track, album, playlist and artist links are supported").into()),
     }
 }
 
@@ -1030,17 +1029,17 @@ fn apple_playlist(url: &str) -> Result<MusicList, String> {
     let html = fetch(url)?;
     let start = html
         .find("id=\"serialized-server-data\"")
-        .ok_or("Apple Music не отдал страницу плейлиста")?;
+        .ok_or(tr("Apple Music не отдал страницу плейлиста", "Apple Music didn't return the playlist page"))?;
     let body = html[start..]
         .find('>')
         .map(|i| start + i + 1)
-        .ok_or("Apple Music: нет данных")?;
+        .ok_or(tr("Apple Music: нет данных", "Apple Music: no data"))?;
     let end = html[body..]
         .find("</script>")
         .map(|i| body + i)
-        .ok_or("Apple Music: нет данных")?;
+        .ok_or(tr("Apple Music: нет данных", "Apple Music: no data"))?;
     let d: Value =
-        serde_json::from_str(&html[body..end]).map_err(|_| "Apple Music: непонятные данные")?;
+        serde_json::from_str(&html[body..end]).map_err(|_| tr("Apple Music: непонятные данные", "Apple Music: unexpected data"))?;
     let sections = d["data"][0]["data"]["sections"]
         .as_array()
         .cloned()
@@ -1675,7 +1674,7 @@ pub fn preview_url_for(t: &Track) -> Option<String> {
 pub fn download_to(url: &str, path: &Path) -> Result<(), String> {
     req(url).download(path)?;
     if path.metadata().map(|m| m.len()).unwrap_or(0) < 1000 {
-        return Err("файл не скачался".into());
+        return Err(tr("файл не скачался", "file download failed").into());
     }
     Ok(())
 }
@@ -1816,7 +1815,7 @@ fn deezer(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
         return deezer_discography(&name, log);
     }
     if let Some(id) = find("artist") {
-        return deezer_discography_id(id.parse().map_err(|_| "не понял ссылку Deezer")?, log);
+        return deezer_discography_id(id.parse().map_err(|_| tr("не понял ссылку Deezer", "couldn't read Deezer link"))?, log);
     }
     let api = "https://api.deezer.com";
     if let Some(id) = find("album") {
@@ -1868,7 +1867,7 @@ fn deezer(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
             single: true,
         });
     }
-    Err("не понял ссылку Deezer".into())
+    Err(tr("не понял ссылку Deezer", "couldn't read Deezer link").into())
 }
 
 pub(crate) fn percent_decode_str(s: &str) -> String {
@@ -1940,7 +1939,7 @@ fn deezer_album_tracks(a: &Value) -> Vec<Track> {
 pub fn deezer_discography(name: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("не понял, какой исполнитель".into());
+        return Err(tr("не понял, какой исполнитель", "artist unclear, check your input").into());
     }
     deezer_discography_id(deezer_artist_id(name)?, log)
 }
@@ -1960,11 +1959,11 @@ pub fn deezer_artist_id(name: &str) -> Result<i64, String> {
         .iter()
         .find(|a| normalize(&s(a, "name")) == want)
         .or(list.first())
-        .ok_or("исполнитель не найден в каталоге")?;
+        .ok_or(tr("исполнитель не найден в каталоге", "artist not found in the catalog"))?;
     pick["id"]
         .as_i64()
         .filter(|i| *i > 0)
-        .ok_or_else(|| "исполнитель не найден в каталоге".into())
+        .ok_or_else(|| tr("исполнитель не найден в каталоге", "artist not found in the catalog").into())
 }
 
 /// Ссылка на исполнителя (Deezer, Spotify, Apple Music) → он же в каталоге Deezer: для окна дискографии.
@@ -2012,7 +2011,7 @@ fn deezer_top(id: i64) -> Result<MusicList, String> {
         .filter_map(|t| deezer_track(t, None, None))
         .collect();
     Ok(MusicList {
-        name: format!("{} — популярное", s(&artist, "name")),
+        name: tr_format!("{} — популярное", "{} — top tracks", s(&artist, "name")),
         service: "Deezer".into(),
         tracks,
         note: None,
@@ -2061,8 +2060,7 @@ fn deezer_discography_sel(
             .cmp(&rank(b))
             .then(s(a, "release_date").cmp(&s(b, "release_date")))
     });
-    log(format!(
-        "Дискография «{name}»: альбомов и синглов — {}",
+    log(tr_format!("Дискография «{name}»: альбомов и синглов — {}", "discography «{name}»: albums and singles — {}",
         albums.len()
     ));
     let mut tracks = Vec::new();
@@ -2089,7 +2087,7 @@ fn deezer_discography_sel(
     }
     Ok(MusicList {
         name,
-        service: "Дискография".into(),
+        service: tr("Дискография", "discography").into(),
         tracks,
         note: None,
         by_album: true,
@@ -2103,7 +2101,7 @@ pub fn list_title(url: &str) -> Option<String> {
     Some(if l.single {
         l.tracks.first()?.display()
     } else {
-        format!("{} · {} · треков: {}", l.name, l.service, l.tracks.len())
+        tr_format!("{} · {} · треков: {}", "{} · {} · tracks: {}", l.name, l.service, l.tracks.len())
     })
 }
 

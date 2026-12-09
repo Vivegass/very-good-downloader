@@ -1,0 +1,405 @@
+{
+  "ext_manifest_description": {
+    "message": "Кнопка ↓ на YouTube, TikTok, Spotify, SoundCloud, Яндекс Музыке, Apple Music, VK, Deezer, Tidal, Qobuz и Звуке: видео, трек или плейлист сразу уходит в программу Very Good Downloader.",
+    "description": "extension/manifest.json"
+  },
+  "ext_manifest_action_default_title": {
+    "message": "Скачать в Very Good Downloader",
+    "description": "extension/manifest.json"
+  },
+  "ext_bg_err_not_a_link": {
+    "message": "это не ссылка на страницу",
+    "description": "extension/background.js"
+  },
+  "ext_bg_err_login_window": {
+    "message": "это окно входа, а не загрузка",
+    "description": "extension/background.js"
+  },
+  "ext_bg_err_bandcamp_home": {
+    "message": "откройте на Bandcamp трек или альбом",
+    "description": "extension/background.js"
+  },
+  "ext_bg_err_sc_showcase": {
+    "message": "откройте на SoundCloud трек, плейлист или профиль",
+    "description": "extension/background.js"
+  },
+  "ext_bg_menu_link": {
+    "message": "Скачать ссылку в Very Good Downloader",
+    "description": "extension/background.js"
+  },
+  "ext_bg_menu_page": {
+    "message": "Скачать видео со страницы в Very Good Downloader",
+    "description": "extension/background.js"
+  },
+  "ext_bg_err_cookies_denied": {
+    "message": "браузер не дал доступ к кукам",
+    "description": "extension/background.js, login.js"
+  },
+  "ext_common_default_button_title": {
+    "message": "Скачать в Very Good Downloader",
+    "description": "extension/common.js"
+  },
+  "ext_common_toast_done": {
+    "message": "what + \" — скачано ✓\" + (s.text ? \" (\" + s.text + \")\" : \"\")",
+    "description": "extension/common.js"
+  },
+  "ext_common_toast_error": {
+    "message": "what + \" — не скачалось: \" + (s.text \\|\\| \"ошибка\")",
+    "description": "extension/common.js"
+  },
+  "ext_common_toast_send_failed": {
+    "message": "не удалось отправить в программу",
+    "description": "extension/common.js"
+  },
+  "ext_common_toast_queued": {
+    "message": "what + \" — в очереди Very Good Downloader\"",
+    "description": "extension/common.js"
+  },
+  "ext_common_toast_launching": {
+    "message": "запускаю Very Good Downloader в фоне…",
+    "description": "extension/common.js"
+  },
+  "ext_common_what_link": {
+    "message": "ссылка",
+    "description": "extension/common.js"
+  },
+  "ext_common_what_track": {
+    "message": "трек",
+    "description": "extension/common.js"
+  },
+  "ext_common_what_tracks_n": {
+    "message": "${tracks.length} треков",
+    "description": "extension/common.js"
+  },
+  "ext_site_spotify_toast_collecting_total": {
+    "message": "`собираю треки: ${seen.size} из ${total}…`",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_toast_collecting": {
+    "message": "`собираю треки: ${seen.size}…`",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_toast_no_tracks": {
+    "message": "не нашёл треков на странице",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_toast_collected": {
+    "message": "`собрал ${tracks.length} из ${total} — отправляю`",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_native_btn_title": {
+    "message": "Скачать в Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_player_btn_title": {
+    "message": "Скачать этот трек в Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_toast_no_track_playing": {
+    "message": "не понял, какой трек играет",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_artist_btn_title": {
+    "message": "Скачать всю дискографию в Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_what_discography": {
+    "message": "дискография",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_bar_btn_title_track": {
+    "message": "Скачать трек в Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_bar_btn_title": {
+    "message": "Скачать в Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_what_track": {
+    "message": "трек",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_spotify_row_btn_title": {
+    "message": "Скачать трек в Very Good Downloader",
+    "description": "extension/spotify.js"
+  },
+  "ext_site_soundcloud_what_set": {
+    "message": "плейлист",
+    "description": "extension/soundcloud.js"
+  },
+  "ext_site_soundcloud_what_track": {
+    "message": "трек",
+    "description": "extension/soundcloud.js"
+  },
+  "ext_site_soundcloud_set_btn_title": {
+    "message": "Скачать плейлист в Very Good Downloader",
+    "description": "extension/soundcloud.js"
+  },
+  "ext_site_soundcloud_btn_title": {
+    "message": "Скачать в Very Good Downloader",
+    "description": "extension/soundcloud.js"
+  },
+  "ext_site_vk_toast_collecting": {
+    "message": "`собираю треки: ${n}…`",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_taking_track": {
+    "message": "беру трек из VK…",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_taking_tracks": {
+    "message": "`беру ${tracks.length} треков из VK…`",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_console_streams": {
+    "message": "`[Very Good Downloader] VK: ссылки на звук для ${n} из ${out.length}, остальные программа найдёт сама`",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_playlist_api": {
+    "message": "получаю плейлист из VK…",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_no_tracks": {
+    "message": "не нашёл треков на странице",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_row_btn_title": {
+    "message": "Скачать трек в Very Good Downloader",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_unknown_track": {
+    "message": "не понял, что это за трек",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_menu_playlist": {
+    "message": "Скачать плейлист",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_menu_cover": {
+    "message": "Скачать обложку",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_no_cover": {
+    "message": "обложку не нашёл",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_cover_saved": {
+    "message": "обложка сохранена в «Загрузки»",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_cover_failed": {
+    "message": "не удалось сохранить обложку",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_menu_tracklist": {
+    "message": "Скачать список треков (.txt)",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_list_done": {
+    "message": "`список: ${tracks.length} треков`",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_head_btn_title": {
+    "message": "Скачать в Very Good Downloader",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_artist_btn_title": {
+    "message": "Скачать всю дискографию в Very Good Downloader",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_toast_no_artist_name": {
+    "message": "не понял имя исполнителя",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_what_discography": {
+    "message": "`дискография «${name}»`",
+    "description": "extension/vk.js"
+  },
+  "ext_site_vk_artist_btn_text": {
+    "message": "Дискография",
+    "description": "extension/vk.js"
+  },
+  "ext_site_yandex_kind_track": {
+    "message": "трек",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_kind_album": {
+    "message": "альбом",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_kind_artist": {
+    "message": "исполнитель",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_kind_playlist": {
+    "message": "плейлист",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_head_btn_title": {
+    "message": "`Скачать ${kind === \"исполнитель\" ? \"все треки исполнителя\" : kind} в Very Good Downloader`",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_head_btn_title_artist": {
+    "message": "все треки исполнителя",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_row_btn_title": {
+    "message": "Скачать трек в Very Good Downloader",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_float_btn_title": {
+    "message": "Скачать в Very Good Downloader",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_yandex_what_fallback": {
+    "message": "ссылка",
+    "description": "extension/yandex.js"
+  },
+  "ext_site_youtube_title_watch": {
+    "message": "Скачать видео в Very Good Downloader",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_title_shorts": {
+    "message": "Скачать Short в Very Good Downloader",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_title_playlist": {
+    "message": "Скачать плейлист в Very Good Downloader",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_title_channel": {
+    "message": "Скачать канал в Very Good Downloader",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_what_playlist": {
+    "message": "плейлист",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_what_channel": {
+    "message": "канал",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_youtube_what_video": {
+    "message": "видео",
+    "description": "extension/youtube.js"
+  },
+  "ext_site_tiktok_video_btn_title": {
+    "message": "Скачать видео в Very Good Downloader",
+    "description": "extension/tiktok.js"
+  },
+  "ext_site_tiktok_profile_btn_title": {
+    "message": "Скачать все видео автора в Very Good Downloader",
+    "description": "extension/tiktok.js"
+  },
+  "ext_site_tiktok_what_video": {
+    "message": "видео",
+    "description": "extension/tiktok.js"
+  },
+  "ext_site_tiktok_what_profile": {
+    "message": "профиль",
+    "description": "extension/tiktok.js"
+  },
+  "ext_site_tiktok_toast_unknown_video": {
+    "message": "не понял, какое это видео",
+    "description": "extension/tiktok.js"
+  },
+  "ext_site_apple_kind_track": {
+    "message": "трек",
+    "description": "extension/apple.js"
+  },
+  "ext_site_apple_kind_album": {
+    "message": "альбом",
+    "description": "extension/apple.js"
+  },
+  "ext_site_apple_kind_playlist": {
+    "message": "плейлист",
+    "description": "extension/apple.js"
+  },
+  "ext_site_apple_kind_artist": {
+    "message": "исполнитель",
+    "description": "extension/apple.js"
+  },
+  "ext_site_apple_head_btn_title": {
+    "message": "`Скачать ${k} в Very Good Downloader`",
+    "description": "extension/apple.js"
+  },
+  "ext_site_apple_row_btn_title": {
+    "message": "Скачать трек в Very Good Downloader",
+    "description": "extension/apple.js"
+  },
+  "ext_lists_service_zvuk": {
+    "message": "Звук",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_service_fallback": {
+    "message": "Музыка",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_toast_collecting": {
+    "message": "`собираю треки: ${seen.size}…`",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_btn_title": {
+    "message": "Отправить список треков в Very Good Downloader (звук программа найдёт сама)",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_toast_no_tracks": {
+    "message": "не нашёл треков на странице",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_btn_text_track": {
+    "message": "↓ трек в VGD",
+    "description": "extension/lists.js"
+  },
+  "ext_lists_btn_text_list": {
+    "message": "↓ список в VGD",
+    "description": "extension/lists.js"
+  },
+  "ext_login_toast_ok": {
+    "message": "`Вход в ${site} передан в Very Good Downloader ✓`",
+    "description": "extension/login.js"
+  },
+  "ext_login_toast_not_logged": {
+    "message": "`Вы не вошли в ${site} в этом браузере — войдите и обновите страницу.`",
+    "description": "extension/login.js"
+  },
+  "ext_login_toast_unwanted": {
+    "message": "`В программе вход в ${site} выключен — включите в «Настройки → аккаунты».`",
+    "description": "extension/login.js"
+  },
+  "ext_login_toast_offline": {
+    "message": "Very Good Downloader не запущен — откройте программу и нажмите «войти через браузер» ещё раз.",
+    "description": "extension/login.js"
+  },
+  "ext_login_toast_failed": {
+    "message": "\"Не удалось передать вход: \" + (res.error \\|\\| \"ошибка\")",
+    "description": "extension/login.js"
+  },
+  "ext_launch_msg_starting": {
+    "message": "запускаю very good downloader в фоне…",
+    "description": "extension/launch.html"
+  },
+  "ext_launch_hint_open": {
+    "message": "если браузер спросит «открыть приложение?» — нажмите «открыть» и отметьте «всегда разрешать». вкладка закроется сама.",
+    "description": "extension/launch.html"
+  },
+  "ext_launch_msg_done": {
+    "message": "готово — ссылка в очереди, о скачанном скажет уведомление windows ✓",
+    "description": "extension/launch.js"
+  },
+  "ext_launch_msg_failed": {
+    "message": "программа не запустилась",
+    "description": "extension/launch.js"
+  },
+  "ext_launch_hint_manual": {
+    "message": "откройте very good downloader вручную, в «настройки» → «расширение для браузера» нажмите «включить запуск» и попробуйте ещё раз.",
+    "description": "extension/launch.js"
+  },
+  "ext_launch_link_retry": {
+    "message": "повторить",
+    "description": "extension/launch.js"
+  },
+  "ext_manifest_name": {
+    "message": "Very Good Downloader"
+  }
+}

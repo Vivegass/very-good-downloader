@@ -6,6 +6,7 @@
 //! - файл удалили или перенесли — его папка; нет и папки — сообщение для журнала.
 
 use std::path::{Path, PathBuf};
+use crate::i18n::tr;
 
 /// Куда вести пользователя.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +104,7 @@ pub fn main_file(files: &[String]) -> Option<PathBuf> {
 pub fn target(files: &[String]) -> Target {
     let m = media(files);
     if m.is_empty() {
-        return Target::Missing("у загрузки нет файлов".into());
+        return Target::Missing(tr("у загрузки нет файлов", "download has no files").into());
     }
     // Плейлист, альбом, канал: несколько файлов — их папка.
     let originals: Vec<PathBuf> = m.iter().filter(|p| !is_edit_copy(p)).cloned().collect();

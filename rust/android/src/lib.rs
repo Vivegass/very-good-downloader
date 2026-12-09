@@ -122,6 +122,8 @@ pub fn init(paths: ToolPaths) -> bool {
         };
         s.save();
     }
+    // Язык из settings.json; язык ОС Kotlin прокидывает отдельно (set_system_locale).
+    vgd_core::i18n::set(Settings::load().language);
     first
 }
 
@@ -144,6 +146,30 @@ pub fn save_settings_json(json: String) -> Result<(), VgdError> {
     let s: Settings = serde_json::from_str(&json).map_err(|e| fail(format!("настройки: {e}")))?;
     s.save();
     Ok(())
+}
+
+/// Язык системы из Kotlin (`Locale.getDefault().language`): `ru*` → русский, иначе английский.
+#[uniffi::export]
+pub fn set_system_locale(lang_code: String) {
+    vgd_core::i18n::set_system_locale(&lang_code);
+}
+
+/// Выбор языка интерфейса: `"system" | "ru" | "en"` (то же поле, что `language` в settings.json).
+#[uniffi::export]
+pub fn set_language(language: String) {
+    use vgd_core::i18n::UiLang;
+    let lang = match language.as_str() {
+        "ru" => UiLang::Ru,
+        "en" => UiLang::En,
+        _ => UiLang::System,
+    };
+    vgd_core::i18n::set(lang);
+}
+
+/// Фактический язык интерфейса после разрешения «системного»: `"ru"` или `"en"`.
+#[uniffi::export]
+pub fn language() -> String {
+    vgd_core::i18n::lang_code().to_string()
 }
 
 /// Проверить Torznab (Prowlarr/Jackett): запрос `t=caps` с коротким таймаутом.
@@ -1132,57 +1158,6 @@ pub fn yandex_start() -> Result<YandexCode, VgdError> {
 #[uniffi::export]
 pub fn yandex_poll(device_code: String) -> Result<bool, VgdError> {
     vgd_core::yandex_acc::device_poll(&device_code).map_err(fail)
-}
-
-// ---------- Яндекс Музыка: вход кодом (новый контрактный API со статусами) ----------
-
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct YandexDevicePromptInfo {
-    pub device_code: String,
-    /// код, который пользователь вводит на странице
-    pub user_code: String,
-    pub verification_url: String,
-    pub interval_sec: u64,
-    pub expires_in_sec: u64,
-}
-
-/// Статус одного опроса: ошибка живёт в `Error` — отдельный Result не нужен.
-#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
-pub enum YandexDevicePollStatus {
-    Pending,
-    Success,
-    Expired,
-    Error { reason: String },
-}
-
-impl From<vgd_core::yandex_acc::DevicePollStatus> for YandexDevicePollStatus {
-    fn from(s: vgd_core::yandex_acc::DevicePollStatus) -> Self {
-        use vgd_core::yandex_acc::DevicePollStatus as S;
-        match s {
-            S::Pending => YandexDevicePollStatus::Pending,
-            S::Success => YandexDevicePollStatus::Success,
-            S::Expired => YandexDevicePollStatus::Expired,
-            S::Error(reason) => YandexDevicePollStatus::Error { reason },
-        }
-    }
-}
-
-#[uniffi::export]
-pub fn yandex_start_device_auth() -> Result<YandexDevicePromptInfo, VgdError> {
-    let d = vgd_core::yandex_acc::start_device_auth().map_err(fail)?;
-    Ok(YandexDevicePromptInfo {
-        device_code: d.device_code,
-        user_code: d.user_code,
-        verification_url: d.verification_url,
-        interval_sec: d.interval_sec,
-        expires_in_sec: d.expires_in_sec,
-    })
-}
-
-/// Ожидание/ошибка/истечение — в статусе; успех сам сохраняет токен.
-#[uniffi::export]
-pub fn yandex_poll_device_auth(device_code: String) -> YandexDevicePollStatus {
-    vgd_core::yandex_acc::poll_device_auth(&device_code).into()
 }
 
 #[uniffi::export]

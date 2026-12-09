@@ -114,16 +114,16 @@ object VkAgent : VkSearcher {
 
     /** Выполнить команду `vk_agent.js` (`%d` — номер запроса) и дождаться треков. */
     private fun call(jsTemplate: String): List<VkTrack> {
-        if (!loggedIn()) throw VgdException.Failed("нет входа в VK — «Настройки → Аккаунты → войти в VK»")
+        if (!loggedIn()) throw VgdException.Failed(T("нет входа в VK — «Настройки → Аккаунты → войти в VK»", "Not signed in to VK — «Settings → Accounts → Sign in to VK»"))
         // ждём, пока страница VK загрузится и скажет, есть ли вход
         if (!prepare().await(40, TimeUnit.SECONDS)) {
             reset()
-            throw VgdException.Failed("страница VK не загрузилась (нет связи)")
+            throw VgdException.Failed(T("страница VK не загрузилась (нет связи)", "VK page didn't load (offline)"))
         }
         val st = state
         if (st == null || !st.optBoolean("logged") || !st.optBoolean("api")) {
             reset()
-            throw VgdException.Failed("нет входа в VK — «Настройки → Аккаунты → войти в VK»")
+            throw VgdException.Failed(T("нет входа в VK — «Настройки → Аккаунты → войти в VK»", "Not signed in to VK — «Settings → Accounts → Sign in to VK»"))
         }
         val rid = nextRid.getAndIncrement()
         val latch = CountDownLatch(1)
@@ -132,7 +132,7 @@ object VkAgent : VkSearcher {
         val js = jsTemplate.replace("%d", rid.toString())
         main.post { web?.evaluateJavascript(js, null) }
         try {
-            if (!latch.await(30, TimeUnit.SECONDS)) throw VgdException.Failed("VK не ответил за 30 с")
+            if (!latch.await(30, TimeUnit.SECONDS)) throw VgdException.Failed(T("VK не ответил за 30 с", "VK didn't respond within 30 s"))
         } finally {
             waiting.remove(rid)
         }

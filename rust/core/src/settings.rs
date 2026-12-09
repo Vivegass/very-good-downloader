@@ -315,6 +315,9 @@ pub struct Settings {
     /// (точка доступа с телефона и мобильный интернет). По умолчанию включено.
     #[serde(default = "default_true")]
     pub mobile_data_saver: bool,
+    /// Язык интерфейса: системный / русский / английский. Не пресет и не синкается по LAN.
+    #[serde(default)]
+    pub language: crate::i18n::UiLang,
 }
 
 /// Встроенный список доменов для режима «авто по доменам» ([`ProxyMode::AutoSelective`]).
@@ -551,6 +554,7 @@ impl Default for Settings {
             prefer_uncensored: false,
             theme: String::new(),
             mobile_data_saver: true,
+            language: crate::i18n::UiLang::System,
         }
     }
 }
@@ -949,6 +953,29 @@ mod tests {
         values.insert("lan_bridge_enabled".into(), Value::Bool(true));
         let base = Settings::default();
         assert!(!base.with_values(&values).lan_bridge_enabled);
+    }
+
+    /// Язык интерфейса: старый settings.json читается как «системный», пресеты его не трогают.
+    #[test]
+    fn language_defaults_to_system_and_is_not_a_preset() {
+        use crate::i18n::UiLang;
+        let s: Settings = serde_json::from_str(r#"{"theme":"sunset"}"#).unwrap();
+        assert_eq!(s.language, UiLang::System);
+        assert!(!PRESET_KEYS.contains(&"language"));
+        let mut values = Map::new();
+        values.insert("language".into(), Value::String("en".into()));
+        assert_eq!(Settings::default().with_values(&values).language, UiLang::System);
+        // В JSON пишется коротким кодом и читается обратно.
+        let s: Settings = serde_json::from_str(r#"{"language":"ru"}"#).unwrap();
+        assert_eq!(s.language, UiLang::Ru);
+        assert_eq!(
+            serde_json::to_value(UiLang::En).unwrap(),
+            serde_json::json!("en")
+        );
+        assert_eq!(
+            serde_json::to_value(UiLang::System).unwrap(),
+            serde_json::json!("system")
+        );
     }
 
     /// Прокси-поля: дефолт — «авто по доменам» и встроенный список; сохранённые значения читаются.

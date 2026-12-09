@@ -19,7 +19,20 @@
   const S = Spicetify;
   const APP = "http://127.0.0.1:38517";
   const DOWNLOAD_URL = "https://github.com/Vivegass/very-good-downloader/releases/latest";
-  const NAME = "Скачать в Very Good Downloader";
+  // Язык: поле "lang" из GET /status работающей программы, иначе локаль Spotify/браузера.
+  let lang = ((S.Locale && S.Locale.getLocale && S.Locale.getLocale()) || navigator.language || "en")
+    .toLowerCase()
+    .startsWith("ru")
+    ? "ru"
+    : "en";
+  const t = (ru, en) => (lang === "ru" ? ru : en);
+  fetch(APP + "/status", { headers: { "X-VGD": "1" } })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((j) => {
+      if (j && (j.lang === "ru" || j.lang === "en")) lang = j.lang;
+    })
+    .catch(() => {});
+  const NAME = t("Скачать в Very Good Downloader", "Download with Very Good Downloader");
   const PAGE = 50;
   const ROW_SELECTOR = '[data-testid="tracklist-row"], [role="row"][aria-rowindex], .main-trackList-trackListRow';
   const ARROW =
@@ -109,7 +122,7 @@
   /** Программа закрыта — запускаем её через протокол vgd:// (она стартует в фоне, без окна)
    *  и ждём, пока ответит порт: обычно это доли секунды, ждём не больше 12 с. */
   async function launch() {
-    say("Запускаю Very Good Downloader в фоне…");
+    say(t("Запускаю Very Good Downloader в фоне…", "Starting Very Good Downloader in the background…"));
     const open = (fn) => {
       try {
         fn();
@@ -162,13 +175,13 @@
         continue;
       }
       misses = 0;
-      if (s.state === "done") return say(what + " — скачано ✓" + (s.text ? " (" + s.text + ")" : ""));
-      if (s.state === "error") return say(what + " — не скачалось: " + (s.text || "ошибка"), true);
+      if (s.state === "done") return say(`${what} — ${t("скачано ✓", "downloaded ✓")}` + (s.text ? " (" + s.text + ")" : ""));
+      if (s.state === "error") return say(`${what} — ${t("не скачалось: ", "download failed: ")}` + (s.text || t("ошибка", "Error")), true);
     }
   }
 
   function openDownloadPage() {
-    say("Very Good Downloader не установлен или не запустился — открываю страницу установки", true);
+    say(t("Very Good Downloader не установлен или не запустился — открываю страницу установки", "Very Good Downloader isn't installed or didn't start — opening the install page"), true);
     let opened = false;
     try {
       const w = window.open(DOWNLOAD_URL, "_blank", "noopener,noreferrer");
@@ -196,16 +209,16 @@
         return;
       }
       const r = await post(body);
-      say(what + " — в очереди Very Good Downloader");
+      say(`${what} — ${t("в очереди Very Good Downloader", "queued in Very Good Downloader")}`);
       if (r?.ticket) watch(r.ticket, what);
     } catch (e) {
-      say("Не удалось отправить в программу: " + (e?.message || e), true);
+      say(t("Не удалось отправить в программу: ", "Couldn't send to the app: ") + (e?.message || e), true);
     }
   }
 
   const sendList = (name, tracks, what) => {
     const list = tracks.filter(Boolean);
-    if (!list.length) return say("Не нашёл треков для скачивания", true);
+    if (!list.length) return say(t("Не нашёл треков для скачивания", "No tracks found to download"), true);
     return send({ name, service: "Spotify", tracks: list }, `${what}: ${list.length} трек(ов)`);
   };
 
@@ -366,7 +379,7 @@
   /** Альбом: GraphQL → Platform AlbumAPI → Web API клиента (все страницы). */
   async function album(uri) {
     const result = (a, items) => {
-      const name = a?.name || "Альбом";
+      const name = a?.name || t("Альбом", "Album");
       const cover = bestImage(a?.coverArt?.sources || a?.images);
       const albumArtists = artistNames(a?.artists?.items || a?.artists).join(", ");
       return {
@@ -436,41 +449,41 @@
     const u = uris[0] || contextUri;
     try {
       if (uris.length > 1 && uris.every(isTrack)) {
-        say(`Собираю ${uris.length} трек(ов)…`);
-        return sendList("Spotify — выбранные треки", await tracksInfo(uris), "Выбранные треки");
+        say(t(`Собираю ${uris.length} трек(ов)…`, `Collecting ${uris.length} track(s)…`));
+        return sendList(t("Spotify — выбранные треки", "Spotify — selected tracks"), await tracksInfo(uris), t("Выбранные треки", "Selected tracks"));
       }
       if (isTrack(u)) {
-        const t = await trackInfo(u).catch(() => null);
+        const info = await trackInfo(u).catch(() => null);
         // Один трек — списком из одного (с тегами и обложкой) или ссылкой, если сведения не получили.
-        return t ? sendList(t.title, [t], `${t.artist} — ${t.title}`) : send({ url: "https://open.spotify.com/track/" + idOf(u) }, "Трек");
+        return info ? sendList(info.title, [info], `${info.artist} — ${info.title}`) : send({ url: "https://open.spotify.com/track/" + idOf(u) }, t("Трек", "Track"));
       }
       if (isPlaylist(u)) {
-        say("Собираю плейлист…");
-        const p = await playlist(u).catch(() => ({ name: document.querySelector("h1")?.textContent.trim() || "Плейлист", tracks: [] }));
+        say(t("Собираю плейлист…", "Collecting playlist tracks…"));
+        const p = await playlist(u).catch(() => ({ name: document.querySelector("h1")?.textContent.trim() || t("Плейлист", "Playlist"), tracks: [] }));
         return sendList(p.name, await completeList(p.tracks, p.total), `«${p.name}»`);
       }
       if (isAlbum(u)) {
-        say("Собираю альбом…");
+        say(t("Собираю альбом…", "Collecting album tracks…"));
         try {
           const a = await album(u);
           return sendList(a.name, await completeList(a.tracks, a.total), `«${a.name}»`);
         } catch {
-          const name = document.querySelector("h1")?.textContent.trim() || "Альбом";
+          const name = document.querySelector("h1")?.textContent.trim() || t("Альбом", "Album");
           const tracks = await collectDomTracks();
-          return tracks.length ? sendList(name, tracks, `«${name}»`) : send({ url: "https://open.spotify.com/album/" + idOf(u) }, "Альбом");
+          return tracks.length ? sendList(name, tracks, `«${name}»`) : send({ url: "https://open.spotify.com/album/" + idOf(u) }, t("Альбом", "Album"));
         }
       }
       if (isArtist(u)) {
         // Дискография — программа соберёт её сама (альбомы, EP, синглы по годам).
-        return send({ url: "https://open.spotify.com/artist/" + idOf(u) }, "Дискография");
+        return send({ url: "https://open.spotify.com/artist/" + idOf(u) }, t("Дискография", "Discography"));
       }
       if (isLiked(u)) {
-        say("Собираю «Любимые треки»…");
-        return sendList("Любимые треки", await liked(), "«Любимые треки»");
+        say(t("Собираю «Любимые треки»…", "Collecting «Liked Songs»…"));
+        return sendList(t("Любимые треки", "Liked Songs"), await liked(), t("«Любимые треки»", "«Liked Songs»"));
       }
-      say("Это нельзя скачать", true);
+      say(t("Это нельзя скачать", "This item can't be downloaded"), true);
     } catch (e) {
-      say("Ошибка: " + (e?.message || e), true);
+      say(t("Ошибка: ", "Error: ") + (e?.message || e), true);
     }
   }
 
@@ -492,7 +505,7 @@
       const icon = S.SVGIcons?.download ? "download" : ARROW;
       new S.Playbar.Button(NAME, icon, () => {
         const uri = S.Player?.data?.item?.uri;
-        uri ? download([uri]) : say("Сейчас ничего не играет", true);
+        uri ? download([uri]) : say(t("Сейчас ничего не играет", "Nothing is playing"), true);
       }, false, false);
     }
   } catch (e) {
@@ -573,9 +586,9 @@
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        const t = domTrack(r);
-        if (t) sendList(t.title, [t], `${t.artist} — ${t.title}`);
-        else say("Не удалось прочитать название трека", true);
+        const track = domTrack(r);
+        if (track) sendList(track.title, [track], `${track.artist} — ${track.title}`);
+        else say(t("Не удалось прочитать название трека", "Couldn't read the track title"), true);
       }, true);
       r.classList.add("vgd-track-row");
       duration.insertAdjacentElement("beforebegin", b);
@@ -692,7 +705,7 @@
   }
 
   async function completeList(tracks, total) {
-    say("Проверяю недоступные треки в списке…");
+    say(t("Проверяю недоступные треки в списке…", "Checking for unavailable tracks…"));
     const limit = num(total);
     const domTracks = await collectDomTracks(limit);
     const merged = mergeTracks(tracks, domTracks).filter((t) => !limit || (t.idx >= 1 && t.idx <= limit));
