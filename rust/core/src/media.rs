@@ -382,8 +382,9 @@ enum AfVerdict {
 pub fn is_authentic_lossless(ffmpeg_path: &Path, audio_path: &Path) -> Result<bool, String> {
     let (rate, dur) = ffmpeg_audio_info(ffmpeg_path, audio_path);
     if rate == 0 || dur < 1.0 {
-        return Err(format!(
+        return Err(crate::tr_format!(
             "не удалось прочитать сведения о файле (ffmpeg: {}, существует: {})",
+            "couldn't read file info (ffmpeg: {}, exists: {})",
             ffmpeg_path.display(),
             ffmpeg_path.is_file()
         ));
@@ -406,7 +407,11 @@ pub fn is_authentic_lossless(ffmpeg_path: &Path, audio_path: &Path) -> Result<bo
         }
     }
     if windows.is_empty() {
-        return Err("ffmpeg не прочитал звук файла".into());
+        return Err(crate::i18n::tr(
+            "ffmpeg не прочитал звук файла",
+            "ffmpeg couldn't read the audio",
+        )
+        .into());
     }
     let refs: Vec<&[f32]> = windows.iter().map(Vec::as_slice).collect();
     Ok(spectral_verdict(rate, &refs) != AfVerdict::Fake)

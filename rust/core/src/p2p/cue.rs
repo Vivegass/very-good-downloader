@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use super::{P2pError, TorrentFile};
+use crate::i18n::tr;
 
 /// Фреймов в секунду у INDEX `MM:SS:FF`.
 const FRAMES_PER_SEC: f64 = 75.0;
@@ -173,7 +174,7 @@ pub fn parse(bytes: &[u8]) -> Result<CueSheet, P2pError> {
     }
     if tracks.is_empty() {
         return Err(P2pError::NotFound(
-            "в CUE-листе нет треков с INDEX 01".into(),
+            tr("в CUE-листе нет треков с INDEX 01", "CUE sheet has no tracks with INDEX 01").into(),
         ));
     }
     Ok(CueSheet { tracks })

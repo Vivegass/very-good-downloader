@@ -19,10 +19,10 @@
 
   const pageKind = () => {
     const p = location.pathname;
-    if (/\/track\/\d+/.test(p) || new URLSearchParams(location.search).get("trackId")) return "трек";
-    if (/^\/album\//.test(p)) return "альбом";
-    if (/^\/artist\//.test(p)) return "исполнитель";
-    if (/playlists?\//.test(p)) return "плейлист";
+    if (/\/track\/\d+/.test(p) || new URLSearchParams(location.search).get("trackId")) return VGD.t("трек", "track");
+    if (/^\/album\//.test(p)) return VGD.t("альбом", "album");
+    if (/^\/artist\//.test(p)) return VGD.t("исполнитель", "artist");
+    if (/playlists?\//.test(p)) return VGD.t("плейлист", "playlist");
     return null;
   };
 
@@ -49,7 +49,11 @@
       row.querySelector('button[aria-label="Нравится"]') ||
       [...row.querySelectorAll("button")].find((b) => b !== play) ||
       play;
-    const title = `Скачать ${kind === "исполнитель" ? "все треки исполнителя" : kind} в Very Good Downloader`;
+    const isArtist = kind === "исполнитель" || kind === "artist";
+    const title = VGD.t(
+      `Скачать ${isArtist ? "все треки исполнителя" : kind} в Very Good Downloader`,
+      `Download ${isArtist ? "all artist tracks" : kind} with Very Good Downloader`
+    );
     const b = like(ref, "vgd-ym-head", title, (btn) => VGD.sendUrl(clean(location.href), btn, kind));
     // Порядок: Слушать · Нравится · … · ↓
     const menu = row.querySelector('[class*="menuControl"]') || [...row.children].find((c) => c.matches(MENU) || c.querySelector(MENU));
@@ -70,7 +74,7 @@
       // В один ряд с сердечком, перед ним (если сердечка нет — перед «…»).
       const heart = row.querySelector('button[aria-label*="Нравится"], button[aria-label*="нравится"], button[aria-label*="Like"]');
       const ref = heart || menuBtn;
-      const b = like(ref, "vgd-ym-row", "Скачать трек в Very Good Downloader", (btn) => VGD.sendUrl(clean(href), btn, "трек"));
+      const b = like(ref, "vgd-ym-row", VGD.t("Скачать трек в Very Good Downloader", "Download track with Very Good Downloader"), (btn) => VGD.sendUrl(clean(href), btn, VGD.t("трек", "track")));
       // Если кнопка обёрнута в свой блок — ставим рядом с блоком, чтобы не сломать его раскладку.
       const target = ref.parentElement !== row && ref.parentElement.children.length === 1 ? ref.parentElement : ref;
       target.insertAdjacentElement("beforebegin", b);
@@ -84,7 +88,8 @@
     let f = document.getElementById("vgd-ym-float");
     const need = pageKind() && !ok;
     if (need && !f) {
-      f = VGD.button("vgd-floating-icon", "Скачать в Very Good Downloader", (btn) => VGD.sendUrl(clean(location.href), btn, pageKind() || "ссылка"));
+      const kind = pageKind();
+      f = VGD.button("vgd-floating-icon", VGD.t("Скачать в Very Good Downloader", "Download with Very Good Downloader"), (btn) => VGD.sendUrl(clean(location.href), btn, kind || VGD.t("ссылка", "link")));
       f.id = "vgd-ym-float";
       document.body.appendChild(f);
     } else if (!need && f) {

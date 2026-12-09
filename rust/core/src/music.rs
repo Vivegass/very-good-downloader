@@ -2599,7 +2599,10 @@ fn tidal(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
                 "track" | "album" | "playlist" | "mix" | "video"
             )
         })
-        .ok_or("Tidal: не понял ссылку — нужна ссылка на трек или альбом")?;
+        .ok_or(tr(
+            "Tidal: не понял ссылку — нужна ссылка на трек или альбом",
+            "Tidal: couldn't parse the link — expected a track or album link",
+        ))?;
     let kind = segs[kind_at].to_ascii_lowercase();
     // tidal.com/album/midnights/255207222 — id последним; tidal.com/browse/track/123/u — первым числом после вида
     let id = segs[kind_at + 1..]
@@ -2609,11 +2612,17 @@ fn tidal(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
                 && s.chars().any(|c| c.is_ascii_digit())
         })
         .cloned()
-        .ok_or("Tidal: в ссылке нет номера трека или альбома")?;
+        .ok_or(tr(
+            "Tidal: в ссылке нет номера трека или альбома",
+            "Tidal: the link has no track or album id",
+        ))?;
     match kind.as_str() {
         "track" => {
             let page = fetch(&format!("https://tidal.com/browse/track/{id}"))?;
-            let ld = json_ld(&page, "MusicRecording").ok_or("Tidal не отдал сведения о треке (удалён или недоступен в регионе)")?;
+            let ld = json_ld(&page, "MusicRecording").ok_or(tr(
+                "Tidal не отдал сведения о треке (удалён или недоступен в регионе)",
+                "Tidal returned no track info (removed or unavailable in your region)",
+            ))?;
             let artist = ld["byArtist"].as_array().into_iter().flatten().map(|a| s(a, "name")).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ");
             let t = Track {
                 artist,
@@ -2627,25 +2636,41 @@ fn tidal(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
                 key: format!("tidal:{id}"),
             };
             if t.title.is_empty() {
-                return Err("Tidal не отдал название трека".into());
+                return Err(tr("Tidal не отдал название трека", "Tidal returned no track title").into());
             }
             Ok(MusicList { name: t.display(), service: "Tidal".into(), tracks: vec![t], note: None, by_album: false, single: true })
         }
         "album" => {
             let page = fetch(&format!("https://tidal.com/browse/album/{id}"))?;
-            let ld = json_ld(&page, "MusicAlbum").ok_or("Tidal не отдал сведения об альбоме")?;
+            let ld = json_ld(&page, "MusicAlbum").ok_or(tr(
+                "Tidal не отдал сведения об альбоме",
+                "Tidal returned no album info",
+            ))?;
             let name = s(&ld, "name");
             let artist = ld["byArtist"].as_array().and_then(|a| a.first()).map(|a| s(a, "name")).unwrap_or_default();
-            log(format!("Tidal: альбом «{name}» ({artist}) — список треков беру из каталога Deezer."));
+            log(tr_format!(
+                "Tidal: альбом «{}» ({}) — список треков беру из каталога Deezer.",
+                "Tidal: album «{}» ({}) — taking the track list from the Deezer catalog.",
+                name,
+                artist
+            ));
             let q = format!("{artist} {name}");
             let found = get_json(&format!("https://api.deezer.com/search/album?q={}&limit=10", qenc(&q)), &[])?;
             let list = found["data"].as_array().cloned().unwrap_or_default();
             let pick = list.iter().find(|a| normalize(&s(a, "title")) == normalize(&name)).or(list.first())
-                .ok_or(format!("альбома «{name}» нет в каталоге Deezer — вставьте названия треков, по одному на строку"))?;
+                .ok_or(tr_format!(
+                    "альбома «{}» нет в каталоге Deezer — вставьте названия треков, по одному на строку",
+                    "album «{}» isn't in the Deezer catalog — paste track titles, one per line",
+                    name
+                ))?;
             let a = get_json(&format!("https://api.deezer.com/album/{}", pick["id"].as_i64().unwrap_or(0)), &[])?;
             let mut tracks = deezer_album_tracks(&a);
             if tracks.is_empty() {
-                return Err(format!("Deezer не отдал треки альбома «{name}»"));
+                return Err(tr_format!(
+                    "Deezer не отдал треки альбома «{}»",
+                    "Deezer returned no tracks for album «{}»",
+                    name
+                ));
             }
             if let Some(c) = ld["image"].as_str() {
                 tracks.iter_mut().filter(|t| t.cover.is_none()).for_each(|t| t.cover = Some(c.to_string()));

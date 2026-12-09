@@ -22,6 +22,8 @@ use super::{
     DownloadedAudio, P2pError, ProviderKind, SearchQuery, SourceLocator,
 };
 use crate::settings::Settings;
+use crate::i18n::tr;
+use crate::tr_format;
 
 type ManagedTorrentHandle = Arc<ManagedTorrent>;
 
@@ -109,12 +111,12 @@ impl TorrentProvider {
             ..Default::default()
         };
         if let Some(socks) = &socks {
-            info!(host = %socks.host, port = socks.port, "BitTorrent: пирские соединения через SOCKS5");
+            info!(host = %socks.host, port = socks.port, "{}", tr("BitTorrent: пирские соединения через SOCKS5", "BitTorrent: peer connections via SOCKS5"));
         }
         let session = Session::new_with_opts(output.clone(), opts)
             .await
             .map_err(|e| {
-                P2pError::Unavailable(format!("librqbit: не запустилась сессия: {e:#}"))
+                P2pError::Unavailable(tr_format!("librqbit: не запустилась сессия: {e:#}", "librqbit: couldn't start session: {e:#}"))
             })?;
         Ok(Self {
             session,
@@ -152,11 +154,11 @@ impl TorrentProvider {
         let source = match torrent_url {
             Some(url) => match fetch_torrent_bytes(url, cancel).await {
                 Ok(bytes) => {
-                    debug!(url = %url, bytes = bytes.len(), ".torrent скачан по HTTPS");
+                    debug!(url = %url, bytes = bytes.len(), "{}", tr(".torrent скачан по HTTPS", ".torrent downloaded over HTTPS"));
                     AddTorrent::from_bytes(bytes)
                 }
                 Err(e) => {
-                    warn!(url = %url, error = %e, "не удалось скачать .torrent, фоллбэк на magnet");
+                    warn!(url = %url, error = %e, "{}", tr("не удалось скачать .torrent, фоллбэк на magnet", "couldn't download .torrent, falling back to magnet"));
                     AddTorrent::from_url(magnet.to_string())
                 }
             },
@@ -166,8 +168,7 @@ impl TorrentProvider {
         let response = match cancellable(response, cancel).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
-                return Err(P2pError::Network(format!(
-                    "librqbit: magnet не разрешился: {e:#}"
+                return Err(P2pError::Network(tr_format!("librqbit: magnet не разрешился: {e:#}", "librqbit: couldn't resolve magnet link: {e:#}"
                 )))
             }
             Err(e) => return Err(e),
@@ -176,7 +177,7 @@ impl TorrentProvider {
             AddTorrentResponse::Added(_, h) | AddTorrentResponse::AlreadyManaged(_, h) => h,
             AddTorrentResponse::ListOnly(_) => {
                 return Err(P2pError::Other(
-                    "librqbit: неожиданный list-only ответ".into(),
+                    tr("librqbit: неожиданный list-only ответ", "librqbit: unexpected list-only response").into(),
                 ))
             }
         };
@@ -186,13 +187,13 @@ impl TorrentProvider {
                 debug!(
                     hash = ?handle.info_hash(),
                     files = handle.metadata.load().as_ref().map(|m| m.file_infos.len()).unwrap_or(0),
-                    "раздача добавлена, метаданные готовы"
+                    "{}",
+                    tr("раздача добавлена, метаданные готовы", "torrent added, metadata ready")
                 );
                 self.handles.lock().await.insert(key, handle.clone());
                 Ok(handle)
             }
-            Ok(Err(e)) => Err(P2pError::Unavailable(format!(
-                "librqbit: инициализация раздачи: {e:#}"
+            Ok(Err(e)) => Err(P2pError::Unavailable(tr_format!("librqbit: инициализация раздачи: {e:#}", "librqbit: torrent setup: {e:#}"
             ))),
             Err(e) => Err(e),
         }
@@ -222,7 +223,7 @@ impl TorrentProvider {
         let metadata = handle
             .metadata
             .load_full()
-            .ok_or_else(|| P2pError::NotFound("метаданные раздачи ещё не получены".into()))?;
+            .ok_or_else(|| P2pError::NotFound(tr("метаданные раздачи ещё не получены", "torrent metadata not available yet").into()))?;
         let output = handle.output_folder();
         Ok(metadata
             .file_infos
@@ -249,7 +250,7 @@ impl TorrentProvider {
             })
             .collect::<Vec<_>>();
         if files.is_empty() {
-            Err(P2pError::NotFound("в раздаче нет FLAC-файлов".into()))
+            Err(P2pError::NotFound(tr("в раздаче нет FLAC-файлов", "torrent has no FLAC files").into()))
         } else {
             Ok(files)
         }
@@ -294,8 +295,7 @@ impl TorrentProvider {
                     .map(|f| f.index.to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                P2pError::NotFound(format!(
-                    "файл {file_index} не {} или не существует; индексы: {available}",
+                P2pError::NotFound(tr_format!("файл {file_index} не {} или не существует; индексы: {available}", "file {file_index} isn't {} or doesn't exist; indexes: {available}",
                     extensions.join("/")
                 ))
             })?;
@@ -356,8 +356,7 @@ impl TorrentProvider {
     ) -> Result<Vec<u8>, P2pError> {
         let (handle, file) = self.select_file(locator, cancel, &["cue"]).await?;
         if file.size > super::cue::MAX_CUE_BYTES {
-            return Err(P2pError::InvalidInput(format!(
-                "файл {} слишком велик для CUE-листа ({} байт)",
+            return Err(P2pError::InvalidInput(tr_format!("файл {} слишком велик для CUE-листа ({} байт)", "file {} is too large for a CUE sheet ({} bytes)",
                 file.path.display(),
                 file.size
             )));
@@ -370,7 +369,7 @@ impl TorrentProvider {
             .clone()
             .stream(file.index)
             .await
-            .map_err(|e| P2pError::Unavailable(format!("librqbit: открыть поток: {e:#}")))?;
+            .map_err(|e| P2pError::Unavailable(tr_format!("librqbit: открыть поток: {e:#}", "librqbit: opening stream: {e:#}")))?;
         stream_read_exact(input, file.size, cancel).await
     }
 
@@ -391,8 +390,7 @@ impl TorrentProvider {
                     match cancellable(self.session.unpause(handle), cancel).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => {
-                            return Err(P2pError::Unavailable(format!(
-                                "librqbit: продолжение раздачи: {e:#}"
+                            return Err(P2pError::Unavailable(tr_format!("librqbit: продолжение раздачи: {e:#}", "librqbit: resuming torrent: {e:#}"
                             )))
                         }
                         Err(e) => return Err(e),
@@ -400,8 +398,7 @@ impl TorrentProvider {
                 }
                 Ok(())
             }
-            Ok(Err(e)) => Err(P2pError::Unavailable(format!(
-                "librqbit: выбор файла: {e:#}"
+            Ok(Err(e)) => Err(P2pError::Unavailable(tr_format!("librqbit: выбор файла: {e:#}", "librqbit: selecting file: {e:#}"
             ))),
             Err(e) => Err(e),
         }
@@ -454,7 +451,7 @@ impl TorrentProvider {
         if have < file.size {
             let mut input =
                 handle.clone().stream(file.index).await.map_err(|e| {
-                    P2pError::Unavailable(format!("librqbit: открыть поток: {e:#}"))
+                    P2pError::Unavailable(tr_format!("librqbit: открыть поток: {e:#}", "librqbit: opening stream: {e:#}"))
                 })?;
             input.seek(std::io::SeekFrom::Start(have)).await?;
             let mut left = file.size - have;
@@ -466,13 +463,12 @@ impl TorrentProvider {
                     match cancellable(input.read(&mut buffer[..wanted]), &request.cancel).await {
                         Ok(Ok(n)) => n,
                         Ok(Err(e)) => {
-                            return Err(P2pError::Network(format!("librqbit: чтение потока: {e}")))
+                            return Err(P2pError::Network(tr_format!("librqbit: чтение потока: {e}", "librqbit: reading stream: {e}")))
                         }
                         Err(e) => return Err(e),
                     };
                 if read == 0 {
-                    return Err(P2pError::Unavailable(format!(
-                        "librqbit: поток закончился раньше времени, осталось {left} байт"
+                    return Err(P2pError::Unavailable(tr_format!("librqbit: поток закончился раньше времени, осталось {left} байт", "librqbit: stream ended early, {left} bytes remaining"
                     )));
                 }
                 output.write_all(&buffer[..read]).await?;
@@ -487,8 +483,7 @@ impl TorrentProvider {
                                 .live
                                 .as_ref()
                                 .map(|l| l.download_speed.as_bytes()),
-                            message: format!(
-                                "BitTorrent: {}/{} файлов выбрано",
+                            message: tr_format!("BitTorrent: {}/{} файлов выбрано", "BitTorrent: {}/{} files selected",
                                 stats.file_progress.len(),
                                 handle
                                     .metadata
@@ -526,7 +521,7 @@ impl AudioSourceProvider for TorrentProvider {
         _cancel: CancellationToken,
     ) -> Result<Vec<AudioCandidate>, P2pError> {
         Err(P2pError::Unavailable(
-            "BitTorrent не имеет встроенного поиска по названию: нужна magnet-ссылка".into(),
+            tr("BitTorrent не имеет встроенного поиска по названию: нужна magnet-ссылка", "BitTorrent has no built-in name search: use a magnet link").into(),
         ))
     }
 
@@ -542,8 +537,7 @@ impl AudioSourceProvider for TorrentProvider {
         let (_, file) = self.download_selected(&request).await?;
         let actual = tokio::fs::metadata(&request.destination).await?.len();
         if actual != file.size {
-            return Err(P2pError::Unavailable(format!(
-                "librqbit: получено {actual} из {} байт",
+            return Err(P2pError::Unavailable(tr_format!("librqbit: получено {actual} из {} байт", "librqbit: received {actual} of {} bytes",
                 file.size
             )));
         }
@@ -638,7 +632,7 @@ async fn serve_torrent_stream(
         .clone()
         .stream(file.index)
         .await
-        .map_err(|e| P2pError::Unavailable(format!("librqbit: поток файла: {e:#}")))?;
+        .map_err(|e| P2pError::Unavailable(tr_format!("librqbit: поток файла: {e:#}", "librqbit: file stream: {e:#}")))?;
     let mut signature = [0u8; 4];
     let probe_result = tokio::time::timeout(
         STREAM_PROBE_TIMEOUT,
@@ -649,20 +643,18 @@ async fn serve_torrent_stream(
     match probe_result {
         Ok(Ok(Ok(_))) if &signature == expected => {}
         Ok(Ok(Ok(_))) => {
-            return Err(P2pError::Unavailable(format!(
-                "librqbit: выбранный файл не имеет сигнатуры {}",
+            return Err(P2pError::Unavailable(tr_format!("librqbit: выбранный файл не имеет сигнатуры {}", "librqbit: selected file is missing the {} signature",
                 String::from_utf8_lossy(expected)
             )));
         }
         Ok(Ok(Err(e))) => {
-            return Err(P2pError::Network(format!(
-                "librqbit: ошибка чтения первого куска: {e:#}"
+            return Err(P2pError::Network(tr_format!("librqbit: ошибка чтения первого куска: {e:#}", "librqbit: error reading the first piece: {e:#}"
             )));
         }
         Ok(Err(cancel_err)) => return Err(cancel_err),
         Err(_) => {
             return Err(P2pError::Timeout(
-                "librqbit: сиды не отдали первый кусок файла за 20 с".into(),
+                tr("librqbit: сиды не отдали первый кусок файла за 20 с", "librqbit: seeds didn't send the first piece within 20 s").into(),
             ));
         }
     }
@@ -706,12 +698,10 @@ async fn stream_read_exact(
     .await
     {
         Ok(Ok(Ok(_))) => Ok(bytes),
-        Ok(Ok(Err(e))) => Err(P2pError::Network(format!(
-            "librqbit: поток отдал не все байты: {e}"
+        Ok(Ok(Err(e))) => Err(P2pError::Network(tr_format!("librqbit: поток отдал не все байты: {e}", "librqbit: stream ended before all bytes arrived: {e}"
         ))),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err(P2pError::Timeout(format!(
-            "источник не отдал все {size} байт за {CUE_FILE_TIMEOUT:?}"
+        Err(_) => Err(P2pError::Timeout(tr_format!("источник не отдал все {size} байт за {CUE_FILE_TIMEOUT:?}", "source didn't deliver all {size} bytes within {CUE_FILE_TIMEOUT:?}"
         ))),
     }
 }
@@ -732,12 +722,11 @@ async fn fetch_torrent_bytes(
         biased;
         _ = cancel.cancelled() => return Err(P2pError::Cancelled),
         result = fetch => result
-            .map_err(|e| P2pError::Other(format!(".torrent: поток: {e}")))?
+            .map_err(|e| P2pError::Other(tr_format!(".torrent: поток: {e}", ".torrent: stream: {e}")))?
             .map_err(|e| P2pError::Network(format!(".torrent: {e}")))?,
     };
     if response.status != 200 {
-        return Err(P2pError::Unavailable(format!(
-            ".torrent: HTTP {} от {url}",
+        return Err(P2pError::Unavailable(tr_format!(".torrent: HTTP {} от {url}", ".torrent: HTTP {} from {url}",
             response.status
         )));
     }

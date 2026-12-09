@@ -629,7 +629,7 @@ impl Downloader {
         let msg = tr_format!("{} — жду, пока он заработает (Отменить — остановить)…", "{} — waiting to reconnect, then resuming (cancel — stop waiting)…",
             proxy.describe()
         );
-        self.log(format!("Внимание: {msg}"));
+        self.log(tr_format!("Внимание: {}", "warning: {}", msg));
         let saved = (self.p.stage.clone(), self.p.message.clone());
         self.p.stage = "wait".into();
         self.p.message = msg;
@@ -1920,7 +1920,11 @@ fn note_source(file: &Path, from: &str, url: &str, asked: &str) {
     if new {
         let _ = writeln!(
             f,
-            "\u{feff}Дата | Файл | Откуда | Ссылка | Что просили скачать"
+            "\u{feff}{}",
+            tr(
+                "Дата | Файл | Откуда | Ссылка | Что просили скачать",
+                "Date | File | Source | Link | Requested"
+            )
         );
     }
     let name = file
@@ -2180,8 +2184,9 @@ pub fn fetch_infos(
         }
         for (_, line) in rx.try_iter() {
             if let Some(m) = line.strip_prefix("ERROR: ") {
-                log(format!(
+                log(tr_format!(
                     "  пропускаю: {}",
+                    "  skipping: {}",
                     m.chars().take(160).collect::<String>()
                 ));
             }

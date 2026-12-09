@@ -13,6 +13,16 @@
       ? "bandcamp"
       : "youtube";
   const force = location.hash.includes("vgd-login");
+  // Тот же язык, что у страницы: background кладёт его в storage из GET /status.
+  let lang = (navigator.language || "en").toLowerCase().startsWith("ru") ? "ru" : "en";
+  try {
+    chrome.storage.local.get("vgdLang", (v) => {
+      if (v && (v.vgdLang === "ru" || v.vgdLang === "en")) lang = v.vgdLang;
+    });
+  } catch {
+    /* вне расширения */
+  }
+  const t = (ru, en) => (lang === "ru" ? ru : en);
 
   function say(text, ok) {
     const show = () => {
@@ -33,11 +43,15 @@
     chrome.runtime.sendMessage({ type: "vgd-cookies", service, force }, (res) => {
       if (chrome.runtime.lastError || !force || !res) return;
       const site = service === "youtube" ? "YouTube" : service === "soundcloud" ? "SoundCloud" : "Bandcamp";
-      if (res.state === "saved" && res.logged) say(`Вход в ${site} передан в Very Good Downloader ✓`, true);
-      else if (res.state === "saved") say(`Вы не вошли в ${site} в этом браузере — войдите и обновите страницу.`, false);
-      else if (res.state === "unwanted") say(`В программе вход в ${site} выключен — включите в «Настройки → аккаунты».`, false);
-      else if (res.state === "offline") say("Very Good Downloader не запущен — откройте программу и нажмите «войти через браузер» ещё раз.", false);
-      else say("Не удалось передать вход: " + (res.error || "ошибка"), false);
+      if (res.state === "saved" && res.logged)
+        say(t(`Вход в ${site} передан в Very Good Downloader ✓`, `Signed in to ${site} — sent to Very Good Downloader ✓`), true);
+      else if (res.state === "saved")
+        say(t(`Вы не вошли в ${site} в этом браузере — войдите и обновите страницу.`, `You're not signed in to ${site} in this browser — sign in and reload the page.`), false);
+      else if (res.state === "unwanted")
+        say(t(`В программе вход в ${site} выключен — включите в «Настройки → аккаунты».`, `Sign-in for ${site} is off in the app — enable it in "Settings → accounts".`), false);
+      else if (res.state === "offline")
+        say(t("Very Good Downloader не запущен — откройте программу и нажмите «войти через браузер» ещё раз.", "Very Good Downloader isn't running — open the app and click «browser sign-in» again."), false);
+      else say(t("Не удалось передать вход: ", "Couldn't pass the sign-in: ") + (res.error || t("ошибка", "error")), false);
     });
   } catch {
     // расширение перезагрузили — вкладка о нём не знает

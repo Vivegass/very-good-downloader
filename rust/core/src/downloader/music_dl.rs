@@ -1553,6 +1553,11 @@ impl Downloader {
         if let Ok(only) = std::env::var("VGD_ONLY_SOURCE") {
             queries.retain(|(k, _, _)| *k == only.as_str());
         }
+        // Deezer без личного ARL/своих фидов не пробуем: публичные фиды ARL мертвы,
+        // и каждый трек ждал бы их таймауты по 20–30 секунд до открытия breaker'а.
+        if !crate::accounts::active(&self.s, "deezer") {
+            queries.retain(|(k, _, _)| *k != "deezer");
+        }
         let mut last_err = String::from(tr("ничего похожего не нашлось", "no match found"));
         let mut tried = std::collections::HashSet::new();
         // «skipped» по заморозке уже говорили (не дублируем на второй quoted-запрос).
@@ -1863,13 +1868,13 @@ impl Downloader {
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m))
-                            if m.contains(crate::bandcamp_dl::PAID_SKIP_REASON) =>
+                            if m.contains(crate::bandcamp_dl::paid_skip_reason()) =>
                         {
                             self.log(tr_format!("«{}»: Bandcamp — {} — ищу дальше.", "«{}»: Bandcamp — {} — trying other sources.",
                                 want.display(),
-                                crate::bandcamp_dl::PAID_SKIP_REASON
+                                crate::bandcamp_dl::paid_skip_reason()
                             ));
-                            self.cascade(kind, "skipped", crate::bandcamp_dl::PAID_SKIP_REASON);
+                            self.cascade(kind, "skipped", crate::bandcamp_dl::paid_skip_reason());
                             last_err = m;
                         }
                         Err(DlError::Failed(m)) if is_network_error(&m) => {
@@ -2359,13 +2364,13 @@ impl Downloader {
     fn music_deezer_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
         fn dl(
             pool: &crate::deezer_dl::ArlPool,
-            q: &crate::deezer_dl::Query,
+            queries: &[crate::deezer_dl::Query],
             target: &Path,
             lossless: bool,
             logged: &std::cell::RefCell<Vec<String>>,
         ) -> Result<crate::deezer_dl::Downloaded, String> {
             // Журнал пула приходит колбеком без &mut self — копим и прокидываем после.
-            crate::deezer_dl::download_with(pool, q, target, lossless, &|m| {
+            crate::deezer_dl::download_with(pool, queries, target, lossless, &|m| {
                 logged.borrow_mut().push(m)
             })
         }
@@ -2401,15 +2406,12 @@ impl Downloader {
         // Личный ARL breaker не открывает: у пользователя свой канал, его отказ —
         // повод разобраться, а не молча пропустить источник.
         let guarded = own.is_empty();
-        for q in &queries {
-            match dl(pool, q, &target, lossless, &logged) {
-                Ok(d) => {
-                    crate::pool_breaker::record_success("deezer");
-                    got = Some(d);
-                    break;
-                }
-                Err(e) => err = e,
+        match dl(pool, &queries, &target, lossless, &logged) {
+            Ok(d) => {
+                crate::pool_breaker::record_success("deezer");
+                got = Some(d);
             }
+            Err(e) => err = e,
         }
         for m in logged.into_inner() {
             self.log(m);
@@ -3322,7 +3324,7 @@ impl Downloader {
             );
         }
         if paid_seen {
-            return fail(crate::bandcamp_dl::PAID_SKIP_REASON);
+            return fail(crate::bandcamp_dl::paid_skip_reason());
         }
         fail(last)
     }
@@ -5175,8 +5177,9 @@ fn high_order_steps(
     if crate::zvuk_dl::token_of(s).is_some() {
         out.push("zvuk");
     }
-    // Свой ARL — свой канал (breaker не открыт по определению).
-    if !s.deezer_arl.trim().is_empty() || !crate::pool_breaker::is_open("deezer") {
+    // Deezer — только с личным ARL или своими фидами (`VGD_DEEZER_FEEDS`): публичные
+    // фиды мертвы, и без токена каждый трек ждал бы их таймауты по 20–30 секунд.
+    if crate::accounts::active(s, "deezer") {
         out.push("deezer");
     }
     if crate::accounts::netease_ready(s)
@@ -5234,7 +5237,8 @@ fn hires_order_steps(
         out.push("netease"); // br=999: Hi-Res там, где он есть
     }
     out.push("bandcamp");
-    if !s.deezer_arl.trim().is_empty() || !crate::pool_breaker::is_open("deezer") {
+    // Deezer — только с личным ARL или своими фидами (публичные мертвы, см. high_order_steps).
+    if crate::accounts::active(s, "deezer") {
         out.push("deezer");
     }
     if yandex_ready {
@@ -5505,7 +5509,13 @@ mod tests {
     fn high_preset_routes_flac_echelons() {
         let _g = crate::pool_breaker::test_lock();
         crate::pool_breaker::reset_for_tests();
-        let s = Settings::default();
+        // Без личного ARL/своих фидов deezer не в каскаде: публичные фиды мертвы
+        // и вешали бы старт на таймауты по 20–30 секунд.
+        assert!(!high_order(&Settings::default()).contains(&"deezer"));
+        let s = Settings {
+            deezer_arl: "a".into(),
+            ..Settings::default()
+        };
         let order = high_order(&s);
         // Спринтеры (deezer/netease/bandcamp) идут до тяжеловесов (ia/hires).
         let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
@@ -5556,7 +5566,17 @@ mod tests {
         // Личный ARL / успех пул возвращают в маршрутизацию.
         crate::pool_breaker::record_success("deezer");
         crate::pool_breaker::record_success("hires");
+        // Без личного ARL deezer не возвращается даже после «успеха»:
+        // в каскаде он только с личным каналом (публичные фиды мертвы).
+        assert!(!high_order(&Settings::default()).contains(&"deezer"));
+        assert!(!hires_order(&Settings::default()).contains(&"deezer"));
+        // Личный ARL возвращает источник в оба каскада.
+        let s = Settings {
+            deezer_arl: "a".into(),
+            ..Settings::default()
+        };
         assert!(high_order(&s).contains(&"deezer"));
+        assert!(hires_order(&s).contains(&"deezer"));
         assert!(hires_order(&s).contains(&"hires"));
         crate::pool_breaker::reset_for_tests();
     }

@@ -232,7 +232,7 @@ impl App {
         let now = self.ctx.input(|i| i.time);
         SET_JUMP.with(|jump| {
             *jump.borrow_mut() = Some((
-                "аккаунты и доступ / вход в сервисы".into(),
+                format!("{} / {}", SettingsTab::Accounts.label(), tr("вход в сервисы", "sign-in")),
                 label.into(),
                 now,
                 false,
@@ -249,7 +249,7 @@ impl App {
             let now = ctx.input(|i| i.time);
             SET_JUMP.with(|jump| {
                 *jump.borrow_mut() = Some((
-                    "вид и обновления / интеграции".into(),
+                    format!("{} / {}", SettingsTab::Appearance.label(), tr("интеграции", "integrations")),
                     tr("расширение браузера", "browser extension").into(),
                     now,
                     false,
@@ -385,7 +385,7 @@ impl App {
                             if let Some((group, label)) = go {
                                 self.set_search.clear();
                                 self.settings_ui.active = Some(SettingsTab::from_group(&group));
-                                if group.contains("витрины") {
+                                if group.contains(tr("витрины только со списками треков", "tracklist-only services")) {
                                     self.settings_ui.lists_open = true;
                                 }
                                 let now = ctx.input(|i| i.time);
@@ -663,7 +663,7 @@ impl App {
                 None,
                 |ui| {
                     let options = vec![
-                        ("none".to_string(), tr("нет", "none").into()),
+                        ("none".to_string(), tr("нет", "off").into()),
                         ("h264".to_string(), "h.264".into()),
                         ("prores".to_string(), "prores".into()),
                     ];
@@ -899,11 +899,7 @@ impl App {
                     .drag_enabled(draggable)
                     .show(&mut list_ui, |ui, key| {
                         let excluded = custom && !included.contains(&key.as_str());
-                        let name = vgd::accounts::SOURCES
-                            .iter()
-                            .find(|(source, _)| source == key)
-                            .map(|(_, name)| name.to_lowercase())
-                            .unwrap_or_else(|| key.to_lowercase());
+                        let name = vgd::accounts::source_name(key).to_lowercase();
                         let p = pal();
                         let source_color = if excluded { p.faint } else { p.text };
                         ui.label(ui_kit::text(name, ui_kit::TextRole::Body).color(source_color));
@@ -1362,7 +1358,7 @@ impl App {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.s.lan_paired_token)
                                 .password(true)
-                                .hint_text("создаётся автоматически")
+                                .hint_text(tr("создаётся автоматически", "auto-generated"))
                                 .desired_width(160.0),
                         );
                     },
@@ -1568,12 +1564,12 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.s.slsk_password)
                             .password(true)
-                            .hint_text("пароль")
+                            .hint_text(tr("пароль", "password"))
                             .desired_width(100.0),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.s.slsk_username)
-                            .hint_text("логин")
+                            .hint_text(tr("логин", "login"))
                             .desired_width(100.0),
                     );
                 } else {
@@ -1886,7 +1882,7 @@ impl App {
             }
             if small_button(tr("папка", "folder"))
                 .show(ui)
-                .on_hover_text("копирует путь к папке extension в буфер обмена")
+                .on_hover_text(tr("копирует путь к папке extension в буфер обмена", "copies the extension folder path to the clipboard"))
                 .clicked()
             {
                 self.copy_extension_folder();
@@ -1923,7 +1919,7 @@ impl App {
         // обмена идёт адрес страницы расширений, а не путь (см. `install_extension`).
         if small_button(tr("папка", "folder"))
             .show(ui)
-            .on_hover_text("копирует путь к папке extension в буфер обмена")
+            .on_hover_text(tr("копирует путь к папке extension в буфер обмена", "copies the extension folder path to the clipboard"))
             .clicked()
         {
             self.copy_extension_folder();
@@ -2003,7 +1999,8 @@ impl App {
                 .inner_margin(margin(12.0, 8.0))
                 .show(ui, |ui| {
                     let firefox = name == "Firefox";
-                    let manual = name.contains("(вручную)");
+                    // Метка могла быть создана до смены языка — понимаем обе формы.
+                    let manual = name.contains("(вручную)") || name.contains("(manual");
                     let steps: &[&str] = if firefox {
                         &[
                             tr("1. подтвердите «добавить» в firefox;", "1. choose «add» in firefox;"),
@@ -2092,7 +2089,7 @@ impl App {
         };
         indexed_row(
             ui,
-            "приложение spotify",
+            tr("приложение spotify", "spotify app"),
             tr("кнопки скачивания в интерфейсе spotify через spicetify: аддон vgd.js сверяется со встроенным в программу и обновляется без переустановки всего spicetify; после обновления spotify кнопки возвращаются сами", "download buttons in spotify via spicetify: vgd.js is checked against the bundled add-on and updated without reinstalling spicetify; the buttons come back automatically after spotify updates"),
             Some(ui_kit::StatusBadge::new(kind, text)),
             |ui| {
@@ -2161,7 +2158,7 @@ impl App {
                         if index > 0 {
                             ui_kit::SettingCard::divider(ui);
                         }
-                        let label = account.name.to_lowercase();
+                        let label = vgd::accounts::account_name(account.key).to_lowercase();
                         indexed_row(
                             ui,
                             &label,

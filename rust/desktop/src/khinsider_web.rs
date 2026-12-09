@@ -73,8 +73,14 @@ fn start_agent() -> Result<Agent, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| tr_format!("не запустился агент khinsider: {e}", "couldn't start the khinsider agent: {e}"))?;
-    let stdin = child.stdin.take().ok_or("нет stdin")?;
-    let stdout = child.stdout.take().ok_or("нет stdout")?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or(tr("нет stdin", "no stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or(tr("нет stdout", "no stdout"))?;
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {

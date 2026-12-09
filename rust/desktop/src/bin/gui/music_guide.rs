@@ -76,9 +76,13 @@ pub(crate) fn readiness_banner(
     let mut event = BannerEvent::None;
     ui.horizontal(|ui| {
         ui.label(ui_kit::caption(
-            format!(
-                "источники: готовы {} из {} основных",
-                summary.ready, summary.total
+            vgd::i18n::trf(
+                "источники: готовы {n} из {total} основных",
+                "sources: {n} of {total} core ready",
+                &[
+                    ("n", &summary.ready.to_string()),
+                    ("total", &summary.total.to_string()),
+                ],
             ),
             ui_kit::CaptionTone::Muted,
         ));

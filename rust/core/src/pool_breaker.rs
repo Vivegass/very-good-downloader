@@ -20,11 +20,12 @@ pub const POOL_BREAKER_TTL: Duration = Duration::from_secs(20 * 60);
 pub const POOL_BREAKER_FAILS: u32 = 2;
 /// TTL breaker'а YouTube: анти-бот остывает дольше публичных пулов (15 минут).
 pub const YT_BREAKER_TTL: Duration = Duration::from_secs(15 * 60);
-/// TTL breaker'а NetEase (GD Studio): публичный шлюз после серии 503/429/
-/// таймаутов пропускается 5 минут — дальше каскад не ждёт его на каждом треке.
+/// TTL breaker'а NetEase (GD Studio): публичный шлюз после серии 5xx (включая
+/// Cloudflare 520–526)/429/таймаутов пропускается 5 минут — дальше каскад не ждёт
+/// его на каждом треке.
 pub const NETEASE_BREAKER_TTL: Duration = Duration::from_secs(5 * 60);
 /// Провалов подряд, после которых breaker NetEase открывается.
-pub const NETEASE_BREAKER_FAILS: u32 = 3;
+pub const NETEASE_BREAKER_FAILS: u32 = 2;
 /// Поиск/инфо дольше этого при живой сети — признак того, что YouTube тянет время.
 const YT_SLOW_HINT: Duration = Duration::from_secs(15);
 
@@ -200,19 +201,46 @@ pub fn reset_youtube() {
 
 // ---------- NetEase breaker (публичный GD Studio, без личной MUSIC_U) ----------
 
-/// Провал публичного GD-шлюза NetEase: ответ 503/429 или таймаут/сеть.
-/// Штатный «lossless не нашёлся вызвать сюда не должен» (это Ok(false)).
+/// Провал публичного GD-шлюза NetEase: 5xx (включая Cloudflare 520–526), 429 или
+/// таймаут/сеть. Штатный «lossless не нашёлся» вызвать сюда не должен (это Ok(false)).
 pub fn is_netease_death(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
     if e.contains("не нашл") || e.contains("не найден") || e.contains("не нашёлся")
     {
         return false;
     }
-    e.contains("503")
-        || e.contains("429")
-        || e.contains("timed out")
+    // Код из текста ошибки («ответил кодом 521», «ошибка шлюза (502)», «code 503»):
+    // 429 и весь диапазон 500..599 (в т.ч. Cloudflare 520–526) — смерть пула сразу.
+    if let Some(code) = netease_status(err) {
+        return code == 429 || (500..=599).contains(&code);
+    }
+    e.contains("timed out")
         || e.contains("timeout")
         || crate::net::is_network_error(err)
+}
+
+/// Код HTTP/шлюза из текста ошибки, если он там есть: маркеры ошибок GD и шлюзов,
+/// плюс агрегат пула «{шлюз}: 429» (код в хвосте после последнего двоеточия).
+fn netease_status(err: &str) -> Option<u16> {
+    let e = err.to_ascii_lowercase();
+    for marker in ["кодом ", "ошибка шлюза (", "шлюз отказал (", "code "] {
+        if let Some(i) = e.find(marker) {
+            let digits: String = e[i + marker.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(code) = digits.parse::<u16>() {
+                return Some(code);
+            }
+        }
+    }
+    if let Some(i) = e.rfind(": ") {
+        let tail = &e[i + 2..];
+        if tail.len() == 3 && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return tail.parse::<u16>().ok();
+        }
+    }
+    None
 }
 
 /// NetEase сейчас пропускается (публичный шлюз мёртв 5 минут).
@@ -472,10 +500,10 @@ mod tests {
         assert!(!is_yt_bot_error("сеть: Connection timed out"));
     }
 
-    /// NetEase: три смерти GD подряд открывают breaker на 5 минут; личная
+    /// NetEase: две смерти GD подряд открывают breaker на 5 минут; личная
     /// MUSIC_U и штатный «не нашёлся» его не двигают, успех сбрасывает счётчик.
     #[test]
-    fn netease_breaker_opens_after_three_deaths() {
+    fn netease_breaker_opens_after_two_deaths() {
         let _g = test_lock();
         reset_for_tests();
         assert_eq!(NETEASE_BREAKER_TTL, Duration::from_secs(5 * 60));
@@ -490,13 +518,12 @@ mod tests {
         record_netease_failure("на шлюзах NetEase lossless не нашёлся", false);
         record_netease_failure("на шлюзах NetEase lossless не нашёлся", false);
         assert!(!netease_is_open(), "«не нашёлся» — это работа поиска");
-        // Два 503 подряд ещё не открывают, третий — открывает.
+        // Один провал ещё не открывает, второй — открывает.
         record_netease_failure("gdstudio ответил кодом 503", false);
+        assert!(!netease_is_open(), "один провал ещё не открывает");
         record_netease_failure("сеть: timed out", false);
-        assert!(!netease_is_open(), "два провала ещё не открывают");
-        record_netease_failure("gdstudio ответил кодом 429", false);
-        assert!(netease_is_open(), "три смерти подряд — breaker открыт");
-        // Успех сбрасывает счётчик: снова нужно три подряд.
+        assert!(netease_is_open(), "две смерти подряд — breaker открыт");
+        // Успех сбрасывает счётчик: снова нужно две подряд.
         record_netease_success();
         assert!(!netease_is_open());
         record_netease_failure("gdstudio ответил кодом 503", false);
@@ -504,14 +531,26 @@ mod tests {
         reset_for_tests();
     }
 
-    /// Классификация смертей GD: 503/429/таймаут — да, поиск — нет.
+    /// Классификация смертей GD: 429 и весь 5xx (включая Cloudflare 520–526) —
+    /// да, поиск/штатный отказ — нет.
     #[test]
     fn netease_death_classification() {
         assert!(is_netease_death("gdstudio ответил кодом 503"));
         assert!(is_netease_death("gdstudio ответил кодом 429"));
+        assert!(is_netease_death("gdstudio ответил кодом 521"));
+        assert!(is_netease_death("gdstudio ответил кодом 520"));
+        assert!(is_netease_death("gdstudio ответил кодом 522"));
+        assert!(is_netease_death("gdstudio ответил кодом 524"));
+        assert!(is_netease_death("gdstudio ответил кодом 526"));
+        assert!(is_netease_death("ошибка шлюза (502)"));
+        assert!(is_netease_death("ошибка шлюза (code 504)"));
+        assert!(is_netease_death("https://gw.x: 429"));
         assert!(is_netease_death("сеть: timed out"));
         assert!(!is_netease_death("на шлюзах NetEase lossless не нашёлся"));
         assert!(!is_netease_death("gdstudio отдал html вместо json"));
+        // Клиентские коды без 429 — «здесь нет», а не смерть пула.
+        assert!(!is_netease_death("gdstudio ответил кодом 404"));
+        assert!(!is_netease_death("отказ шлюза (code 401)"));
         let _g = test_lock();
         reset_for_tests();
     }

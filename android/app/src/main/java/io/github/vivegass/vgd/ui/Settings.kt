@@ -308,7 +308,7 @@ fun SettingsContent(
     }
     val dark = MaterialTheme.colorScheme.isDark()
     val ctx = LocalContext.current
-    VgdScaffold(title = "Настройки", bottomBar = nav) { inner ->
+    VgdScaffold(title = T("Настройки", "Settings"), bottomBar = nav) { inner ->
         CompositionLocalProvider(LocalGroupFilter provides query) {
         LazyColumn(
             contentPadding = PaddingValues(top = inner.calculateTopPadding(), bottom = inner.calculateBottomPadding() + 24.dp),
@@ -331,7 +331,7 @@ fun SettingsContent(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    listOf("all" to "Все", "save" to "Сохранение", "video" to "Видео", "music" to "Музыка", "accounts" to "Аккаунты", "system" to "Система").forEach { (key, label) ->
+                    listOf("all" to T("Все", "All"), "save" to T("Сохранение", "Saving"), "video" to T("Видео", "Video"), "music" to T("Музыка", "Music"), "accounts" to T("Аккаунты", "Accounts"), "system" to T("Система", "System")).forEach { (key, label) ->
                         FilterChip(selected = category == key, onClick = { category = key }, label = { Text(label) })
                     }
                 }
@@ -343,11 +343,11 @@ fun SettingsContent(
             if (shown("save")) item(key = "save") {
                 Group(T("Сохранение", "Saving")) {
                     nav(T("Папка", "Folder"), value = shortPath(o.optString("out_dir")), icon = Icons.Rounded.Folder, tint = Tint.BLUE) { h.pickFolder() }
-                    toggle("Плейлисты и каналы целиком", o.optBoolean("playlist", true), icon = Icons.Rounded.PlaylistPlay, tint = Tint.PURPLE) { v -> save { it.put("playlist", v) } }
-                    toggle("Раскладывать по папкам", o.optBoolean("sort"), "Тема / Канал", Icons.Rounded.FolderSpecial, Tint.ORANGE) { v -> save { it.put("sort", v) } }
+                    toggle(T("Плейлисты и каналы целиком", "Full playlists and channels"), o.optBoolean("playlist", true), icon = Icons.Rounded.PlaylistPlay, tint = Tint.PURPLE) { v -> save { it.put("playlist", v) } }
+                    toggle(T("Раскладывать по папкам", "Sort into folders"), o.optBoolean("sort"), T("Тема / Канал", "Category / channel"), Icons.Rounded.FolderSpecial, Tint.ORANGE) { v -> save { it.put("sort", v) } }
                     nav(T("Разложить папку", "Organize folder"), subtitle = T("По «Тема / Канал» — сначала покажу план", "By «Category / channel» — preview the moves first"), icon = Icons.Rounded.AutoFixHigh, tint = Tint.INDIGO) { h.sortFolder() }
                     nav(T("Категории", "Categories"), subtitle = T("Ключевые слова тем", "Category keywords"), icon = Icons.Rounded.Category, tint = Tint.ORANGE) { h.topics() }
-                    toggle("Файл «_откуда скачано.txt»", o.optBoolean("source_log", true), "Ссылки рядом с файлами", Icons.Rounded.Description, Tint.GRAY) { v -> save { it.put("source_log", v) } }
+                    toggle(T("Файл «_откуда скачано.txt»", "«_откуда скачано.txt» report"), o.optBoolean("source_log", true), T("Ссылки рядом с файлами", "Save source links alongside files"), Icons.Rounded.Description, Tint.GRAY) { v -> save { it.put("source_log", v) } }
                 }
             }
             if (shown("video")) item(key = "video") {
@@ -366,12 +366,12 @@ fun SettingsContent(
                             )
                         }
                     }
-                    toggle("Копия H.264", h264, icon = Icons.Rounded.Movie, tint = Tint.PINK) { v -> save { it.put("edit", if (v) "h264" else "none") } }
-                    toggle("Вместо оригинала", o.optBoolean("edit_replace"), "MKV не остаётся", Icons.Rounded.SwapHoriz, Tint.ORANGE, enabled = h264) { v -> save { it.put("edit_replace", v) } }
-                    toggle("Субтитры", o.optBoolean("subs"), o.optString("sub_langs", "ru,en").replace(",", ", "), Icons.Rounded.Subtitles, Tint.GRAY) { v -> save { it.put("subs", v) } }
-                    toggle("Обложка рядом с видео", o.optBoolean("thumbnail", true), icon = Icons.Rounded.Image, tint = Tint.TEAL) { v -> save { it.put("thumbnail", v) } }
-                    toggle("Вырезать спонсорские вставки", o.optBoolean("sponsorblock"), "SponsorBlock", Icons.Rounded.ContentCut, Tint.GREEN) { v -> save { it.put("sponsorblock", v) } }
-                    toggle("Разбивать по главам", o.optBoolean("split_chapters"), icon = Icons.Rounded.ViewAgenda, tint = Tint.INDIGO) { v -> save { it.put("split_chapters", v) } }
+                    toggle(T("Копия H.264", "H.264 copy"), h264, icon = Icons.Rounded.Movie, tint = Tint.PINK) { v -> save { it.put("edit", if (v) "h264" else "none") } }
+                    toggle(T("Вместо оригинала", "Replace original"), o.optBoolean("edit_replace"), T("MKV не остаётся", "Don't keep the MKV"), Icons.Rounded.SwapHoriz, Tint.ORANGE, enabled = h264) { v -> save { it.put("edit_replace", v) } }
+                    toggle(T("Субтитры", "Subtitles"), o.optBoolean("subs"), o.optString("sub_langs", "ru,en").replace(",", ", "), Icons.Rounded.Subtitles, Tint.GRAY) { v -> save { it.put("subs", v) } }
+                    toggle(T("Обложка рядом с видео", "Save thumbnail next to video"), o.optBoolean("thumbnail", true), icon = Icons.Rounded.Image, tint = Tint.TEAL) { v -> save { it.put("thumbnail", v) } }
+                    toggle(T("Вырезать спонсорские вставки", "Cut sponsored segments"), o.optBoolean("sponsorblock"), "SponsorBlock", Icons.Rounded.ContentCut, Tint.GREEN) { v -> save { it.put("sponsorblock", v) } }
+                    toggle(T("Разбивать по главам", "Split by chapter"), o.optBoolean("split_chapters"), icon = Icons.Rounded.ViewAgenda, tint = Tint.INDIGO) { v -> save { it.put("split_chapters", v) } }
                 }
             }
             if (shown("music")) item(key = "music") {
@@ -386,12 +386,12 @@ fun SettingsContent(
                     custom("Свой порядок источников порядок источник отключение deezer arl токен flac netease music_u звук zvuk " + SOURCES.joinToString(" ") { "${it.first} ${it.second}" }) {
                         SourcePriorityCard(o, env, ::save)
                     }
-                    toggle("Номер трека в имени файла", o.optBoolean("music_numbers", true), icon = Icons.Rounded.FormatListNumbered, tint = Tint.BLUE) { v -> save { it.put("music_numbers", v) } }
-                    toggle("Тексты песен", o.optBoolean("lyrics"), "LRCLIB, с таймингом — .lrc рядом", Icons.Rounded.Lyrics, Tint.TEAL) { v -> save { it.put("lyrics", v) } }
-                    toggle("Искать замену недоступным", replace, "На YouTube Music, SoundCloud и других", Icons.Rounded.FindReplace, Tint.ORANGE) { v -> save { it.put("music_no_replace", !v) } }
-                    toggle("Замены — в отдельную папку", o.optBoolean("music_replace_dir"), "«_из других мест»", Icons.Rounded.DriveFileMove, Tint.GRAY, enabled = replace) { v -> save { it.put("music_replace_dir", v) } }
-                    toggle("Проверять замену по звуку", o.optBoolean("music_verify", true), "Сравнение с образцом Deezer", Icons.Rounded.GraphicEq, Tint.PURPLE) { v -> save { it.put("music_verify", v) } }
-                    toggle("Отсеивать фейковый FLAC", o.optBoolean("music_anti_fake_flac", true), "Проверка спектра против апскейла из MP3", Icons.Rounded.GraphicEq, Tint.GREEN) { v -> save { it.put("music_anti_fake_flac", v) } }
+                    toggle(T("Номер трека в имени файла", "Track number in filename"), o.optBoolean("music_numbers", true), icon = Icons.Rounded.FormatListNumbered, tint = Tint.BLUE) { v -> save { it.put("music_numbers", v) } }
+                    toggle(T("Тексты песен", "Lyrics"), o.optBoolean("lyrics"), T("LRCLIB, с таймингом — .lrc рядом", "LRCLIB, synced lyrics — save a .lrc alongside the file"), Icons.Rounded.Lyrics, Tint.TEAL) { v -> save { it.put("lyrics", v) } }
+                    toggle(T("Искать замену недоступным", "Find replacements"), replace, T("На YouTube Music, SoundCloud и других", "On YouTube Music, SoundCloud and other services"), Icons.Rounded.FindReplace, Tint.ORANGE) { v -> save { it.put("music_no_replace", !v) } }
+                    toggle(T("Замены — в отдельную папку", "Replacements — separate folder"), o.optBoolean("music_replace_dir"), "«_из других мест»", Icons.Rounded.DriveFileMove, Tint.GRAY, enabled = replace) { v -> save { it.put("music_replace_dir", v) } }
+                    toggle(T("Проверять замену по звуку", "Verify replacement audio"), o.optBoolean("music_verify", true), T("Сравнение с образцом Deezer", "Compare with the Deezer reference"), Icons.Rounded.GraphicEq, Tint.PURPLE) { v -> save { it.put("music_verify", v) } }
+                    toggle(T("Отсеивать фейковый FLAC", "Reject fake lossless"), o.optBoolean("music_anti_fake_flac", true), T("Проверка спектра против апскейла из MP3", "Checks the spectrum for audio upscaled from MP3"), Icons.Rounded.GraphicEq, Tint.GREEN) { v -> save { it.put("music_anti_fake_flac", v) } }
                 }
             }
             if (shown("accounts")) item(key = "accounts") {
@@ -423,7 +423,7 @@ fun SettingsContent(
                         h.yandex()
                     }
                     if (env.yaLogged) {
-                        toggle("Звук прямо с Яндекса", o.optBoolean("yandex_acc"), "FLAC и поиск замены там") { v -> save { it.put("yandex_acc", v) } }
+                        toggle(T("Звук прямо с Яндекса", "Direct Yandex audio"), o.optBoolean("yandex_acc"), T("FLAC и поиск замены там", "FLAC and replacement search on Yandex")) { v -> save { it.put("yandex_acc", v) } }
                     }
                     nav(
                         T("YouTube и YouTube Music", "YouTube and YouTube Music"),
@@ -433,7 +433,7 @@ fun SettingsContent(
                         tint = Tint.RED,
                     ) { sheet = "youtube" }
                     if (env.ytLogged) {
-                        toggle("Музыка от аккаунта YouTube", o.optBoolean("ytm_acc"), "С Premium — AAC 256 kbps, поиск там первым") { v -> save { it.put("ytm_acc", v) } }
+                        toggle(T("Музыка от аккаунта YouTube", "YouTube account for music"), o.optBoolean("ytm_acc"), T("С Premium — AAC 256 kbps, поиск там первым", "With Premium — AAC 256 kbps, search here first")) { v -> save { it.put("ytm_acc", v) } }
                     }
                     nav(
                         "SoundCloud",
@@ -443,7 +443,7 @@ fun SettingsContent(
                         tint = Tint.ORANGE,
                     ) { h.soundcloud() }
                     if (env.scLogged) {
-                        toggle("Музыка от аккаунта SoundCloud", o.optBoolean("sc_acc"), "Поиск там первым") { v -> save { it.put("sc_acc", v) } }
+                        toggle(T("Музыка от аккаунта SoundCloud", "SoundCloud account for music"), o.optBoolean("sc_acc"), T("Поиск там первым", "Search here first")) { v -> save { it.put("sc_acc", v) } }
                     }
                     nav(
                         "Bandcamp",
@@ -1325,7 +1325,7 @@ private fun TorznabDialog(
         checkResult = null
         scope.launch(Dispatchers.IO) {
             val result = try {
-                "Проверено: " + io.github.vivegass.vgd.core.torznabCheck(u, key.trim())
+                T("Проверено: ", "Checked: ") + io.github.vivegass.vgd.core.torznabCheck(u, key.trim())
             } catch (e: Throwable) {
                 e.text()
             }
@@ -1393,7 +1393,14 @@ private fun LanSheet(
     var code by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (paired) "Компьютер: ${o.optString("lan_device_name").ifBlank { "пк" }}" else T("Компьютер по сети", "PC bridge")) },
+        title = {
+            Text(
+                if (paired) T(
+                    "Компьютер: ${o.optString("lan_device_name").ifBlank { "пк" }}",
+                    "Computer: ${o.optString("lan_device_name").ifBlank { "PC" }}",
+                ) else T("Компьютер по сети", "PC bridge"),
+            )
+        },
         text = {
             Column(
                 Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
@@ -1493,7 +1500,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
                 saveSettingsJson(o.toString())
                 Vgd.coreOrNull()?.reloadSettings()
             } catch (e: Throwable) {
-                Vgd.addLog("Ошибка: настройки: ${e.text()}")
+                Vgd.addLog(T("Ошибка: настройки: ", "Error: settings: ") + e.text())
             }
         }
     }
@@ -1563,7 +1570,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
             useCookies()
             runCatching { accountSaveNetscape("youtube", cookies.readText()) }
             env = accounts()
-            Vgd.addLog("YouTube: cookies.txt загружен" + if (env.ytLogged) " — вход для музыки тоже" else "")
+            Vgd.addLog(T("YouTube: cookies.txt загружен", "YouTube: cookies.txt loaded") + if (env.ytLogged) T(" — вход для музыки тоже", " — music sign-in too") else "")
         } catch (e: Exception) {
             Vgd.addLog(T("Ошибка: cookies.txt: ${e.text()}", "Error: cookies.txt: ${e.text()}"))
         }

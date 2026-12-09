@@ -6,7 +6,7 @@
   },
   "main.nav.subs": {
     "ru": "подписки",
-    "en": "subscriptions",
+    "en": "subs",
     "where": "vgd-gui.rs"
   },
   "main.nav.log": {
@@ -451,12 +451,12 @@
   },
   "main.editor.row.preset.tip": {
     "ru": "набор настроек, сохранённый в «настройки → пресеты». «обычные» — текущие настройки программы.",
-    "en": "choose a preset saved under settings → presets. \"default\" uses the current app settings.",
+    "en": "a settings set saved in «settings → presets». «general» — the app's current settings.",
     "where": "vgd-gui.rs"
   },
   "main.editor.preset.default": {
     "ru": "обычные",
-    "en": "default",
+    "en": "general",
     "where": "vgd-gui.rs"
   },
   "main.editor.row.music_format": {
@@ -481,12 +481,12 @@
   },
   "main.editor.row.fps": {
     "ru": "макс. fps",
-    "en": "max. FPS",
+    "en": "max fps",
     "where": "vgd-gui.rs"
   },
   "main.editor.row.edit": {
     "ru": "для монтажа",
-    "en": "editing copy",
+    "en": "for editing",
     "where": "vgd-gui.rs"
   },
   "main.editor.edit.instead": {
@@ -496,7 +496,7 @@
   },
   "main.editor.edit.none": {
     "ru": "нет",
-    "en": "none",
+    "en": "off",
     "where": "vgd-gui.rs, gui/settings_ui.rs"
   },
   "main.editor.folder.reset": {
@@ -2861,7 +2861,7 @@
   },
   "settings.theme.sandbox.nav.subs": {
     "ru": "подписки",
-    "en": "subscriptions",
+    "en": "subs",
     "where": "appearance.rs"
   },
   "settings.theme.sandbox.nav.journal": {
@@ -2885,8 +2885,8 @@
     "where": "ui_kit.rs"
   },
   "guide.banner.ready": {
-    "ru": "источники: готовы {ready} из {total} основных",
-    "en": "sources: {ready} of {total} main sources ready",
+    "ru": "источники: готовы {n} из {total} основных",
+    "en": "sources: {n} of {total} core ready",
     "where": "music_guide.rs"
   },
   "guide.banner.link": {

@@ -156,7 +156,10 @@
   /** Отправить треки в программу вместе со ссылками на звук из VK. */
   async function sendVk(name, tracks, btn, diag) {
     btn?.classList.add("vgd-busy");
-    VGD.toast(tracks.length === 1 ? "беру трек из VK…" : `беру ${tracks.length} треков из VK…`, "wait");
+    VGD.toast(
+      tracks.length === 1 ? VGD.t("беру трек из VK…", "getting the track from VK…") : VGD.t(`беру ${tracks.length} треков из VK…`, `getting ${tracks.length} tracks from VK…`),
+      "wait"
+    );
     const need = tracks.filter((t) => !t.url);
     const { found, diag: d2 } = need.length ? await resolveStreams(need) : { found: {} };
     btn?.classList.remove("vgd-busy");
@@ -260,10 +263,10 @@
     if (b && group && b.parentElement === group) return;
     if (b && !group) return;
     if (!b) {
-      b = vkButton("vgd-vk-row", "Скачать трек в Very Good Downloader", (btn) => {
+      b = vkButton("vgd-vk-row", VGD.t("Скачать трек в Very Good Downloader", "Download track with Very Good Downloader"), (btn) => {
         const t = rowTrack(row);
         if (t) sendVk(t.title, [t], btn, { row: row.dataset.vgdAudio ? "react" : row.getAttribute("data-audio") ? "data-audio" : "text" });
-        else VGD.toast("не понял, что это за трек", "err");
+        else VGD.toast(VGD.t("не понял, что это за трек", "couldn't identify the track"), "err");
       });
     }
     if (group) {
@@ -291,18 +294,18 @@
       });
       m.appendChild(it);
     };
-    item("Скачать плейлист", () => downloadPlaylist(btn, head));
-    item("Скачать обложку", () => {
+    item(VGD.t("Скачать плейлист", "Download playlist"), () => downloadPlaylist(btn, head));
+    item(VGD.t("Скачать обложку", "Download cover"), () => {
       const root = head.closest('[class*="AudioListHeader"], [class*="AudioListBoxHeader"], [class*="AudioListModalHeader"], [data-testid*="Header"]') || head.parentElement;
       const img = root && [...root.querySelectorAll("img")].sort((x, y) => y.naturalWidth - x.naturalWidth)[0];
       const bg = root && [...root.querySelectorAll("[style*='background-image']")].map((el) => /url\(["']?([^"')]+)/.exec(el.style.backgroundImage)?.[1]).find(Boolean);
       const src = img?.src || bg;
-      if (!src) return VGD.toast("обложку не нашёл", "err");
+      if (!src) return VGD.toast(VGD.t("обложку не нашёл", "cover not found"), "err");
       chrome.runtime.sendMessage({ type: "vgd-save-file", url: src, name: `${playlistName(head)}.jpg` }, (r) =>
-        VGD.toast(r && r.ok ? "обложка сохранена в «Загрузки»" : "не удалось сохранить обложку", r && r.ok ? "ok" : "err")
+        VGD.toast(r && r.ok ? VGD.t("обложка сохранена в «Загрузки»", "cover saved to Downloads") : VGD.t("не удалось сохранить обложку", "couldn't save the cover"), r && r.ok ? "ok" : "err")
       );
     });
-    item("Скачать список треков (.txt)", async () => {
+    item(VGD.t("Скачать список треков (.txt)", "Download track list (.txt)"), async () => {
       const scope = listScope(head);
       await loadAll(scope);
       const tracks = collect(scope);
@@ -331,7 +334,7 @@
     const row = headRow(head);
     const siblings = [...row.querySelectorAll(":scope > button, :scope > [role='button'], :scope > a")];
     const ref = siblings[siblings.length - 1];
-    const b = vkButton("vgd-vk-head vgd-vk-hb", "Скачать в Very Good Downloader", (btn) => headMenu(btn, head));
+    const b = vkButton("vgd-vk-head vgd-vk-hb", VGD.t("Скачать в Very Good Downloader", "Download with Very Good Downloader"), (btn) => headMenu(btn, head));
     if (ref) {
       // Та же белая круглая кнопка, что и соседние: берём их классы, внутри — наша стрелка.
       b.className = `${ref.className} vgd-vk-hb vgd-vk-native`;
@@ -350,12 +353,12 @@
     const name = (document.querySelector("h1, [class*='ArtistHeader'] [class*='itle']")?.textContent || "").trim();
     const b = vkButton(
       "vgd-vk-head vgd-vk-artist",
-      "Скачать всю дискографию в Very Good Downloader",
+      VGD.t("Скачать всю дискографию в Very Good Downloader", "Download the full discography with Very Good Downloader"),
       (btn) => {
-        if (!name) return VGD.toast("не понял имя исполнителя", "err");
-        VGD.sendUrl(`https://www.deezer.com/search/${encodeURIComponent(name)}#vgd-discography`, btn, `дискография «${name}»`);
+        if (!name) return VGD.toast(VGD.t("не понял имя исполнителя", "couldn't read the artist name"), "err");
+        VGD.sendUrl(`https://www.deezer.com/search/${encodeURIComponent(name)}#vgd-discography`, btn, VGD.t(`дискография «${name}»`, `discography «${name}»`));
       },
-      "Дискография"
+      VGD.t("Дискография", "Discography")
     );
     listen.insertAdjacentElement("afterend", b);
   }

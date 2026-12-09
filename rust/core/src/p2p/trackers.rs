@@ -35,6 +35,8 @@ use crate::query::{
     normalize_query,
 };
 use crate::settings::Settings;
+use crate::i18n::tr;
+use crate::tr_format;
 
 /// Каталог «Music» у apibay (PirateBay).
 const TPB_CATEGORY_MUSIC: u64 = 100;
@@ -210,7 +212,7 @@ pub fn search_trackers(query: &str, timeout: Duration) -> Result<Vec<TrackerHit>
             if remaining(deadline).is_none() {
                 break; // бюджет исчерпан
             }
-            debug!(variant = %variant, "запрос расширен через MusicBrainz");
+            debug!(variant = %variant, "{}", tr("запрос расширен через MusicBrainz", "expanded search with MusicBrainz"));
             out.extend(search_nyaa(&variant, deadline, true));
             out.extend(search_apibay(&variant, deadline));
         }
@@ -372,9 +374,9 @@ fn search_nyaa(query: &str, deadline: Instant, primary_only: bool) -> Vec<Tracke
                 if body.contains("<item") {
                     return parse_nyaa_rss(&body);
                 }
-                debug!(mirror = %mirror, "nyaa: ответ без <item>");
+                debug!(mirror = %mirror, "{}", tr("nyaa: ответ без <item>", "Nyaa: no <item> in response"));
             }
-            Ok(response) => debug!(mirror = %mirror, status = response.status, "nyaa: не RSS"),
+            Ok(response) => debug!(mirror = %mirror, status = response.status, "{}", tr("nyaa: не RSS", "Nyaa: not RSS")),
             Err(e) => debug!(mirror = %mirror, error = %e, "nyaa unavailable"),
         }
     }
@@ -526,7 +528,7 @@ pub async fn search_torznab(
         ))
     })
     .await
-    .map_err(|e| P2pError::Other(format!("Torznab: поток поиска: {e}")))?
+    .map_err(|e| P2pError::Other(tr_format!("Torznab: поток поиска: {e}", "Torznab: search thread: {e}")))?
 }
 
 fn search_torznab_blocking(
@@ -556,8 +558,8 @@ fn search_torznab_blocking(
                     break; // первый непустой вариант запроса достаточен
                 }
             }
-            Ok(response) => debug!(status = response.status, "torznab: не 200"),
-            Err(e) => debug!(error = %e, "torznab недоступен"),
+            Ok(response) => debug!(status = response.status, "{}", tr("torznab: не 200", "Torznab: status other than 200")),
+            Err(e) => debug!(error = %e, "{}", tr("torznab недоступен", "Torznab unavailable")),
         }
     }
     out
@@ -699,13 +701,14 @@ fn search_bitsearch(query: &str, deadline: Instant) -> Vec<TrackerHit> {
         .timeout(timeout.as_secs().max(1))
         .send()
     else {
-        debug!("bitsearch недоступен — fallback пропущен");
+        debug!("{}", tr("bitsearch недоступен — fallback пропущен", "Bitsearch unavailable — skipping fallback"));
         return vec![];
     };
     if response.status != 200 {
         debug!(
             status = response.status,
-            "bitsearch: не 200 — fallback пропущен"
+            "{}",
+            tr("bitsearch: не 200 — fallback пропущен", "Bitsearch: status other than 200 — skipping fallback")
         );
         return vec![];
     }

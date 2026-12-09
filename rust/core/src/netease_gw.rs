@@ -301,7 +301,8 @@ pub fn download_lossless(
         .unwrap_or(false);
     // Личная конфигурация (своя cookie или свой список шлюзов) breaker не открывает.
     let personal = cookie.is_some() || override_gw;
-    // Публичный GD мёртв (серия 503/429/таймаутов): мгновенный пропуск без сети.
+    // Публичный GD мёртв (серия 5xx (в т.ч. Cloudflare 520–526)/429/таймаутов):
+    // мгновенный пропуск без сети.
     if !personal && crate::pool_breaker::netease_is_open() {
         return Err("публичный NetEase (gdstudio) недоступен — пропускаю источник".into());
     }

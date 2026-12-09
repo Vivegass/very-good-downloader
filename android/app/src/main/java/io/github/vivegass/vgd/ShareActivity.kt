@@ -61,7 +61,7 @@ class ShareActivity : ComponentActivity() {
                         title = { Text(T("Скачать музыку", "Download music")) },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf("high" to "Высокий", "medium" to "Средний", "hi_res" to "Hi-Res").forEach { (key, label) ->
+                                listOf("high" to T("Высокий", "High"), "medium" to T("Средний", "Medium"), "hi_res" to "Hi-Res").forEach { (key, label) ->
                                     KitButton(label, { addMusic(url, key) }, modifier = Modifier.fillMaxWidth())
                                 }
                                 if (paired) {

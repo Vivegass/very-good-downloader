@@ -11,3 +11,13 @@ android/gradle-out.txt
 android/gradle-err.txt
 .release-tools/gh/
 .release-tools/gh.zip
+
+# локальные черновики и бенчмарки (файлы не удалять — просто не индексировать)
+bench_100/
+bench_out/
+/log.txt
+/1.md
+/4kdownloader.md
+/bandcamp.md
+target*/
+.swarm*/

@@ -1,5 +1,103 @@
 # Changelog
 
+Версии `1.18` и `1.19` отдельными релизами не публиковались: всё, что для них готовилось,
+вошло в юбилейный **`2.0.0`**. Полный релиз-ноут для GitHub Releases (и окна «что нового»)
+лежит в [docs/RELEASE_2.0.0.md](docs/RELEASE_2.0.0.md).
+
+Versions `1.18` and `1.19` were never shipped as separate releases: everything prepared for them
+landed in the anniversary **`2.0.0`**. The full release note for GitHub Releases (and the in-app
+"what's new" window) lives in [docs/RELEASE_2.0.0.md](docs/RELEASE_2.0.0.md).
+
+## [2.0.0] - 2026-12-09
+
+### Русский
+
+#### Добавлено
+
+- **Главный экран `Видео | Музыка`** и три объективных пресета качества музыки — `Средний`, `Высокий`, `Hi-Res` (плюс `Свой` при включённом собственном порядке источников). Пресеты откалиброваны на прогоне 100 реальных треков по всем источникам (`bench_100/`).
+- **Турнир `Hi-Res` 24-bit**: опрос всех lossless-сетей, проверка младших бит PCM (`s32le`-детектор фейкового 24-bit padding) и ВЧ-спектра выше 23 кГц, ранжирование `24/192 > 24/96 > 16/44.1`, ранний выход на честных 24 битах при ≥ 88,2 кГц, автоматическая уборка временных файлов проигравших.
+- **Шесть новых источников музыки** (всего 16): `Internet Archive` (только проверенные lossless-оригиналы, ±7 с, алиасы MusicBrainz), `KHInsider` (встроенный анти-Cloudflare WebView-агент, кеш состояния, паузы 1,2–2,0 с), `NetEase` (бесплатный FLAC-шлюз GD Studio, `br ≥ 740` + `fLaC`), `Звук` (прямой DRM-free FLAC по токену), `Bandcamp` ($0 и купленные FLAC, синхронизация кук), `Hitmoz` (мгновенный MP3 из коробки, четыре зеркала).
+- **Нативная поддержка `Torznab` (Prowlarr / Jackett)** в интерфейсе ПК и Android: адрес, API-ключ, несколько эндпоинтов, кнопка «проверить» с caps-проверкой, override через `VGD_TORZNAB_URL` / `VGD_TORZNAB_KEY`; опциональный DHT-фоллбэк (BitSearch).
+- **Виртуальная нарезка `CUE + FLAC/WV/APE`** на лету через P2P Range-стриминг: скачивается только сам CUE (до 4 МБ), дальше — нужный фрагмент образа; кодировки UTF-8 / Windows-1251 / Shift-JIS; длительность ±3 с.
+- **Авто-упаковка `WAV → FLAC`** без изменения разрядности и частоты.
+- **Лаборатория честности звука**: спектральный анти-фейк FLAC/WAV (2–3 окна по 4 с, FFT 8192, поиск «кирпичной стены» 14,5–20,5 кГц) и универсальный кэшируемый акустический `fingerprint` с каскадом эталонов `Spotify Embed / Bandcamp / SoundCloud → Deezer → iTunes → ленивый нативный поток ВК/Яндекс`.
+- **Строгий фильтр непрошеных фитов, ремиксов и каверов** с опцией «фиты, ремиксы и каверы» (`allow_variants`).
+- **Языковой буст каскада** (`Кириллица / CJK / Global`) и режим **«Оригинал без цензуры»** для русскоязычных релизов (`prefer_uncensored`).
+- **Селективный прокси по доменам** (`proxy_mode`: `auto_selective` / `global` / `direct`, `proxy_hosts`): прямой P2P для пиров Soulseek и РФ-сервисов, прокси для YouTube / SoundCloud / Spotify / Deezer / archive.org / KHInsider / Bandcamp; отдельный SOCKS5 для P2P (`p2p_socks`).
+- **`mweb`-профиль YouTube** и опциональный `yt_po_token`.
+- **Circuit Breakers** для пулов шлюзов (20 мин после двух сбоев), YouTube (15 мин при анти-бот ответе или двух медленных поисках) и NetEase (5 мин после трёх сбоев).
+- **LAN QR-мост «ПК ↔ Android» (`vgd://pair`)**: одноразовый код на 120 с, `AES-256-GCM` (ключ `SHA-256(токен)`, 12-байтный nonce, AAD `vgd-lan-sync-v1`), перенос 16 настроек и 5 файлов аккаунтов, сканирование обычной системной камерой, встроенный сканер, кнопка «Отправить на ПК» в меню «Поделиться» Android.
+- **Умный архив и перекачка**: архив сверяется с диском, удалённые файлы и сменившийся формат/разрешение скачиваются заново без ложной блокировки, тумблер «Скачивать заново» (`force_redownload`).
+- **Android 15+**: фоновая служба на `specialUse` с подтипом `long_running_user_initiated_media_and_p2p_transfers` и `WorkManager`-эстафетой `download-recovery` (снят 6-часовой лимит `dataSync`).
+- **Защита лимитного трафика**: обновления не качаются по мобильному интернету («Дождаться Wi-Fi» / «Скачать сейчас»), подписки проверяются только по Wi-Fi (`mobile_data_saver`).
+- **Полная локализация `Русский / English`** с мгновенным переключением на лету на ПК, Android, в расширении браузера и Spicetify (`language`: `system` / `ru` / `en`; словарь — 2 355 строк).
+- **Интерактивная шпаргалка по источникам**: плашка «источники: готовы X из Y», кнопка `? гид`, модальное окно на ПК и `MusicGuideSheet` на Android.
+- Вход в Яндекс Музыку по коду устройства прямо из программы; строка аккаунта Bandcamp; открытие `chrome://extensions` через реестр App Paths и поддержка Brave.
+
+#### Изменено
+
+- Порядок источников по умолчанию перестроен по данным бенчмарка: `yandex → vk → netease → soulseek → soundcloud → youtube → ytmusic → ia → trackers → audius → deezer → hires → bandcamp`.
+- Пресет `Высокий` разделён на эшелоны: «спринтеры» FLAC (Яндекс, Звук, Deezer, NetEase, Bandcamp) и «тяжеловесы» (Soulseek, Internet Archive, KHInsider, трекеры, Hi-Res шлюз); трекеры подключаются к `Высокому` только при настроенном Torznab.
+- Расширение браузера: версия `1.13.0` (своя линия версий, программа её не сверяет).
+- Интеграции (расширение + Spicetify) живут во вкладке «вид и обновления»; шапка «вход в сервисы» — одной строкой.
+
+#### Исправлено
+
+- Spotify: исполнитель берётся из шапки альбома/страницы исполнителя, плашки-рубрики карточек не попадают в имя трека.
+- Витрины SoundCloud (extension + ipc + music) отсеиваются; обложки `spotify:image` приводятся к HTTPS 640px; ленивый `preview_url` по id Spotify работает до Deezer и iTunes.
+- P2P: цельные CUE-образы в выдаче Soulseek опускаются вниз, докачка CUE идёт по `read_exact`, MIME для WV/APE корректен.
+- Android: `GuideBanner` принимает `u32` из UniFFI как `Int`.
+
+#### Совместимость
+
+- Старые `settings.json` читаются без миграции: новые источники дописываются в конец `music_order`, устаревший `p2p_enabled` игнорируется, `lan_*` и `language` не попадают в пресеты и LAN-бандл.
+- Схема релизов прежняя: тег `v2.0.0`, ассеты `VeryGoodDownloader-Setup-2.0.0.exe`, `VeryGoodDownloader-2.0.0-portable.zip`, `VeryGoodDownloader-android-2.0.0-arm64.apk` + `.sha256` к каждому; `versionCode` Android = 20000.
+- Проверка: `cargo test --workspace` — 0 падений (ядро 360, ПК 29 + 1, Android-обёртка 8, doc-тест 1); `cargo check --release` — успешно.
+
+### English
+
+#### Added
+
+- **`Video | Music` home screen** and three objective music quality presets — `Medium`, `High`, `Hi-Res` (plus `Custom` when your own source order is enabled). The presets are calibrated on a 100-track run across every source (`bench_100/`).
+- **`Hi-Res` 24-bit tournament**: polls every lossless network, verifies low PCM bits (`s32le` fake 24-bit padding detector) and the spectrum above 23 kHz, ranks `24/192 > 24/96 > 16/44.1`, exits early on genuine 24-bit at ≥ 88.2 kHz, and cleans up every loser's temporary files automatically.
+- **Six new music sources** (16 in total): `Internet Archive` (verified lossless originals only, ±7 s, MusicBrainz aliases), `KHInsider` (built-in anti-Cloudflare WebView agent, cached state, 1.2–2.0 s pacing), `NetEase` (free GD Studio FLAC gateway, `br ≥ 740` + `fLaC`), `Zvuk` (direct DRM-free FLAC with a token), `Bandcamp` ($0 and purchased FLAC, cookie sync), `Hitmoz` (instant MP3 out of the box, four mirrors).
+- **Native `Torznab` (Prowlarr / Jackett) support** in the desktop and Android UI: URL, API key, multiple endpoints, a "check" button running a caps probe, override via `VGD_TORZNAB_URL` / `VGD_TORZNAB_KEY`; optional DHT fallback (BitSearch).
+- **Virtual `CUE + FLAC/WV/APE` slicing** over P2P Range streaming: only the CUE itself (up to 4 MB) is fetched, then just the needed section of the image; UTF-8 / Windows-1251 / Shift-JIS encodings; duration ±3 s.
+- **Automatic `WAV → FLAC` packing** with no change to bit depth or sample rate.
+- **Audio honesty lab**: spectral anti-fake for FLAC/WAV (2–3 windows of 4 s, FFT 8192, brickwall scan across 14.5–20.5 kHz) and a universal cached acoustic `fingerprint` with the reference cascade `Spotify Embed / Bandcamp / SoundCloud → Deezer → iTunes → lazy native VK/Yandex stream`.
+- **Strict filter for unrequested features, remixes and covers** with the "features, remixes and covers" option (`allow_variants`).
+- **Language boost of the cascade** (`Cyrillic / CJK / Global`) and **"Uncensored original"** mode for Russian-language releases (`prefer_uncensored`).
+- **Per-domain selective proxy** (`proxy_mode`: `auto_selective` / `global` / `direct`, `proxy_hosts`): direct P2P for Soulseek peers and Russian services, proxy for YouTube / SoundCloud / Spotify / Deezer / archive.org / KHInsider / Bandcamp; a separate SOCKS5 for P2P (`p2p_socks`).
+- **YouTube `mweb` profile** and an optional `yt_po_token`.
+- **Circuit breakers** for gateway pools (20 min after two failures), YouTube (15 min on an anti-bot response or two slow searches) and NetEase (5 min after three failures).
+- **LAN QR bridge PC ↔ Android (`vgd://pair`)**: a 120-second one-time code, `AES-256-GCM` (key `SHA-256(token)`, 12-byte nonce, AAD `vgd-lan-sync-v1`), transfer of 16 settings and 5 account files, scanning with the stock system camera, a built-in scanner, and a "To PC" button in the Android share menu.
+- **Smart archive and re-downloading**: the archive is reconciled with the disk, deleted files and changed formats/resolutions are re-downloaded without false blocking, plus a "Download again" toggle (`force_redownload`).
+- **Android 15+**: the background service moves to `specialUse` with the subtype `long_running_user_initiated_media_and_p2p_transfers` and a `WorkManager` relay `download-recovery` (the 6-hour `dataSync` cap is lifted).
+- **Metered-network protection**: updates don't download over mobile data ("Wait for Wi-Fi" / "Download now"), subscriptions are checked on Wi-Fi only (`mobile_data_saver`).
+- **Full `Русский / English` localization** with instant live switching on desktop, Android, the browser extension and Spicetify (`language`: `system` / `ru` / `en`; a 2,355-string dictionary).
+- **Interactive source cheat-sheet**: a "sources: X of Y ready" banner, a `? guide` button, a modal on desktop and `MusicGuideSheet` on Android.
+- Yandex Music device-code sign-in right in the app; a Bandcamp account row; opening `chrome://extensions` via the App Paths registry and Brave support.
+
+#### Changed
+
+- The default source order was rebuilt from benchmark data: `yandex → vk → netease → soulseek → soundcloud → youtube → ytmusic → ia → trackers → audius → deezer → hires → bandcamp`.
+- The `High` preset is split into echelons: FLAC "sprinters" (Yandex, Zvuk, Deezer, NetEase, Bandcamp) and "heavyweights" (Soulseek, Internet Archive, KHInsider, trackers, Hi-Res gateway); trackers join `High` only when Torznab is configured.
+- Browser extension version `1.13.0` (its own version line; the app never validates it).
+- Integrations (extension + Spicetify) live in the "appearance and updates" tab; the "sign in to services" header is a single row.
+
+#### Fixed
+
+- Spotify: the artist now comes from the album/artist header, and card rubric badges no longer leak into the track artist.
+- SoundCloud showcase links (extension + ipc + music) are filtered out; `spotify:image` covers are converted to HTTPS 640px; the lazy `preview_url` by Spotify id works before Deezer and iTunes.
+- P2P: whole CUE images are pushed down in Soulseek results, CUE resume uses `read_exact`, and WV/APE MIME types are correct.
+- Android: `GuideBanner` accepts the UniFFI `u32` as `Int`.
+
+#### Compatibility
+
+- Old `settings.json` files load with no migration: new sources are appended to `music_order`, the deprecated `p2p_enabled` is ignored, and `lan_*` / `language` never enter presets or the LAN bundle.
+- The release scheme is unchanged: tag `v2.0.0`, assets `VeryGoodDownloader-Setup-2.0.0.exe`, `VeryGoodDownloader-2.0.0-portable.zip`, `VeryGoodDownloader-android-2.0.0-arm64.apk` with a `.sha256` next to each; Android `versionCode` = 20000.
+- Verification: `cargo test --workspace` — 0 failures (core 360, desktop 29 + 1, Android wrapper 8, 1 doc-test); `cargo check --release` — clean.
+
 ## [1.18.0] - 2026-12-03
 
 ### Добавлено

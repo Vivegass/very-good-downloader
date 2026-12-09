@@ -129,7 +129,7 @@ class ScanActivity : ComponentActivity() {
         android.app.AlertDialog.Builder(this)
             .setTitle(T("Мост с пк", "PC bridge"))
             .setView(box)
-            .setPositiveButton("Готово") { _, _ ->
+            .setPositiveButton(T("Готово", "Done")) { _, _ ->
                 val base = address.text.toString().trim()
                 val c = code.text.toString().trim()
                 if (base.isNotEmpty() && c.isNotEmpty()) {

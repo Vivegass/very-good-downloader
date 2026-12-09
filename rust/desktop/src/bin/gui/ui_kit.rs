@@ -1822,7 +1822,8 @@ impl<'a> NavPillItem<'a> {
         } else {
             p.muted
         };
-        if self.icon == I_DOWNLOAD && self.label == "скачать" {
+        if self.icon == I_DOWNLOAD {
+            // Трей скачивания — вектор, значок шрифта на этой позиции хуже читается.
             let icon_rect =
                 egui::Rect::from_center_size(pill_rect.center(), Vec2::splat(dens(24.0)));
             paint_download_tray(

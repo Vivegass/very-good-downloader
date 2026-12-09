@@ -9,6 +9,8 @@ use super::{fail, first_line, note_source, rand_u64, str_of, DlError, Downloader
 use crate::appinfo::tool;
 use crate::music::music_root;
 use crate::sort::safe_name;
+use crate::i18n::tr;
+use crate::tr_format;
 
 /// Начало трека (секунды) и его название.
 type Mark = (f64, String);
@@ -74,7 +76,7 @@ pub fn parse_timestamps(text: &str) -> Vec<Mark> {
         out.push((
             t,
             if title.is_empty() {
-                format!("Трек {}", out.len() + 1)
+                tr_format!("Трек {}", "track {}", out.len() + 1)
             } else {
                 title
             },
@@ -157,7 +159,7 @@ fn split_encoding(
 impl Downloader {
     /// Таймкоды из комментариев: закреплённый — первым, иначе тот, где их больше всего.
     fn marks_from_comments(&mut self, url: &str) -> R<Vec<Mark>> {
-        self.p.message = "Ищу таймкоды в комментариях…".into();
+        self.p.message = tr("Ищу таймкоды в комментариях…", "looking for timestamps in comments…").into();
         self.emit();
         let args: Vec<String> = vec![
             "-j".into(),
@@ -194,21 +196,21 @@ impl Downloader {
         let title = str_of(info, &["title"]).if_empty_str(&e.id);
         let duration = info.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
         let page = str_of(info, &["webpage_url", "original_url"]).if_empty_str(&e.url);
-        let (mut marks, mut origin) = (chapters_of(info), "главы YouTube");
+        let (mut marks, mut origin) = (chapters_of(info), tr("главы YouTube", "YouTube chapters"));
         if marks.len() < 2 {
             (marks, origin) = (
                 parse_timestamps(&str_of(info, &["description"])),
-                "таймкоды в описании",
+                tr("таймкоды в описании", "description timestamps"),
             );
         }
         if marks.len() < 2 {
-            (marks, origin) = (self.marks_from_comments(&page)?, "таймкоды в комментарии");
+            (marks, origin) = (self.marks_from_comments(&page)?, tr("таймкоды в комментарии", "comment timestamps"));
         }
         if marks.len() < 2 {
-            return fail("в видео нет глав и таймкодов (ни в описании, ни в комментариях) — разбить не на что");
+            return fail(tr("в видео нет глав и таймкодов (ни в описании, ни в комментариях) — разбить не на что", "no chapters or timestamps in the video (none in the description, none in the comments) — can't split it into tracks"));
         }
         let n = marks.len();
-        self.log(format!("«{title}»: {n} трек(ов), {origin}."));
+        self.log(tr_format!("«{title}»: {n} трек(ов), {origin}.", "«{title}»: {n} track(s), {origin}."));
 
         // 1. Звук целиком (и обложка) — во временную папку.
         let root = music_root(&self.s);
@@ -220,7 +222,7 @@ impl Downloader {
         let tag = format!("mix-{}", rand_u64());
         let json_path = parts.join(format!("{tag}.json"));
         std::fs::write(&json_path, serde_json::to_vec(info).unwrap_or_default())
-            .map_err(|err| DlError::Failed(format!("временный файл: {err}")))?;
+            .map_err(|err| DlError::Failed(tr_format!("временный файл: {err}", "temporary file: {err}")))?;
         let mut args: Vec<String> = vec![
             "--load-info-json".into(), json_path.to_string_lossy().into_owned(),
             "-f".into(), "bestaudio/best".into(),
@@ -241,7 +243,7 @@ impl Downloader {
         }
         self.p.title = title.clone();
         self.p.stage = "audio".into();
-        self.p.message = "Скачиваю звук целиком…".into();
+        self.p.message = tr("Скачиваю звук целиком…", "downloading the full audio…").into();
         self.emit();
         let mut audio: Option<String> = None;
         let mut finished = 0;
@@ -261,7 +263,7 @@ impl Downloader {
                     r.errors
                         .last()
                         .cloned()
-                        .unwrap_or_else(|| "звук не скачался".into()),
+                        .unwrap_or_else(|| tr("звук не скачался", "audio download failed").into()),
                 )
             }
         };
@@ -280,8 +282,7 @@ impl Downloader {
         let src_codec = crate::media::probe(&audio).audio_codec;
         let (ext, codec) = split_encoding(&self.audio_format(), &src_ext, &src_codec);
         if self.audio_format() == "flac" && ext != "flac" {
-            self.log(format!(
-                "«{title}»: исходная дорожка lossy ({src_codec}) — нарезаю без апконверта в FLAC."
+            self.log(tr_format!("«{title}»: исходная дорожка lossy ({src_codec}) — нарезаю без апконверта в FLAC.", "«{title}»: source audio is lossy ({src_codec}) — splitting without converting to FLAC."
             ));
         }
         // В .opus ffmpeg обложку не вшивает — она лежит рядом (cover.jpg).
@@ -320,7 +321,7 @@ impl Downloader {
             self.p.percent = (k as f32 / n as f32 * 100.0).min(100.0);
             self.p.speed.clear();
             self.p.eta.clear();
-            self.p.message = format!("Режу на треки: {track}");
+            self.p.message = tr_format!("Режу на треки: {track}", "splitting track: {track}");
             self.emit();
             let mut a: Vec<String> = vec![
                 "-hide_banner".into(),
@@ -374,14 +375,13 @@ impl Downloader {
             })?;
             if !ok || !out.exists() {
                 self.errors += 1;
-                self.log(format!(
-                    "Ошибка: трек «{track}» не вырезался: {}",
+                self.log(tr_format!("Ошибка: трек «{track}» не вырезался: {}", "error: couldn't cut track «{track}»: {}",
                     first_line(&tail.join(" "))
                 ));
                 continue;
             }
             done += 1;
-            self.log(format!("Трек: {}", out.display()));
+            self.log(tr_format!("Трек: {}", "track: {}", out.display()));
             if self.s.source_log {
                 let at = if page.contains('?') {
                     format!("{page}&t={}s", *start as u64)
@@ -405,10 +405,9 @@ impl Downloader {
             }
         }
         if done == 0 {
-            return fail("ни один трек не вырезался (подробности в журнале)");
+            return fail(tr("ни один трек не вырезался (подробности в журнале)", "couldn't cut any tracks (see log for details)"));
         }
-        self.log(format!(
-            "Готово: {done} из {n} трек(ов) в {}",
+        self.log(tr_format!("Готово: {done} из {n} трек(ов) в {}", "done: {done} of {n} track(s) in {}",
             dir.display()
         ));
         Ok(())

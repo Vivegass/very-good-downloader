@@ -6,6 +6,7 @@
 //! при запуске (`set_backend`). Пароль программа не видит: пользователь входит на самой странице vk.com.
 
 use std::sync::{Arc, RwLock};
+use crate::i18n::tr;
 
 /// Код, который выполняется на странице vk.com (поиск, расшифровка ссылок на звук). Общий для WebView2 и Android.
 pub const AGENT_JS: &str = include_str!("vk_agent.js");
@@ -28,7 +29,7 @@ pub trait VkBackend: Send + Sync {
     fn logged_in(&self) -> bool;
     /// Треки по id (`audio.getById`, «-2001_123,456_789») — ссылка vk.com/audio-2001_123.
     fn by_id(&self, _ids: &str) -> Result<Vec<VkHit>, String> {
-        Err("трек VK по ссылке не поддерживается в этой версии программы".into())
+        Err(tr("трек VK по ссылке не поддерживается в этой версии программы", "VK track links aren't supported in this build").into())
     }
 }
 
@@ -47,7 +48,7 @@ fn backend() -> Option<Arc<dyn VkBackend>> {
 pub fn search(q: &str, count: u32) -> Result<Vec<VkHit>, String> {
     match backend() {
         Some(b) => b.search(q, count),
-        None => Err("поиск в VK недоступен в этой версии программы".into()),
+        None => Err(tr("поиск в VK недоступен в этой версии программы", "VK search is unavailable in this build").into()),
     }
 }
 
@@ -55,7 +56,7 @@ pub fn search(q: &str, count: u32) -> Result<Vec<VkHit>, String> {
 pub fn by_id(ids: &str) -> Result<Vec<VkHit>, String> {
     match backend() {
         Some(b) => b.by_id(ids),
-        None => Err("VK недоступен в этой версии программы".into()),
+        None => Err(tr("VK недоступен в этой версии программы", "VK is unavailable in this build").into()),
     }
 }
 

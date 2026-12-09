@@ -31,10 +31,10 @@
       const btn = share.closest("button") || share;
       const holder = btn.parentElement;
       if (!holder || holder.parentElement?.querySelector(":scope > .vgd-tt")) return;
-      const b = VGD.button("vgd-tt", "Скачать видео в Very Good Downloader", (x) => {
+      const b = VGD.button("vgd-tt", VGD.t("Скачать видео в Very Good Downloader", "Download video with Very Good Downloader"), (x) => {
         const url = videoUrl(btn);
-        if (url) VGD.sendUrl(url, x, "видео");
-        else VGD.toast("не понял, какое это видео", "err");
+        if (url) VGD.sendUrl(url, x, VGD.t("видео", "video"));
+        else VGD.toast(VGD.t("не понял, какое это видео", "couldn't identify the video"), "err");
       });
       holder.insertAdjacentElement("beforebegin", b);
     });
@@ -42,15 +42,15 @@
     let f = document.getElementById("vgd-tt-float");
     const need = (isVideoPage() && !document.querySelector(".vgd-tt")) || isProfile();
     if (need && !f) {
-      f = VGD.button("vgd-floating-icon", isProfile() ? "Скачать все видео автора в Very Good Downloader" : "Скачать видео в Very Good Downloader", (x) =>
-        VGD.sendUrl(clean(location.href), x, isProfile() ? "профиль" : "видео")
+      f = VGD.button("vgd-floating-icon", isProfile() ? VGD.t("Скачать все видео автора в Very Good Downloader", "Download all creator videos with Very Good Downloader") : VGD.t("Скачать видео в Very Good Downloader", "Download video with Very Good Downloader"), (x) =>
+        VGD.sendUrl(clean(location.href), x, isProfile() ? VGD.t("профиль", "profile") : VGD.t("видео", "video"))
       );
       f.id = "vgd-tt-float";
       document.body.appendChild(f);
     } else if (!need && f) {
       f.remove();
     } else if (f) {
-      f.title = isProfile() ? "Скачать все видео автора в Very Good Downloader" : "Скачать видео в Very Good Downloader";
+      f.title = isProfile() ? VGD.t("Скачать все видео автора в Very Good Downloader", "Download all creator videos with Very Good Downloader") : VGD.t("Скачать видео в Very Good Downloader", "Download video with Very Good Downloader");
     }
   }
 

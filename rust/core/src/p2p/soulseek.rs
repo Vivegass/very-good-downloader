@@ -21,6 +21,8 @@ use super::{
     DownloadRequest, DownloadedAudio, P2pError, ProviderKind, SearchQuery, SourceLocator,
 };
 use crate::settings::Settings;
+use crate::i18n::tr;
+use crate::tr_format;
 
 /// Сколько ждать новых ответов поиска, прежде чем решить, что их больше не будет.
 /// Многие пиры отвечают волнами (CGNAT, делюксы, распределённое дерево) —
@@ -149,7 +151,7 @@ impl SoulseekProvider {
         let password = settings.slsk_password.clone();
         if username.is_empty() || password.is_empty() {
             return Err(P2pError::Configuration(
-                "укажите логин и пароль Soulseek в настройках музыки".into(),
+                tr("укажите логин и пароль Soulseek в настройках музыки", "enter your Soulseek username and password in music settings").into(),
             ));
         }
         let socks = super::resolve_p2p_socks(settings).await?;
@@ -175,7 +177,7 @@ impl SoulseekProvider {
             if distributed_proxy {
                 config = config.distributed_connection(|c| c.proxy(proxy));
             }
-            info!(host = %socks.host, port = socks.port, server = server_proxy, peers = peer_proxy, "Soulseek: соединения через SOCKS5 (по ролям)");
+            info!(host = %socks.host, port = socks.port, server = server_proxy, peers = peer_proxy, "{}", tr("Soulseek: соединения через SOCKS5 (по ролям)", "Soulseek: connections via SOCKS5 (by role)"));
         }
         // Проброс порта на роутере помогает, только если передачи идут напрямую.
         if !transfer_proxy {
@@ -235,7 +237,7 @@ impl SoulseekProvider {
         }
         // Пересобираем клиента: только server-соединение через SOCKS5, пиры
         // остаются прямыми. Одна попытка.
-        info!("Soulseek: прямой вход не удался — пробую через прокси сервера");
+        info!("{}", tr("Soulseek: прямой вход не удался — пробую через прокси сервера", "Soulseek: direct sign-in failed — trying the server proxy"));
         let config = Config::builder()
             .listen_port(fb.listen_port)
             .transfer_connection(|c| c.inactivity_timeout(Duration::from_secs(10)))
@@ -245,7 +247,7 @@ impl SoulseekProvider {
         *self.client.write().await = Client::new(config);
         match self.try_connect(cancel, Some(PROXY_CONNECT_TIMEOUT)).await {
             Ok(()) => {
-                info!("Soulseek connected (через прокси сервера)");
+                info!("{}", tr("Soulseek connected (через прокси сервера)", "Soulseek connected (via server proxy)"));
                 Ok(())
             }
             Err(e) if e.is_cancelled() => Err(e),
@@ -271,16 +273,15 @@ impl SoulseekProvider {
         match limit {
             Some(t) => match tokio::time::timeout(t, fut).await {
                 Ok(Ok(Ok(()))) => Ok(()),
-                Ok(Ok(Err(e))) => Err(map_client_error("Soulseek: не удалось подключиться", e)),
+                Ok(Ok(Err(e))) => Err(map_client_error(tr("Soulseek: не удалось подключиться", "Soulseek: couldn't connect"), e)),
                 Ok(Err(e)) => Err(e),
-                Err(_) => Err(P2pError::Timeout(format!(
-                    "Soulseek: сервер не ответил за {} с",
+                Err(_) => Err(P2pError::Timeout(tr_format!("Soulseek: сервер не ответил за {} с", "Soulseek: server didn't respond within {} s",
                     t.as_secs()
                 ))),
             },
             None => match fut.await {
                 Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(map_client_error("Soulseek: не удалось подключиться", e)),
+                Ok(Err(e)) => Err(map_client_error(tr("Soulseek: не удалось подключиться", "Soulseek: couldn't connect"), e)),
                 Err(e) => Err(e),
             },
         }
@@ -396,7 +397,7 @@ impl SoulseekProvider {
         };
         let handle = match handle {
             Ok(h) => h,
-            Err(e) => return Err(map_client_error("Soulseek: загрузка не удалась", e)),
+            Err(e) => return Err(map_client_error(tr("Soulseek: загрузка не удалась", "Soulseek: download failed"), e)),
         };
         // Watchdog: снимает только эту попытку (control.cancel), родительский
         // request.cancel не трогает — задание продолжится со следующего пира.
@@ -409,7 +410,7 @@ impl SoulseekProvider {
                 control.cancel();
                 Err(P2pError::Cancelled)
             }
-            result = handle => result.map_err(|e| map_client_error("Soulseek: загрузка не удалась", e)),
+            result = handle => result.map_err(|e| map_client_error(tr("Soulseek: загрузка не удалась", "Soulseek: download failed"), e)),
             _ = stall_rx => {
                 control.cancel();
                 Err(P2pError::Timeout("Soulseek: пир отдаёт слишком медленно".into()))
@@ -418,8 +419,7 @@ impl SoulseekProvider {
         watchdog.abort();
         match result {
             Ok(t) if t.state.succeeded() => Ok(()),
-            Ok(t) => Err(P2pError::Unavailable(format!(
-                "Soulseek: передача завершилась: {}",
+            Ok(t) => Err(P2pError::Unavailable(tr_format!("Soulseek: передача завершилась: {}", "Soulseek: transfer ended: {}",
                 t.state
             ))),
             Err(e) => Err(e),
@@ -583,7 +583,7 @@ async fn wait_for_prefix(
         }
         if controller_failed(controller) {
             return Err(P2pError::Unavailable(
-                "Soulseek: загрузка префикса не удалась".into(),
+                tr("Soulseek: загрузка префикса не удалась", "Soulseek: couldn't download the start of the file").into(),
             ));
         }
         let available = tokio::fs::metadata(path)
@@ -600,7 +600,7 @@ async fn wait_for_prefix(
                 if &signature != expected {
                     let _ = tokio::fs::remove_file(path).await;
                     return Err(P2pError::Unavailable(
-                        "Soulseek: файл не имеет ожидаемой lossless-сигнатуры".into(),
+                        tr("Soulseek: файл не имеет ожидаемой lossless-сигнатуры", "Soulseek: file is missing the expected lossless signature").into(),
                     ));
                 }
             }
@@ -748,8 +748,7 @@ impl AudioSourceProvider for SoulseekProvider {
         let actual = tokio::fs::metadata(&cache).await?.len();
         if actual != *size {
             let _ = tokio::fs::remove_file(&cache).await;
-            return Err(P2pError::Unavailable(format!(
-                "Soulseek: получено {actual} из {size} байт"
+            return Err(P2pError::Unavailable(tr_format!("Soulseek: получено {actual} из {size} байт", "Soulseek: received {actual} of {size} bytes"
             )));
         }
         // Не просто расширение: файл должен начинаться с сигнатуры своего формата
@@ -760,7 +759,7 @@ impl AudioSourceProvider for SoulseekProvider {
         if &signature != lossless_signature(remote_filename) {
             let _ = tokio::fs::remove_file(&cache).await;
             return Err(P2pError::Unavailable(
-                "Soulseek: файл не имеет ожидаемой lossless-сигнатуры".into(),
+                tr("Soulseek: файл не имеет ожидаемой lossless-сигнатуры", "Soulseek: file is missing the expected lossless signature").into(),
             ));
         }
         // Проверено: переносим на место (rename, при неудаче — копирование).

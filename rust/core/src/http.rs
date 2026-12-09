@@ -166,7 +166,9 @@ impl Request {
 
     fn agent(&self) -> Result<ureq::Agent, String> {
         let proxy = match &self.proxy {
-            Some(p) => Some(ureq::Proxy::new(p).map_err(|e| format!("сеть: прокси {p}: {e}"))?),
+            Some(p) => Some(ureq::Proxy::new(p).map_err(|e| {
+                crate::tr_format!("сеть: прокси {}: {}", "network: proxy {}: {}", p, e)
+            })?),
             None => {
                 // Явный `.direct()` — без прокси, env игнорируется. Иначе: если
                 // процессная политика установлена и этому хосту прокси не нужен —
@@ -221,11 +223,13 @@ impl Request {
                 }
             }
         };
-        let mut resp = result.map_err(|e| format!("сеть: {}", describe(&e)))?;
+        let mut resp = result.map_err(|e| {
+            crate::tr_format!("сеть: {}", "network: {}", describe(&e))
+        })?;
         let status = resp.status().as_u16();
         let url = resp.get_uri().to_string();
         let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
-        sink(&mut reader).map_err(|e| format!("сеть: {e}"))?;
+        sink(&mut reader).map_err(|e| crate::tr_format!("сеть: {}", "network: {}", e))?;
         Ok((status, url))
     }
 
@@ -268,7 +272,13 @@ impl Request {
     pub fn json(&self) -> Result<serde_json::Value, String> {
         let r = self.send()?;
         serde_json::from_slice(&r.body)
-            .map_err(|_| format!("непонятный ответ от {}", host(&self.url)))
+            .map_err(|_| {
+                crate::tr_format!(
+                    "непонятный ответ от {}",
+                    "unexpected response from {}",
+                    host(&self.url)
+                )
+            })
     }
 
     /// Только код ответа (тело не читается целиком).
