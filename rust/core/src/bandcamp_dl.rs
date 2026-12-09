@@ -21,13 +21,19 @@ use std::path::{Path, PathBuf};
 
 use crate::music::{MusicList, Track};
 use crate::settings::Settings;
+use crate::i18n::tr;
 
 /// Потолок одного поискового HTTP-запроса Bandcamp в каскаде, секунды: без ретраев,
 /// чтобы платный релиз отваливался за 2–4 с, а не висел на повторах.
 pub const SEARCH_TIMEOUT_SECS: u64 = 6;
 /// Причина мгновенного пропуска в каскаде: релиз платный, не куплен и не $0.
 /// Записывается в `CascadeAttempt` как есть (статус `skipped`).
-pub const PAID_SKIP_REASON: &str = "релиз платный (не куплен и не $0)";
+pub fn paid_skip_reason() -> &'static str {
+    tr(
+        "релиз платный (не куплен и не $0)",
+        "paid release (neither purchased nor $0)",
+    )
+}
 
 /// Домен Bandcamp: страницы треков, альбомов и скачивания.
 pub const HOST: &str = "bandcamp.com";
@@ -420,7 +426,7 @@ fn with_cookies_flag(
         Some(c) => r.header("Cookie", &c),
         None => {
             if crate::accounts::logged_in("bandcamp") {
-                log("Bandcamp: в файле аккаунта нет кук — запрашиваю без входа.".into());
+                log(tr("Bandcamp: в файле аккаунта нет кук — запрашиваю без входа.", "Bandcamp: no cookies in the account file — requesting without signing in.").into());
             }
             r
         }
@@ -431,7 +437,7 @@ fn with_cookies_flag(
 fn fetch_req(r: crate::http::Request) -> Result<String, String> {
     let resp = r.send()?;
     if resp.status == 404 {
-        return Err("Bandcamp: страница не найдена (релиз удалён или ссылка неверная)".into());
+        return Err(tr("Bandcamp: страница не найдена (релиз удалён или ссылка неверная)", "Bandcamp: page not found (release removed or link is invalid)").into());
     }
     Ok(resp.text())
 }
@@ -1005,7 +1011,11 @@ fn download_flac_inner(
     fast: bool,
 ) -> Result<std::path::PathBuf, String> {
     let Some(page) = &t.download_page else {
-        return Err("Bandcamp: у релиза нет страницы скачивания (не $0 и не куплен)".into());
+        return Err(tr(
+            "Bandcamp: у релиза нет страницы скачивания (не $0 и не куплен)",
+            "Bandcamp: release has no download page (neither $0 nor purchased)",
+        )
+        .into());
     };
     let html = if fast {
         fetch_fast(page, use_cookies, SEARCH_TIMEOUT_SECS, log)?
@@ -1019,7 +1029,13 @@ fn download_flac_inner(
     let ext = ext_of(&file_url);
     let zip = file_url.contains("/download/album");
     let tmp = tmp_dir(dir);
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("Bandcamp: не создать папку: {e}"))?;
+    std::fs::create_dir_all(&tmp).map_err(|e| {
+        crate::tr_format!(
+            "Bandcamp: не создать папку: {}",
+            "Bandcamp: couldn't create folder: {}",
+            e
+        )
+    })?;
     let dst = tmp.join(format!("bandcamp-{}.{}", stamp(), ext));
     log(format!(
         "Bandcamp: качаю {} с {}{}",
@@ -1035,7 +1051,11 @@ fn download_flac_inner(
     .download(&dst)?;
     if status != 200 {
         let _ = std::fs::remove_file(&dst);
-        return Err(format!("Bandcamp: файл отдал код {status}"));
+        return Err(crate::tr_format!(
+            "Bandcamp: файл отдал код {}",
+            "Bandcamp: file request returned {}",
+            status
+        ));
     }
     if zip {
         let got = unzip_flacs(&dst, &tmp, pick_title)?;
@@ -1074,8 +1094,20 @@ pub fn unzip_flacs(
     pick_title: Option<&str>,
 ) -> Result<std::path::PathBuf, String> {
     let f =
-        std::fs::File::open(zip_path).map_err(|e| format!("Bandcamp: не открыть архив: {e}"))?;
-    let mut a = zip::ZipArchive::new(f).map_err(|e| format!("Bandcamp: архив не читается: {e}"))?;
+        std::fs::File::open(zip_path).map_err(|e| {
+        crate::tr_format!(
+            "Bandcamp: не открыть архив: {}",
+            "Bandcamp: couldn't open archive: {}",
+            e
+        )
+    })?;
+    let mut a = zip::ZipArchive::new(f).map_err(|e| {
+        crate::tr_format!(
+            "Bandcamp: архив не читается: {}",
+            "Bandcamp: archive can't be read: {}",
+            e
+        )
+    })?;
     let mut flacs: Vec<(String, usize)> = Vec::new();
     for i in 0..a.len() {
         let Ok(entry) = a.by_index(i) else {
@@ -1086,7 +1118,11 @@ pub fn unzip_flacs(
         }
     }
     if flacs.is_empty() {
-        return Err("Bandcamp: в архиве нет FLAC-файлов".into());
+        return Err(tr(
+            "Bandcamp: в архиве нет FLAC-файлов",
+            "Bandcamp: no FLAC files in the archive",
+        )
+        .into());
     }
     let mut choice = &flacs[0];
     if let Some(want) = pick_title
@@ -1104,16 +1140,35 @@ pub fn unzip_flacs(
     }
     let mut entry = a
         .by_index(choice.1)
-        .map_err(|e| format!("Bandcamp: архив не читается: {e}"))?;
+        .map_err(|e| {
+            crate::tr_format!(
+                "Bandcamp: архив не читается: {}",
+                "Bandcamp: archive can't be read: {}",
+                e
+            )
+        })?;
     let name = entry
         .enclosed_name()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .ok_or("Bandcamp: странное имя файла в архиве")?;
     let dst = dir.join(crate::sort::safe_name(&name, 150));
     let mut w = std::fs::File::create(&dst)
-        .map_err(|e| format!("Bandcamp: не записать {}: {e}", dst.display()))?;
+        .map_err(|e| {
+            crate::tr_format!(
+                "Bandcamp: не записать {}: {}",
+                "Bandcamp: couldn't write {}: {}",
+                dst.display(),
+                e
+            )
+        })?;
     std::io::copy(&mut entry, &mut w)
-        .map_err(|e| format!("Bandcamp: не распаковать архив: {e}"))?;
+        .map_err(|e| {
+            crate::tr_format!(
+                "Bandcamp: не распаковать архив: {}",
+                "Bandcamp: couldn't extract archive: {}",
+                e
+            )
+        })?;
     Ok(dst)
 }
 
@@ -1133,7 +1188,11 @@ fn check_magic(path: &Path, ext: &str) -> Result<(), String> {
         Ok(())
     } else {
         let _ = std::fs::remove_file(path);
-        Err(format!("Bandcamp: файл не похож на {ext}"))
+        Err(crate::tr_format!(
+            "Bandcamp: файл не похож на {}",
+            "Bandcamp: file doesn't look like {}",
+            ext
+        ))
     }
 }
 
@@ -1511,7 +1570,7 @@ mod tests {
         assert!(!t.free_or_purchased());
         assert!(!t.downloadable_for(false));
         assert!(!t.downloadable_for(true));
-        assert_eq!(PAID_SKIP_REASON, "релиз платный (не куплен и не $0)");
+        assert_eq!(paid_skip_reason(), "релиз платный (не куплен и не $0)");
     }
 
     /// $0 во всех проявлениях: freeDownloadPage, minimum_price == 0 со ссылкой

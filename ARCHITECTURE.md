@@ -1,6 +1,6 @@
 # Very Good Downloader — архитектура
 
-Корень ниже — `YouTubeDownloader/`. Версия общая: `rust/Cargo.toml [workspace.package]` (сейчас `1.18.0`). Ядро Rust общее для Windows/Android; загрузку выполняют внешние `yt-dlp` + `ffmpeg` (`deno` на Windows, QuickJS на Android), а не сам Rust. Дизайн-система desktop-интерфейса описана в `docs/DESIGN_SYSTEM.md`; визуальная карта этого документа — `ARCHITECTUREmap.svg` (markmap).
+Корень ниже — `YouTubeDownloader/`. Версия общая: `rust/Cargo.toml [workspace.package]` (сейчас `2.0.0`). Ядро Rust общее для Windows/Android; загрузку выполняют внешние `yt-dlp` + `ffmpeg` (`deno` на Windows, QuickJS на Android), а не сам Rust. Дизайн-система desktop-интерфейса описана в `docs/DESIGN_SYSTEM.md`; визуальная карта этого документа — `ARCHITECTUREmap.svg` (markmap).
 
 ## 1. Репозиторий и Cargo workspace
 

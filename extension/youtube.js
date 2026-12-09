@@ -26,14 +26,14 @@
   }
 
   const TITLES = {
-    watch: "Скачать видео в Very Good Downloader",
-    shorts: "Скачать Short в Very Good Downloader",
-    playlist: "Скачать плейлист в Very Good Downloader",
-    channel: "Скачать канал в Very Good Downloader",
+    watch: VGD.t("Скачать видео в Very Good Downloader", "Download video with Very Good Downloader"),
+    shorts: VGD.t("Скачать Short в Very Good Downloader", "Download Short with Very Good Downloader"),
+    playlist: VGD.t("Скачать плейлист в Very Good Downloader", "Download playlist with Very Good Downloader"),
+    channel: VGD.t("Скачать канал в Very Good Downloader", "Download channel with Very Good Downloader"),
   };
 
   function make(k, cls) {
-    const b = VGD.button(cls, TITLES[k], (btn) => VGD.sendUrl(videoUrl(), btn, k === "playlist" ? "плейлист" : k === "channel" ? "канал" : "видео"));
+    const b = VGD.button(cls, TITLES[k], (btn) => VGD.sendUrl(videoUrl(), btn, k === "playlist" ? VGD.t("плейлист", "playlist") : k === "channel" ? VGD.t("канал", "channel") : VGD.t("видео", "video")));
     b.id = ID;
     b.dataset.kind = k;
     return b;

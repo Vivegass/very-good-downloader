@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
+use crate::i18n::tr;
+use crate::tr_format;
 
 /// Домен KHInsider: страницы альбомов и треков живут только здесь.
 pub const HOST: &str = "downloads.khinsider.com";
@@ -50,7 +52,7 @@ pub fn cloudflare_block(status: u16, body: &str) -> Option<&'static str> {
         || lower.contains("cf-mitigated")
         || lower.contains("cf-chl")
         || lower.contains("cf-turnstile");
-    blocked.then_some("Cloudflare блокирует прямой запрос — используйте расширение VGD в браузере")
+    blocked.then_some(tr("Cloudflare блокирует прямой запрос — используйте расширение VGD в браузере", "Cloudflare is blocking direct requests — use the VGD browser extension"))
 }
 
 // ---------- кэш и человеческий темп (анти-бурст против Cloudflare) ----------
@@ -259,7 +261,7 @@ fn page_html_net(url: &str) -> Result<String, String> {
                     if e.contains("cloudflare_expired") {
                         write_state(STATE_EXPIRED);
                         return Err(
-                            "проверка Cloudflare устарела — пройдите её заново в настройках".into(),
+                            tr("проверка Cloudflare устарела — пройдите её заново в настройках", "Cloudflare check expired — verify again in settings").into(),
                         );
                     }
                 }
@@ -545,11 +547,11 @@ impl Album {
 /// Разобрать страницу альбома. Ошибка — если альбома нет («No such album») или страница не альбом.
 pub fn parse_album(html: &str) -> Result<Album, String> {
     if html.contains("No such album") {
-        return Err("альбома нет на KHInsider (удалён или ссылка неверная)".into());
+        return Err(tr("альбома нет на KHInsider (удалён или ссылка неверная)", "album not found on KHInsider (removed or invalid link)").into());
     }
     let title = first_tag_text(html, "<h2>", "</h2>").unwrap_or_default();
     if title.is_empty() || !html.contains("songlist") {
-        return Err("страница KHInsider не похожа на альбом".into());
+        return Err(tr("страница KHInsider не похожа на альбом", "KHInsider page doesn't look like an album").into());
     }
     let cover = album_cover(html);
     let table = html
@@ -688,7 +690,7 @@ pub struct TrackPage {
 /// Разобрать страницу трека: прямые ссылки с путём `/soundtracks/…` или `/ost/…`.
 pub fn parse_track_page(html: &str) -> Result<TrackPage, String> {
     if html.contains("No such song") || html.contains("Page not found") {
-        return Err("трека нет на KHInsider".into());
+        return Err(tr("трека нет на KHInsider", "track not found on KHInsider").into());
     }
     let album = labeled_text(html, "Album name:");
     let song = labeled_text(html, "Song name:");
@@ -704,7 +706,7 @@ pub fn parse_track_page(html: &str) -> Result<TrackPage, String> {
         })
         .collect();
     if files.is_empty() {
-        return Err("на странице трека нет прямых ссылок на файлы".into());
+        return Err(tr("на странице трека нет прямых ссылок на файлы", "no direct file links on the track page").into());
     }
     Ok(TrackPage { album, song, files })
 }
@@ -842,7 +844,7 @@ pub fn download(url: &str, ext: &str, dst: &Path) -> Result<(), String> {
         .download(dst)?;
     if status != 200 {
         let _ = std::fs::remove_file(dst);
-        return Err(format!("KHInsider: файл отдал код {status}"));
+        return Err(tr_format!("KHInsider: файл отдал код {status}", "KHInsider: file request returned {status}"));
     }
     check_magic(dst, ext)
 }
@@ -864,7 +866,7 @@ fn check_magic(path: &Path, ext: &str) -> Result<(), String> {
         Ok(())
     } else {
         let _ = std::fs::remove_file(path);
-        Err(format!("KHInsider: файл не похож на {ext}"))
+        Err(tr_format!("KHInsider: файл не похож на {ext}", "KHInsider: file doesn't look like {ext}"))
     }
 }
 

@@ -261,7 +261,7 @@ private fun DownloadScreen(
                 change(o)
                 io.github.vivegass.vgd.core.saveSettingsJson(o.toString())
                 Vgd.coreOrNull()?.reloadSettings()
-            }.onFailure { Vgd.addLog("Ошибка: настройки: $it") }
+            }.onFailure { Vgd.addLog(T("Ошибка: настройки: ", "Error: settings: ") + it) }
         }.start()
     }
     val actions = remember { CoreActions(ctx.applicationContext) }
@@ -294,7 +294,7 @@ private fun DownloadScreen(
                     val token = o!!.optString("lan_paired_token")
                     for (u in urls) {
                         val err = io.github.vivegass.vgd.Lan.addToPc(base, token, u)
-                        Vgd.addLog(if (err == null) T("Мост с пк: ссылка отправлена на $base", "PC bridge: Link sent to $base") else "Мост с пк: $err")
+                        Vgd.addLog(if (err == null) T("Мост с пк: ссылка отправлена на $base", "PC bridge: Link sent to $base") else T("Мост с пк: ", "PC bridge: ") + err)
                     }
                 }
             }.start()
@@ -561,7 +561,12 @@ fun DownloadContent(
             }
             io.github.vivegass.vgd.DownloadService.start(ctx)
             act { it.checkSubscriptions(url) }
-            snack.showSnackbar("Подписка на «$name»: новые релизы будут качаться сами")
+            snack.showSnackbar(
+                T(
+                    "Подписка на «$name»: новые релизы будут качаться сами",
+                    "Subscribed to «$name»: new releases will download automatically",
+                )
+            )
         }
     }
 
@@ -579,7 +584,7 @@ fun DownloadContent(
 
     VgdScaffold(
         title = T("Скачать", "Download"),
-        subtitle = if (active > 0) "Загрузок: $active" else T("Видео и музыка по ссылке", "Download video and music by link"),
+        subtitle = if (active > 0) T("Загрузок: $active", "Downloads: $active") else T("Видео и музыка по ссылке", "Download video and music by link"),
         bottomBar = nav,
         snackbar = snack,
     ) { inner ->
@@ -596,7 +601,7 @@ fun DownloadContent(
                 KitCard(Modifier.fillMaxWidth().padding(horizontal = pad)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         // Режим: над полем ввода, чтобы на 360dp поле оставалось на всю ширину.
-                        KitSegmented(listOf("Видео", "Музыка"), if (mode == "music") 1 else 0, onSelect = { i ->
+                        KitSegmented(listOf(T("Видео", "Video"), T("Музыка", "Music")), if (mode == "music") 1 else 0, onSelect = { i ->
                             mode = if (i == 1) "music" else "video"
                             onModeChange(mode)
                         })
@@ -685,7 +690,7 @@ fun DownloadContent(
                                     }
                                 } else {
                                     Text(T("Если нет FLAC", "If no FLAC"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    KitSegmented(listOf("Лучший lossy", "Пропускать"), if (noFlac == "skip") 1 else 0, onSelect = { i ->
+                                    KitSegmented(listOf(T("Лучший lossy", "Best lossy"), T("Пропускать", "Skip")), if (noFlac == "skip") 1 else 0, onSelect = { i ->
                                         noFlac = if (i == 1) "skip" else "best_lossy"
                                     })
                                 }
@@ -784,7 +789,7 @@ fun DownloadContent(
                         Text(T("Готовлю yt-dlp и ffmpeg — первый запуск занимает несколько секунд", "Setting up yt-dlp and ffmpeg — first launch takes a few seconds"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                ready.isNotEmpty() -> item(key = "ready") { Notice("Не удалось подготовить yt-dlp: $ready", null) {} }
+                ready.isNotEmpty() -> item(key = "ready") { Notice(T("Не удалось подготовить yt-dlp: $ready", "Couldn't set up yt-dlp: $ready"), null) {} }
             }
             if (jobs.isNotEmpty()) {
                 item(key = "head") {
@@ -1249,10 +1254,10 @@ private fun ShareHintDialog(onDismiss: () -> Unit) {
         title = { Text(T("Скачивать прямо из YouTube", "Download right from YouTube")) },
         text = {
             Text(
-                "1. В YouTube: «Поделиться» → «Ещё».\n" +
-                    "2. Выберите «VGD: скачать» (или «VGD: звук» — только звук).\n" +
-                    "3. Чтобы приложение всегда было сверху: в той же панели долго нажмите «VGD: скачать» → «Закрепить».\n\n" +
-                    "В короткий ряд самого YouTube (Telegram, Discord…) сторонние приложения не попадают — его составляет YouTube.",
+                T("1. В YouTube: «Поделиться» → «Ещё».\n", "1. In YouTube: «Share» → «More».\n") +
+                    T("2. Выберите «VGD: скачать» (или «VGD: звук» — только звук).\n", "2. Choose «VGD: Download» (or «VGD: Audio» — audio only).\n") +
+                    T("3. Чтобы приложение всегда было сверху: в той же панели долго нажмите «VGD: скачать» → «Закрепить».\n\n", "3. To keep the app on top: long-press «VGD: Download» in that panel → «Pin».\n\n") +
+                    T("В короткий ряд самого YouTube (Telegram, Discord…) сторонние приложения не попадают — его составляет YouTube.", "Third-party apps can't appear in YouTube's own short row (Telegram, Discord…) — YouTube controls it."),
             )
         },
         confirmButton = { KitButton(T("Понятно", "Got it"), onDismiss, kind = Btn.TEXT) },
@@ -1302,8 +1307,8 @@ fun LogContent(log: List<String>, nav: @Composable () -> Unit) {
                 }
                 items(shown) { line ->
                     val color = when {
-                        line.startsWith("Ошибка") -> c.error
-                        line.startsWith("Внимание") || line.startsWith("Предупреждение") -> c.primary
+                        line.startsWith("Ошибка") || line.startsWith("Error") -> c.error
+                        line.startsWith("Внимание") || line.startsWith("Предупреждение") || line.startsWith("Warning") -> c.primary
                         else -> c.onSurface
                     }
                     Text(

@@ -209,7 +209,7 @@
     if (btn) btn.classList.add("vgd-busy");
     const { tracks, total } = await collectAll();
     if (btn) btn.classList.remove("vgd-busy");
-    if (!tracks.length) return VGD.toast("не нашёл треков на странице", "err");
+    if (!tracks.length) return VGD.toast(VGD.t("не нашёл треков на странице", "no tracks found on the page"), "err");
     if (total && tracks.length < total) VGD.toast(`собрал ${tracks.length} из ${total} — отправляю`, "wait");
     VGD.sendTracks(listName(), "Spotify", tracks, btn);
   }
@@ -221,7 +221,7 @@
     );
     if (!native || native.dataset.vgd) return !!native;
     native.dataset.vgd = "1";
-    native.title = "Скачать в Very Good Downloader";
+    native.title = VGD.t("Скачать в Very Good Downloader", "Download with Very Good Downloader");
     native.addEventListener(
       "click",
       (e) => {
@@ -252,7 +252,7 @@
   function placePlayer() {
     const w = document.querySelector('[data-testid="now-playing-widget"]');
     if (!w || w.querySelector(".vgd-sp-player")) return;
-    const b = VGD.button("vgd-sp-row vgd-sp-player", "Скачать этот трек в Very Good Downloader", async (btn) => {
+    const b = VGD.button("vgd-sp-row vgd-sp-player", VGD.t("Скачать этот трек в Very Good Downloader", "Download this track with Very Good Downloader"), async (btn) => {
       const title = w.querySelector('[data-testid="context-item-link"]')?.textContent.trim();
       const artist = [...w.querySelectorAll('[data-testid="context-item-info-artist"]')]
         .map((a) => a.textContent.trim())
@@ -260,7 +260,7 @@
         .join(", ");
       const href = w.querySelector('a[href*="/track/"]')?.getAttribute("href") || "";
       const id = href.split("/track/")[1]?.split(/[?#]/)[0];
-      if (!title) return VGD.toast("не понял, какой трек играет", "err");
+      if (!title) return VGD.toast(VGD.t("не понял, какой трек играет", "couldn't tell which track is playing"), "err");
       const t = await enrich({ id, title, artist });
       VGD.sendTracks(BADGES.test(title) ? t.artist : title, "Spotify", [t], btn);
     });
@@ -273,8 +273,8 @@
     const bar = document.querySelector('[data-testid="action-bar-row"]');
     if (bar && isArtist() && !bar.querySelector(".vgd-sp-bar")) {
       // Исполнитель: вся дискография (список альбомов программа берёт из каталога Deezer).
-      const b = VGD.button("vgd-sp-bar", "Скачать всю дискографию в Very Good Downloader", (btn) =>
-        VGD.sendUrl(location.href.split("?")[0], btn, "дискография")
+      const b = VGD.button("vgd-sp-bar", VGD.t("Скачать всю дискографию в Very Good Downloader", "Download the full discography with Very Good Downloader"), (btn) =>
+        VGD.sendUrl(location.href.split("?")[0], btn, VGD.t("дискография", "discography"))
       );
       putAfterAdd(bar, b, bar.querySelector("button:not([data-testid='play-button'])"));
     }
@@ -282,8 +282,8 @@
       // Нативный Download продолжает работать через VGD, а отдельная кнопка остаётся рядом с плюсиком.
       if (isList()) hookNative(bar);
       if (!bar.querySelector(".vgd-sp-bar")) {
-        const b = VGD.button("vgd-sp-bar", isTrack() ? "Скачать трек в Very Good Downloader" : "Скачать в Very Good Downloader", (btn) => {
-          if (isTrack()) VGD.sendUrl(location.href.split("?")[0], btn, "трек");
+        const b = VGD.button("vgd-sp-bar", isTrack() ? VGD.t("Скачать трек в Very Good Downloader", "Download track with Very Good Downloader") : VGD.t("Скачать в Very Good Downloader", "Download with Very Good Downloader"), (btn) => {
+          if (isTrack()) VGD.sendUrl(location.href.split("?")[0], btn, VGD.t("трек", "track"));
           else downloadList(btn);
         });
         putAfterAdd(bar, b, bar.querySelector("button:not([data-testid='play-button'])"));
@@ -294,7 +294,7 @@
       if (r.querySelector('[data-vgd-btn="1"]')) return;
       const duration = rowDuration(r);
       if (!duration || !rowTrack(r)) return;
-      const b = VGD.button("vgd-sp-row", "Скачать трек в Very Good Downloader", async (btn) => {
+      const b = VGD.button("vgd-sp-row", VGD.t("Скачать трек в Very Good Downloader", "Download track with Very Good Downloader"), async (btn) => {
         const t = rowTrack(r);
         if (t) VGD.sendTracks(t.title, "Spotify", [await enrich(t)], btn);
       });

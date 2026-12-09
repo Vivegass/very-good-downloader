@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 use crate::appinfo::data_dir;
+use crate::i18n::tr;
 use crate::settings::Settings;
 
 /// Сервис, вход в который — куки браузера: ключ, название, домены кук, имена кук, по которым видно вход.
@@ -107,8 +108,10 @@ fn domain_ok(svc: &CookieService, domain: &str) -> bool {
 /// Куки от расширения (объекты `chrome.cookies`: domain, path, secure, expirationDate, name, value,
 /// hostOnly) → файл сервиса. Чужие домены отбрасываются. Ok(сколько кук записано, есть ли вход).
 pub fn save_json(key: &str, cookies: &Value) -> Result<(usize, bool), String> {
-    let svc = service(key).ok_or_else(|| format!("неизвестный сервис «{key}»"))?;
-    let list = cookies.as_array().ok_or("нет кук")?;
+    let svc = service(key).ok_or_else(|| {
+        crate::tr_format!("неизвестный сервис «{}»", "unknown service «{}»", key)
+    })?;
+    let list = cookies.as_array().ok_or(tr("нет кук", "no cookies"))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -153,7 +156,7 @@ pub fn save_json(key: &str, cookies: &Value) -> Result<(usize, bool), String> {
     }
     let n = lines.len() - 2;
     if n == 0 {
-        return Err("куки не пришли".into());
+        return Err(tr("куки не пришли", "no cookies received").into());
     }
     write(key, &(lines.join("\n") + "\n"))?;
     // Куки YouTube обновились — YouTube-breaker можно сразу закрыть (кэш «входа» больше не нужен).
@@ -165,7 +168,9 @@ pub fn save_json(key: &str, cookies: &Value) -> Result<(usize, bool), String> {
 
 /// Готовый файл Netscape (окно входа на телефоне, cookies.txt) → файл сервиса (только его домены).
 pub fn save_netscape(key: &str, text: &str) -> Result<(usize, bool), String> {
-    let svc = service(key).ok_or_else(|| format!("неизвестный сервис «{key}»"))?;
+    let svc = service(key).ok_or_else(|| {
+        crate::tr_format!("неизвестный сервис «{}»", "unknown service «{}»", key)
+    })?;
     let mut lines = vec![
         "# Netscape HTTP Cookie File".to_string(),
         format!("# Very Good Downloader: вход в {}", svc.name),
@@ -182,7 +187,11 @@ pub fn save_netscape(key: &str, text: &str) -> Result<(usize, bool), String> {
     }
     let n = lines.len() - 2;
     if n == 0 {
-        return Err(format!("нет кук {}", svc.domains.join(", ")));
+        return Err(crate::tr_format!(
+            "нет кук {}",
+            "no cookies for {}",
+            svc.domains.join(", ")
+        ));
     }
     write(key, &(lines.join("\n") + "\n"))?;
     // См. save_json: свежие куки YouTube закрывают YouTube-breaker.
@@ -197,7 +206,8 @@ fn write(key: &str, text: &str) -> Result<(), String> {
     if let Some(p) = f.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&f, text).map_err(|e| format!("не записать {}: {e}", f.display()))
+    std::fs::write(&f, text)
+        .map_err(|e| crate::tr_format!("не записать {}: {}", "couldn't write {}: {}", f.display(), e))
 }
 
 /// Включён ли сервис в настройках (галочка «брать звук от аккаунта»).
@@ -315,6 +325,86 @@ pub const SOURCES: [(&str, &str); 16] = [
     ("hitmoz", "Hitmoz (MP3)"),
 ];
 
+/// Человекочитаемое имя источника на текущем языке: бренды не переводятся,
+/// «Яндекс Музыка» / «Трекеры» / «Звук» — переводятся. Ключи остаются в [`SOURCES`].
+pub fn source_name(key: &str) -> &'static str {
+    match key {
+        "yandex" => tr("Яндекс Музыка", "Yandex Music"),
+        "trackers" => tr("Трекеры", "Trackers"),
+        "zvuk" => tr("Звук", "Zvuk"),
+        other => SOURCES
+            .iter()
+            .find(|(k, _)| *k == other)
+            .map(|(_, name)| *name)
+            .unwrap_or("?"),
+    }
+}
+
+/// Имя аккаунта для страницы «Аккаунты» на текущем языке.
+pub fn account_name(key: &str) -> &'static str {
+    match key {
+        "yandex" => tr("Яндекс Музыка", "Yandex Music"),
+        "youtube" => tr("YouTube и YouTube Music", "YouTube and YouTube Music"),
+        "zvuk" => tr("Звук", "Zvuk"),
+        _ => ACCOUNTS
+            .iter()
+            .find(|a| a.key == key)
+            .map(|a| a.name)
+            .unwrap_or(""),
+    }
+}
+
+/// Что даёт вход в аккаунт, на текущем языке.
+pub fn account_gives(key: &str) -> &'static str {
+    match key {
+        "vk" => tr(
+            "звук прямо из vk (часто mp3 320 и редкие треки), поиск замены там первым",
+            "audio directly from vk (often mp3 320 and rare tracks), search there first for replacements",
+        ),
+        "yandex" => tr(
+            "с подпиской плюс — flac (бывает hi-res 24 бит), иначе mp3 320 / aac; поиск замены там",
+            "with plus — flac (sometimes 24-bit hi-res), otherwise mp3 320 / aac; search there for replacements",
+        ),
+        "youtube" => tr(
+            "с premium — aac 256 kbps вместо opus ~160; 18+ и закрытые видео",
+            "with premium — aac 256 kbps instead of opus ~160; 18+ and private videos",
+        ),
+        "soundcloud" => tr(
+            "с go+ — aac 256 kbps и треки go+, которые без входа отдаются отрывком",
+            "with go+ — aac 256 kbps and full go+ tracks, which are limited to previews without an account",
+        ),
+        "bandcamp" => tr(
+            "прямой flac бесплатных ($0) и купленных релизов; у остальных — поиск замены в обычных источниках",
+            "direct flac for free ($0) and purchased releases; others fall back to a replacement search",
+        ),
+        "spotify" => tr(
+            "свои плейлисты, «любимые треки» и списки больше 100 треков — кнопкой расширения на странице",
+            "your playlists, «liked songs» and lists over 100 tracks — use the extension button on the page",
+        ),
+        "deezer" => tr(
+            "свои плейлисты и «любимые треки» — кнопкой расширения на странице",
+            "your playlists and «liked songs» — use the extension button on the page",
+        ),
+        "tidal" => tr(
+            "свои плейлисты и избранное — кнопкой расширения на listen.tidal.com",
+            "your playlists and favorites — use the extension button on listen.tidal.com",
+        ),
+        "qobuz" => tr(
+            "плейлисты и избранное — кнопкой расширения на play.qobuz.com",
+            "playlists and favorites — use the extension button on play.qobuz.com",
+        ),
+        "zvuk" => tr(
+            "плейлисты и «моя музыка» — кнопкой расширения на zvuk.com",
+            "playlists and «my music» — use the extension button on zvuk.com",
+        ),
+        "splice" => tr(
+            "название, bpm и тональность сэмпла по ссылке; сами сэмплы — только в приложении splice",
+            "sample name, bpm and key from a link; the samples themselves are only in the splice app",
+        ),
+        _ => "",
+    }
+}
+
 /// P2P-источники доступны в сборках ПК и Android с фичей `p2p`.
 pub fn p2p_available() -> bool {
     cfg!(feature = "p2p")
@@ -339,6 +429,10 @@ fn active_in(s: &Settings, kind: &str, khinsider_ready: bool) -> bool {
         "trackers" => cfg!(feature = "p2p"),
         // Звук качает напрямую только по своему токену.
         "zvuk" => !s.zvuk_token.trim().is_empty(),
+        // Deezer качает только по ARL: свой (deezer_arl) или свои фиды токенов
+        // (VGD_DEEZER_FEEDS). Публичные фиды мертвы — без своего канала источник
+        // пропускается сразу, без ожидания таймаутов на каждом треке.
+        "deezer" => !s.deezer_arl.trim().is_empty() || crate::deezer_dl::custom_feed_set(),
         // NetEase активен всегда (GD Studio работает бесплатно): живой шлюз сам решает,
         // нашёлся ли настоящий lossless.
         "netease" => netease_ready(s),
@@ -396,12 +490,16 @@ pub struct ReadinessSummary {
 pub fn readiness_summary(s: &Settings) -> ReadinessSummary {
     let items: Vec<ReadinessItem> = BASE_SOURCES
         .iter()
-        .map(|(key, name)| {
+        .map(|(key, _)| {
             let ready = match *key {
                 "bandcamp" => s.bc_acc && logged_in("bandcamp"),
                 other => active(s, other),
             };
-            ReadinessItem { key, name, ready }
+            ReadinessItem {
+                key,
+                name: source_name(key),
+                ready,
+            }
         })
         .collect();
     let ready = items.iter().filter(|i| i.ready).count();

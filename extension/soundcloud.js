@@ -165,7 +165,7 @@
         }
       }
     }
-    VGD.sendUrl(url, btn, isSet ? "плейлист" : "трек");
+    VGD.sendUrl(url, btn, isSet ? VGD.t("плейлист", "playlist") : VGD.t("трек", "track"));
   }
 
   function place() {
@@ -175,7 +175,7 @@
       if (!url) return; // витрина без карточки трека — кнопка не нужна
       const size = g.classList.contains("sc-button-group-medium") ? "sc-button-medium" : "sc-button-small";
       const isSet = /\/sets\//.test(url);
-      const b = VGD.button(`vgd-sc sc-button sc-button-secondary sc-button-icon ${size}`, isSet ? "Скачать плейлист в Very Good Downloader" : "Скачать в Very Good Downloader", (btn) =>
+      const b = VGD.button(`vgd-sc sc-button sc-button-secondary sc-button-icon ${size}`, isSet ? VGD.t("Скачать плейлист в Very Good Downloader", "Download playlist with Very Good Downloader") : VGD.t("Скачать в Very Good Downloader", "Download with Very Good Downloader"), (btn) =>
         send(g, btn)
       );
       const copy = g.querySelector(".sc-button-copylink, .sc-button-share");

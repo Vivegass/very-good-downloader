@@ -111,7 +111,7 @@ fun SubsContent(subs: List<Sub>?, auto: Boolean, actions: SubsActions, nav: @Com
     var url by remember { mutableStateOf("") }
     var audio by remember { mutableStateOf(false) }
     val pad = cardPad()
-    VgdScaffold(title = "Подписки", subtitle = subs?.let { if (it.isEmpty()) null else "Каналов и плейлистов: ${it.size}" }, bottomBar = nav) { inner ->
+    VgdScaffold(title = T("Подписки", "Subscriptions"), subtitle = subs?.let { if (it.isEmpty()) null else T("Каналов и плейлистов: ${it.size}", "Channels and playlists: ${it.size}") }, bottomBar = nav) { inner ->
         LazyColumn(
             contentPadding = PaddingValues(top = inner.calculateTopPadding() + 4.dp, bottom = inner.calculateBottomPadding() + 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),

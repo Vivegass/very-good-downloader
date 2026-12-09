@@ -1195,7 +1195,7 @@ pub fn write_summary(
 
 pub fn classify_error(msg: &str) -> &'static str {
     let m = msg.to_ascii_lowercase();
-    if msg.contains(crate::bandcamp_dl::PAID_SKIP_REASON)
+    if msg.contains(crate::bandcamp_dl::paid_skip_reason())
         || msg.contains("нет прямого скачивания")
         || m.contains("paid")
     {

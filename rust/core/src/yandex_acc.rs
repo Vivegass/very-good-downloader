@@ -11,6 +11,8 @@ use sha2::Sha256;
 use std::path::PathBuf;
 
 use crate::appinfo::data_dir;
+use crate::i18n::tr;
+use crate::tr_format;
 
 const OAUTH: &str = "https://oauth.yandex.ru";
 const API: &str = "https://api.music.yandex.net";
@@ -58,7 +60,7 @@ pub fn logout() {
 /// Запрос как раньше у curl: 30 с, 2 повтора; ответ — JSON.
 fn send(r: crate::http::Request) -> Result<Value, String> {
     let resp = r.timeout(30).retries(2).send()?;
-    serde_json::from_slice(&resp.body).map_err(|_| "Яндекс ответил непонятно".to_string())
+    serde_json::from_slice(&resp.body).map_err(|_| tr("Яндекс ответил непонятно", "unexpected response from Yandex").to_string())
 }
 
 /// Начало входа: код, который пользователь вводит на странице Яндекса.
@@ -91,9 +93,8 @@ pub fn parse_device_code_response(v: &Value) -> Result<DeviceCode, String> {
         device_code: v["device_code"]
             .as_str()
             .ok_or_else(|| {
-                format!(
-                    "Яндекс: {}",
-                    v["error_description"].as_str().unwrap_or("не дал код")
+                tr_format!("Яндекс: {}", "Yandex: {}",
+                    v["error_description"].as_str().unwrap_or(tr("не дал код", "no code returned"))
                 )
             })?
             .to_string(),
@@ -112,7 +113,7 @@ pub fn device_poll(device_code: &str) -> Result<bool, String> {
     match poll_once(device_code) {
         DevicePollStatus::Success => Ok(true),
         DevicePollStatus::Pending => Ok(false),
-        DevicePollStatus::Expired => Err("код истёк — запросите новый".to_string()),
+        DevicePollStatus::Expired => Err(tr("код истёк — запросите новый", "code expired — request a new one").to_string()),
         DevicePollStatus::Error(m) => Err(m),
     }
 }
@@ -209,12 +210,12 @@ pub fn login(show: &dyn Fn(&str, &str, u64)) -> Result<(), String> {
             return Ok(());
         }
     }
-    Err("время на вход вышло — попробуйте ещё раз".into())
+    Err(tr("время на вход вышло — попробуйте ещё раз", "sign-in timed out — try again").into())
 }
 
 /// GET от имени вошедшего пользователя; `extra` — дополнительные заголовки «Имя: значение».
 fn auth_get(url: &str, extra: &[&str]) -> Result<Value, String> {
-    let token = token().ok_or("нет входа в Яндекс Музыку")?;
+    let token = token().ok_or(tr("нет входа в Яндекс Музыку", "not signed in to Yandex Music"))?;
     let mut r = crate::http::get(url).header("Authorization", &format!("OAuth {token}"));
     for h in extra {
         r = r.header_line(h);
@@ -224,14 +225,14 @@ fn auth_get(url: &str, extra: &[&str]) -> Result<Value, String> {
         let msg = v["error"]["message"]
             .as_str()
             .or(v["error"].as_str())
-            .unwrap_or("ошибка");
+            .unwrap_or(tr("ошибка", "error"));
         if msg.contains("session-expired")
             || msg.contains("Unauthorized")
             || msg.contains("not-allowed")
         {
-            return Err(format!("Яндекс: вход устарел — войдите снова ({msg})"));
+            return Err(tr_format!("Яндекс: вход устарел — войдите снова ({msg})", "Yandex: session expired — sign in again ({msg})"));
         }
-        return Err(format!("Яндекс: {msg}"));
+        return Err(tr_format!("Яндекс: {msg}", "Yandex: {msg}"));
     }
     Ok(v)
 }
@@ -274,14 +275,14 @@ pub fn file_url(track_id: &str, lossless: bool) -> Result<(String, String), Stri
     if info["transport"].as_str().is_some_and(|t| t != "raw")
         || info["key"].as_str().is_some_and(|k| !k.is_empty())
     {
-        return Err("Яндекс отдал только зашифрованный файл — такой не скачиваем".into());
+        return Err(tr("Яндекс отдал только зашифрованный файл — такой не скачиваем", "Yandex only returned an encrypted file — skipping it").into());
     }
     match link {
         Some(u) => Ok((
             u.to_string(),
             info["codec"].as_str().unwrap_or("").to_string(),
         )),
-        None => Err("Яндекс не дал ссылку на файл (нет подписки Плюс или трек недоступен)".into()),
+        None => Err(tr("Яндекс не дал ссылку на файл (нет подписки Плюс или трек недоступен)", "Yandex didn't provide a file link (no Plus subscription or track unavailable)").into()),
     }
 }
 

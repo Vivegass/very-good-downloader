@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use crate::http;
 use crate::net::is_network_error;
+use crate::i18n::tr;
 
 /// Переменная окружения со списком шлюзов: через запятую или с новой строки.
 pub const ENV_GATEWAYS: &str = "VGD_LOSSLESS_GATEWAYS";
@@ -301,7 +302,7 @@ impl GatewayPool {
             gws.is_empty()
         };
         if empty {
-            return Err("шлюзы lossless не заданы".into());
+            return Err(tr("шлюзы lossless не заданы", "lossless gateways not configured").into());
         }
         let snap: Vec<(usize, String, ApiKind)> = {
             let gws = self.lock();
@@ -312,9 +313,9 @@ impl GatewayPool {
                 .collect()
         };
         if snap.is_empty() {
-            return Err("все шлюзы lossless на кулдауне — позже попробую снова".into());
+            return Err(tr("все шлюзы lossless на кулдауне — позже попробую снова", "all lossless gateways are on cooldown — will retry later").into());
         }
-        let mut last = "ни один шлюз не ответил".to_string();
+        let mut last = tr("ни один шлюз не ответил", "none of the gateways responded").to_string();
         for (idx, base, kind) in snap {
             match op(&base, kind) {
                 Ok(v) => {
@@ -801,16 +802,21 @@ fn response_is_lossy(v: &Value) -> bool {
 pub fn decode_manifest(mime: &str, manifest: &str) -> Result<Vec<String>, String> {
     let mime = mime.split(';').next().unwrap_or("").trim();
     if !mime.eq_ignore_ascii_case(MANIFEST_MIME) {
-        return Err(format!("неизвестный тип манифеста: {mime}"));
+        return Err(crate::tr_format!(
+            "неизвестный тип манифеста: {}",
+            "unknown manifest type: {}",
+            mime
+        ));
     }
-    let raw = b64_decode(manifest).map_err(|e| format!("манифест не в base64: {e}"))?;
+    let raw = b64_decode(manifest)
+        .map_err(|e| crate::tr_format!("манифест не в base64: {}", "manifest is not base64: {}", e))?;
     let text = String::from_utf8_lossy(&raw);
-    let v: Value =
-        serde_json::from_str(text.trim()).map_err(|e| format!("манифест не json: {e}"))?;
+    let v: Value = serde_json::from_str(text.trim())
+        .map_err(|e| crate::tr_format!("манифест не json: {}", "manifest is not json: {}", e))?;
     let urls = v
         .get("urls")
         .and_then(Value::as_array)
-        .ok_or_else(|| "в манифесте нет urls".to_string())?;
+        .ok_or_else(|| tr("в манифесте нет urls", "manifest has no urls").to_string())?;
     Ok(urls
         .iter()
         .filter_map(Value::as_str)
@@ -832,7 +838,7 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
             return Ok(v);
         }
     }
-    Err("не распознана base64-запись".into())
+    Err(tr("не распознана base64-запись", "unrecognized base64 data").into())
 }
 
 /// URL-ы потока из ответа шлюза: base64-манифест, распакованный манифест или прямая ссылка.
@@ -853,7 +859,7 @@ fn extract_stream_urls(v: &Value) -> Result<Vec<String>, TryError> {
     }
     // массив записей (сведения трека + playback): побеждает первая со ссылкой
     if let Some(arr) = v.as_array() {
-        let mut last = TryError::Skip("в массиве ответа нет ссылок".into());
+        let mut last = TryError::Skip(tr("в массиве ответа нет ссылок", "response array has no links").into());
         for e in arr {
             match extract_stream_urls(e) {
                 Ok(u) if !u.is_empty() => return Ok(u),
@@ -875,7 +881,7 @@ fn extract_stream_urls(v: &Value) -> Result<Vec<String>, TryError> {
             .eq_ignore_ascii_case(MANIFEST_MIME);
         return match decode_manifest(if ok_mime { &mime } else { MANIFEST_MIME }, &man) {
             Ok(urls) if !urls.is_empty() => Ok(urls),
-            Ok(_) => Err(TryError::Skip("в манифесте нет ссылок".into())),
+            Ok(_) => Err(TryError::Skip(tr("в манифесте нет ссылок", "manifest has no links").into())),
             Err(m) => Err(TryError::Skip(m)),
         };
     }
@@ -890,7 +896,7 @@ fn extract_stream_urls(v: &Value) -> Result<Vec<String>, TryError> {
     }
     let urls = urls_from_value(v);
     if urls.is_empty() {
-        Err(TryError::Skip("в ответе нет ссылки на поток".into()))
+        Err(TryError::Skip(tr("в ответе нет ссылки на поток", "response has no stream link").into()))
     } else {
         Ok(urls)
     }
@@ -955,12 +961,16 @@ pub fn container_is_lossless(head: &[u8]) -> bool {
 /// (иначе это AAC, который модуль не принимает). Файл не трогается — уборка в `download_stream`.
 fn validate_file(path: &Path) -> Result<(), TryError> {
     let Ok(mut f) = std::fs::File::open(path) else {
-        return Err(TryError::Skip("скачанный файл не открылся".into()));
+        return Err(TryError::Skip(tr("скачанный файл не открылся", "downloaded file didn't open").into()));
     };
     let mut head = [0u8; 12];
     let got = fill(&mut f, &mut head);
     if got < 12 {
-        return Err(TryError::Skip(format!("файл короче 12 байт ({got})")));
+        return Err(TryError::Skip(crate::tr_format!(
+            "файл короче 12 байт ({})",
+            "file is shorter than 12 bytes ({})",
+            got
+        )));
     }
     if head[..4] == *FLAC_MAGIC {
         return Ok(());
@@ -973,10 +983,16 @@ fn validate_file(path: &Path) -> Result<(), TryError> {
         if window_find(&probe[..n], b"alac").is_some() {
             return Ok(());
         }
-        return Err(TryError::Skip("mp4-контейнер без alac — это aac".into()));
+        return Err(TryError::Skip(
+            tr("mp4-контейнер без alac — это aac", "mp4 container without alac is aac").into(),
+        ));
     }
     Err(TryError::Skip(
-        "это не FLAC (html-страница шлюза или другой контейнер)".into(),
+        tr(
+            "это не FLAC (html-страница шлюза или другой контейнер)",
+            "this isn't FLAC (gateway html page or another container)",
+        )
+        .into(),
     ))
 }
 
@@ -1003,10 +1019,18 @@ fn window_find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Код ответа: 403/429/5xx — шлюз болен, остальное — «здесь нет».
 fn classify_status(code: u16) -> TryError {
     match code {
-        403 | 429 => TryError::Cooldown(format!("шлюз отказал ({code})")),
-        c if c >= 500 => TryError::Cooldown(format!("ошибка шлюза ({c})")),
-        404 | 410 => TryError::Skip(format!("нет данных ({code})")),
-        c => TryError::Skip(format!("код {c}")),
+        403 | 429 => TryError::Cooldown(crate::tr_format!(
+            "шлюз отказал ({})",
+            "gateway refused ({})",
+            code
+        )),
+        c if c >= 500 => TryError::Cooldown(crate::tr_format!(
+            "ошибка шлюза ({})",
+            "gateway error ({})",
+            c
+        )),
+        404 | 410 => TryError::Skip(crate::tr_format!("нет данных ({})", "no data ({})", code)),
+        c => TryError::Skip(crate::tr_format!("код {}", "code {}", c)),
     }
 }
 
@@ -1029,13 +1053,14 @@ fn fetch_json(url: &str) -> Result<Value, TryError> {
         200..=299 => {
             let text = r.text();
             if text.trim_start().starts_with('<') {
-                return Err(TryError::Cooldown(format!(
+                return Err(TryError::Cooldown(crate::tr_format!(
                     "html вместо json — Cloudflare у {}",
+                    "html instead of json — Cloudflare at {}",
                     http::host(url)
                 )));
             }
             serde_json::from_str(text.trim_start_matches('\u{feff}'))
-                .map_err(|e| TryError::Skip(format!("не json: {e}")))
+                .map_err(|e| TryError::Skip(crate::tr_format!("не json: {}", "not json: {}", e)))
         }
         404 | 410 => Err(classify_status(r.status)),
         s => Err(classify_status(s)),
@@ -1044,7 +1069,7 @@ fn fetch_json(url: &str) -> Result<Value, TryError> {
 
 /// Первый удачный JSON из вариантов адреса; 404 у варианта — пробуем следующий.
 fn fetch_json_any(urls: &[String]) -> Result<Value, TryError> {
-    let mut last = TryError::Skip("нет адресов запроса".into());
+    let mut last = TryError::Skip(tr("нет адресов запроса", "no request addresses").into());
     for u in urls {
         match fetch_json(u) {
             Ok(v) => return Ok(v),
@@ -1066,7 +1091,11 @@ fn fetch_text(url: &str) -> Result<String, String> {
         .send()
         .map_err(|e| e)?;
     if !(200..300).contains(&r.status) {
-        return Err(format!("фид вернул код {}", r.status));
+        return Err(crate::tr_format!(
+            "фид вернул код {}",
+            "feed returned code {}",
+            r.status
+        ));
     }
     Ok(r.text())
 }

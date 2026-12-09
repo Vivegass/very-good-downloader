@@ -41,9 +41,19 @@ impl Proxy {
 
     pub fn describe(&self) -> String {
         if self.is_local() {
-            format!("VPN/прокси {} ({}) не запущен", self.addr(), self.source)
+            crate::tr_format!(
+                "VPN/прокси {} ({}) не запущен",
+                "VPN/proxy {} ({}) isn't running",
+                self.addr(),
+                self.source
+            )
         } else {
-            format!("прокси {} ({}) не отвечает", self.addr(), self.source)
+            crate::tr_format!(
+                "прокси {} ({}) не отвечает",
+                "proxy {} ({}) isn't responding",
+                self.addr(),
+                self.source
+            )
         }
     }
 }
@@ -139,7 +149,7 @@ fn system_proxy() -> Option<Proxy> {
     Some(Proxy {
         host,
         port,
-        source: "системный прокси Windows".into(),
+        source: crate::i18n::tr("системный прокси Windows", "Windows system proxy").into(),
     })
 }
 
@@ -182,6 +192,7 @@ pub fn is_network_error(text: &str) -> bool {
         "curl: (52)",
         "curl: (56)",
         "сеть:",
+        "network:",
     ]
     .iter()
     .any(|k| t.contains(k))

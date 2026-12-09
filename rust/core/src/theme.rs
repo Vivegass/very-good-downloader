@@ -11,6 +11,7 @@ use crate::appinfo::data_dir;
 
 pub mod m3;
 use m3::M3;
+use crate::i18n::tr;
 
 /// Цвет «#rrggbb».
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,18 +50,29 @@ impl<'de> Deserialize<'de> for Rgb {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         Rgb::parse(&s)
-            .ok_or_else(|| serde::de::Error::custom(format!("цвет «{s}» — нужно #rrggbb")))
+            .ok_or_else(|| serde::de::Error::custom(crate::i18n::trf(
+                "цвет «{s}» — нужно #rrggbb",
+                "color «{s}» — expected #rrggbb",
+                &[("s", &s)],
+            )))
     }
 }
 
 /// Шрифт интерфейса.
-pub const FONTS: &[(&str, &str)] = &[
-    ("mono", "моноширинный"),
-    ("sans", "segoe ui"),
-    ("roboto", "roboto"),
-];
+pub fn fonts() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("mono", tr("моноширинный", "monospace")),
+        ("sans", "segoe ui"),
+        ("roboto", "roboto"),
+    ]
+}
 /// Набор значков.
-pub const ICON_SETS: &[(&str, &str)] = &[("line", "тонкие"), ("symbols", "символы")];
+pub fn icon_sets() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("line", tr("тонкие", "thin")),
+        ("symbols", tr("символы", "symbols")),
+    ]
+}
 
 /// Раскладка и форма — задаются только в файле темы (в окне не редактируются).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -232,34 +244,34 @@ impl Theme {
     /// Все цвета с подписями — для редактора (порядок = порядок на экране).
     pub fn colors_mut(&mut self) -> Vec<(&'static str, &mut Rgb)> {
         vec![
-            ("фон", &mut self.bg),
-            ("боковая панель", &mut self.sidebar),
-            ("край боковой панели", &mut self.sidebar_line),
-            ("карточки и кнопки", &mut self.surface),
-            ("наведение", &mut self.surface_hi),
-            ("маленькие кнопки", &mut self.pill),
-            ("рамки", &mut self.border),
-            ("разделители в карточках", &mut self.divider),
-            ("рамка пустой очереди", &mut self.outline),
-            ("всплывающие окна", &mut self.window),
-            ("поля ввода", &mut self.field),
-            ("выделение текста", &mut self.selection),
-            ("текст", &mut self.text),
-            ("текст при наведении", &mut self.text_hover),
-            ("приглушённый текст", &mut self.muted),
-            ("бледный текст", &mut self.faint),
-            ("акцент (главная кнопка)", &mut self.accent),
-            ("акцент при наведении", &mut self.accent_hover),
-            ("текст на акценте", &mut self.on_accent),
-            ("тумблер выключен", &mut self.toggle_off),
-            ("кружок тумблера выкл.", &mut self.knob_off),
-            ("кружок тумблера вкл.", &mut self.knob_on),
-            ("полоса прогресса", &mut self.track),
-            ("готово", &mut self.ok),
-            ("фон зелёных плашек", &mut self.ok_bg),
-            ("ошибка", &mut self.err),
-            ("внимание", &mut self.warn),
-            ("фон жёлтых плашек", &mut self.warn_bg),
+            (tr("фон", "background"), &mut self.bg),
+            (tr("боковая панель", "sidebar"), &mut self.sidebar),
+            (tr("край боковой панели", "sidebar edge"), &mut self.sidebar_line),
+            (tr("карточки и кнопки", "cards and buttons"), &mut self.surface),
+            (tr("наведение", "hover"), &mut self.surface_hi),
+            (tr("маленькие кнопки", "pills"), &mut self.pill),
+            (tr("рамки", "borders"), &mut self.border),
+            (tr("разделители в карточках", "card dividers"), &mut self.divider),
+            (tr("рамка пустой очереди", "empty queue border"), &mut self.outline),
+            (tr("всплывающие окна", "pop-ups"), &mut self.window),
+            (tr("поля ввода", "input fields"), &mut self.field),
+            (tr("выделение текста", "selection"), &mut self.selection),
+            (tr("текст", "text"), &mut self.text),
+            (tr("текст при наведении", "hover text"), &mut self.text_hover),
+            (tr("приглушённый текст", "muted text"), &mut self.muted),
+            (tr("бледный текст", "faint text"), &mut self.faint),
+            (tr("акцент (главная кнопка)", "accent (primary button)"), &mut self.accent),
+            (tr("акцент при наведении", "accent hover"), &mut self.accent_hover),
+            (tr("текст на акценте", "text on accent"), &mut self.on_accent),
+            (tr("тумблер выключен", "switch off"), &mut self.toggle_off),
+            (tr("кружок тумблера выкл.", "off thumb."), &mut self.knob_off),
+            (tr("кружок тумблера вкл.", "on thumb."), &mut self.knob_on),
+            (tr("полоса прогресса", "progress bar"), &mut self.track),
+            (tr("готово", "done"), &mut self.ok),
+            (tr("фон зелёных плашек", "success background"), &mut self.ok_bg),
+            (tr("ошибка", "error"), &mut self.err),
+            (tr("внимание", "caution"), &mut self.warn),
+            (tr("фон жёлтых плашек", "caution background"), &mut self.warn_bg),
         ]
     }
 
@@ -273,15 +285,15 @@ impl Theme {
             self.radius = 1.0;
         }
         self.radius = self.radius.clamp(0.0, 3.0);
-        if !FONTS.iter().any(|(k, _)| *k == self.font) {
+        if !fonts().iter().any(|(k, _)| *k == self.font) {
             self.font = "mono".into();
         }
-        if !ICON_SETS.iter().any(|(k, _)| *k == self.icons) {
+        if !icon_sets().iter().any(|(k, _)| *k == self.icons) {
             self.icons = "line".into();
         }
         self.name = self.name.trim().to_string();
         if self.name.is_empty() {
-            self.name = "без названия".into();
+            self.name = tr("без названия", "untitled").into();
         }
         self.layout.sanitize();
     }
@@ -290,7 +302,7 @@ impl Theme {
 /// Текущая тёмная тема (по умолчанию) — в духе cobalt.tools.
 pub fn dark() -> Theme {
     Theme {
-        name: "тёмная".into(),
+        name: tr("тёмная", "dark").into(),
         radius: 1.0,
         font: "mono".into(),
         icons: "line".into(),
@@ -330,7 +342,7 @@ pub fn dark() -> Theme {
 /// Светлая с синим акцентом.
 pub fn light() -> Theme {
     Theme {
-        name: "светлая".into(),
+        name: tr("светлая", "light").into(),
         radius: 1.0,
         font: "mono".into(),
         icons: "line".into(),
@@ -370,7 +382,7 @@ pub fn light() -> Theme {
 /// Цветная: тёмно-фиолетовая с оранжевым акцентом, обычный шрифт, круглые углы.
 pub fn sunset() -> Theme {
     Theme {
-        name: "закат".into(),
+        name: tr("закат", "sunset").into(),
         radius: 1.6,
         font: "sans".into(),
         icons: "line".into(),
@@ -410,7 +422,7 @@ pub fn sunset() -> Theme {
 /// Совсем другая: зелёный терминал, квадратные углы.
 pub fn terminal() -> Theme {
     Theme {
-        name: "терминал".into(),
+        name: tr("терминал", "terminal").into(),
         radius: 0.0,
         font: "mono".into(),
         icons: "line".into(),
@@ -450,7 +462,7 @@ pub fn terminal() -> Theme {
 /// Неон: навигация сверху с названием, карточки-рамки со свечением, градиент, контурные кнопки.
 pub fn neon() -> Theme {
     Theme {
-        name: "неон".into(),
+        name: tr("неон", "neon").into(),
         radius: 0.6,
         font: "mono".into(),
         icons: "line".into(),
@@ -501,7 +513,7 @@ pub fn neon() -> Theme {
 /// Облако: светлая и мягкая — навигация снизу одними значками, просторно, круглые плоские кнопки, тени.
 pub fn cloud() -> Theme {
     Theme {
-        name: "облако".into(),
+        name: tr("облако", "cloud").into(),
         radius: 2.0,
         font: "sans".into(),
         icons: "line".into(),
@@ -551,7 +563,7 @@ pub fn cloud() -> Theme {
 /// Бумага: газетная — широкая левая панель со строками, квадратные углы, прямоугольные кнопки, прописные заголовки.
 pub fn paper() -> Theme {
     Theme {
-        name: "бумага".into(),
+        name: tr("бумага", "paper").into(),
         radius: 0.0,
         font: "mono".into(),
         icons: "line".into(),
@@ -671,7 +683,7 @@ pub fn material(dark: bool) -> Theme {
         if dark {
             "material 3"
         } else {
-            "material 3 светлая"
+            tr("material 3 светлая", "material 3 light")
         },
         &m,
     )
@@ -761,7 +773,14 @@ pub fn dir() -> PathBuf {
 /// Прочитать тему из файла.
 pub fn read_from(path: &Path) -> Result<Theme, String> {
     let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("не прочитать {}: {e}", path.display()))?;
+        .map_err(|e| {
+            crate::tr_format!(
+                "не прочитать {}: {}",
+                "couldn't read {}: {}",
+                path.display(),
+                e
+            )
+        })?;
     let file = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -770,9 +789,14 @@ pub fn read_from(path: &Path) -> Result<Theme, String> {
         // «expected `,` at line 5 column 3» → понятнее по-русски
         let m = e
             .to_string()
-            .replace(" at line ", " — строка ")
-            .replace(" column ", ", столбец ");
-        format!("«{file}» не прочитан: {m}")
+            .replace(" at line ", tr(" — строка ", "— line"))
+            .replace(" column ", tr(", столбец ", ", column"));
+        crate::tr_format!(
+            "«{}» не прочитан: {}",
+            "couldn't read «{}»: {}",
+            file,
+            m
+        )
     };
     let v: serde_json::Value =
         serde_json::from_str(&strip_comments(text.trim_start_matches('\u{feff}'))).map_err(bad)?;
@@ -824,7 +848,14 @@ pub fn write_to(path: &Path, t: &Theme) -> Result<(), String> {
         let _ = std::fs::create_dir_all(p);
     }
     let text = serde_json::to_string_pretty(t).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| format!("не записать {}: {e}", path.display()))
+    std::fs::write(path, text).map_err(|e| {
+        crate::tr_format!(
+            "не записать {}: {}",
+            "couldn't write {}: {}",
+            path.display(),
+            e
+        )
+    })
 }
 
 /// Свои темы из папки: (имя файла без .json, тема), по названию.
@@ -881,7 +912,7 @@ pub fn slug(name: &str) -> String {
     let s = s.trim_matches('.').trim().to_string();
     let s: String = s.chars().take(60).collect();
     if s.is_empty() {
-        "тема".into()
+        tr("тема", "theme").into()
     } else {
         s
     }

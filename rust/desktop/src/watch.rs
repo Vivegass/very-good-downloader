@@ -96,35 +96,48 @@ pub fn render(root: &Path, text: &str) -> String {
         .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
         .unwrap_or(done.len());
 
-    let mut out = vec![format!("Папка: {}", root.display()), String::new()];
+    let mut out = vec![
+        crate::tr_format!("Папка: {}", "folder: {}", root.display()),
+        String::new(),
+    ];
     if let Some((item, what, pct, speed, eta)) = parse_progress(progress) {
         let filled = ((pct / 2.5) as usize).min(40);
         let bar = "█".repeat(filled) + &"░".repeat(40 - filled);
         out.push(format!(
-            "Сейчас: {what}{}",
+            "{}: {what}{}",
+            tr("Сейчас", "now"),
             if item.is_empty() {
                 String::new()
             } else {
-                format!("   (видео {item})")
+                crate::tr_format!("   (видео {})", "   (video {})", item)
             }
         ));
         out.push(format!(
-            "[{bar}] {pct:.1}%   {speed}   осталось {}",
+            "[{bar}] {pct:.1}%   {speed}   {} {}",
+            tr("осталось", "remaining"),
             if eta.is_empty() { "—".into() } else { eta }
         ));
     }
     out.push(String::new());
-    let mut ready = format!("Готово видео: {archived}");
+    let mut ready = crate::tr_format!("Готово видео: {}", "videos done: {}", archived);
     if total > 0 {
-        ready += &format!(" из {total}");
+        ready += &crate::tr_format!(" из {}", " of {}", total);
     }
     if archived != done.len() {
-        ready += &format!("   (в этом запуске: {})", done.len());
+        ready += &crate::tr_format!(
+            "   (в этом запуске: {})",
+            "   (this run: {})",
+            done.len()
+        );
     }
     out.push(ready);
-    out.push(format!("Ошибок: {}", errors.len()));
+    out.push(crate::tr_format!("Ошибок: {}", "errors: {}", errors.len()));
     if let Some(free) = free_gb(&root.to_string_lossy()) {
-        out.push(format!("Свободно на диске: {free:.0} ГБ"));
+        out.push(crate::tr_format!(
+            "Свободно на диске: {:.0} ГБ",
+            "{:.0} GB free on disk",
+            free
+        ));
     }
     out.push(String::new());
     if !done.is_empty() {

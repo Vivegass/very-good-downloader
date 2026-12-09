@@ -27,6 +27,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::appinfo::data_dir;
+use crate::i18n::tr;
+use crate::tr_format;
 
 const GW: &str = "https://www.deezer.com/ajax/gw-light.php";
 const MEDIA: &str = "https://media.deezer.com/v1/get_url";
@@ -45,6 +47,17 @@ const FEEDS: [&str; 3] = [
 /// Как часто ходить в фиды за новыми ARL, даже если рабочих lossless-токенов так и нет:
 /// без этого каждый трек в lossless-формате заново ждал бы отказы недоступных фидов.
 const SCRAPE_INTERVAL_SECS: u64 = 10 * 60;
+
+/// Свой список фидов ARL вместо публичных: `VGD_DEEZER_FEEDS` (через запятую).
+/// Задана — Deezer считается подключённым пользователем (см. `accounts::active`).
+pub const ENV_FEEDS: &str = "VGD_DEEZER_FEEDS";
+
+/// Свои фиды ARL заданы в окружении (каскад ждёт таймаутов публичных фидов только тогда).
+pub fn custom_feed_set() -> bool {
+    std::env::var(ENV_FEEDS)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
 
 // ---------- криптография ----------
 
@@ -591,7 +604,21 @@ pub fn global() -> &'static ArlPool {
 impl ArlPool {
     /// Пул с кешем в общей папке данных программы.
     pub fn new() -> Self {
-        Self::with_cache_dir(&data_dir())
+        let mut pool = Self::with_cache_dir(&data_dir());
+        // Свой список фидов ARL (`VGD_DEEZER_FEEDS` через запятую) — истина, публичные
+        // не трогаем (как `VGD_LOSSLESS_GATEWAYS` и `VGD_NETEASE_GATEWAYS`).
+        if let Ok(env) = std::env::var(ENV_FEEDS) {
+            let feeds: Vec<String> = env
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !feeds.is_empty() {
+                pool.set_feeds(feeds);
+            }
+        }
+        pool
     }
 
     /// Пул с кешем в своей папке (для тестов и разных профилей).
@@ -639,7 +666,7 @@ impl ArlPool {
         let out: Vec<Credentials> = entries.iter().map(Credentials::from_entry).collect();
         drop(entries);
         if out.is_empty() {
-            Err("Deezer: рабочих ARL-токенов нет — не удалось найти публичные (можно задать свой источник через set_feeds)".into())
+            Err(tr("Deezer: рабочих ARL-токенов нет — не удалось найти публичные (можно задать свой источник через set_feeds)", "Deezer: no working ARL tokens — couldn't find public tokens (set a custom feed with set_feeds)").into())
         } else {
             Ok(out)
         }
@@ -718,14 +745,14 @@ impl ArlPool {
                 }
                 Failover::Dead(e) => {
                     self.mark_dead(&c.arl);
-                    err.get_or_insert(format!("ARL не работает: {e}"));
+                    err.get_or_insert(tr_format!("ARL не работает: {e}", "ARL token didn't work: {e}"));
                 }
                 Failover::Transient(e) => {
                     err.get_or_insert(e);
                 }
             }
         }
-        Err(err.unwrap_or_else(|| "Deezer: ни один ARL не сработал".into()))
+        Err(err.unwrap_or_else(|| tr("Deezer: ни один ARL не сработал", "Deezer: none of the ARL tokens worked").into()))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
@@ -840,7 +867,7 @@ fn now() -> u64 {
 pub fn validate_arl(arl: &str) -> Result<Credentials, String> {
     let arl = arl.trim().to_ascii_lowercase();
     if !is_arl(&arl) {
-        return Err("не похоже на ARL (нужно 192 шестнадцатеричных знака)".into());
+        return Err(tr("не похоже на ARL (нужно 192 шестнадцатеричных знака)", "invalid ARL (expected 192 hex characters)").into());
     }
     let url = format!("{GW}?method=deezer.getUserData&input=3&api_version=1.0&api_token=null");
     let body = json!({
@@ -851,7 +878,7 @@ pub fn validate_arl(arl: &str) -> Result<Credentials, String> {
     });
     let (status, v) = post_json(&url, body, &[("Cookie", format!("arl={arl}"))])?;
     if status == 401 || status == 403 {
-        return Err(format!("Deezer отклонил токен ({status})"));
+        return Err(tr_format!("Deezer отклонил токен ({status})", "Deezer rejected the token ({status})"));
     }
     let res = &v["results"];
     let user_id = res["USER"]["USER_ID"]
@@ -859,14 +886,14 @@ pub fn validate_arl(arl: &str) -> Result<Credentials, String> {
         .or_else(|| res["USER"]["USER_ID"].as_str().and_then(|s| s.parse().ok()))
         .unwrap_or(0);
     if user_id == 0 {
-        return Err("токен не входит в аккаунт".into());
+        return Err(tr("токен не входит в аккаунт", "token didn't sign in").into());
     }
     let license = res["USER"]["OPTIONS"]["license_token"]
         .as_str()
         .or_else(|| res["USER"]["license_token"].as_str())
         .unwrap_or("");
     if license.is_empty() {
-        return Err("в ответе нет license_token".into());
+        return Err(tr("в ответе нет license_token", "response is missing license_token").into());
     }
     let opts = &res["USER"]["OPTIONS"];
     let lossless = [
@@ -904,8 +931,8 @@ fn agent(timeout: u64) -> Result<ureq::Agent, String> {
 /// Текст ошибки ureq в стиле http.rs (префикс «сеть:» ставится снаружи).
 fn ureq_err(e: &ureq::Error) -> String {
     match e {
-        ureq::Error::Timeout(_) => "timed out".into(),
-        ureq::Error::HostNotFound => "failed to resolve host".into(),
+        ureq::Error::Timeout(_) => tr("время ожидания вышло", "timed out").into(),
+        ureq::Error::HostNotFound => tr("не удалось найти хост", "failed to resolve host").into(),
         ureq::Error::Io(io) => io.to_string(),
         other => other.to_string(),
     }
@@ -926,7 +953,7 @@ fn post_json(url: &str, body: Value, headers: &[(&str, String)]) -> Result<(u16,
     let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let mut resp = req
         .send(bytes.as_slice())
-        .map_err(|e| format!("сеть: {}", ureq_err(&e)))?;
+        .map_err(|e| tr_format!("сеть: {}", "network: {}", ureq_err(&e)))?;
     let status = resp.status().as_u16();
     let mut text = String::new();
     resp.body_mut()
@@ -934,9 +961,9 @@ fn post_json(url: &str, body: Value, headers: &[(&str, String)]) -> Result<(u16,
         .limit(u64::MAX)
         .reader()
         .read_to_string(&mut text)
-        .map_err(|e| format!("сеть: {e}"))?;
+        .map_err(|e| tr_format!("сеть: {e}", "network: {e}"))?;
     let v: Value = serde_json::from_str(&text)
-        .map_err(|_| format!("Deezer ответил непонятно ({}): {}", status, cut(&text)))?;
+        .map_err(|_| tr_format!("Deezer ответил непонятно ({}): {}", "unexpected Deezer response ({}): {}", status, cut(&text)))?;
     Ok((status, v))
 }
 
@@ -944,7 +971,7 @@ fn post_json(url: &str, body: Value, headers: &[(&str, String)]) -> Result<(u16,
 fn api_get(url: &str) -> Result<Value, String> {
     let text = crate::http::get(url).ua(UA).timeout(40).retries(3).text()?;
     serde_json::from_str(&text)
-        .map_err(|_| format!("непонятный ответ от {}", crate::http::host(url)))
+        .map_err(|_| tr_format!("непонятный ответ от {}", "unexpected response from {}", crate::http::host(url)))
 }
 
 /// Начало ответа для сообщения об ошибке (до 120 знаков, без управляющих символов).
@@ -997,15 +1024,15 @@ impl Query {
 fn resolve_id(q: &Query) -> Result<(i64, String, String), String> {
     match q {
         Query::Id(id) if *id > 0 => Ok((*id, String::new(), String::new())),
-        Query::Id(_) => Err("Deezer: неверный номер трека".into()),
+        Query::Id(_) => Err(tr("Deezer: неверный номер трека", "Deezer: invalid track ID").into()),
         Query::Isrc(isrc) => {
             let isrc = isrc.trim().to_ascii_uppercase().replace('-', "");
             if isrc.len() != 12 || !isrc.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return Err("Deezer: не похоже на ISRC (12 знаков)".into());
+                return Err(tr("Deezer: не похоже на ISRC (12 знаков)", "Deezer: invalid ISRC (12 characters)").into());
             }
             let v = api_get(&format!("{API}/track/isrc:{isrc}"))?;
             if v.get("id").and_then(Value::as_i64).is_none() {
-                return Err(format!("Deezer: трек с ISRC {isrc} не найден"));
+                return Err(tr_format!("Deezer: трек с ISRC {isrc} не найден", "Deezer: track with ISRC {isrc} not found"));
             }
             Ok((
                 v["id"].as_i64().unwrap(),
@@ -1016,13 +1043,13 @@ fn resolve_id(q: &Query) -> Result<(i64, String, String), String> {
         Query::Search { artist, title } => {
             let q = format!("{artist} {title}");
             if q.trim().is_empty() {
-                return Err("Deezer: пустой поиск".into());
+                return Err(tr("Deezer: пустой поиск", "Deezer: empty search").into());
             }
             let v = api_get(&format!("{API}/search?q={}&limit=1", enc(&q)))?;
             let t = v["data"]
                 .as_array()
                 .and_then(|a| a.first())
-                .ok_or("Deezer: по поиску ничего не нашлось")?;
+                .ok_or(tr("Deezer: по поиску ничего не нашлось", "Deezer: no match for search"))?;
             Ok((
                 t["id"].as_i64().unwrap_or(0),
                 s(&t["artist"], "name"),
@@ -1054,10 +1081,10 @@ fn media_url(
     });
     let (status, v) = post_json(MEDIA, body, &[]).map_err(MediaFail::Try)?;
     if status == 401 || status == 403 {
-        return Err(MediaFail::Dead(format!("media отклонил токен ({status})")));
+        return Err(MediaFail::Dead(tr_format!("media отклонил токен ({status})", "media rejected the token ({status})")));
     }
     if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
-        let msg = errs[0]["message"].as_str().unwrap_or("ошибка media");
+        let msg = errs[0]["message"].as_str().unwrap_or(tr("ошибка media", "media error"));
         let code = errs[0]["code"].as_i64().unwrap_or(0);
         let low = msg.to_ascii_lowercase();
         if code == 2002
@@ -1066,18 +1093,18 @@ fn media_url(
             || low.contains("expire")
             || low.contains("invalid")
         {
-            return Err(MediaFail::Dead(format!("media: {msg} (код {code})")));
+            return Err(MediaFail::Dead(tr_format!("media: {msg} (код {code})", "media: {msg} (code {code})")));
         }
-        return Err(MediaFail::Try(format!("media: {msg} (код {code})")));
+        return Err(MediaFail::Try(tr_format!("media: {msg} (код {code})", "media: {msg} (code {code})")));
     }
     let data = v["data"]
         .as_array()
-        .ok_or(MediaFail::Try("media: пустой ответ".into()))?;
+        .ok_or(MediaFail::Try(tr("media: пустой ответ", "media: empty response").into()))?;
     let media = data
         .first()
         .and_then(|d| d["media"].as_array())
         .and_then(|m| m.first())
-        .ok_or(MediaFail::Try("формат не выдаётся".into()))?;
+        .ok_or(MediaFail::Try(tr("формат не выдаётся", "format unavailable").into()))?;
     let cipher = media["cipher"].as_str().unwrap_or("").to_string();
     let actual = media["format"].as_str().unwrap_or(format).to_string();
     let url = media["sources"]
@@ -1086,7 +1113,7 @@ fn media_url(
             srcs.iter()
                 .find_map(|x| x["url"].as_str().filter(|u| !u.is_empty()))
         })
-        .ok_or(MediaFail::Try("в ответе нет ссылки на файл".into()))?
+        .ok_or(MediaFail::Try(tr("в ответе нет ссылки на файл", "no file link in response").into()))?
         .to_string();
     Ok((url, cipher, actual))
 }
@@ -1105,83 +1132,109 @@ pub struct Downloaded {
 }
 
 /// Найти трек и скачать: FLAC без потерь, если `lossless` и пул умеет, иначе MP3 320
-/// (потом MP3 128). `target` — путь файла (расширение подставится по формату) или папка
+/// (потом MP3 128). `queries` пробуются по порядку (ISRC, затем поиск). `target` —
+/// путь файла (расширение подставится по формату) или папка
 /// («Исполнитель - Название.ext»). Расшифровка идёт на ходу, по кускам.
 pub fn download(
-    q: &Query,
+    queries: &[Query],
     target: &Path,
     lossless: bool,
     log: &dyn Fn(String),
 ) -> Result<Downloaded, String> {
     let pool = ArlPool::new();
-    download_with(&pool, q, target, lossless, log)
+    download_with(&pool, queries, target, lossless, log)
 }
 
 /// То же с общим пулом (пул кешируется между задачами).
 pub fn download_with(
     pool: &ArlPool,
-    q: &Query,
+    queries: &[Query],
     target: &Path,
     lossless: bool,
     log: &dyn Fn(String),
 ) -> Result<Downloaded, String> {
-    let (sng_id, mut artist, mut title) = resolve_id(q)?;
-    if title.is_empty() {
-        if let Ok(v) = api_get(&format!("{API}/track/{sng_id}")) {
-            artist = s(&v["artist"], "name");
-            title = s(&v, "title");
-        }
-    }
-    log(format!(
-        "Deezer: качаю {sng_id} — {} ({})",
-        display(&artist, &title),
-        if lossless { "lossless" } else { "mp3" }
-    ));
     let formats: [&str; 2] = if lossless {
         ["FLAC", "MP3_320"]
     } else {
         ["MP3_320", "MP3_128"]
     };
-    let key = track_key(sng_id);
-    let base = target_path(target, &artist, &title);
-    let mut last: Option<String> = None;
-    pool.try_each(lossless, |c| {
-        for fmt in formats {
-            log(format!(
-                "Deezer: запрашиваю {fmt} ({})…",
-                display(&artist, &title)
+    let mut last_err = String::new();
+    let mut shown: Option<i64> = None;
+    for q in queries {
+        let (sng_id, mut artist, mut title) = match resolve_id(q) {
+            Ok(found) => found,
+            Err(e) => {
+                // Этот запрос не нашёл трек — пробуем следующий (поиск вместо ISRC).
+                last_err = e;
+                continue;
+            }
+        };
+        if title.is_empty() {
+            if let Ok(v) = api_get(&format!("{API}/track/{sng_id}")) {
+                artist = s(&v["artist"], "name");
+                title = s(&v, "title");
+            }
+        }
+        // ISRC и поиск дают один и тот же трек: лог «качаю» — один раз на sng_id,
+        // иначе в журнале появляются дубли (на другом языке после смены языка UI).
+        if shown != Some(sng_id) {
+            log(tr_format!("Deezer: качаю {sng_id} — {} ({})", "Deezer: downloading {sng_id} — {} ({})",
+                display(&artist, &title),
+                if lossless { "lossless" } else { "mp3" }
             ));
-            match media_url(c, sng_id, fmt) {
-                Err(MediaFail::Dead(e)) => return Failover::Dead(e),
-                Err(MediaFail::Try(e)) => {
-                    last = Some(e);
-                }
-                Ok((url, cipher, actual)) => {
-                    match fetch_decrypt(&url, &cipher, &actual, &base, &key) {
-                        Ok((path, size)) => {
-                            log(format!(
-                                "Deezer: готово — {} ({actual})",
-                                display(&artist, &title)
-                            ));
-                            return Failover::Ok(Downloaded {
-                                path,
-                                sng_id,
-                                format: actual,
-                                artist: artist.clone(),
-                                title: title.clone(),
-                                size,
-                            });
+            shown = Some(sng_id);
+        }
+        let key = track_key(sng_id);
+        let base = target_path(target, &artist, &title);
+        let mut attempt_err: Option<String> = None;
+        let result = pool.try_each(lossless, |c| {
+            for fmt in formats {
+                log(tr_format!("Deezer: запрашиваю {fmt} ({})…", "Deezer: requesting {fmt} ({})…",
+                    display(&artist, &title)
+                ));
+                match media_url(c, sng_id, fmt) {
+                    Err(MediaFail::Dead(e)) => return Failover::Dead(e),
+                    Err(MediaFail::Try(e)) => {
+                        attempt_err = Some(e);
+                    }
+                    Ok((url, cipher, actual)) => {
+                        match fetch_decrypt(&url, &cipher, &actual, &base, &key) {
+                            Ok((path, size)) => {
+                                log(tr_format!("Deezer: готово — {} ({actual})", "Deezer: done — {} ({actual})",
+                                    display(&artist, &title)
+                                ));
+                                return Failover::Ok(Downloaded {
+                                    path,
+                                    sng_id,
+                                    format: actual,
+                                    artist: artist.clone(),
+                                    title: title.clone(),
+                                    size,
+                                });
+                            }
+                            Err(e) => attempt_err = Some(e),
                         }
-                        Err(e) => last = Some(e),
                     }
                 }
             }
+            Failover::Transient(
+                attempt_err.clone()
+                    .unwrap_or_else(|| tr("ни один формат не выдался", "none of the formats were available").into()),
+            )
+        });
+        match result {
+            Ok(downloaded) => return Ok(downloaded),
+            Err(e) => {
+                last_err = e;
+                // Пул без токенов (мёртвые фиды) не изменится от другого запроса —
+                // дальше по списку не идём: без повтора таймаутов и дублей лога.
+                if pool.count() == 0 {
+                    break;
+                }
+            }
         }
-        Failover::Transient(
-            last.clone()
-                .unwrap_or_else(|| "ни один формат не выдался".into()),
-        )
-    })
+    }
+    Err(last_err)
 }
 
 /// GET потока в файл по кускам; `dec` расшифровывает каждый кусок (None — писать как есть).
@@ -1195,10 +1248,10 @@ fn stream_to_file(
         .get(url)
         .header("User-Agent", UA)
         .call()
-        .map_err(|e| format!("сеть: {}", ureq_err(&e)))?;
+        .map_err(|e| tr_format!("сеть: {}", "network: {}", ureq_err(&e)))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(format!("сеть: файл отдал код {status}"));
+        return Err(tr_format!("сеть: файл отдал код {status}", "network: file request returned {status}"));
     }
     let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
     let mut f = BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?);
@@ -1210,7 +1263,7 @@ fn stream_to_file(
             match reader.read(&mut buf[n..]) {
                 Ok(0) => break,
                 Ok(r) => n += r,
-                Err(e) => return Err(format!("сеть: {e}")),
+                Err(e) => return Err(tr_format!("сеть: {e}", "network: {e}")),
             }
         }
         if n == 0 {
@@ -1257,7 +1310,7 @@ fn fetch_decrypt(
     let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     if size == 0 {
         let _ = std::fs::remove_file(&part);
-        return Err("Deezer: пришёл пустой файл".into());
+        return Err(tr("Deezer: пришёл пустой файл", "Deezer: received an empty file").into());
     }
     if let Err(e) = check_magic(&part, ext) {
         let _ = std::fs::remove_file(&part);
@@ -1285,7 +1338,7 @@ fn check_magic(path: &Path, ext: &str) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
-        Err("Deezer: файл не похож на звук — расшифровка не удалась".into())
+        Err(tr("Deezer: файл не похож на звук — расшифровка не удалась", "Deezer: file doesn't look like audio — decryption failed").into())
     }
 }
 
@@ -1294,7 +1347,7 @@ fn display(artist: &str, title: &str) -> String {
         (false, false) => format!("{artist} — {title}"),
         (true, false) => title.to_string(),
         (false, true) => artist.to_string(),
-        (true, true) => "трек".into(),
+        (true, true) => tr("трек", "track").into(),
     }
 }
 

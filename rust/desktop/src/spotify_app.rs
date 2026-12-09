@@ -251,8 +251,10 @@ fn reset_foreign_backup(spotify: &Path, log: &dyn Fn(String)) {
         ));
         let _ = std::fs::remove_dir_all(&to);
         if std::fs::rename(&old, &to).is_ok() {
-            log(format!(
-                "Старую копию Spicetify (Spotify {backup_ver}) отложил в {}",
+            log(tr_format!(
+                "Старую копию Spicetify (Spotify {}) отложил в {}",
+                "moved the old Spicetify copy (Spotify {}) aside to {}",
+                backup_ver,
                 to.display()
             ));
         }
@@ -294,7 +296,7 @@ pub fn install(restart: bool, log: &dyn Fn(String)) -> Result<(), String> {
     let ext_dir = config_dir().join("Extensions");
     std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
     std::fs::write(ext_dir.join(EXT_NAME), EXTENSION_JS)
-        .map_err(|e| format!("не записал {EXT_NAME}: {e}"))?;
+        .map_err(|e| tr_format!("не записал {}: {}", "couldn't write {}: {}", EXT_NAME, e))?;
     reset_foreign_backup(&spotify, log);
     let prefs = spotify.join("prefs");
     let spotify_s = spotify.to_string_lossy().into_owned();
@@ -389,9 +391,11 @@ pub fn refresh_extension(log: &dyn Fn(String)) -> Result<(), String> {
     let ext_dir = config_dir().join("Extensions");
     std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
     std::fs::write(ext_dir.join(EXT_NAME), EXTENSION_JS)
-        .map_err(|e| format!("не записал {EXT_NAME}: {e}"))?;
-    log(format!(
-        "Записываю свежий {EXT_NAME} в папку расширений Spicetify…"
+        .map_err(|e| tr_format!("не записал {}: {}", "couldn't write {}: {}", EXT_NAME, e))?;
+    log(tr_format!(
+        "Записываю свежий {} в папку расширений Spicetify…",
+        "writing a fresh {} into the Spicetify extensions folder…",
+        EXT_NAME
     ));
     run(&exe, &["apply"], log).map_err(|e| format!("spicetify apply: {e}"))?;
     log(tr("Аддон spicetify обновлён.", "Spicetify add-on updated.").into());

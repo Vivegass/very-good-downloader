@@ -18,11 +18,11 @@ pub const BROWSERS: [&str; 9] = [
 ];
 
 pub fn edit_name(key: &str) -> &'static str {
-    EDIT_FORMATS
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| *v)
-        .unwrap_or("Нет")
+    match key {
+        "h264" => "H.264 MP4 + AAC",
+        "prores" => "ProRes 422 HQ MOV + PCM",
+        _ => crate::i18n::tr("Нет", "None"),
+    }
 }
 
 pub fn default_out() -> String {

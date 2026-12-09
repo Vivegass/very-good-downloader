@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use crate::i18n::tr;
 
 /// Браузерный User-Agent: сайт отдаёт полный поиск только «настоящему» браузеру.
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
@@ -465,7 +466,11 @@ pub fn download_hit(hit: &HitmozHit, dst: &Path, want_dur: Option<f64>) -> Resul
     let len = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
     if len < 10 * 1024 {
         let _ = std::fs::remove_file(dst);
-        return Err("hitmoz: файл слишком мал — превью или ошибка сайта".into());
+        return Err(tr(
+            "hitmoz: файл слишком мал — превью или ошибка сайта",
+            "hitmoz: file is too small — a preview or a site error",
+        )
+        .into());
     }
     let head = std::fs::File::open(dst)
         .and_then(|mut f| {
@@ -477,7 +482,11 @@ pub fn download_hit(hit: &HitmozHit, dst: &Path, want_dur: Option<f64>) -> Resul
         .map_err(|e| e.to_string())?;
     if !is_valid_mp3(&head) {
         let _ = std::fs::remove_file(dst);
-        return Err("hitmoz: отдали не MP3 (скорее всего HTML)".into());
+        return Err(tr(
+            "hitmoz: отдали не MP3 (скорее всего HTML)",
+            "hitmoz: response isn't MP3 (probably HTML)",
+        )
+        .into());
     }
     let probe = crate::bench::probe_downloaded(dst);
     // Короткие нарезки бывают только у треков длиннее минуты: у джинглов
@@ -558,7 +567,7 @@ mod tests {
         let hits = search_with("кино группа крови", &bases, |url| {
             calls.borrow_mut().push(url.to_string());
             if url.starts_with("https://dead") {
-                Err("сеть: timed out".into())
+                Err(tr("сеть: таймаут", "network: timed out").into())
             } else {
                 Ok(
                     r#"<a href="/a/track.mp3" data-artist="Кино" data-title="Пачка сигарет"></a><span>4:00</span>"#
@@ -581,7 +590,7 @@ mod tests {
     fn search_with_reports_last_error() {
         let bases = vec!["https://a.test".to_string(), "https://b.test".to_string()];
         let err = search_with("x", &bases, |url| {
-            Err(format!("упало на {url}"))
+            Err(crate::tr_format!("упало на {}", "failed at {}", url))
         })
         .unwrap_err();
         assert_eq!(err, "упало на https://b.test/search?q=x");

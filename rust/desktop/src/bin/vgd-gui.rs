@@ -335,7 +335,9 @@ fn paint_background(ui: &egui::Ui) {
 const OPTS_COLLAPSED: &str = "главная: параметры";
 const I_DOWNLOAD: char = '\u{E896}';
 const I_SETTINGS: char = '\u{E713}';
-const I_LOG: char = '\u{E8A5}';
+/// Журнал: CommandPrompt — терминальный глиф, есть во всех версиях Segoe MDL2
+/// (кодовая точка E8A5 на части машин рисуется пустым квадратом-тофу).
+const I_LOG: char = '\u{E756}';
 const I_LINK: char = '\u{E71B}';
 const I_PASTE: char = '\u{E77F}';
 const I_FOLDER: char = '\u{E8B7}';
@@ -1367,12 +1369,14 @@ impl App {
                     }
                 }
                 let nl = a.releases.iter().filter(|r| r.live).count();
-                if nl > 0 && chip(ui, &format!("концертные {nl}"), d.live).clicked() {
+                if nl > 0
+                    && chip(ui, &tr_format!("концертные {}", "live {}", nl), d.live).clicked()
+                {
                     d.live = !d.live;
                     changed = true;
                 }
                 if chip(ui, tr("без повторов", "hide duplicates"), d.nodup)
-                    .on_hover_text("deluxe, remaster, anniversary, clean — одна версия")
+                    .on_hover_text(tr("deluxe, remaster, anniversary, clean — одна версия", "deluxe, remaster, anniversary, clean — one version"))
                     .clicked()
                 {
                     d.nodup = !d.nodup;
@@ -1430,7 +1434,12 @@ impl App {
             let n = d.picked.iter().filter(|p| **p).count();
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("выбрано: {n} из {}", a.releases.len()))
+                    RichText::new(tr_format!(
+                        "выбрано: {} из {}",
+                        "selected: {} of {}",
+                        n,
+                        a.releases.len()
+                    ))
                         .size(12.0)
                         .color(pal().muted),
                 );
@@ -1447,7 +1456,7 @@ impl App {
                         go = Some(vgd::catalog::pick_url(a.id, &ids));
                     }
                     if small_pill(ui, tr("популярное", "top tracks"))
-                        .on_hover_text("50 самых популярных треков одной папкой")
+                        .on_hover_text(tr("50 самых популярных треков одной папкой", "50 most popular tracks in one folder"))
                         .clicked()
                     {
                         go = Some(vgd::catalog::top_url(a.id));
@@ -1479,8 +1488,9 @@ impl App {
                 let i = self.s.subscriptions.len() - 1;
                 self.save_settings();
                 self.check_subs(Some(i));
-                self.status = format!(
+                self.status = tr_format!(
                     "подписка на «{}»: новые релизы будут качаться сами",
+                    "subscribed to «{}»: new releases will download automatically",
                     a.name.to_lowercase()
                 );
             }
@@ -1519,7 +1529,8 @@ impl App {
     }
 
     fn after_sync(&mut self) {
-        if self.status == "все загрузки завершены" {
+        // Статус мог быть выставлен до смены языка — принимаем обе формы.
+        if self.status == "все загрузки завершены" || self.status == "all downloads complete" {
             self.status.clear();
         }
     }
@@ -1706,7 +1717,7 @@ impl App {
             topics.push((name, words));
         }
         self.status = match save_topics(&topics) {
-            Ok(_) => format!("категории сохранены: {}", topics.len()),
+            Ok(_) => tr_format!("категории сохранены: {}", "categories saved: {}", topics.len()),
             Err(e) => e,
         };
     }
@@ -1850,7 +1861,11 @@ impl App {
                             tr("В корне папки нет неразложенных видео, скачанных программой.", "no unsorted videos from this app in the top-level downloads folder."),
                         );
                     } else {
-                        self.status = format!("найдено файлов для раскладки: {}", plan.len());
+                        self.status = tr_format!(
+                            "найдено файлов для раскладки: {}",
+                            "files to organize: {}",
+                            plan.len()
+                        );
                         self.sort_plan = Some(plan);
                     }
                 }
@@ -1892,7 +1907,7 @@ impl App {
                 .unwrap_or_else(|| PathBuf::from(&self.s.out_dir));
             vgd::appinfo::toast(
                 tr("Скачано", "downloaded"),
-                &format!("{title} · файлов: {}", files.len()),
+                &tr_format!("{} · файлов: {}", "{} · files: {}", title, files.len()),
                 &dir,
             );
         }
@@ -1947,7 +1962,8 @@ impl App {
         [
             (Page::Download, I_DOWNLOAD, tr("скачать", "download"), badge),
             (Page::Settings, I_SETTINGS, tr("настройки", "settings"), None),
-            (Page::Subs, I_SUBS, tr("подписки", "subscriptions"), None),
+            // «subs» вместо «subscriptions»: длинное слово упирается в края узкой боковой панели.
+            (Page::Subs, I_SUBS, tr("подписки", "subs"), None),
             (Page::Log, I_LOG, tr("журнал", "log"), None),
         ]
     }
@@ -2248,13 +2264,13 @@ downloader"
                                 // места мало: остаётся только значок
                                 pill(ui, Some(I_PASTE), "", false, true)
                             };
-                            if paste_r.on_hover_text("вставить ссылку из буфера и сразу скачать").clicked() {
+                            if paste_r.on_hover_text(tr("вставить ссылку из буфера и сразу скачать", "paste a link from the clipboard and download it right away")).clicked() {
                                 self.paste();
                                 self.add_and_start(&ctx);
                             }
                             if folder_on {
                                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(dens(34.0)), Sense::click());
-                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("открыть папку загрузок");
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("открыть папку загрузок", "open the downloads folder"));
                                 let style = pal().lay.buttons;
                                 let fill = match style {
                                     4 => if resp.hovered() { hover_of(pal().pill) } else { pal().pill },
@@ -2344,13 +2360,22 @@ downloader"
                     let label = if custom {
                         let mut parts = Vec::new();
                         if !self.next_opts.preset.is_empty() {
-                            parts.push(format!("пресет «{}»", self.next_opts.preset));
+                            parts.push(tr_format!(
+                                "пресет «{}»",
+                                "preset «{}»",
+                                self.next_opts.preset
+                            ));
                         }
                         if !self.next_opts.over.is_empty() {
                             parts.push(tr("свои настройки", "custom settings").into());
                         }
                         if self.next_opts.has_section() {
-                            parts.push(format!("фрагмент {}–{}", self.next_opts.from.trim().if_empty(tr("начало", "start")), self.next_opts.to.trim().if_empty(tr("конец", "end"))));
+                            parts.push(tr_format!(
+                                "фрагмент {}–{}",
+                                "clip {}–{}",
+                                self.next_opts.from.trim().if_empty(tr("начало", "start")),
+                                self.next_opts.to.trim().if_empty(tr("конец", "end"))
+                            ));
                         }
                         if self.next_opts.audio_only {
                             parts.push(tr("только звук", "audio only").into());
@@ -2364,12 +2389,16 @@ downloader"
                         if music_custom {
                             parts.push(tr("свои настройки музыки", "custom music settings").into());
                         }
-                        format!("параметры: {}", parts.join(" · "))
+                        tr_format!("параметры: {}", "options: {}", parts.join(" · "))
                     } else {
                         String::new()
                     };
                     // Заметный заголовок, а не бледная ссылка: его не находили.
-                    let head = format!("параметры {}", if self.show_opts { "▴" } else { "▾" });
+                    let head = tr_format!(
+                        "параметры {}",
+                        "options {}",
+                        if self.show_opts { "▴" } else { "▾" }
+                    );
                     let r = ui
                         .add(egui::Label::new(RichText::new(head).size(13.5).strong().color(pal().text)).sense(Sense::click()))
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2393,7 +2422,7 @@ downloader"
                         self.save_settings();
                     }
                     if custom {
-                        ui.label(RichText::new(label.trim_start_matches("параметры: ")).size(12.0).color(pal().muted));
+                        ui.label(RichText::new(label.trim_start_matches(tr("параметры: ", "options: "))).size(12.0).color(pal().muted));
                     }
                     if custom && link(ui, tr("сбросить", "reset")).clicked() {
                         self.next_opts = JobOpts::default();
@@ -2434,7 +2463,7 @@ downloader"
                             toggle(ui, &mut self.next_opts.audio_only);
                         });
                         divider(ui);
-                        row(ui, tr("микс → отдельные треки", "mix → tracks"), "микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>», формат как в настройках музыки, теги: альбом — название видео, номер, название трека, обложка.", |ui| {
+                        row(ui, tr("микс → отдельные треки", "mix → tracks"), tr("микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>», формат как в настройках музыки, теги: альбом — название видео, номер, название трека, обложка.", "a mix or album in one video is split into tracks: by youtube chapters, or by timestamps in the description or pinned comment. tracks go to «music\\<video title>», same format as in music settings; tags: album = video title, track number, title, cover."), |ui| {
                             toggle(ui, &mut self.next_opts.split_tracks);
                         });
                         divider(ui);
@@ -2450,13 +2479,13 @@ downloader"
                 // В развёрнутых параметрах папка уже показана в opts_editor.
                 if !self.show_opts {
                     ui.horizontal(|ui| {
-                        if link(ui, &format!("папка: {} ▾", short_dir(&self.s.out_dir))).on_hover_text(&self.s.out_dir).clicked() {
+                        if link(ui, &tr_format!("папка: {} ▾", "folder: {} ▾", short_dir(&self.s.out_dir))).on_hover_text(&self.s.out_dir).clicked() {
                             self.show_folders = !self.show_folders;
                         }
                         ui.label(RichText::new("·").size(11.5).color(pal().faint));
                         let summary = if music { self.music_summary() } else { self.summary() };
                         let r = ui.add(egui::Label::new(RichText::new(summary).size(11.5).color(pal().faint)).sense(Sense::click()).truncate());
-                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("открыть настройки").clicked() {
+                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("открыть настройки", "open settings")).clicked() {
                             self.page = Page::Settings;
                         }
                     });
@@ -2583,8 +2612,9 @@ downloader"
             MusicPreset::Custom => tr("свой", "custom"),
         };
         let root = vgd::music::music_root(&self.s);
-        format!(
+        tr_format!(
             r"музыка  ·  пресет {}  ·  теги и обложки  ·  {}",
+            "music  ·  preset {}  ·  tags & covers  ·  {}",
             preset,
             short_dir(&root.display().to_string())
         )
@@ -2624,7 +2654,7 @@ downloader"
                 toggle(ui, &mut draft.lyrics_lrc);
             });
             divider(ui);
-            row(ui, tr("микс → отдельные треки", "mix → tracks"), "микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>».", |ui| {
+            row(ui, tr("микс → отдельные треки", "mix → tracks"), tr("микс или альбом одним видео режется на треки: по главам youtube, а если их нет — по таймкодам в описании или в закреплённом комментарии. треки — в «музыка\\<название видео>».", "a mix or album in one video is split into tracks: by youtube chapters, or by timestamps in the description or pinned comment. tracks go in \"music\\<video title>\"."), |ui| {
                 toggle(ui, &mut self.next_opts.split_tracks);
             });
             divider(ui);
@@ -2738,7 +2768,7 @@ downloader"
             _ => tr("без копии для монтажа", "no editing copy").to_string(),
         });
         if self.s.max_fps > 0 {
-            parts.push(format!("до {} fps", self.s.max_fps));
+            parts.push(tr_format!("до {} fps", "up to {} fps", self.s.max_fps));
         }
         if self.s.sort {
             parts.push(tr("категория / канал", "category / channel").into());
@@ -2793,15 +2823,18 @@ downloader"
                 ui.add_space(dens(10.0));
                 ui.add(
                     egui::Label::new(ui_kit::caption(
-                        "каналы и плейлисты (youtube, soundcloud, youtube music, tiktok…): программа качает только новые видео и треки. \
-                         при первой проверке она запоминает, что уже есть, — старое не качается.",
+                        tr(
+                            "каналы и плейлисты (youtube, soundcloud, youtube music, tiktok…): программа качает только новые видео и треки. \
+                             при первой проверке она запоминает, что уже есть, — старое не качается.",
+                            "subscribe to channels and playlists (youtube, soundcloud, youtube music, tiktok…). the first check records what’s already there. after that, only new uploads download.",
+                        ),
                         ui_kit::CaptionTone::Muted,
                     ))
                     .wrap(),
                 );
                 ui.add_space(dens(14.0));
                 if self.s.subscriptions.is_empty() {
-                    ui.label(RichText::new("пока нет подписок").size(12.0).color(pal().faint));
+                    ui.label(RichText::new(tr("пока нет подписок", "no subscriptions")).size(12.0).color(pal().faint));
                 }
                 let mut remove = None;
                 let mut check = None;
@@ -2815,10 +2848,10 @@ downloader"
                                 ui.add(egui::Label::new(RichText::new(title).size(13.5).color(pal().text)).truncate()).on_hover_text(&sub.url);
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(ui, I_CLOSE, "удалить подписку").clicked() {
+                                if icon_button(ui, I_CLOSE, tr("удалить подписку", "unsubscribe")).clicked() {
                                     remove = Some(i);
                                 }
-                                if icon_button(ui, I_RETRY, "проверить сейчас").clicked() {
+                                if icon_button(ui, I_RETRY, tr("проверить сейчас", "check now")).clicked() {
                                     check = Some(i);
                                 }
                             });
@@ -2827,10 +2860,10 @@ downloader"
                             ui.label(RichText::new(ago(sub.last_check)).size(11.5).color(pal().faint));
                             ui.add_space(10.0);
                             toggle(ui, &mut sub.audio_only);
-                            ui.label(RichText::new("только звук").size(11.5).color(pal().muted));
+                            ui.label(RichText::new(tr("только звук", "audio only")).size(11.5).color(pal().muted));
                             ui.add_space(10.0);
-                            ui.label(RichText::new("не старше").size(11.5).color(pal().muted));
-                            let opts: Vec<(u32, String)> = [0u32, 7, 30, 90].iter().map(|d| (*d, if *d == 0 { "всё".into() } else { format!("{d} дн") })).collect();
+                            ui.label(RichText::new(tr("не старше", "max age")).size(11.5).color(pal().muted));
+                            let opts: Vec<(u32, String)> = [0u32, 7, 30, 90].iter().map(|d| (*d, if *d == 0 { tr("всё", "any").into() } else { tr_format!("{d} дн", "{d} days", d = d) })).collect();
                             segmented(ui, &mut sub.max_age_days, &opts);
                         });
                     });
@@ -2844,7 +2877,7 @@ downloader"
                 }
                 ui.add_space(12.0);
                 card(ui, |ui| {
-                    row(ui, "проверять при запуске программы", "", |ui| {
+                    row(ui, tr("проверять при запуске программы", "check on startup"), "", |ui| {
                         toggle(ui, &mut self.s.subs_on_start);
                     });
                     divider(ui);
@@ -3110,9 +3143,9 @@ downloader"
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     let count = if query.is_empty() {
-                                        format!("строк: {found}")
+                                        tr_format!("строк: {}", "lines: {}", found)
                                     } else {
-                                        format!("найдено: {found}")
+                                        tr_format!("найдено: {}", "found: {}", found)
                                     };
                                     ui.label(
                                         ui_kit::caption(count, ui_kit::CaptionTone::Muted).color(
@@ -3272,7 +3305,7 @@ downloader"
         egui::Modal::new(egui::Id::unique("sortplan")).show(ctx, |ui| {
             ui.set_width(760.0);
             ui.label(heading(
-                &format!("разложить {} файл(ов)?", plan.len()),
+                &tr_format!("разложить {} файл(ов)?", "organize {} file(s)?", plan.len()),
                 18.0,
             ));
             ui.add_space(4.0);
@@ -3357,19 +3390,19 @@ downloader"
                     egui::Frame::new().fill(pal().surface).corner_radius(rad(10)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(name).hint_text("название").desired_width(200.0));
+                            ui.add(egui::TextEdit::singleline(name).hint_text(tr("название", "name")).desired_width(200.0));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(ui, I_CLOSE, "удалить категорию").clicked() {
+                                if icon_button(ui, I_CLOSE, tr("удалить категорию", "remove category")).clicked() {
                                     remove = Some(i);
                                 }
-                                if i > 0 && small_pill(ui, "выше").clicked() {
+                                if i > 0 && small_pill(ui, tr("выше", "move up")).clicked() {
                                     up = Some(i);
                                 }
                             });
                         });
                         ui.add(
                             egui::TextEdit::multiline(words)
-                                .hint_text("слова через запятую: edit, эдит, amv")
+                                .hint_text(tr("слова через запятую: edit, эдит, amv", "comma-separated words: edit, amv"))
                                 .desired_rows(2)
                                 .desired_width(f32::INFINITY),
                         );
@@ -3379,17 +3412,17 @@ downloader"
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if small_pill(ui, "+ категория").clicked() {
+                if small_pill(ui, tr("+ категория", "+ category")).clicked() {
                     rows.push((String::new(), String::new(), String::new()));
                 }
-                if small_pill(ui, "стандартные").on_hover_text("вернуть категории, которые были при установке").clicked() {
+                if small_pill(ui, tr("стандартные", "defaults")).on_hover_text(tr("вернуть категории, которые были при установке", "restore the categories that shipped with the app")).clicked() {
                     *rows = default_topics().into_iter().map(|(n, w)| (String::new(), n, w.join(", "))).collect();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if pill(ui, None, "сохранить", true, true).clicked() {
+                    if pill(ui, None, tr("сохранить", "save"), true, true).clicked() {
                         save = true;
                     }
-                    if pill(ui, None, "отмена", false, true).clicked() {
+                    if pill(ui, None, tr("отмена", "cancel"), false, true).clicked() {
                         close = true;
                     }
                 });
@@ -3416,11 +3449,11 @@ downloader"
         }
         egui::Modal::new(egui::Id::unique("exit")).show(ctx, |ui| {
             ui.set_width(340.0);
-            ui.label(heading("идёт загрузка", 18.0));
+            ui.label(heading(tr("идёт загрузка", "download in progress"), 18.0));
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new("прервать её и выйти? уже скачанное сохранится, остальное докачается при следующем запуске.")
+                    RichText::new(tr("прервать её и выйти? уже скачанное сохранится, остальное докачается при следующем запуске.", "stop the download and quit? any progress is saved, and the download resumes the next time you open the app."))
                         .size(12.5)
                         .color(pal().muted),
                 )
@@ -3428,13 +3461,13 @@ downloader"
             );
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pill(ui, None, "выйти", true, true).clicked() {
+                if pill(ui, None, tr("выйти", "quit"), true, true).clicked() {
                     self.q.stop_all();
                     self.exiting = true;
                     self.confirm_exit = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                if pill(ui, None, "остаться", false, true).clicked() {
+                if pill(ui, None, tr("остаться", "stay"), false, true).clicked() {
                     self.confirm_exit = false;
                 }
             });
@@ -3474,8 +3507,8 @@ fn make_tray(
         let _ = mtx.send(e);
         c2.request_repaint();
     }));
-    let open = MenuItem::new("Открыть", true, None);
-    let quit = MenuItem::new("Выход", true, None);
+    let open = MenuItem::new(tr("Открыть", "Open"), true, None);
+    let quit = MenuItem::new(tr("Выход", "Quit"), true, None);
     let menu = Menu::new();
     let _ = menu.append(&open);
     let _ = menu.append(&quit);
@@ -3584,7 +3617,7 @@ impl eframe::App for App {
         }
         self.handle_events(&ctx);
         if let Some(id) = self.start_disco.take() {
-            self.open_disco(&ctx, "исполнитель".into(), String::new(), move || Ok(id));
+            self.open_disco(&ctx, tr("исполнитель", "artist").into(), String::new(), move || Ok(id));
         }
         self.ui_disco(&ctx);
         if self.s.clipboard_watch {
@@ -3674,7 +3707,7 @@ impl eframe::App for App {
                 let nav_width = ui_kit::nav_safe_width(
                     ui,
                     pal().lay.nav_width,
-                    &["скачать", "подписки", "настройки", "журнал"],
+                    &[tr("скачать", "download"), tr("подписки", "subs"), tr("настройки", "settings"), tr("журнал", "log")],
                 );
                 egui::Panel::left("nav")
                     .exact_size(nav_width)
@@ -3820,11 +3853,7 @@ fn centered(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 /// Что даёт вход в сервис (из ядра — одно описание для ПК и телефона).
 fn acc_gives(key: &str) -> &'static str {
-    vgd::accounts::ACCOUNTS
-        .iter()
-        .find(|a| a.key == key)
-        .map(|a| a.gives)
-        .unwrap_or("")
+    vgd::accounts::account_gives(key)
 }
 
 /// Страница сервиса, где после входа видны свои плейлисты и избранное.
@@ -3905,8 +3934,13 @@ fn buttons_row_width(
 
 // ---------- переключатель режима «видео | музыка» ----------
 
-const MODE_OPTIONS: [(MainMode, &str); 2] =
-    [(MainMode::Video, "видео"), (MainMode::Music, "музыка")];
+/// Пункты переключателя на текущем языке (значения вычисляются в рантайме).
+fn mode_options() -> [(MainMode, &'static str); 2] {
+    [
+        (MainMode::Video, tr("видео", "video")),
+        (MainMode::Music, tr("музыка", "music")),
+    ]
+}
 
 /// Ширины пунктов переключателя режима и его полная ширина.
 fn mode_switch_item_widths(ui: &egui::Ui) -> (Vec<f32>, f32) {
@@ -3914,7 +3948,7 @@ fn mode_switch_item_widths(ui: &egui::Ui) -> (Vec<f32>, f32) {
     let pad_x = pad(14.0);
     let gap = ui_kit::Spacing::current().xs;
     let margin = dens(3.0);
-    let items: Vec<f32> = MODE_OPTIONS
+    let items: Vec<f32> = mode_options()
         .iter()
         .map(|(_, label)| text_size(ui, label, &font).x + 2.0 * pad_x)
         .collect();
@@ -3953,7 +3987,7 @@ fn mode_switch(ui: &mut egui::Ui, value: &mut MainMode) -> bool {
     let body_font = ui_kit::font(ui_kit::TextRole::Body);
     let mut changed = false;
     let mut left = rect.left() + margin;
-    for (i, ((mode, label), w)) in MODE_OPTIONS.iter().zip(items.iter()).enumerate() {
+    for (i, ((mode, label), w)) in mode_options().iter().zip(items.iter()).enumerate() {
         let seg = egui::Rect::from_min_size(
             egui::pos2(left, rect.center().y - inner_h / 2.0),
             Vec2::new(*w, inner_h),
@@ -3961,8 +3995,8 @@ fn mode_switch(ui: &mut egui::Ui, value: &mut MainMode) -> bool {
         left += w + gap;
         let selected = *mode == *value;
         let tip = match mode {
-            MainMode::Video => "видео и плейлисты: качество до 4k",
-            MainMode::Music => "музыка: пресеты качества и каскад источников",
+            MainMode::Video => tr("видео и плейлисты: качество до 4k", "video and playlists: up to 4k"),
+            MainMode::Music => tr("музыка: пресеты качества и каскад источников", "music: quality presets and source priority"),
         };
         let resp = ui
             .interact(seg, egui::Id::unique(("mode-switch", i)), Sense::click())
@@ -4277,7 +4311,7 @@ fn preset_summary(v: &serde_json::Map<String, serde_json::Value>) -> String {
     let s = Settings::default().with_values(v);
     let mut parts = vec![height_short(s.max_height).to_string()];
     if s.max_fps > 0 {
-        parts.push(format!("до {} fps", s.max_fps));
+        parts.push(tr_format!("до {} fps", "up to {} fps", s.max_fps));
     }
     if s.edit != "none" {
         let f = if s.edit == "prores" {
@@ -4286,29 +4320,30 @@ fn preset_summary(v: &serde_json::Map<String, serde_json::Value>) -> String {
             "h.264"
         };
         parts.push(if s.edit_replace {
-            format!("сразу в {f}")
+            tr_format!("сразу в {f}", "straight to {f}")
         } else {
-            format!("копия {f}")
+            tr_format!("копия {f}", "{f} copy")
         });
     }
-    parts.push(format!(
+    parts.push(tr_format!(
         "музыка: {}",
+        "music: {}",
         if s.music_format == "best" {
-            "как есть"
+            tr("как есть", "as is")
         } else {
             s.music_format.as_str()
         }
     ));
     if s.subs {
-        parts.push(format!("субтитры {}", s.sub_langs));
+        parts.push(tr_format!("субтитры {}", "subtitles {}", s.sub_langs));
     }
     if s.sponsorblock {
         parts.push("sponsorblock".into());
     }
     if s.split_chapters {
-        parts.push("главы".into());
+        parts.push(tr("главы", "chapters").into());
     }
-    parts.push(format!("папка {}", s.out_dir));
+    parts.push(tr_format!("папка {}", "folder {}", s.out_dir));
     parts.join(" · ")
 }
 
@@ -4323,8 +4358,8 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
     let cur = s.for_job(o);
     card(ui, |ui| {
         if !s.presets.is_empty() {
-            row(ui, "пресет", "набор настроек, сохранённый в «настройки → пресеты». «обычные» — текущие настройки программы.", |ui| {
-                let mut opts = vec![(String::new(), "обычные".to_string())];
+            row(ui, tr("пресет", "preset"), tr("набор настроек, сохранённый в «настройки → пресеты». «обычные» — текущие настройки программы.", "a settings set saved in «settings → presets». «general» — the app's current settings."), |ui| {
+                let mut opts = vec![(String::new(), tr("обычные", "general").to_string())];
                 opts.extend(s.presets.iter().map(|p| (p.name.clone(), p.name.to_lowercase())));
                 let mut v = o.preset.clone();
                 if segmented(ui, &mut v, &opts) {
@@ -4343,9 +4378,9 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
             }
         };
         if music {
-            row(ui, "формат музыки", "", |ui| {
+            row(ui, tr("формат музыки", "audio format"), "", |ui| {
                 let opts = vec![
-                    ("best".to_string(), "как есть".to_string()),
+                    ("best".to_string(), tr("как есть", "as is").to_string()),
                     ("mp3".to_string(), "mp3 320".to_string()),
                     ("m4a".to_string(), "m4a".to_string()),
                     ("flac".to_string(), "flac".to_string()),
@@ -4364,7 +4399,7 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
         } else {
             // На главной качество закреплено под Omnibox; в редакторе ссылки очереди остаётся здесь.
             if !next {
-                row(ui, "качество", "", |ui| {
+                row(ui, tr("качество", "quality"), "", |ui| {
                     let opts: Vec<(u32, String)> = vgd::settings::HEIGHTS
                         .iter()
                         .map(|h| (*h, height_short(*h).to_string()))
@@ -4377,14 +4412,14 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
                 });
                 divider(ui);
             }
-            row(ui, "макс. fps", "", |ui| {
+            row(ui, tr("макс. fps", "max fps"), "", |ui| {
                 let opts: Vec<(u32, String)> = vgd::settings::FPS_LIMITS
                     .iter()
                     .map(|f| {
                         (
                             *f,
                             if *f == 0 {
-                                "макс".to_string()
+                                tr("макс", "max").to_string()
                             } else {
                                 f.to_string()
                             },
@@ -4398,11 +4433,11 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
                 }
             });
             divider(ui);
-            row(ui, "для монтажа", "", |ui| {
+            row(ui, tr("для монтажа", "for editing"), "", |ui| {
                 let mut r = cur.edit_replace;
                 if cur.edit != "none" {
                     ui.label(
-                        RichText::new("вместо оригинала")
+                        RichText::new(tr("вместо оригинала", "replace original"))
                             .size(11.5)
                             .color(pal().muted),
                     );
@@ -4412,7 +4447,7 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
                     }
                 }
                 let opts = vec![
-                    ("none".to_string(), "нет".to_string()),
+                    ("none".to_string(), tr("нет", "off").to_string()),
                     ("h264".to_string(), "h.264".to_string()),
                     ("prores".to_string(), "prores".to_string()),
                 ];
@@ -4424,12 +4459,12 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
             });
         }
         divider(ui);
-        row(ui, "папка", "", |ui| {
-            if o.over.contains_key("out_dir") && small_pill(ui, "как обычно").clicked() {
+        row(ui, tr("папка", "folder"), "", |ui| {
+            if o.over.contains_key("out_dir") && small_pill(ui, tr("как обычно", "use default")).clicked() {
                 o.over.remove("out_dir");
                 changed = true;
             }
-            if small_pill(ui, "другая…").clicked() {
+            if small_pill(ui, tr("другая…", "change…")).clicked() {
                 if let Some(d) = rfd::FileDialog::new()
                     .set_directory(&cur.out_dir)
                     .pick_folder()
@@ -4465,7 +4500,7 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "эти настройки — только для ссылок, добавленных сейчас; общие не меняются.",
+                    tr("эти настройки — только для ссылок, добавленных сейчас; общие не меняются.", "these options apply only to links added now; global settings stay unchanged."),
                 )
                 .size(11.0)
                 .color(pal().faint),
@@ -4545,9 +4580,9 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                                 .truncate();
                         if openable {
                             let tip = if vgd::opener::is_collection(&j.files) {
-                                "открыть папку"
+                                tr("открыть папку", "open folder")
                             } else {
-                                "открыть файл"
+                                tr("открыть файл", "open file")
                             };
                             let r = ui
                                 .add(label.sense(Sense::click()))
@@ -4571,17 +4606,17 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     match j.state {
                         State::Queued | State::Running | State::Paused => {
-                            if icon_button(ui, I_CLOSE, "отменить").clicked() {
+                            if icon_button(ui, I_CLOSE, tr("отменить", "cancel")).clicked() {
                                 actions.push(Action::Cancel(j.id));
                             }
                             if j.state == State::Paused {
-                                if icon_button(ui, I_PLAY, "продолжить").clicked() {
+                                if icon_button(ui, I_PLAY, tr("продолжить", "resume")).clicked() {
                                     actions.push(Action::Resume(j.id));
                                 }
                             } else if icon_button(
                                 ui,
                                 I_PAUSE,
-                                "пауза — потом продолжится с того же места",
+                                tr("пауза — потом продолжится с того же места", "pause — resume from where you left off"),
                             )
                             .clicked()
                             {
@@ -4589,32 +4624,32 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                             }
                             if j.state != State::Running {
                                 let tip = if j.opts.preset.is_empty() && j.opts.over.is_empty() {
-                                    "свои настройки для этой ссылки"
+                                    tr("свои настройки для этой ссылки", "custom settings for this link")
                                 } else {
-                                    "свои настройки для этой ссылки (изменены)"
+                                    tr("свои настройки для этой ссылки (изменены)", "custom settings for this link (edited)")
                                 };
                                 if icon_button(ui, I_SETTINGS, tip).clicked() {
                                     actions.push(Action::EditOpts(j.id));
                                 }
-                                if !last && icon_button(ui, I_DOWN, "ниже в очереди").clicked()
+                                if !last && icon_button(ui, I_DOWN, tr("ниже в очереди", "move down")).clicked()
                                 {
                                     actions.push(Action::Move(j.id, 1));
                                 }
-                                if !first && icon_button(ui, I_UP, "выше в очереди").clicked()
+                                if !first && icon_button(ui, I_UP, tr("выше в очереди", "move up")).clicked()
                                 {
                                     actions.push(Action::Move(j.id, -1));
                                 }
                             }
                         }
                         _ => {
-                            if icon_button(ui, I_CLOSE, "убрать из списка").clicked()
+                            if icon_button(ui, I_CLOSE, tr("убрать из списка", "remove")).clicked()
                             {
                                 actions.push(Action::Remove(j.id));
                             }
                             if icon_button(
                                 ui,
                                 I_RETRY,
-                                "скачать заново (уже скачанное пропустится)",
+                                tr("скачать заново (уже скачанное пропустится)", "retry download (skips existing files)"),
                             )
                             .clicked()
                             {
@@ -4622,9 +4657,9 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                             }
                             if !j.files.is_empty() {
                                 let tip = if vgd::opener::is_collection(&j.files) {
-                                    "открыть папку с файлами"
+                                    tr("открыть папку с файлами", "open the folder containing the downloaded files")
                                 } else {
-                                    "показать в папке"
+                                    tr("показать в папке", "reveal file")
                                 };
                                 if icon_button(ui, I_FOLDER, tip).clicked() {
                                     actions.push(Action::Reveal(j.files.clone()));
@@ -4644,7 +4679,7 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                                 .sense(Sense::click()),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("попытки источников — показать/скрыть");
+                            .on_hover_text(tr("попытки источников — показать/скрыть", "source attempts — show/hide"));
                         if r.clicked() {
                             cascade_open = !cascade_open;
                             ui.data_mut(|d| d.insert_temp(cascade_id, cascade_open));
@@ -4683,7 +4718,7 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                     parts.push(j.speed.clone());
                 }
                 if !j.eta.is_empty() {
-                    parts.push(format!("осталось {}", j.eta));
+                    parts.push(tr_format!("осталось {}", "{} left", j.eta));
                 }
                 ui.add(
                     egui::Label::new(
@@ -4751,14 +4786,14 @@ fn now_secs() -> u64 {
 /// «2 ч назад», «вчера» — для подписок.
 fn ago(ts: u64) -> String {
     if ts == 0 {
-        return "ещё не проверялась".into();
+        return tr("ещё не проверялась", "never checked").into();
     }
     let d = now_secs().saturating_sub(ts);
     match d {
-        0..=89 => "проверена только что".into(),
-        90..=3599 => format!("проверена {} мин назад", d / 60),
-        3600..=86399 => format!("проверена {} ч назад", d / 3600),
-        _ => format!("проверена {} дн. назад", d / 86400),
+        0..=89 => tr("проверена только что", "checked just now").into(),
+        90..=3599 => tr_format!("проверена {} мин назад", "checked {} min ago", d / 60),
+        3600..=86399 => tr_format!("проверена {} ч назад", "checked {} hr ago", d / 3600),
+        _ => tr_format!("проверена {} дн. назад", "checked {} days ago", d / 86400),
     }
 }
 

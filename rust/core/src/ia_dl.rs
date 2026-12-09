@@ -18,6 +18,8 @@
 use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, Instant};
+use crate::i18n::tr;
+use crate::tr_format;
 
 /// Домен Internet Archive.
 pub const HOST: &str = "archive.org";
@@ -338,7 +340,7 @@ pub fn parse_item(id: &str, v: &Value) -> Result<IaItem, String> {
     let meta = &v["metadata"];
     let title = crate::music::s(meta, "title");
     if title.is_empty() {
-        return Err("раздача Internet Archive недоступна или её нет".into());
+        return Err(tr("раздача Internet Archive недоступна или её нет", "Internet Archive item unavailable or not found").into());
     }
     let files: Vec<IaFile> = v["files"]
         .as_array()
@@ -682,7 +684,7 @@ pub fn find_file_precise<'a>(
 pub fn item_list(item: &IaItem) -> Result<crate::music::MusicList, String> {
     let files = item.flac_files();
     if files.is_empty() {
-        return Err("в раздаче Internet Archive нет FLAC-файлов".into());
+        return Err(tr("в раздаче Internet Archive нет FLAC-файлов", "no FLAC files in Internet Archive item").into());
     }
     let cover = cover_url(&item.id);
     let tracks = files
@@ -726,7 +728,7 @@ pub fn download(url: &str, dst: &Path) -> Result<(), String> {
         .download(dst)?;
     if status != 200 {
         let _ = std::fs::remove_file(dst);
-        return Err(format!("Internet Archive: файл отдал код {status}"));
+        return Err(tr_format!("Internet Archive: файл отдал код {status}", "Internet Archive: file request returned {status}"));
     }
     let expect_wav = dst.to_string_lossy().to_ascii_lowercase().ends_with(".wav");
     let magic: &[u8; 4] = if expect_wav { b"RIFF" } else { b"fLaC" };
@@ -738,8 +740,7 @@ pub fn download(url: &str, dst: &Path) -> Result<(), String> {
         Ok(())
     } else {
         let _ = std::fs::remove_file(dst);
-        Err(format!(
-            "Internet Archive: файл не похож на {}",
+        Err(tr_format!("Internet Archive: файл не похож на {}", "Internet Archive: file doesn't look like {}",
             if expect_wav { "WAV" } else { "FLAC" }
         ))
     }

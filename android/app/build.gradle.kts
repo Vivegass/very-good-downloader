@@ -25,7 +25,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // Версия общая с ПК — из rust/Cargo.toml (один релиз v<версия> на обе платформы);
-        // versionCode = 1.13.0 → 11300. -Pvgd.versionName=… -Pvgd.versionCode=… — проверка обновления (mock-релиз).
+        // versionCode считается из неё же: 2.0.0 → 20000 (1.18.0 → 11800, 1.13.0 → 11300).
+        // -Pvgd.versionName=… -Pvgd.versionCode=… — проверка обновления (mock-релиз).
         versionName = (project.findProperty("vgd.versionName") as String?) ?: workspaceVersion
         versionCode = (project.findProperty("vgd.versionCode") as String?)?.toInt()
             ?: workspaceVersion.substringBefore('-').split('.').map { it.toInt() }.let { (a, b, c) -> a * 10000 + b * 100 + c }

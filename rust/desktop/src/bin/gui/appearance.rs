@@ -2,7 +2,7 @@
 
 use super::*;
 use vgd::i18n::tr;
-use vgd::theme::{free_stem_in, read_from, slug, write_to, FILE_PREFIX, FONTS, ICON_SETS};
+use vgd::theme::{fonts, free_stem_in, icon_sets, read_from, slug, write_to, FILE_PREFIX};
 use vgd::tr_format;
 
 /// Состояние редактора тем.
@@ -190,7 +190,11 @@ impl App {
                 }
                 if small_pill(ui, tr("создать", "create")).clicked() {
                     let mut t = self.theme.clone();
-                    t.name = if custom.is_some() { format!("{} копия", t.name) } else { format!("моя {}", t.name) };
+                    t.name = if custom.is_some() {
+                        tr_format!("{} копия", "{} copy", t.name)
+                    } else {
+                        tr_format!("моя {}", "my {}", t.name)
+                    };
                     self.themes.msg.clear();
                     self.add_custom_theme(&ctx, t);
                 }
@@ -359,7 +363,7 @@ impl App {
                     tr("навигация m3 pill", "m3 pill navigation"),
                     ui_kit::TextRole::SectionHeader,
                 ));
-                let labels = [tr("скачать", "download"), tr("подписки", "subscriptions"), tr("настройки", "settings"), tr("журнал", "log")];
+                let labels = [tr("скачать", "download"), tr("подписки", "subs"), tr("настройки", "settings"), tr("журнал", "log")];
                 let safe_width = ui_kit::nav_safe_width(ui, pal().lay.nav_width, &labels);
                 ui.label(ui_kit::caption(
                     format!("safe zone: {safe_width:.0} px"),
@@ -367,7 +371,7 @@ impl App {
                 ));
                 ui.horizontal_wrapped(|ui| {
                     ui_kit::NavPillItem::new(I_DOWNLOAD, tr("скачать", "download"), true).show(ui);
-                    ui_kit::NavPillItem::new(I_SUBS, tr("подписки", "subscriptions"), false).show(ui);
+                    ui_kit::NavPillItem::new(I_SUBS, tr("подписки", "subs"), false).show(ui);
                     ui_kit::NavPillItem::new(I_SETTINGS, tr("настройки", "settings"), false).show(ui);
                 });
                 ui.add_space(ui_kit::Spacing::current().md);
@@ -436,7 +440,7 @@ impl App {
             );
             divider(ui);
             row(ui, tr("шрифт", "font"), "", |ui| {
-                let opts: Vec<(String, String)> = FONTS
+                let opts: Vec<(String, String)> = fonts()
                     .iter()
                     .map(|(k, l)| (k.to_string(), l.to_string()))
                     .collect();
@@ -450,7 +454,7 @@ impl App {
                 tr("значки", "icons"),
                 tr("«тонкие» — значки windows (segoe mdl2), «символы» — обычные знаки ↓ ⚙ ☰ ✕.", "«thin» — windows icons (segoe mdl2), «symbols» — plain characters ↓ ⚙ ☰ ✕."),
                 |ui| {
-                    let opts: Vec<(String, String)> = ICON_SETS
+                    let opts: Vec<(String, String)> = icon_sets()
                         .iter()
                         .map(|(k, l)| (k.to_string(), l.to_string()))
                         .collect();

@@ -11,14 +11,14 @@
     [/(^|\.)deezer\.com$/, "Deezer"],
     [/(^|\.)tidal\.com$/, "Tidal"],
     [/(^|\.)qobuz\.com$/, "Qobuz"],
-    [/(^|\.)zvuk\.com$/, "Звук"],
+    [/(^|\.)zvuk\.com$/, VGD.t("Звук", "Zvuk")],
     [/(^|\.)beatport\.com$/, "Beatport"],
     [/(^|\.)music\.amazon\./, "Amazon Music"],
     // KHInsider защищён Cloudflare для прямых запросов программы, но не для браузера:
     // список альбома забирается здесь, где проверка уже пройдена.
     [/(^|\.)khinsider\.com$/, "KHInsider"],
   ];
-  const service = (SERVICES.find(([re]) => re.test(location.hostname)) || [, "Музыка"])[1];
+  const service = (SERVICES.find(([re]) => re.test(location.hostname)) || [, VGD.t("Музыка", "Music")])[1];
   const isKhi = /(^|\.)khinsider\.com$/.test(location.hostname);
   const DUR = /^\d{1,2}:\d{2}(:\d{2})?$/;
   const TITLE_SEL = [
@@ -194,19 +194,19 @@
       btn.style.cssText =
         "position:fixed;left:20px;bottom:96px;z-index:2147483646;padding:10px 16px;border:0;border-radius:22px;cursor:pointer;" +
         "font:600 14px/1 system-ui,sans-serif;color:#fff;background:#1f6feb;box-shadow:0 4px 16px rgba(0,0,0,.3)";
-      btn.title = "Отправить список треков в Very Good Downloader (звук программа найдёт сама)";
+      btn.title = VGD.t("Отправить список треков в Very Good Downloader (звук программа найдёт сама)", "Send the track list to Very Good Downloader (the app will find the audio)");
       btn.addEventListener("click", async (e) => {
         e.preventDefault();
         e.stopPropagation();
         btn.disabled = true;
         const tracks = await collectAll();
         btn.disabled = false;
-        if (!tracks.length) return VGD.toast("не нашёл треков на странице", "err");
+        if (!tracks.length) return VGD.toast(VGD.t("не нашёл треков на странице", "no tracks found on the page"), "err");
         VGD.sendTracks(listName(), service, tracks.map(({ idx, numbered, ...t }) => t), btn);
       });
       document.documentElement.appendChild(btn);
     }
     btn.style.display = "";
-    btn.textContent = n === 1 ? "↓ трек в VGD" : "↓ список в VGD";
+    btn.textContent = n === 1 ? VGD.t("↓ трек в VGD", "↓ track to VGD") : VGD.t("↓ список в VGD", "↓ list to VGD");
   });
 })();
