@@ -2,7 +2,7 @@
 
 > **Русский** · [English](#english)
 >
-> [**⬇ Скачать v2.0.0 (Windows и Android)**](https://github.com)
+> [**⬇ Скачать v2.0.0 (Windows и Android)**](#download)
 
 Один релиз для Windows и Android (включает все изменения, готовившиеся для 1.18 и 1.19).
 
@@ -93,3 +93,5 @@ Transfer settings, tokens, and cookies to your phone with a single QR scan (work
 - **Android 15+:** moved background service to `specialUse` (lifts the 6-hour limit for long P2P transfers) with `WorkManager` queue recovery. Metered-network protection for updates and subscriptions.
 - **Localization:** full **Russian / English** support with instant live switching across Desktop, Android, Browser Extension, and Spicetify.
 - **Misc:** in-app Yandex Music device-code login, interactive source status guide, auto-opening `chrome://extensions` during extension setup.
+<a id="download"></a>
+## Download
