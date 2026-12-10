@@ -17,10 +17,12 @@
 //!    купленных релизов; бесплатным ($0) она не нужна.
 
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::music::{MusicList, Track};
-use crate::settings::Settings;
+use crate::settings::{MusicPreset, Settings};
 use crate::i18n::tr;
 
 /// Потолок одного поискового HTTP-запроса Bandcamp в каскаде, секунды: без ретраев,
@@ -201,10 +203,12 @@ impl Tralbum {
     }
 
     /// Скачивание разрешено в заданном контексте аккаунта: есть страница
-    /// скачивания и либо аккаунт активен (`bc_acc` + кука `identity` —
-    /// купленные релизы), либо релиз $0/куплен сам по себе.
+    /// скачивания и либо релиз $0/куплен сам по себе, либо аккаунт активен и
+    /// релиз подтверждён покупкой (`is_purchased`/redownload/коллекция).
+    /// Одна кука входа без подтверждения покупки права на скачивание не даёт.
     pub fn downloadable_for(&self, account_active: bool) -> bool {
-        self.downloadable() && (account_active || self.free_or_purchased())
+        self.downloadable()
+            && (self.free_or_purchased() || (account_active && self.purchased))
     }
 }
 
@@ -294,7 +298,7 @@ fn art_of(ld: &Value) -> Option<String> {
 
 /// Открытое превью трека из trackinfo: `file["mp3-128"]` (поток Bandcamp —
 /// родной эталон, лежит рядом с остальными полями, запросов не стоит).
-fn preview_of(tr: &Value) -> Option<String> {
+pub(crate) fn preview_of(tr: &Value) -> Option<String> {
     tr.get("file")?
         .get("mp3-128")
         .and_then(Value::as_str)
@@ -313,7 +317,9 @@ fn tralbum_from_json(v: &Value, html: &str) -> Tralbum {
     };
     let free_download_page = ld_str(v, "freeDownloadPage");
     let free_download_page = (!free_download_page.is_empty()).then_some(free_download_page);
-    let purchased = v["is_purchased"].as_bool() == Some(true) || html.contains("from=redownload");
+    // Куплен: флаг страницы или настоящая ссылка redownload в её адресе.
+    // Слово «redownload» в тексте и общая download-ссылка покупкой не считаются.
+    let purchased = v["is_purchased"].as_bool() == Some(true) || redownload_link(html);
     // Ссылка redownload (купленное) — резерв, когда freeDownloadPage нет.
     let download_page = free_download_page.clone().or_else(|| download_link(html));
     let base = ld_str(v, "url");
@@ -372,6 +378,21 @@ fn download_link(html: &str) -> Option<String> {
     None
 }
 
+/// Настоящая ссылка redownload в HTML: `from=redownload` именно в адресе ссылки,
+/// а не словом в тексте страницы (общая download-ссылка покупку не подтверждает).
+fn redownload_link(html: &str) -> bool {
+    let mut rest = html;
+    while let Some(p) = rest.find("bandcamp.com/download?") {
+        let at = &rest[p..];
+        let end = at.find('"').unwrap_or(at.len());
+        if at[..end].contains("from=redownload") {
+            return true;
+        }
+        rest = &at[end..];
+    }
+    false
+}
+
 // ---------- HTTP ----------
 
 /// Запрос с браузерным User-Agent и повторами при сбоях.
@@ -406,14 +427,9 @@ pub fn cookie_header(path: &Path) -> Option<String> {
     (!out.is_empty()).then(|| out.join("; "))
 }
 
-/// Запрос с куками входа Bandcamp, если пользователь вошёл (кука identity и прочие);
-/// вход есть, а кук прочитать не удалось — предупреждение в журнал.
-fn with_cookies(r: crate::http::Request, log: &dyn Fn(String)) -> crate::http::Request {
-    with_cookies_flag(r, true, log)
-}
-
-/// Тот же запрос, но куки — только когда вход включён в настройках (`bc_acc`):
-/// выключенный переключатель не должен подмешивать identity в запросы.
+/// Запрос с куками входа Bandcamp, только когда вход включён (`use_cookies`,
+/// галочка `bc_acc`): выключенный переключатель не подмешивает identity.
+/// Вход есть, а кук прочитать не удалось — предупреждение в журнал.
 fn with_cookies_flag(
     r: crate::http::Request,
     use_cookies: bool,
@@ -442,13 +458,17 @@ fn fetch_req(r: crate::http::Request) -> Result<String, String> {
     Ok(resp.text())
 }
 
-/// HTML страницы Bandcamp; со входом — куки аккаунта.
-fn fetch(url: &str, log: &dyn Fn(String)) -> Result<String, String> {
-    fetch_req(with_cookies(req(url), log))
+/// HTML страницы Bandcamp; `use_cookies` — вход Bandcamp включён (`bc_acc`).
+pub(crate) fn fetch(
+    url: &str,
+    use_cookies: bool,
+    log: &dyn Fn(String),
+) -> Result<String, String> {
+    fetch_req(with_cookies_flag(req(url), use_cookies, log))
 }
 
 /// Быстрый HTML каскада: таймаут/ретраи из `req_fast`, куки — по `use_cookies`.
-fn fetch_fast(
+pub(crate) fn fetch_fast(
     url: &str,
     use_cookies: bool,
     timeout_secs: u64,
@@ -751,6 +771,416 @@ pub fn matching_track<'a>(t: &'a Tralbum, want: &Track) -> Option<&'a TralbumTra
         })
 }
 
+// ---------- коллекция купленного ----------
+
+/// Потолок одной страницы коллекции и предел числа страниц: даже кривой
+/// `more_available` не затянет загрузку в бесконечность.
+const COLLECTION_PAGE: usize = 100;
+const COLLECTION_MAX_PAGES: usize = 40;
+/// Таймаут одного запроса коллекции, секунды (0 ретраев — бюджет задачи).
+const COLLECTION_TIMEOUT_SECS: u64 = 8;
+/// Общий бюджет загрузки коллекции, секунды: даже многостраничная коллекция
+/// не занимает поток дольше этого.
+const COLLECTION_BUDGET_SECS: u64 = 20;
+/// Авторизованные точки Bandcamp: страница аккаунта (id фаната) и API коллекции.
+const FAN_PAGE: &str = "https://bandcamp.com/";
+const COLLECTION_URL: &str = "https://bandcamp.com/api/fancollection/1/collection_items";
+
+/// Что именно куплено на аккаунте: отдельный трек или альбом целиком.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OwnedKind {
+    #[default]
+    Track,
+    Album,
+}
+
+/// Позиция коллекции Bandcamp: подтверждение покупки на текущем аккаунте.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwnedItem {
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) album: Option<String>,
+    pub(crate) kind: OwnedKind,
+}
+
+impl OwnedItem {
+    /// Позиция из JSON коллекции; `extra` — весь ответ страницы (контекст альбома).
+    fn parse(v: &Value, extra: &Value) -> Option<Self> {
+        let url = v["item_url"].as_str()?.trim().to_string();
+        if url.is_empty() {
+            return None;
+        }
+        let kind = match v["item_type"].as_str() {
+            Some("album") | Some("a") => OwnedKind::Album,
+            _ => OwnedKind::Track,
+        };
+        let nonempty = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+        let title = v["item_title"].as_str().and_then(nonempty).unwrap_or_default();
+        let artist = v["band_name"].as_str().and_then(nonempty).unwrap_or_default();
+        let album = v["album_title"]
+            .as_str()
+            .and_then(nonempty)
+            .or_else(|| extra["album_title"].as_str().and_then(nonempty));
+        Some(Self {
+            url,
+            title,
+            artist,
+            album,
+            kind,
+        })
+    }
+}
+
+/// Ключ сравнения ссылок: без хвостового слэша, в нижнем регистре.
+fn url_key(u: &str) -> String {
+    u.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Значение куки `identity` из заголовка Cookie (`имя=значение; …`) — ключ аккаунта.
+fn identity_of(cookie: &str) -> Option<&str> {
+    cookie.split(';').find_map(|pair| {
+        let (name, value) = pair.trim().split_once('=')?;
+        (name == "identity" && !value.is_empty()).then_some(value)
+    })
+}
+
+/// Кэш коллекции по аккаунтам (ключ — identity): параллельные треки одной задачи
+/// делят готовый индекс, разные аккаунты не смешиваются.
+#[derive(Default)]
+struct CollectionCache {
+    accounts: Mutex<HashMap<String, Arc<Vec<OwnedItem>>>>,
+}
+
+impl CollectionCache {
+    /// Индекс коллекции аккаунта. Без `enabled` или куки с identity запросов
+    /// ноль. Первый вызов грузит страницы, параллельные ждут его и получают
+    /// тот же `Arc`; неудачная/неполная загрузка не запоминается как пустая.
+    fn index<F>(
+        &self,
+        enabled: bool,
+        cookie: Option<&str>,
+        cancelled: impl Fn() -> bool,
+        mut fetch: F,
+    ) -> Arc<Vec<OwnedItem>>
+    where
+        F: FnMut(&str, &str, Option<&Value>, u64) -> Result<String, ()>,
+    {
+        if !enabled {
+            return Arc::new(Vec::new());
+        }
+        let Some(cookie) = cookie.filter(|c| !c.trim().is_empty()) else {
+            return Arc::new(Vec::new());
+        };
+        let Some(identity) = identity_of(cookie) else {
+            return Arc::new(Vec::new());
+        };
+        let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(items) = accounts.get(identity) {
+            return items.clone();
+        }
+        let (items, complete) = load_collection_pages(cookie, &cancelled, &mut fetch);
+        let items = Arc::new(items);
+        if complete {
+            accounts.insert(identity.to_string(), items.clone());
+        }
+        items
+    }
+}
+
+/// Общий на процесс индекс: переиспользуется всеми треками задачи.
+fn shared_collection() -> &'static CollectionCache {
+    static SHARED: OnceLock<CollectionCache> = OnceLock::new();
+    SHARED.get_or_init(CollectionCache::default)
+}
+
+/// Коллекция активного аккаунта через общий индекс. `cookie` — заголовок Cookie
+/// из файла аккаунта, `cancelled` — отмена задачи; без них запросов ноль.
+pub(crate) fn load_collection(
+    active: bool,
+    cookie: Option<&str>,
+    cancelled: impl Fn() -> bool,
+) -> Arc<Vec<OwnedItem>> {
+    shared_collection().index(active, cookie, cancelled, |url, header, body, timeout| {
+        let req = match body {
+            Some(body) => crate::http::post(url).json_body(body),
+            None => crate::http::get(url),
+        };
+        req.ua(UA)
+            .header("Cookie", header)
+            .timeout(timeout)
+            .retries(0)
+            .send()
+            .map(|r| r.text())
+            .map_err(|_| ())
+    })
+}
+
+/// Страницы коллекции: id фаната со страницы аккаунта, затем POST collection_items
+/// с курсором. Дедуп по ссылке, защита от зацикливания курсора и лимит страниц.
+/// `(позиции, полная загрузка)`; любой сбой — «неизвестно» (пусто, не полная).
+fn load_collection_pages<F>(
+    cookie: &str,
+    cancelled: &impl Fn() -> bool,
+    fetch: &mut F,
+) -> (Vec<OwnedItem>, bool)
+where
+    F: FnMut(&str, &str, Option<&Value>, u64) -> Result<String, ()>,
+{
+    if cancelled() {
+        return (Vec::new(), false);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(COLLECTION_BUDGET_SECS);
+    let Ok(fan_html) = fetch(FAN_PAGE, cookie, None, COLLECTION_TIMEOUT_SECS) else {
+        return (Vec::new(), false);
+    };
+    let Some(fan_id) = fan_id_of(&fan_html) else {
+        return (Vec::new(), false);
+    };
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut tokens = HashSet::new();
+    let mut token = String::new();
+    for _ in 0..COLLECTION_MAX_PAGES {
+        if cancelled() {
+            return (Vec::new(), false);
+        }
+        let Some(timeout) = collection_timeout_left(deadline) else {
+            return (Vec::new(), false);
+        };
+        let body = serde_json::json!({
+            "fan_id": fan_id,
+            "older_than_token": token,
+            "count": COLLECTION_PAGE,
+        });
+        let Ok(text) = fetch(COLLECTION_URL, cookie, Some(&body), timeout) else {
+            return (Vec::new(), false);
+        };
+        let Ok(page) = serde_json::from_str::<Value>(&text) else {
+            return (Vec::new(), false);
+        };
+        let Some(rows) = page["items"].as_array() else {
+            return (Vec::new(), false);
+        };
+        for row in rows {
+            let Some(item) = OwnedItem::parse(row, &page) else {
+                continue;
+            };
+            let key = url_key(&item.url);
+            if !key.is_empty() && seen.insert(key) {
+                items.push(item);
+            }
+        }
+        if page["more_available"].as_bool() != Some(true) {
+            return (items, true);
+        }
+        let next = page["last_token"].as_str().unwrap_or("").trim().to_string();
+        // Пустой или уже виденный курсор: дальше те же страницы по кругу.
+        if next.is_empty() || !tokens.insert(next.clone()) {
+            return (items, true);
+        }
+        token = next;
+    }
+    (items, true)
+}
+
+/// Сколько секунд осталось от бюджета коллекции (1..=`COLLECTION_TIMEOUT_SECS`).
+fn collection_timeout_left(deadline: std::time::Instant) -> Option<u64> {
+    let left = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_secs();
+    (left > 0).then(|| left.clamp(1, COLLECTION_TIMEOUT_SECS))
+}
+
+/// id фаната из страницы аккаунта: `<script data-fan="{…}">` (JSON в HTML-атрибуте).
+fn fan_id_of(html: &str) -> Option<u64> {
+    let raw = attr(html, "data-fan")?;
+    let v: Value = serde_json::from_str(&attr_unescape(raw)).ok()?;
+    v["id"].as_u64().or_else(|| v["fan_id"].as_u64())
+}
+
+/// Маршрут Bandcamp на один трек: кука входа, индекс коллекции, уже подтверждённый
+/// купленный релиз и отсечённые платные страницы.
+#[derive(Default)]
+pub(crate) struct BandcampRoute {
+    cookie: Option<String>,
+    owned: Arc<Vec<OwnedItem>>,
+    loaded: bool,
+    /// Подтверждённый коллекцией релиз под текущий трек: (страница, разбор).
+    prepared: Option<(String, Tralbum)>,
+    /// Платные некуюпленные страницы: поздний yt-dlp-фоллбэк их не повторяет.
+    rejected: HashSet<String>,
+}
+
+impl BandcampRoute {
+    pub(crate) fn new(cookie: Option<String>, owned: Arc<Vec<OwnedItem>>) -> Self {
+        Self {
+            cookie,
+            owned,
+            loaded: false,
+            prepared: None,
+            rejected: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn cookie(&self) -> Option<&str> {
+        self.cookie.as_deref()
+    }
+
+    pub(crate) fn owned_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub(crate) fn set_owned(&mut self, owned: Arc<Vec<OwnedItem>>) {
+        self.owned = owned;
+        self.loaded = true;
+    }
+
+    /// Подтверждённый коллекцией релиз под текущий трек (страница и разбор).
+    pub(crate) fn prepared_release(&self) -> Option<(String, Tralbum)> {
+        self.prepared.clone()
+    }
+
+    /// Разбор страницы кандидата до любых действий со звуком: платный некуюпленный
+    /// релиз сразу отсекается (и помечается, чтобы фоллбэк его не повторял).
+    /// `stream_of` вытаскивает превью/поток из trackinfo и вызывается только после
+    /// проверки прав.
+    pub(crate) fn parse_candidate(
+        &mut self,
+        page: &str,
+        html: &str,
+        stream_of: impl Fn(&Value) -> Option<String>,
+    ) -> Result<Tralbum, String> {
+        let mut t = parse_tralbum(html).ok_or_else(|| {
+            "Bandcamp: страница не похожа на трек или альбом (удалён, закрыт или не тот адрес)"
+                .to_string()
+        })?;
+        let owned = self.owns(page, &t);
+        let paid = t.minimum_price.is_some_and(|p| p > 0.0);
+        let free = t.free_download_page.is_some() || t.minimum_price == Some(0.0);
+        if paid && !free && !owned && !t.purchased {
+            self.rejected.insert(url_key(page));
+            return Err(paid_skip_reason().to_string());
+        }
+        if owned {
+            // Коллекция аккаунта подтверждает покупку этой страницы.
+            t.purchased = true;
+        }
+        if let Some(v) = json_attr(html, "data-tralbum") {
+            for (i, track) in t.tracks.iter_mut().enumerate() {
+                if track.preview_url.is_none() {
+                    track.preview_url = v["trackinfo"].get(i).and_then(&stream_of);
+                }
+            }
+        }
+        Ok(t)
+    }
+
+    /// Куплен ли релиз страницы: сама страница в коллекции, её альбом или её трек.
+    fn owns(&self, page: &str, t: &Tralbum) -> bool {
+        let key = url_key(page);
+        let artist = crate::music::normalize(&t.artist);
+        let title = crate::music::normalize(&t.title);
+        let album = crate::music::normalize(t.album.as_deref().unwrap_or(""));
+        self.owned.iter().any(|item| {
+            if url_key(&item.url) == key {
+                return true;
+            }
+            // Дальше покупку подтверждает альбом/трек коллекции: без исполнителя
+            // одного названия мало.
+            if artist.is_empty() || crate::music::normalize(&item.artist) != artist {
+                return false;
+            }
+            match item.kind {
+                OwnedKind::Album => {
+                    let it = crate::music::normalize(&item.title);
+                    (t.album_page && !title.is_empty() && it == title)
+                        || (!album.is_empty() && it == album)
+                }
+                OwnedKind::Track => {
+                    t.tracks
+                        .iter()
+                        .any(|tr| !tr.url.is_empty() && url_key(&tr.url) == url_key(&item.url))
+                        || (!title.is_empty() && crate::music::normalize(&item.title) == title)
+                }
+            }
+        })
+    }
+
+    /// Поднять уже включённый bandcamp на 0 в lossless-порядке High/HiRes, если
+    /// трек (или его альбом) подтверждён коллекцией. Строгий пользовательский
+    /// порядок и lossy-проход не трогаются; остальные источники сохраняют порядок.
+    pub(crate) fn promote(
+        &mut self,
+        order: &mut Vec<&'static str>,
+        preset: MusicPreset,
+        strict: bool,
+        lossless: bool,
+        want: &Track,
+        mut fetch: impl FnMut(&str, u64) -> Result<Tralbum, String>,
+    ) {
+        self.prepared = None;
+        if strict || !lossless || !matches!(preset, MusicPreset::High | MusicPreset::HiRes) {
+            return;
+        }
+        if !order.iter().any(|k| *k == "bandcamp") {
+            return;
+        }
+        let Some(item) = self.owned_for(want).cloned() else {
+            return;
+        };
+        let Ok(t) = fetch(&item.url, COLLECTION_TIMEOUT_SECS) else {
+            return;
+        };
+        let title = crate::music::normalize(&want.title);
+        let member = crate::bandcamp_dl::matching_track(&t, want).is_some_and(|m| {
+            t.tracks.len() > 1 || title.is_empty() || crate::music::normalize(&m.title) == title
+        });
+        if !member {
+            return;
+        }
+        if let Some(pos) = order.iter().position(|k| *k == "bandcamp") {
+            let item = order.remove(pos);
+            order.insert(0, item);
+        }
+        self.prepared = Some((item.url, t));
+    }
+
+    /// Купленная позиция под трек: сам трек или альбом, в который он входит.
+    /// Совпадения одного названия мало — исполнитель тоже должен совпасть.
+    fn owned_for(&self, want: &Track) -> Option<&OwnedItem> {
+        let artist = crate::music::normalize(&want.artist);
+        let title = crate::music::normalize(&want.title);
+        let album = crate::music::normalize(&want.album);
+        if artist.is_empty() {
+            return None; // одного названия для покупки мало
+        }
+        self.owned.iter().find(|item| {
+            if crate::music::normalize(&item.artist) != artist {
+                return false;
+            }
+            match item.kind {
+                OwnedKind::Album => {
+                    !album.is_empty() && crate::music::normalize(&item.title) == album
+                }
+                OwnedKind::Track => {
+                    (!title.is_empty() && crate::music::normalize(&item.title) == title)
+                        || (!album.is_empty()
+                            && item
+                                .album
+                                .as_deref()
+                                .is_some_and(|a| crate::music::normalize(a) == album))
+                }
+            }
+        })
+    }
+
+    /// Страница для позднего yt-dlp-фоллбэка: `None`, если релиз уже отсечён как платный.
+    pub(crate) fn fallback_page(&self, page: &str) -> Option<String> {
+        (!self.rejected.contains(&url_key(page))).then(|| page.to_string())
+    }
+}
+
 // ---------- резолвер списков (music.rs) ----------
 
 /// Список треков по ссылке Bandcamp (трек, альбом или страница скачивания).
@@ -759,7 +1189,7 @@ pub fn matching_track<'a>(t: &'a Tralbum, want: &Track) -> Option<&'a TralbumTra
 pub fn resolve_list(url: &str, _s: &Settings, log: &dyn Fn(String)) -> Result<MusicList, String> {
     let u = url.to_ascii_lowercase();
     let page = if u.contains("bandcamp.com/download") {
-        let html = fetch(url, log)?;
+        let html = fetch(url, true, log)?;
         let v = json_attr(&html, "data-blob")
             .ok_or("Bandcamp: страница скачивания не отдала данных (ссылка устарела)")?;
         let item = v["digital_items"]
@@ -784,7 +1214,7 @@ pub fn resolve_list(url: &str, _s: &Settings, log: &dyn Fn(String)) -> Result<Mu
 
 /// Загрузить страницу релиза и разобрать tralbum.
 pub fn fetch_tralbum(url: &str, log: &dyn Fn(String)) -> Result<Tralbum, String> {
-    let html = fetch(url, log)?;
+    let html = fetch(url, true, log)?;
     parse_tralbum(&html).ok_or_else(|| {
         "Bandcamp: страница не похожа на трек или альбом (удалён, закрыт или не тот адрес)".into()
     })
@@ -1010,6 +1440,44 @@ fn download_flac_inner(
     use_cookies: bool,
     fast: bool,
 ) -> Result<std::path::PathBuf, String> {
+    // Транспорт подставляется: страница скачивания (быстро/обычно, с куками или нет)
+    // и сам файл. Логика разбора и распаковки живёт в download_using.
+    let fetch_page = |page: &str| {
+        if fast {
+            fetch_fast(page, use_cookies, SEARCH_TIMEOUT_SECS, log)
+        } else if use_cookies {
+            fetch(page, true, log)
+        } else {
+            fetch_req(req(page))
+        }
+    };
+    let download = |url: &str, dst: &Path| {
+        with_cookies_flag(
+            crate::http::get(url).ua(UA).timeout(1800).retries(2),
+            use_cookies,
+            log,
+        )
+        .download(dst)
+    };
+    download_using(t, dir, pick_title, log, fetch_page, download)
+}
+
+/// Скачивание релиза через подставной транспорт: `fetch_page` отдаёт HTML страницы
+/// скачивания, `download` пишет файл по ссылке и возвращает HTTP-код. Разбор
+/// data-blob, выбор lossless-формата, распаковка ZIP и проверка сигнатуры файла —
+/// здесь, одна реализация и для боевого пути, и для тестов.
+fn download_using<F, D>(
+    t: &Tralbum,
+    dir: &Path,
+    pick_title: Option<&str>,
+    log: &dyn Fn(String),
+    fetch_page: F,
+    download: D,
+) -> Result<std::path::PathBuf, String>
+where
+    F: FnOnce(&str) -> Result<String, String>,
+    D: FnOnce(&str, &Path) -> Result<u16, String>,
+{
     let Some(page) = &t.download_page else {
         return Err(tr(
             "Bandcamp: у релиза нет страницы скачивания (не $0 и не куплен)",
@@ -1017,13 +1485,7 @@ fn download_flac_inner(
         )
         .into());
     };
-    let html = if fast {
-        fetch_fast(page, use_cookies, SEARCH_TIMEOUT_SECS, log)?
-    } else if use_cookies {
-        fetch(page, log)?
-    } else {
-        fetch_req(req(page))?
-    };
+    let html = fetch_page(page)?;
     let file_url = parse_download_url(&html)
         .ok_or("Bandcamp: на странице скачивания нет lossless-формата (только mp3)")?;
     let ext = ext_of(&file_url);
@@ -1043,12 +1505,7 @@ fn download_flac_inner(
         crate::http::host(&file_url),
         if zip { " (ZIP альбома)" } else { "" }
     ));
-    let status = with_cookies_flag(
-        crate::http::get(&file_url).ua(UA).timeout(1800).retries(2),
-        use_cookies,
-        log,
-    )
-    .download(&dst)?;
+    let status = download(&file_url, &dst)?;
     if status != 200 {
         let _ = std::fs::remove_file(&dst);
         return Err(crate::tr_format!(
@@ -1199,6 +1656,156 @@ fn check_magic(path: &Path, ext: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collection_item(kind: &str, slug: &str) -> Value {
+        serde_json::json!({"item_type":kind, "item_title":slug, "band_name":"Artist",
+            "item_url":format!("https://artist.bandcamp.com/{kind}/{slug}")})
+    }
+
+    #[test]
+    fn bandcamp_owned_collection_requires_enabled_identity() {
+        let cache = CollectionCache::default();
+        let mut requests = Vec::new();
+        for (enabled, cookie) in [(false, "identity=A"), (true, "other=A"), (true, "identity=A")] {
+            cache.index(enabled, Some(cookie), || false, |url, header, body, _| {
+                requests.push((url.to_owned(), header.to_owned()));
+                if let Some(body) = body {
+                    assert_eq!(body["fan_id"], 7);
+                    Ok(r#"{"items":[],"more_available":false}"#.into())
+                } else {
+                    Ok(r#"<script data-fan="{&quot;id&quot;:7}"></script>"#.into())
+                }
+            });
+            if !enabled || cookie == "other=A" {
+                assert!(requests.is_empty());
+            }
+        }
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].0.ends_with("/collection_items"));
+        assert!(requests.iter().all(|(_, header)| header == "identity=A"));
+    }
+
+    #[test]
+    fn bandcamp_owned_collection_pages_once_per_account() {
+        let cache = CollectionCache::default();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let load = |cookie: &str| cache.index(true, Some(cookie), || false, |_, header, body, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(header, cookie);
+            let Some(body) = body else {
+                return Ok(r#"<script data-fan="{&quot;id&quot;:1}"></script>"#.into());
+            };
+            let first = collection_item("track", "first");
+            let items = if body["older_than_token"] == "next" {
+                vec![first, collection_item("track", "second")]
+            } else { vec![first] };
+            Ok(serde_json::json!({"items":items, "last_token":"next","more_available":true}).to_string())
+        });
+        std::thread::scope(|s| {
+            let a = s.spawn(|| load("identity=A"));
+            let b = load("identity=A");
+            assert!(std::sync::Arc::ptr_eq(&a.join().unwrap(), &b));
+            assert_eq!(b.len(), 2);
+            assert!(b[1].url.ends_with("/second"));
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let b = cache.index(true, Some("identity=B"), || false, |_, header, _, _| {
+            assert_eq!(header, "identity=B");
+            Err(())
+        });
+        assert!(b.is_empty());
+    }
+
+    fn owned_route(kind: &str, slug: &str) -> BandcampRoute {
+        let item = OwnedItem::parse(&collection_item(kind, slug), &Value::Null).unwrap();
+        BandcampRoute::new(Some("identity=A".into()), vec![item].into())
+    }
+
+    #[test]
+    fn bandcamp_owned_track_or_album_member_goes_first() {
+        for preset in [MusicPreset::High, MusicPreset::HiRes] {
+            for (kind, slug) in [("track","song"), ("album","record")] {
+                let mut route = owned_route(kind, slug);
+                let mut order = vec!["netease","ia","bandcamp"];
+                let mut want = Track { artist:"Artist".into(), title:"song".into(), album:"record".into(), ..Default::default() };
+                let page = format!("https://artist.bandcamp.com/{kind}/{slug}");
+                let mut fetch = |url: &str, _: u64| {
+                    assert_eq!(url, page);
+                    Ok(Tralbum { artist:"Artist".into(), album_page:kind=="album",
+                        tracks:vec![TralbumTrack { title:"song".into(), ..Default::default() }], ..Default::default() })
+                };
+                route.promote(&mut order, preset, false, true, &want, &mut fetch);
+                assert_eq!(order, ["bandcamp","netease","ia"]);
+                assert_eq!(route.prepared.as_ref().unwrap().0, page);
+                let mut other = vec!["ia","bandcamp"];
+                want.artist = "Other".into();
+                route.promote(&mut other, preset, false, true, &want, &mut fetch);
+                assert_eq!(other, ["ia","bandcamp"]);
+            }
+        }
+    }
+
+    #[test]
+    fn bandcamp_owned_preserves_custom_lossy_and_unknown_order() {
+        let want = Track { artist:"Artist".into(), title:"song".into(), ..Default::default() };
+        for (preset, strict, lossless) in [(MusicPreset::Custom,false,true),(MusicPreset::High,true,true),
+            (MusicPreset::Medium,false,false),(MusicPreset::HiRes,false,false)] {
+            let mut order = vec!["ia","bandcamp"];
+            owned_route("track","song").promote(&mut order, preset, strict, lossless, &want, |_,_| panic!());
+            assert_eq!(order, ["ia","bandcamp"]);
+        }
+        let cache = CollectionCache::default();
+        let missing = cache.index(true,Some("identity=A"),|| false, |_,_,_,_| Err(()));
+        for mut route in [BandcampRoute::new(None,missing), owned_route("track","different")] {
+            let mut order = vec!["ia","bandcamp"];
+            route.promote(&mut order,MusicPreset::High,false,true,&want, |_,_| panic!());
+            assert_eq!(order, ["ia","bandcamp"]);
+            assert!(route.prepared.is_none());
+            assert!(route.rejected.is_empty());
+        }
+    }
+
+    #[test]
+    fn bandcamp_owned_paid_skip_precedes_stream_and_download() {
+        let page = "https://paidartist.bandcamp.com/track/paid-song";
+        let html = PAID_HTML.replace("&quot;track_num&quot;", "&quot;file&quot;:{&quot;mp3-128&quot;:&quot;https://example.test/preview&quot;},&quot;track_num&quot;")
+            + r#"<a href="https://bandcamp.com/download?id=9">Download</a> unrelated from=redownload"#;
+        let mut route = BandcampRoute::new(Some("identity=A".into()), Default::default());
+        let mut attempts = vec![];
+        for source in ["bandcamp","next"] {
+            if source == "bandcamp" {
+                let err = route.parse_candidate(page,&html, |_| panic!("stream extraction"))
+                    .and_then(|_| -> Result<(),String> { panic!("download-page/CDN") }).unwrap_err();
+                assert_eq!(err, paid_skip_reason());
+                continue;
+            }
+            attempts.push(source);
+        }
+        assert_eq!(attempts, ["next"]);
+        assert!(route.fallback_page(page).map(|_| panic!("yt-dlp")).is_none());
+    }
+
+    #[test]
+    fn bandcamp_owned_free_redownload_and_later_purchase_work() {
+        let page = "https://artist.bandcamp.com/track/song";
+        let paid = PAID_HTML.to_owned() + r#"<a href="https://bandcamp.com/download?id=42">Download</a>"#;
+        let mut route = BandcampRoute::new(Some("identity=A".into()), Default::default());
+        assert_eq!(route.parse_candidate(page, &paid, preview_of).unwrap_err(), paid_skip_reason());
+        let dir = std::env::temp_dir().join(format!("vgd-owned-{}",stamp()));
+        for (html, owned) in [(NAME_YOUR_PRICE_HTML,false),(REDOWNLOAD_HTML,false),(&paid,true)] {
+            if owned { route = owned_route("track","song"); }
+            let release = route.parse_candidate(page,html,preview_of).unwrap();
+            let file = download_using(&release,&dir,None,&|_|{}, |url| {
+                assert!(url.starts_with("https://bandcamp.com/download?"));
+                Ok(DOWNLOAD_HTML.into())
+            }, |_,dst| {
+                std::fs::write(dst, b"fLaCfixture").unwrap();
+                Ok(200)
+            }).unwrap();
+            assert!(file.is_file());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Страница трека с data-tralbum (по образцу реальной страницы Bandcamp:
     /// HTML-экранированный JSON, внутри ссылки с &amp;).

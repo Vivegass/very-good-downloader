@@ -11,7 +11,7 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ureq::ResponseExt;
 
@@ -164,29 +164,30 @@ impl Request {
         self
     }
 
-    fn agent(&self) -> Result<ureq::Agent, String> {
+    fn agent(&self, remaining: Duration) -> Result<ureq::Agent, String> {
         let proxy = match &self.proxy {
             Some(p) => Some(ureq::Proxy::new(p).map_err(|e| {
                 crate::tr_format!("сеть: прокси {}: {}", "network: proxy {}: {}", p, e)
             })?),
+            None if self.direct => None,
             None => {
-                // Явный `.direct()` — без прокси, env игнорируется. Иначе: если
-                // процессная политика установлена и этому хосту прокси не нужен —
-                // тоже напрямую; прочие хосты и отсутствие политики — как раньше (env).
-                if self.direct {
-                    None
-                } else if crate::net::proxy_policy().is_some_and(|(mode, hosts)| {
-                    !crate::net::should_use_proxy(&mode, &hosts, &self.url)
-                }) {
-                    None
-                } else {
-                    ureq::Proxy::try_from_env()
-                }
+                let public_read = self.method == Method::Get
+                    && !self.headers.iter().any(|(name, _)| {
+                        name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
+                    });
+                crate::net::request_proxy(&self.url, public_read)
+                    .map_err(|e| crate::tr_format!("сеть: прокси: {e}", "network: proxy: {e}"))?
             }
         };
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(self.timeout)))
-            .timeout_connect(self.connect_timeout.map(Duration::from_secs))
+            .timeout_global(Some(remaining))
+            .timeout_connect(Some(
+                Duration::from_secs(self.connect_timeout.unwrap_or(self.timeout.min(10)).max(1))
+                    .min(remaining),
+            ))
+            .timeout_resolve(Some(remaining.min(Duration::from_secs(5))))
+            .timeout_per_read(Some(remaining.min(Duration::from_secs(15))))
+            .timeout_per_write(Some(remaining.min(Duration::from_secs(15))))
             .http_status_as_error(false)
             .max_redirects(if self.follow { 10 } else { 0 })
             .save_redirect_history(false)
@@ -199,8 +200,13 @@ impl Request {
     fn once(
         &self,
         sink: &mut dyn FnMut(&mut dyn Read) -> std::io::Result<()>,
+        deadline: Instant,
     ) -> Result<(u16, String), String> {
-        let agent = self.agent()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || crate::downloader::music_step_cancelled() {
+            return Err(crate::tr_format!("сеть: timed out", "network: timed out"));
+        }
+        let agent = crate::downloader::register_music_http_agent(self.agent(remaining)?);
         let result = match self.method {
             Method::Get => {
                 let mut r = agent.get(&self.url);
@@ -223,12 +229,14 @@ impl Request {
                 }
             }
         };
-        let mut resp = result.map_err(|e| {
-            crate::tr_format!("сеть: {}", "network: {}", describe(&e))
-        })?;
+        let mut resp =
+            result.map_err(|e| crate::tr_format!("сеть: {}", "network: {}", describe(&e)))?;
         let status = resp.status().as_u16();
         let url = resp.get_uri().to_string();
-        let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
+        let mut reader = DeadlineReader {
+            inner: resp.body_mut().with_config().limit(u64::MAX).reader(),
+            deadline,
+        };
         sink(&mut reader).map_err(|e| crate::tr_format!("сеть: {}", "network: {}", e))?;
         Ok((status, url))
     }
@@ -238,18 +246,42 @@ impl Request {
         &self,
         sink: &mut dyn FnMut(&mut dyn Read) -> std::io::Result<()>,
     ) -> Result<(u16, String), String> {
+        let start = Instant::now();
+        let mut budget = Duration::from_secs(self.timeout);
+        if let Some(source_remaining) = crate::downloader::music_step_remaining() {
+            budget = budget.min(source_remaining);
+        }
+        let deadline = start + budget;
         let mut attempt = 0;
         loop {
-            let r = self.once(sink);
+            if Instant::now() >= deadline || crate::downloader::music_step_cancelled() {
+                return Err(crate::tr_format!("сеть: timed out", "network: timed out"));
+            }
+            let r = self.once(sink, deadline);
             let transient = match &r {
                 Ok((code, _)) => is_transient_status(*code),
                 Err(_) => true,
             };
-            if !transient || attempt >= self.retries {
+            if !transient
+                || attempt >= self.retries
+                || Instant::now() >= deadline
+                || crate::downloader::music_step_cancelled()
+            {
                 return r;
             }
             attempt += 1;
-            std::thread::sleep(Duration::from_secs(2));
+            let sleep =
+                Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now()));
+            let sleep_until = Instant::now() + sleep;
+            while Instant::now() < sleep_until {
+                if crate::downloader::music_step_cancelled() {
+                    return Err(crate::tr_format!("сеть: timed out", "network: timed out"));
+                }
+                std::thread::sleep(
+                    Duration::from_millis(100)
+                        .min(sleep_until.saturating_duration_since(Instant::now())),
+                );
+            }
         }
     }
 
@@ -260,6 +292,19 @@ impl Request {
             body.clear();
             r.take(MAX_TEXT).read_to_end(&mut body).map(|_| ())
         })?;
+        Ok(Response { status, body, url })
+    }
+
+    pub(crate) fn send_limited(&self, max_bytes: u64) -> Result<Response, String> {
+        let mut body = Vec::new();
+        let (status, url) = self.run(&mut |r| {
+            body.clear();
+            r.take(max_bytes.saturating_add(1)).read_to_end(&mut body)?;
+            Ok(())
+        })?;
+        if body.len() as u64 > max_bytes {
+            return Err(crate::i18n::tr("ответ слишком большой", "response exceeds size limit").into());
+        }
         Ok(Response { status, body, url })
     }
 
@@ -313,6 +358,27 @@ impl Request {
         };
         std::fs::rename(&part, path).map_err(|e| e.to_string())?;
         Ok(status)
+    }
+}
+
+struct DeadlineReader<R> {
+    inner: R,
+    deadline: Instant,
+}
+
+impl<R: Read> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() >= self.deadline || crate::downloader::music_step_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            ));
+        }
+        let result = self.inner.read(buf);
+        if crate::downloader::music_step_cancelled() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
+        result
     }
 }
 

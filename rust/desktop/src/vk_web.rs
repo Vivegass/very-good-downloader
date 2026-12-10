@@ -6,21 +6,22 @@
 //! Связь с процессом — строки JSON: запросы в stdin, ответы в stdout. Пароль программа не видит:
 //! пользователь входит на самой странице vk.com, сессия хранится в папке WebView2.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, SyncSender, channel};
 use std::time::{Duration, Instant};
 
 use crate::appinfo::{command, data_dir};
+use crate::web_agent;
 use vgd_core::vk::VkBackend;
 pub use vgd_core::vk::VkHit;
 
-use vgd_core::vk::AGENT_JS;
 use crate::i18n::tr;
 use crate::tr_format;
+use vgd_core::vk::AGENT_JS;
 
 fn webview_dir() -> PathBuf {
     data_dir().join("webview2")
@@ -67,7 +68,7 @@ pub fn open_login() -> Result<(), String> {
 
 struct Agent {
     child: Child,
-    stdin: ChildStdin,
+    requests: SyncSender<Value>,
     rx: Receiver<Value>,
     next: u64,
 }
@@ -76,23 +77,30 @@ static AGENT: Mutex<Option<Agent>> = Mutex::new(None);
 /// Последняя неудача запуска (нет входа, нет связи): не пробуем снова для каждого трека.
 static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
-fn start_agent() -> Result<Agent, String> {
-    let exe = gui_exe().ok_or(tr("не найдено окно программы для поиска в VK", "app window for vk search not found"))?;
+fn terminate_agent(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn start_agent(end: Instant) -> Result<Agent, String> {
+    let exe = gui_exe().ok_or(tr(
+        "не найдено окно программы для поиска в VK",
+        "app window for vk search not found",
+    ))?;
     let mut child = command(exe)
         .arg("--vk-agent")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| tr_format!("не запустился поиск VK: {e}", "couldn't start vk search: {e}"))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or(tr("нет stdin", "no stdin"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or(tr("нет stdout", "no stdout"))?;
+        .map_err(|e| {
+            tr_format!(
+                "не запустился поиск VK: {e}",
+                "couldn't start vk search: {e}"
+            )
+        })?;
+    let stdin = child.stdin.take().ok_or(tr("нет stdin", "no stdin"))?;
+    let stdout = child.stdout.take().ok_or(tr("нет stdout", "no stdout"))?;
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -105,28 +113,34 @@ fn start_agent() -> Result<Agent, String> {
     });
     let mut a = Agent {
         child,
-        stdin,
+        requests: web_agent::request_pipe(stdin),
         rx,
         next: 1,
     };
     // Ждём, пока страница VK загрузится и скажет, есть ли вход.
-    let end = Instant::now() + Duration::from_secs(40);
     loop {
-        let left = end.saturating_duration_since(Instant::now());
-        match a.rx.recv_timeout(left) {
-            Ok(v) if v["type"] == "state" => {
+        match web_agent::receive(&a.rx, end) {
+            Some(v) if v["type"] == "state" => {
                 if v["logged"].as_bool() == Some(true) && v["api"].as_bool() == Some(true) {
                     return Ok(a);
                 }
                 if v["logged"].as_bool() == Some(false) {
-                    let _ = a.child.kill();
-                    return Err(tr("нет входа в VK — «настройки → музыка → войти в VK»", "not signed in to vk — «settings → music → vk sign-in»").into());
+                    terminate_agent(&mut a.child);
+                    return Err(tr(
+                        "нет входа в VK — «настройки → музыка → войти в VK»",
+                        "not signed in to vk — «settings → music → vk sign-in»",
+                    )
+                    .into());
                 }
             }
-            Ok(_) => {}
-            Err(_) => {
-                let _ = a.child.kill();
-                return Err(tr("страница VK не загрузилась (нет связи или нужен WebView2)", "vk page didn't load (offline or webview2 required)").into());
+            Some(_) => {}
+            None => {
+                terminate_agent(&mut a.child);
+                return Err(tr(
+                    "страница VK не загрузилась (нет связи или нужен WebView2)",
+                    "vk page didn't load (offline or webview2 required)",
+                )
+                .into());
             }
         }
     }
@@ -159,7 +173,9 @@ pub fn search(q: &str, count: u32) -> Result<Vec<VkHit>, String> {
 
 /// Запрос агенту: {q, count} — поиск, {ids} — треки по id.
 fn call(mut req: Value) -> Result<Vec<VkHit>, String> {
-    let mut guard = AGENT.lock().unwrap_or_else(|e| e.into_inner());
+    let end = Instant::now() + Duration::from_secs(70);
+    let timed_out = || tr("сеть: VK не ответил вовремя", "network: vk didn't respond in time").into();
+    let mut guard = web_agent::lock(&AGENT, end).ok_or_else(timed_out)?;
     if guard
         .as_mut()
         .is_some_and(|a| a.child.try_wait().ok().flatten().is_some())
@@ -173,13 +189,15 @@ fn call(mut req: Value) -> Result<Vec<VkHit>, String> {
                 return Err(e.clone());
             }
         }
-        match start_agent() {
+        match start_agent(end.min(Instant::now() + Duration::from_secs(40))) {
             Ok(a) => {
                 *failed = None;
                 *guard = Some(a);
             }
             Err(e) => {
-                *failed = Some((Instant::now(), e.clone()));
+                if !vgd_core::downloader::music_step_cancelled() {
+                    *failed = Some((Instant::now(), e.clone()));
+                }
                 return Err(e);
             }
         }
@@ -188,20 +206,15 @@ fn call(mut req: Value) -> Result<Vec<VkHit>, String> {
     let rid = a.next;
     a.next += 1;
     req["rid"] = json!(rid);
-    if writeln!(a.stdin, "{req}")
-        .and_then(|_| a.stdin.flush())
-        .is_err()
-    {
+    if a.requests.try_send(req).is_err() {
+        terminate_agent(&mut a.child);
         *guard = None;
         return Err(tr("поиск VK прервался", "vk search was interrupted").into());
     }
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = end.min(Instant::now() + Duration::from_secs(30));
     loop {
-        match a
-            .rx
-            .recv_timeout(end.saturating_duration_since(Instant::now()))
-        {
-            Ok(v) if v["rid"].as_u64() == Some(rid) => {
+        match web_agent::receive(&a.rx, end) {
+            Some(v) if v["rid"].as_u64() == Some(rid) => {
                 if let Some(e) = v["error"].as_str() {
                     return Err(format!("VK: {e}"));
                 }
@@ -220,11 +233,11 @@ fn call(mut req: Value) -> Result<Vec<VkHit>, String> {
                     })
                     .collect());
             }
-            Ok(_) => {}
-            Err(_) => {
-                let _ = a.child.kill();
+            Some(_) => {}
+            None => {
+                terminate_agent(&mut a.child);
                 *guard = None;
-                return Err(tr("VK не ответил за 30 с", "vk didn't respond within 30 s").into());
+                return Err(timed_out());
             }
         }
     }
@@ -247,7 +260,10 @@ pub fn run_window(login: bool) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
-        .with_title(tr("Вход в VK — Very Good Downloader", "vk sign-in — very good downloader"))
+        .with_title(tr(
+            "Вход в VK — Very Good Downloader",
+            "vk sign-in — very good downloader",
+        ))
         .with_inner_size(tao::dpi::LogicalSize::new(960.0, 760.0))
         .with_visible(login)
         .build(&event_loop)

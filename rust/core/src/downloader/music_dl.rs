@@ -8,12 +8,17 @@ use std::path::{Path, PathBuf};
 use super::{
     fail, first_line, kill_tree, rand_u64, str_of, CascadeAttempt, DlError, Downloader, Progress, R,
 };
+use crate::bandcamp_dl::BandcampRoute;
 use crate::i18n::tr;
 use crate::music::{self, MusicList, Track};
 use crate::net::is_network_error;
-use crate::tr_format;
 use crate::settings::{MusicFolderLayout, MusicPreset, NoFlacAction};
 use crate::sort::safe_name;
+use crate::tr_format;
+
+#[path = "source_ledger.rs"]
+mod source_ledger;
+use source_ledger::{effective_force, CatalogChecks, CatalogReply, Skip, TrackLedger};
 
 const ARCHIVE: &str = ".music_archive.txt";
 /// Подпапка для треков, найденных не там, где их просили (настройка «замены — в отдельную папку»).
@@ -31,6 +36,168 @@ struct Got {
     path: PathBuf,
     from: String,
     url: String,
+}
+
+type SearchHit = (String, String, String, Option<f64>);
+
+struct CatalogSearch {
+    candidates: Vec<SearchHit>,
+    reply: CatalogReply,
+}
+
+#[derive(Clone, Copy)]
+struct SourceSpectrum<'a> {
+    ledger: &'a TrackLedger,
+    kind: &'static str,
+    tournament: bool,
+}
+
+impl SourceSpectrum<'_> {
+    fn accept(self, downloader: &mut Downloader, want: &Track, got: &Got) -> bool {
+        downloader.check_source_spectrum(
+            &got.path,
+            want,
+            crate::i18n::music_source_label(self.kind),
+            self.ledger,
+            self.kind,
+            self.tournament,
+        )
+    }
+
+    fn finish_catalog(self, checks: CatalogChecks, downloader: &Downloader) {
+        if !downloader.cancel.is_cancelled()
+            && !super::music_step_remaining().is_some_and(|left| left.is_zero())
+        {
+            checks.finish(self.ledger, self.kind);
+        }
+    }
+}
+
+impl CatalogSearch {
+    fn new(candidates: Vec<SearchHit>, confirmed_empty: bool) -> Self {
+        let reply = if !candidates.is_empty() {
+            CatalogReply::HasResults
+        } else if confirmed_empty {
+            CatalogReply::Empty
+        } else {
+            CatalogReply::Inconclusive
+        };
+        Self { candidates, reply }
+    }
+
+    fn reply(search: &R<Self>) -> CatalogReply {
+        search
+            .as_ref()
+            .map_or(CatalogReply::Inconclusive, |search| search.reply)
+    }
+}
+
+fn parse_yandex_catalog(value: &Value) -> CatalogSearch {
+    let rows = value
+        .pointer("/result/tracks/results")
+        .and_then(Value::as_array);
+    let candidates = rows
+        .into_iter()
+        .flatten()
+        .take(6)
+        .filter_map(|row| {
+            if row["available"].as_bool() == Some(false) {
+                return None;
+            }
+            let id = row["id"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| row["id"].as_i64().map(|id| id.to_string()))?;
+            let mut title = music::s(row, "title");
+            if let Some(version) = row["version"].as_str().filter(|v| !v.is_empty()) {
+                title = format!("{title} ({version})");
+            }
+            let artist = row["artists"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|artist| artist["name"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let duration = row["durationMs"].as_f64().map(|ms| ms / 1000.0);
+            Some((format!("yandexid:{id}"), title, artist, duration))
+        })
+        .collect();
+    CatalogSearch::new(candidates, rows.is_some_and(Vec::is_empty))
+}
+
+fn search_yandex_catalog(q: &str) -> R<CatalogSearch> {
+    // The shared search adapter filters unavailable tracks and drops the
+    // response shape. Retain the actual empty results array for the ledger.
+    let token = crate::yandex_acc::token().ok_or_else(|| {
+        DlError::Failed(tr("нет входа в Яндекс Музыку", "not signed in to Yandex Music").into())
+    })?;
+    let response = crate::http::get(&format!(
+        "https://api.music.yandex.net/search?text={}&type=track&page=0&nocorrect=false",
+        urlencode(q),
+    ))
+    .header("Authorization", &format!("OAuth {token}"))
+    .timeout(30)
+    .retries(2)
+    .send()
+    .map_err(DlError::Failed)?;
+    let value: Value = serde_json::from_slice(&response.body).map_err(|_| {
+        DlError::Failed(tr("Яндекс ответил непонятно", "unexpected response from Yandex").into())
+    })?;
+    if let Some(error) = value.get("error").filter(|e| e.is_object() || e.is_string()) {
+        let msg = error["message"]
+            .as_str()
+            .or_else(|| error.as_str())
+            .unwrap_or(tr("ошибка", "error"));
+        if msg.contains("session-expired")
+            || msg.contains("Unauthorized")
+            || msg.contains("not-allowed")
+        {
+            return fail(tr_format!(
+                "Яндекс: вход устарел — войдите снова ({msg})",
+                "Yandex: session expired — sign in again ({msg})"
+            ));
+        }
+        return fail(tr_format!("Яндекс: {msg}", "Yandex: {msg}"));
+    }
+    if !(200..300).contains(&response.status) {
+        let status = response.status;
+        return fail(tr_format!("Яндекс: HTTP {status}", "Yandex: HTTP {status}"));
+    }
+    Ok(parse_yandex_catalog(&value))
+}
+
+fn search_ia_catalog(
+    q: &str,
+    rows: usize,
+) -> Result<(Vec<crate::ia_dl::Candidate>, CatalogReply), String> {
+    let response = crate::http::get(&format!(
+        "https://archive.org/advancedsearch.php?q={}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&fl%5B%5D=downloads&rows={}&sort%5B%5D=downloads+desc&output=json",
+        urlencode(q),
+        rows.clamp(1, 50),
+    ))
+    .ua("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36")
+    .timeout(40)
+    .retries(2)
+    .send()?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("HTTP {}", response.status));
+    }
+    let value: Value = serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+    let candidates = crate::ia_dl::parse_search(&value);
+    let reply = if !candidates.is_empty() {
+        CatalogReply::HasResults
+    } else if value["response"]["numFound"].as_u64() == Some(0)
+        && value["response"]["docs"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        && value.get("error").is_none()
+    {
+        CatalogReply::Empty
+    } else {
+        CatalogReply::Inconclusive
+    };
+    Ok((candidates, reply))
 }
 
 /// Первый исполнитель трека (до запятой) — для раскладки «артист / альбом».
@@ -133,27 +300,6 @@ fn site_of(url: &str) -> String {
 
 /// Где искать замену, по порядку: YouTube Music (официальные аудио), SoundCloud, обычный YouTube.
 /// Название источника для «Ищу на …» / «взял с …».
-fn source_label(kind: &str) -> &'static str {
-    match kind {
-        "vk" => "VK",
-        "yandex" => tr("Яндекс Музыке", "Yandex Music"),
-        "ytmusic" => "YouTube Music",
-        "soundcloud" => "SoundCloud",
-        "audius" => "Audius",
-        "soulseek" => "Soulseek",
-        "trackers" => tr("трекерах", "trackers"),
-        "deezer" => "Deezer",
-        "hires" => "Hi-Res (Tidal/Qobuz)",
-        "khinsider" => "KHInsider",
-        "ia" => "Internet Archive",
-        "netease" => "NetEase",
-        "zvuk" => tr("Звук", "Zvuk"),
-        "bandcamp" => "Bandcamp",
-        "hitmoz" => "Hitmoz",
-        _ => "YouTube",
-    }
-}
-
 fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -306,18 +452,19 @@ fn flac_mp4_remux_file(ffmpeg: &Path, src: &Path) -> Result<PathBuf, String> {
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
         .arg(src)
         .args(["-map", "0:a", "-c:a", "copy", "-map_metadata", "0"]);
-    if probe.has_video {
-        // Обложка в MP4 — отдельный поток: переносим её в FLAC как attached_pic.
-        cmd.args([
-            "-map",
-            "0:v",
-            "-c:v",
-            "copy",
-            "-disposition:v:0",
-            "attached_pic",
-        ]);
-    }
-    let out = cmd.arg(&dst).output().map_err(|e| e.to_string())?;
+    // Keep an existing attached picture if present, but don't map arbitrary video.
+    cmd.args([
+        "-map",
+        "0:v:disp:attached_pic?",
+        "-c:v",
+        "copy",
+    ]);
+    let out = crate::media::command_output(
+        &mut cmd.arg(&dst),
+        std::time::Duration::from_secs(20),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
     let head = std::fs::read(&dst)
         .map(|b| b.len() > 4 && &b[..4] == b"fLaC")
         .unwrap_or(false);
@@ -344,30 +491,46 @@ fn flac_mp4_remux_file(ffmpeg: &Path, src: &Path) -> Result<PathBuf, String> {
 /// `track`, удаляются при уходе guard'а — на успехе, ошибке, отмене и даже панике.
 /// Файл-результат снимается с учёта через `release` и живёт дальше.
 struct TmpFiles {
+    #[cfg(test)]
     paths: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
 }
 
 impl TmpFiles {
+    #[cfg(test)]
     fn track(&mut self, p: &Path) {
         self.paths.push(p.to_path_buf());
     }
 
+    #[cfg(test)]
     fn release(&mut self, p: &Path) {
         self.paths.retain(|x| x.as_path() != p);
+    }
+
+    fn track_dir(&mut self, p: &Path) {
+        self.dirs.push(p.to_path_buf());
     }
 }
 
 impl Default for TmpFiles {
     fn default() -> Self {
-        Self { paths: Vec::new() }
+        Self {
+            #[cfg(test)]
+            paths: Vec::new(),
+            dirs: Vec::new(),
+        }
     }
 }
 
 impl Drop for TmpFiles {
     fn drop(&mut self) {
+        #[cfg(test)]
         for p in self.paths.drain(..) {
             let _ = std::fs::remove_file(&p);
             let _ = std::fs::remove_file(p.with_extension("lrc"));
+        }
+        for dir in self.dirs.drain(..).rev() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -410,6 +573,69 @@ fn source_key(t: &Track) -> String {
         "vkname" => "vk".into(),
         "youtubemusic" => "ytmusic".into(),
         other => other.to_string(),
+    }
+}
+
+fn direct_source_kind(url: &str) -> Option<&'static str> {
+    let host = crate::net::url_host(url);
+    if host == "music.youtube.com" {
+        return Some("ytmusic");
+    }
+    if is_yt_url(url) {
+        return Some("youtube");
+    }
+    [
+        ("soundcloud.com", "soundcloud"),
+        ("vk.com", "vk"),
+        ("vk.ru", "vk"),
+        ("vkuseraudio.net", "vk"),
+        ("music.yandex.ru", "yandex"),
+        ("music.yandex.com", "yandex"),
+        ("music.yandex.kz", "yandex"),
+        ("music.yandex.by", "yandex"),
+        ("bandcamp.com", "bandcamp"),
+        ("deezer.com", "deezer"),
+        ("downloads.khinsider.com", "khinsider"),
+        ("archive.org", "ia"),
+    ]
+    .into_iter()
+    .find_map(|(domain, kind)| crate::net::host_matches(&host, domain).then_some(kind))
+}
+
+/// Preserve useful fields from the actual source info rather than throwing them
+/// away when the resolved catalog winner differs from the original playlist row.
+fn fill_missing_track_metadata(want: &mut Track, info: &Value) {
+    if want.title.is_empty() {
+        want.title = str_of(info, &["track", "title"]);
+    }
+    if want.artist.is_empty() {
+        want.artist = str_of(info, &["artist", "creator", "uploader", "channel"])
+            .trim_end_matches(" - Topic")
+            .to_string();
+    }
+    if want.album.is_empty() {
+        want.album = str_of(info, &["album"]);
+    }
+    if want.duration.is_none() {
+        want.duration = info.get("duration").and_then(Value::as_f64);
+    }
+    if want.year.is_none() {
+        want.year = info
+            .get("release_year")
+            .and_then(Value::as_u64)
+            .or_else(|| info.get("year").and_then(Value::as_u64))
+            .or_else(|| {
+                str_of(info, &["upload_date"])
+                    .get(..4)
+                    .and_then(|y| y.parse().ok())
+            })
+            .and_then(|y| u32::try_from(y).ok());
+    }
+    if want.track_number.is_none() {
+        want.track_number = info
+            .get("track_number")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
     }
 }
 
@@ -551,6 +777,7 @@ fn reconcile_archive(
 struct IaSearchState {
     checked: std::collections::HashSet<String>,
     last: String,
+    catalog: CatalogChecks,
 }
 
 impl Downloader {
@@ -578,12 +805,39 @@ impl Downloader {
 
     /// Заметить попытку источника в каскаде и сразу показать цепочку на карточке.
     fn cascade(&mut self, source: &str, status: &str, reason: impl Into<String>) {
-        self.p.cascade.push(CascadeAttempt {
+        let attempt = CascadeAttempt {
             source: source.into(),
             status: status.into(),
             reason: first_line(&reason.into()),
-        });
+        };
+        if status == "failed" && self.p.cascade.last() == Some(&attempt) {
+            return;
+        }
+        self.p.cascade.push(attempt);
         self.emit();
+    }
+
+    fn ledger_skips(
+        &mut self,
+        ledger: &TrackLedger,
+        kind: &str,
+        lossless: bool,
+        best: Option<u8>,
+    ) -> bool {
+        let reason = match ledger.skip(kind, lossless, best) {
+            Some(Skip::CatalogAbsent) => tr("ничего похожего не нашлось", "no match found"),
+            Some(Skip::FakeSpectrum) => tr(
+                "flac пережат из lossy (спектр)",
+                "fake lossless upscaled from lossy (spectrum check)",
+            ),
+            Some(Skip::Ceiling) => tr(
+                "у турнира уже есть кандидат не хуже",
+                "shootout already has an equal or better candidate",
+            ),
+            None => return false,
+        };
+        self.cascade(kind, "skipped", reason);
+        true
     }
 
     /// Сетевая ошибка одного источника: если интернет в целом жив, это мёртвый узел/шлюз
@@ -591,11 +845,15 @@ impl Downloader {
     /// источник помечается проваленным в каскаде, и перебор идёт дальше. `true` — каскад
     /// продолжается; `false` — связи нет в целом: внешнему циклу надо ждать сеть и повторить.
     fn net_source_down(&mut self, kind: &str, label: &str, m: &str) -> bool {
-        if !crate::net::online() {
+        let _online_step =
+            super::MusicStep::independent(&self.cancel, std::time::Duration::from_secs(10));
+        if self.check_cancel().is_err() || !crate::net::online() {
             return false;
         }
         let line = first_line(m);
-        self.log(tr_format!("Связи с {label} нет ({line}) — интернет в целом жив, идём дальше по каскаду.", "can't reach {label} ({line}) — internet is up, moving on to the next source."
+        self.log(tr_format!(
+            "{label}: нет связи ({line}) — интернет в целом жив, идём дальше по каскаду.",
+            "can't reach {label} ({line}) — internet is up, moving on to the next source."
         ));
         self.cascade(kind, "failed", line.clone());
         true
@@ -623,7 +881,10 @@ impl Downloader {
             }
         };
         if list.tracks.is_empty() {
-            return fail(tr("В ссылке нет треков (плейлист пустой или закрыт).", "no tracks in this link (playlist is empty or private)."));
+            return fail(tr(
+                "В ссылке нет треков (плейлист пустой или закрыт).",
+                "no tracks in this link (playlist is empty or private).",
+            ));
         }
         if let Some(c) = list.tracks.iter().find_map(|t| t.cover.clone()) {
             self.p.thumb = c;
@@ -650,17 +911,27 @@ impl Downloader {
             )),
             _ => root.join(safe_name(&list.name, 80)),
         };
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| DlError::Failed(tr_format!("Не удалось создать папку: {e}", "couldn't create folder: {e}")))?;
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            DlError::Failed(tr_format!(
+                "Не удалось создать папку: {e}",
+                "couldn't create folder: {e}"
+            ))
+        })?;
         // Архив скачанного — свой у каждой папки (плейлиста, исполнителя): один трек может быть
         // в нескольких плейлистах. Общий архив в «Музыка» — от прошлых версий и подписок.
         let archive_path = dir.join(ARCHIVE);
         if !list.single {
-            self.log(tr_format!("{} «{}»: {total} трек(ов){}", "{} «{}»: {total} track(s){}",
+            self.log(tr_format!(
+                "{} «{}»: {total} трек(ов){}",
+                "{} «{}»: {total} track(s){}",
                 list.service,
                 list.name,
                 if list.tracks.len() < total {
-                    tr_format!(", качаю первые {}", ", downloading the first {}", list.tracks.len())
+                    tr_format!(
+                        ", качаю первые {}",
+                        ", downloading the first {}",
+                        list.tracks.len()
+                    )
                 } else {
                     String::new()
                 }
@@ -679,7 +950,9 @@ impl Downloader {
                 }
             }
             crate::appinfo::hide(&archive_path);
-            let msg = tr_format!("Подписка «{}»: запомнил {} трек(ов) — дальше буду качать только новые.", "subscription «{}»: recorded {} track(s) — only new tracks will download.",
+            let msg = tr_format!(
+                "Подписка «{}»: запомнил {} трек(ов) — дальше буду качать только новые.",
+                "subscription «{}»: recorded {} track(s) — only new tracks will download.",
                 list.name,
                 list.tracks.len()
             );
@@ -706,7 +979,7 @@ impl Downloader {
         // Фоновые прогоны подписок (ссылка — подписка) старое не перекачивают: удалили
         // файл — не заливаем всё заново. «Скачивать заново» — только у ручных задач.
         let sub_run = self.subscription_run();
-        let force = self.opts.force_redownload && !sub_run;
+        let force = effective_force(self.opts.force_redownload, sub_run);
         if force {
             self.log(tr("«скачивать заново» — скачаю треки заново, даже если они уже в папке.", "«re-download» — downloading tracks again, even if they already exist in the folder."));
         }
@@ -771,14 +1044,21 @@ impl Downloader {
             todo.push_back((i, num, t.clone()));
         }
         if skipped > 0 && !todo.is_empty() {
-            self.log(tr_format!("Уже есть в этой папке: {skipped} — пропускаю.", "already in this folder: {skipped} — skipping."));
+            self.log(tr_format!(
+                "Уже есть в этой папке: {skipped} — пропускаю.",
+                "already in this folder: {skipped} — skipping."
+            ));
         }
         if wrong_format > 0 {
-            self.log(tr_format!("Не совпал формат файла: {wrong_format} — скачаю в новом формате.", "file format mismatch: {wrong_format} — downloading in the new format."
+            self.log(tr_format!(
+                "Не совпал формат файла: {wrong_format} — скачаю в новом формате.",
+                "file format mismatch: {wrong_format} — downloading in the new format."
             ));
         }
         if !copied.is_empty() {
-            self.log(tr_format!("Уже скачаны в других папках: {} — скопировал сюда, не качая заново.", "already downloaded in other folders: {} — copied here, no re-download needed.",
+            self.log(tr_format!(
+                "Уже скачаны в других папках: {} — скопировал сюда, не качая заново.",
+                "already downloaded in other folders: {} — copied here, no re-download needed.",
                 copied.len()
             ));
         }
@@ -805,6 +1085,7 @@ impl Downloader {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Track, R<Got>)>();
         // Раскладка «артист / альбом» идёт от корня музыки — копия для воркеров.
         let track_root = root.clone();
+        let ledger_dir = crate::appinfo::data_dir().join("source-ledger");
         // Несколько треков сразу: поиск и скачивание идут параллельно (быстрее в 2–3 раза).
         let workers = if list.single { 1 } else { 4 }.min(total.max(1));
         let mut handles = Vec::new();
@@ -813,6 +1094,7 @@ impl Downloader {
             let (queue, started, tx) = (queue.clone(), started.clone(), tx.clone());
             let (dir, single, by_album) = (dir.clone(), list.single, list.by_album);
             let (layout, track_root) = (layout, track_root.clone());
+            let ledger_dir = ledger_dir.clone();
             // Номер в имени файла — можно выключить в настройках музыки.
             let numbers = w.s.music_numbers && !single;
             handles.push(std::thread::spawn(move || loop {
@@ -853,16 +1135,29 @@ impl Downloader {
                     .then(|| format!("{:0width$}", num, width = if by_album { 2 } else { width }));
                 // Обрыв связи (переключили VPN) — ждём сеть и повторяем этот же трек, а не пропускаем его.
                 let mut net_retries = 0;
+                let mut dead_gateway_hosts = std::collections::HashSet::new();
+                let mut ledger = TrackLedger::open_in(&ledger_dir, &t);
+                ledger.reset_if_forced(force);
                 let result = loop {
-                    match w.music_track(&t, num, &tdir, prefix.as_deref()) {
+                    match w.music_track(
+                        &t,
+                        num,
+                        &tdir,
+                        prefix.as_deref(),
+                        &mut dead_gateway_hosts,
+                        &ledger,
+                    ) {
                         Err(DlError::Failed(m)) if is_network_error(&m) && net_retries < 30 => {
                             net_retries += 1;
-                            w.log(tr_format!("Связь оборвалась ({}) — жду и продолжу с этого трека.", "connection lost ({}) — waiting to resume from this track.",
+                            w.log(tr_format!(
+                                "Связь оборвалась ({}) — жду и продолжу с этого трека.",
+                                "connection lost ({}) — waiting to resume from this track.",
                                 first_line(&m)
                             ));
                             if let Err(e) = w.wait_online() {
                                 break Err(e);
                             }
+                            ledger.reload();
                         }
                         other => break other,
                     }
@@ -881,7 +1176,6 @@ impl Downloader {
             match result {
                 Ok(Got { path, from, url }) => {
                     // Пустые базовые теги FLAC дописываются из трека (любой источник).
-                    self.ensure_flac_tags(&path, &t, &from);
                     crate::appinfo::append_hidden(&archive_path, &t.key);
                     if self.s.source_log {
                         super::note_source(&path, &from, &url, &self.asked);
@@ -895,7 +1189,9 @@ impl Downloader {
                 Err(DlError::Failed(m)) => {
                     self.errors += 1;
                     not_found.push(t.display());
-                    self.log(tr_format!("Ошибка: не скачался «{}»: {}", "error: couldn't download «{}»: {}",
+                    self.log(tr_format!(
+                        "Ошибка: не скачался «{}»: {}",
+                        "error: couldn't download «{}»: {}",
                         t.display(),
                         first_line(&m)
                     ));
@@ -938,20 +1234,31 @@ impl Downloader {
         }
         super::remove_empty_dirs(&root.join(".parts"));
         if self.results.is_empty() && self.errors > 0 {
-            return fail(tr_format!("Ни один трек не скачался: {}", "no tracks downloaded: {}",
+            return fail(tr_format!(
+                "Ни один трек не скачался: {}",
+                "no tracks downloaded: {}",
                 not_found.join("; ")
             ));
         }
         let mut msg = if self.results.is_empty() {
-            tr("Новых треков нет — всё уже есть в этой папке.", "no new tracks — they're all in this folder already.").to_string()
+            tr(
+                "Новых треков нет — всё уже есть в этой папке.",
+                "no new tracks — they're all in this folder already.",
+            )
+            .to_string()
         } else {
-            tr_format!("Готово: {} трек(ов) в {}", "done: {} track(s) in {}",
+            tr_format!(
+                "Готово: {} трек(ов) в {}",
+                "done: {} track(s) in {}",
                 self.results.len(),
                 dir.display()
             )
         };
         if skipped > 0 && !self.results.is_empty() {
-            msg += &tr_format!(", скачано раньше: {skipped}", ", previously downloaded: {skipped}");
+            msg += &tr_format!(
+                ", скачано раньше: {skipped}",
+                ", previously downloaded: {skipped}"
+            );
         }
         if !not_found.is_empty() {
             msg += &tr_format!(", не найдено: {}", ", not found: {}", not_found.len());
@@ -994,6 +1301,8 @@ impl Downloader {
                 title: str_of(e, &["track", "title"]),
                 album: str_of(e, &["album"]),
                 duration: e.get("duration").and_then(Value::as_f64),
+                year: None,
+                track_number: None,
                 isrc: None,
                 preview_url: None,
                 cover: None,
@@ -1034,7 +1343,9 @@ impl Downloader {
                 single: false,
             })
         } else {
-            let mut t = to_track(&info).ok_or_else(|| DlError::Failed(tr("не понял ссылку", "couldn't read link").into()))?;
+            let mut t = to_track(&info).ok_or_else(|| {
+                DlError::Failed(tr("не понял ссылку", "couldn't read link").into())
+            })?;
             t.source = Some(str_of(&info, &["webpage_url"]).if_empty_else(url));
             Ok(MusicList {
                 name: t.display(),
@@ -1047,8 +1358,44 @@ impl Downloader {
         }
     }
 
+    /// Финализация выполняется только после принятия победителя: ни один кандидат
+    /// турнира не запускает повторные каталоги текстов/обложек или ffmpeg-теги.
+    fn music_track(
+        &mut self,
+        t: &Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+        dead_hosts: &mut std::collections::HashSet<String>,
+        ledger: &TrackLedger,
+    ) -> R<Got> {
+        let mut want = t.clone();
+        let result = self.music_track_inner(t, &mut want, num, dir, name, dead_hosts, ledger)?;
+        let _step = super::MusicStep::new(&self.cancel, std::time::Duration::from_secs(40));
+        self.p.message = tr(
+            "сохраняю теги и обложку / .lrc",
+            "saving tags, cover art / .lrc",
+        )
+        .into();
+        self.p.percent = 0.0;
+        self.p.speed.clear();
+        self.p.eta.clear();
+        self.emit();
+        self.finalize_music_track(&result.path, &mut want, num, &result.from);
+        Ok(result)
+    }
+
     /// Один трек: в обычном режиме сначала прямой источник; в строгом — только список пользователя.
-    fn music_track(&mut self, t: &Track, num: usize, dir: &Path, name: Option<&str>) -> R<Got> {
+    fn music_track_inner(
+        &mut self,
+        t: &Track,
+        want: &mut Track,
+        num: usize,
+        dir: &Path,
+        name: Option<&str>,
+        dead_hosts: &mut std::collections::HashSet<String>,
+        ledger: &TrackLedger,
+    ) -> R<Got> {
         // «фиты, ремиксы и каверы» — общий вход каскада музыки: строгий отсев
         // гостей/ремиксов или разрешение вариантов на каждый трек задачи.
         crate::music::set_variants_allowed(self.allow_variants_on());
@@ -1058,7 +1405,9 @@ impl Downloader {
         // Каскад начинается заново у каждого трека (обрыв связи повторяет этот же трек —
         // попытки прошлого захода не должны прилипать к нему).
         self.p.cascade.clear();
-        let mut want = t.clone();
+        // Маршрут Bandcamp на этот трек: кука входа и общий индекс коллекции
+        // (грузится только когда он реально нужен).
+        let mut bc = self.bandcamp_route();
         // Ранний путь «как есть» с собственного сервиса трека: в lossless-пресетах
         // (High/HiRes) сначала ищется честный FLAC — прямой lossy-источник берёт
         // эшелон 3 каскада (если no_flac_action == BestLossy).
@@ -1069,18 +1418,30 @@ impl Downloader {
             && !t.key.starts_with("bandcamp:");
         // Bandcamp: yt-dlp по source идёт фоллбэком после каскада (поток mp3-128 хуже
         // прямого FLAC со страницы релиза), поэтому в ранний путь не попадает.
-        if let Some(src) = t.source.clone().filter(|_| early_direct) {
+        let direct = t
+            .source
+            .as_deref()
+            .filter(|_| early_direct)
+            .and_then(|src| {
+                let kind = direct_source_kind(src).unwrap_or_default();
+                // This path accepts the service's native lossy stream, even
+                // when the requested output format is FLAC.
+                (!self.ledger_skips(ledger, kind, false, None)).then_some((src, kind))
+            });
+        if let Some((src, kind)) = direct {
             // Сервер ответил 5xx / не дождались ответа (у VK бывает 504) — повторяем, а не ищем замену сразу.
-            let mut info = self.music_info(&src);
+            let mut info = self.music_info(src);
             for wait in [3, 8] {
                 match &info {
                     Err(DlError::Failed(m)) if is_temporary_http(m) => {
-                        self.log(tr_format!("«{}»: сервер не ответил ({}) — повторю через {wait} с.", "«{}»: server didn't respond ({}) — retrying in {wait} s.",
+                        self.log(tr_format!(
+                            "«{}»: сервер не ответил ({}) — повторю через {wait} с.",
+                            "«{}»: server didn't respond ({}) — retrying in {wait} s.",
                             want.display(),
                             first_line(m)
                         ));
                         self.sleep(std::time::Duration::from_secs(wait))?;
-                        info = self.music_info(&src);
+                        info = self.music_info(src);
                     }
                     _ => break,
                 }
@@ -1095,25 +1456,34 @@ impl Downloader {
                             .trim_end_matches(" - Topic")
                             .to_string();
                     }
-                    if want.duration.is_none() {
-                        want.duration = info.get("duration").and_then(Value::as_f64);
-                    }
-                    let page = str_of(&info, &["webpage_url", "original_url"]).if_empty_else(&src);
-                    match self.music_download(info, &want, num, dir, name, false) {
-                        Ok(p) => {
+                    fill_missing_track_metadata(want, &info);
+                    let page = str_of(&info, &["webpage_url", "original_url"]).if_empty_else(src);
+                    let blocked = crate::media::info_has_lossless_audio(&info)
+                        && self.ledger_skips(ledger, kind, true, None);
+                    match (!blocked).then(|| self.music_download(info, want, num, dir, name, false))
+                    {
+                        None => {}
+                        Some(Ok(p)) => {
                             // Фейковый lossless (апскейл из mp3) — выбрасываем и ищем настоящий дальше.
-                            if !self.anti_fake_ok(&p, &want, &page) {
+                            if !self.check_source_spectrum(&p, want, &page, ledger, kind, false) {
                                 self.log(tr_format!("«{}» не подошёл с сервиса — ищу замену.", "«{}» didn't match on the source service — looking for a replacement.",
                                     want.display()
                                 ));
                                 self.cascade(
                                     &source_key(t),
                                     "failed",
-                                    tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"),
+                                    tr(
+                                        "flac пережат из lossy (спектр)",
+                                        "fake lossless upscaled from lossy (spectrum check)",
+                                    ),
                                 );
                             } else {
                                 if t.key.starts_with("vk:") {
-                                    self.log(tr_format!("«{}» — взял из VK.", "«{}» — downloaded from VK.", want.display()));
+                                    self.log(tr_format!(
+                                        "«{}» — взял из VK.",
+                                        "«{}» — downloaded from VK.",
+                                        want.display()
+                                    ));
                                 }
                                 let from = if t.key.starts_with("vk:") {
                                     "VK".to_string()
@@ -1128,10 +1498,10 @@ impl Downloader {
                                 });
                             }
                         }
-                        Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
+                        Some(Err(DlError::Cancelled(m))) => return Err(DlError::Cancelled(m)),
                         // Обрыв связи — не повод искать замену: вернёмся к этому же треку, когда сеть появится.
-                        Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
-                        Err(DlError::Failed(m)) => {
+                        Some(Err(DlError::Failed(m))) if is_network_error(&m) => return fail(m),
+                        Some(Err(DlError::Failed(m))) => {
                             self.log(tr_format!("«{}» не скачался с сервиса ({}) — ищу замену.", "«{}» couldn't download from the source ({}) — looking for a replacement.",
                                 want.display(),
                                 first_line(&m)
@@ -1146,7 +1516,7 @@ impl Downloader {
                     // В плейлисте SoundCloud у дальних треков нет названия (только api-v2…/tracks/ID), а защищённый
                     // (DRM) трек не отдаёт сведений обычным запросом — спросим без форматов: название и автор есть.
                     if want.title.is_empty() || want.artist.is_empty() {
-                        if let Ok(meta) = self.music_meta(&src) {
+                        if let Ok(meta) = self.music_meta(src) {
                             if want.title.is_empty() {
                                 want.title = str_of(&meta, &["track", "title"]);
                             }
@@ -1169,7 +1539,9 @@ impl Downloader {
                             .unwrap_or("")
                             .replace('-', " ");
                     }
-                    self.log(tr_format!("«{}» недоступен на сервисе ({}) — ищу замену.", "«{}» unavailable at source ({}) — looking for a replacement.",
+                    self.log(tr_format!(
+                        "«{}» недоступен на сервисе ({}) — ищу замену.",
+                        "«{}» unavailable at source ({}) — looking for a replacement.",
                         want.display(),
                         first_line(&m)
                     ));
@@ -1181,16 +1553,32 @@ impl Downloader {
         // в списке или очередь до него ещё не дошла. Поэтому music_no_replace применяется только к обычному режиму.
         // Bandcamp — до этой проверки: прямой FLAC со страницы релиза это сам сервис, а не замена.
         if !self.s.custom_source_priority {
-            if let Some(page) = t.key.strip_prefix("bandcamp:") {
-                match self.music_bandcamp_key(page, &want, num, dir, name) {
+            if let Some(page) = t
+                .key
+                .strip_prefix("bandcamp:")
+                .filter(|_| !self.ledger_skips(ledger, "bandcamp", true, None))
+            {
+                self.bandcamp_load(&mut bc);
+                match self.music_bandcamp_key(page, &want, num, dir, name, &mut bc) {
                     Ok(g) => {
-                        if self.anti_fake_ok(&g.path, &want, "Bandcamp") {
+                        if self.check_source_spectrum(
+                            &g.path, want, "Bandcamp", ledger, "bandcamp", false,
+                        ) {
                             return Ok(g);
                         }
-                        self.log(tr_format!("«{}» не подошёл с Bandcamp — ищу замену.", "«{}» didn't match on Bandcamp — looking for a replacement.",
+                        self.log(tr_format!(
+                            "«{}» не подошёл с Bandcamp — ищу замену.",
+                            "«{}» didn't match on Bandcamp — looking for a replacement.",
                             want.display()
                         ));
-                        self.cascade("bandcamp", "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
+                        self.cascade(
+                            "bandcamp",
+                            "failed",
+                            tr(
+                                "flac пережат из lossy (спектр)",
+                                "fake lossless upscaled from lossy (spectrum check)",
+                            ),
+                        );
                     }
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => {
@@ -1199,6 +1587,23 @@ impl Downloader {
                         if !self.net_source_down("bandcamp", "Bandcamp", &m) {
                             return fail(m);
                         }
+                    }
+                    // Платный некуюпленный релиз: не ошибка, а штатный пропуск;
+                    // страница уже помечена, поздний yt-dlp её не повторит.
+                    Err(DlError::Failed(m))
+                        if m.contains(crate::bandcamp_dl::paid_skip_reason()) =>
+                    {
+                        self.cascade(
+                            "bandcamp",
+                            "skipped",
+                            crate::bandcamp_dl::paid_skip_reason(),
+                        );
+                        self.log(tr_format!(
+                            "«{}»: Bandcamp — {} — ищу дальше.",
+                            "«{}»: Bandcamp — {} — trying other sources.",
+                            want.display(),
+                            crate::bandcamp_dl::paid_skip_reason()
+                        ));
                     }
                     // Прямого скачивания нет (не $0 и не куплен) — это не ошибка,
                     // а штатный пропуск: дальше трек ищут обычные источники.
@@ -1209,7 +1614,9 @@ impl Downloader {
                             want.display()
                         ));
                     }
-                    Err(DlError::Failed(m)) => self.log(tr_format!("«{}» не скачался с Bandcamp ({}) — ищу замену.", "«{}» couldn't download from Bandcamp ({}) — looking for a replacement.",
+                    Err(DlError::Failed(m)) => self.log(tr_format!(
+                        "«{}» не скачался с Bandcamp ({}) — ищу замену.",
+                        "«{}» couldn't download from Bandcamp ({}) — looking for a replacement.",
                         want.display(),
                         first_line(&m)
                     )),
@@ -1217,36 +1624,73 @@ impl Downloader {
             }
         }
         if !self.s.custom_source_priority && t.source.is_some() && self.s.music_no_replace {
-            return fail(tr("недоступен на сервисе, замену не ищу (выключено в настройках музыки)", "unavailable at source, not looking for a replacement (disabled in music settings)"));
+            return fail(tr(
+                "недоступен на сервисе, замену не ищу (выключено в настройках музыки)",
+                "unavailable at source, not looking for a replacement (disabled in music settings)",
+            ));
         }
         // В обычном режиме трек Яндекса скачивается напрямую до поиска замен.
         if !self.s.custom_source_priority {
             if let (Some(id), true) = (
                 t.key.strip_prefix("yandex:"),
-                self.s.yandex_acc && crate::yandex_acc::logged_in(),
+                self.s.yandex_acc
+                    && crate::yandex_acc::logged_in()
+                    && !self.ledger_skips(ledger, "yandex", self.yandex_strict(), None),
             ) {
                 // lossless-пресеты берут с Яндекса сначала только FLAC; «средний» — нативный поток.
-                match self.yandex_download(id, &want, num, dir, name, self.yandex_strict()) {
+                let lossy_only = ledger.skip("yandex", true, None) == Some(Skip::FakeSpectrum);
+                match self.yandex_download(
+                    id,
+                    want,
+                    num,
+                    dir,
+                    name,
+                    self.yandex_strict(),
+                    lossy_only,
+                ) {
                     Ok(g) => {
-                        if self.anti_fake_ok(&g.path, &want, tr("Яндекс Музыка", "Yandex Music")) {
-                            self.cascade("yandex", "ok", tr("взял с Яндекс Музыки", "downloaded from Yandex Music"));
+                        if self.check_source_spectrum(
+                            &g.path,
+                            want,
+                            tr("Яндекс Музыка", "Yandex Music"),
+                            ledger,
+                            "yandex",
+                            false,
+                        ) {
+                            self.cascade(
+                                "yandex",
+                                "ok",
+                                tr("взял с Яндекс Музыки", "downloaded from Yandex Music"),
+                            );
                             return Ok(g);
                         }
-                        self.log(tr_format!("«{}» не подошёл с Яндекса — ищу замену.", "«{}» didn't match on Yandex — looking for a replacement.",
+                        self.log(tr_format!(
+                            "«{}» не подошёл с Яндекса — ищу замену.",
+                            "«{}» didn't match on Yandex — looking for a replacement.",
                             want.display()
                         ));
-                        self.cascade("yandex", "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
+                        self.cascade(
+                            "yandex",
+                            "failed",
+                            tr(
+                                "flac пережат из lossy (спектр)",
+                                "fake lossless upscaled from lossy (spectrum check)",
+                            ),
+                        );
                     }
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => {
                         // Мёртвый узел CDN (strm-*.strm.yandex.net) — не оффлайн: если интернет
                         // в целом жив, это провал источника, каскад идёт дальше.
-                        if !self.net_source_down("yandex", tr("Яндекс Музыка", "Yandex Music"), &m) {
+                        if !self.net_source_down("yandex", tr("Яндекс Музыка", "Yandex Music"), &m)
+                        {
                             return fail(m);
                         }
                     }
                     Err(DlError::Failed(m)) => {
-                        self.log(tr_format!("«{}» не скачался с Яндекса ({}) — ищу замену.", "«{}» couldn't download from Yandex ({}) — looking for a replacement.",
+                        self.log(tr_format!(
+                            "«{}» не скачался с Яндекса ({}) — ищу замену.",
+                            "«{}» couldn't download from Yandex ({}) — looking for a replacement.",
                             want.display(),
                             first_line(&m)
                         ));
@@ -1255,16 +1699,29 @@ impl Downloader {
                 }
             }
             // KHInsider: трек из их альбома — качаем прямо с его страницы (FLAC в lossless, MP3 в lossy).
-            if let Some(k) = t.key.strip_prefix("khinsider:") {
+            if let Some(k) = t.key.strip_prefix("khinsider:").filter(|_| {
+                !self.ledger_skips(ledger, "khinsider", crate::accounts::lossless(&self.s), None)
+            }) {
                 match self.music_khinsider_key(k, &want, num, dir, name) {
                     Ok(g) => {
-                        if self.anti_fake_ok(&g.path, &want, "KHInsider") {
+                        if self.check_source_spectrum(
+                            &g.path, want, "KHInsider", ledger, "khinsider", false,
+                        ) {
                             return Ok(g);
                         }
-                        self.log(tr_format!("«{}» не подошёл с KHInsider — ищу замену.", "«{}» didn't match on KHInsider — looking for a replacement.",
+                        self.log(tr_format!(
+                            "«{}» не подошёл с KHInsider — ищу замену.",
+                            "«{}» didn't match on KHInsider — looking for a replacement.",
                             want.display()
                         ));
-                        self.cascade("khinsider", "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
+                        self.cascade(
+                            "khinsider",
+                            "failed",
+                            tr(
+                                "flac пережат из lossy (спектр)",
+                                "fake lossless upscaled from lossy (spectrum check)",
+                            ),
+                        );
                     }
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => {
@@ -1272,17 +1729,25 @@ impl Downloader {
                             return fail(m);
                         }
                     }
-                    Err(DlError::Failed(m)) => self.log(tr_format!("«{}» не скачался с KHInsider ({}) — ищу замену.", "«{}» couldn't download from KHInsider ({}) — looking for a replacement.",
+                    Err(DlError::Failed(m)) => self.log(tr_format!(
+                        "«{}» не скачался с KHInsider ({}) — ищу замену.",
+                        "«{}» couldn't download from KHInsider ({}) — looking for a replacement.",
                         want.display(),
                         first_line(&m)
                     )),
                 }
             }
             // Internet Archive: файл уже выбран при разборе раздачи — качаем напрямую.
-            if let Some(k) = t.key.strip_prefix("ia:") {
+            if let Some(k) = t
+                .key
+                .strip_prefix("ia:")
+                .filter(|_| !self.ledger_skips(ledger, "ia", true, None))
+            {
                 match self.music_ia_key(k, &want, num, dir, name) {
                     Ok(g) => {
-                        if self.anti_fake_ok(&g.path, &want, "Internet Archive") {
+                        if self.check_source_spectrum(
+                            &g.path, want, "Internet Archive", ledger, "ia", false,
+                        ) {
                             return Ok(g);
                         }
                         self.log(tr_format!("«{}» не подошёл с Internet Archive — ищу замену.", "«{}» didn't match on Internet Archive — looking for a replacement.",
@@ -1305,7 +1770,14 @@ impl Downloader {
         }
         // Если прямой источник намеренно пропущен, для поиска по списку могут понадобиться его метаданные.
         if self.s.custom_source_priority && want.title.is_empty() {
-            if let Some(src) = &t.source {
+            if let Some(src) = t.source.as_ref().filter(|src| {
+                !self.ledger_skips(
+                    ledger,
+                    direct_source_kind(src).unwrap_or_default(),
+                    false,
+                    None,
+                )
+            }) {
                 if let Ok(meta) = self.music_meta(src) {
                     want.title = str_of(&meta, &["track", "title"]);
                     want.artist = str_of(&meta, &["artist", "creator", "uploader"])
@@ -1329,7 +1801,8 @@ impl Downloader {
         };
         // Нет ISRC (Spotify без ключа, VK, Яндекс) — узнаём его у Deezer: так находится точная запись.
         if want.isrc.is_none() && !want.artist.is_empty() {
-            self.p.message = tr_format!("Уточняю трек: {}", "identifying track: {}", want.display());
+            self.p.message =
+                tr_format!("Уточняю трек: {}", "identifying track: {}", want.display());
             self.emit();
             // Список со страницы Deezer (расширение) — без id трека: тогда ищем ISRC по названию.
             want.isrc = match want
@@ -1361,20 +1834,43 @@ impl Downloader {
                     // Явный lossy-формат («mp3»/«opus») при «высоком»: FLAC-эшелоны зря
                     // скачали бы файл ради перекодирования — берём нативный lossy сразу.
                     let order = lossy_order_for(&self.s, region);
-                    return self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample);
+                    return self.run_cascade(t, want, num, dir, name, &order, false, &mut sample, dead_hosts, ledger, &mut bc);
                 }
-                let order = high_order_region(
+                let mut order = high_order_region(
                     high_order(&self.s),
                     region,
                     self.prefer_uncensored_on(),
                     self.lossless_now(),
                 );
-                match self.run_cascade(t, &want, num, dir, name, &order, true, &mut sample) {
+                // Региональная перестановка уже сделана: подтверждённый коллекцией
+                // купленный трек/альбом поднимает bandcamp на 0, остальные не двигаются.
+                self.bandcamp_load(&mut bc);
+                {
+                    let active = self.bandcamp_active();
+                    let mut fetch = |url: &str, timeout: u64| {
+                        crate::bandcamp_dl::fetch_tralbum_fast(url, active, timeout, &|m| {
+                            self.log(m)
+                        })
+                    };
+                    bc.promote(
+                        &mut order,
+                        MusicPreset::High,
+                        self.s.custom_source_priority,
+                        true,
+                        want,
+                        &mut fetch,
+                    );
+                }
+                match self.run_cascade(t, want, num, dir, name, &order, true, &mut sample, dead_hosts, ledger, &mut bc) {
                     Ok(g) => Ok(g),
                     Err(DlError::Cancelled(m)) => Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) => match self.no_flac_action() {
                         NoFlacAction::Skip => {
-                            self.log(tr_format!("Честный FLAC не нашёлся: {}", "no genuine FLAC found: {}", first_line(&m)));
+                            self.log(tr_format!(
+                                "Честный FLAC не нашёлся: {}",
+                                "no genuine FLAC found: {}",
+                                first_line(&m)
+                            ));
                             fail(tr("честный FLAC не найден", "no genuine FLAC found"))
                         }
                         NoFlacAction::BestLossy => {
@@ -1382,19 +1878,24 @@ impl Downloader {
                                 first_line(&m)
                             ));
                             let order = lossy_order_for(&self.s, region);
-                            self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample)
+                            self.run_cascade(t, want, num, dir, name, &order, false, &mut sample, dead_hosts, ledger, &mut bc)
                         }
                     },
                 }
             }
             MusicPreset::Medium => {
                 let order = lossy_order_for(&self.s, region);
-                self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample)
+                self.run_cascade(t, want, num, dir, name, &order, false, &mut sample, dead_hosts, ledger, &mut bc)
             }
-            MusicPreset::HiRes => self.run_hires_tournament(t, &want, num, dir, name),
+            MusicPreset::HiRes => self.run_hires_tournament(t, want, num, dir, name, dead_hosts, ledger, &mut bc),
             MusicPreset::Custom => {
                 let order = crate::accounts::source_order(&self.s);
-                self.run_cascade(t, &want, num, dir, name, &order, false, &mut sample)
+                // Строгий порядок не меняем, но коллекцию для права на платную
+                // покупку читаем, если bandcamp вообще участвует и нужен lossless.
+                if order.contains(&"bandcamp") && self.lossless_now() {
+                    self.bandcamp_load(&mut bc);
+                }
+                self.run_cascade(t, want, num, dir, name, &order, false, &mut sample, dead_hosts, ledger, &mut bc)
             }
         }
     }
@@ -1407,13 +1908,16 @@ impl Downloader {
     fn run_cascade(
         &mut self,
         t: &Track,
-        want: &Track,
+        want: &mut Track,
         num: usize,
         dir: &Path,
         name: Option<&str>,
         order: &[&'static str],
         yandex_strict: bool,
         mut sample: &mut crate::fingerprint::ReferenceCache,
+        dead_hosts: &mut std::collections::HashSet<String>,
+        ledger: &TrackLedger,
+        bc: &mut BandcampRoute,
     ) -> R<Got> {
         let mut queries: Vec<(&str, &str, String)> = Vec::new();
         let base = format!(
@@ -1434,11 +1938,17 @@ impl Downloader {
         // вне lossless — молчаливый пропуск выглядел как «не качается», поэтому одна
         // строка в журнал на трек.
         let mut lossless_skip_said = false;
+        let lossy_fallback = !yandex_strict
+            && matches!(self.music_preset(), MusicPreset::High | MusicPreset::HiRes);
         for kind in order.iter().copied() {
-            let label = source_label(kind);
+            let label = crate::i18n::music_source_label(kind);
             #[cfg(not(feature = "p2p"))]
             if matches!(kind, "soulseek" | "trackers") {
-                self.cascade(kind, "skipped", tr("P2P нет в этой сборке", "P2P unavailable in this build"));
+                self.cascade(
+                    kind,
+                    "skipped",
+                    tr("P2P нет в этой сборке", "P2P unavailable in this build"),
+                );
                 continue;
             }
             #[cfg(feature = "p2p")]
@@ -1460,14 +1970,24 @@ impl Downloader {
                     {
                         tr("нужен вход Soulseek", "Soulseek sign-in needed")
                     } else {
-                        tr("участвует только в flac/«как есть»", "only used for FLAC/«as is»")
+                        tr(
+                            "участвует только в flac/«как есть»",
+                            "only used for FLAC/«as is»",
+                        )
                     },
                 );
                 continue;
             }
             // Hi-Res шлюз и NetEase отдают только настоящий lossless — в mp3-формате пропускаются.
             if kind == "hires" && !self.lossless_now() {
-                self.cascade(kind, "skipped", tr("участвует только в flac/«как есть»", "only used for FLAC/«as is»"));
+                self.cascade(
+                    kind,
+                    "skipped",
+                    tr(
+                        "участвует только в flac/«как есть»",
+                        "only used for FLAC/«as is»",
+                    ),
+                );
                 continue;
             }
             // Internet Archive отдаёт только FLAC (оригиналы) — в lossy-формате пропускается.
@@ -1478,11 +1998,25 @@ impl Downloader {
                     ));
                     lossless_skip_said = true;
                 }
-                self.cascade(kind, "skipped", tr("участвует только в flac/«как есть»", "only used for FLAC/«as is»"));
+                self.cascade(
+                    kind,
+                    "skipped",
+                    tr(
+                        "участвует только в flac/«как есть»",
+                        "only used for FLAC/«as is»",
+                    ),
+                );
                 continue;
             }
             if kind == "netease" && !self.lossless_now() {
-                self.cascade(kind, "skipped", tr("участвует только в flac/«как есть»", "only used for FLAC/«as is»"));
+                self.cascade(
+                    kind,
+                    "skipped",
+                    tr(
+                        "участвует только в flac/«как есть»",
+                        "only used for FLAC/«as is»",
+                    ),
+                );
                 continue;
             }
             // Звук качает напрямую только по своему токену и только lossless (FLAC).
@@ -1495,7 +2029,10 @@ impl Downloader {
                     if crate::zvuk_dl::token_of(&self.s).is_none() {
                         tr("нужен токен Звука", "Zvuk token needed")
                     } else {
-                        tr("участвует только в flac/«как есть»", "only used for FLAC/«as is»")
+                        tr(
+                            "участвует только в flac/«как есть»",
+                            "only used for FLAC/«as is»",
+                        )
                     },
                 );
                 continue;
@@ -1511,19 +2048,31 @@ impl Downloader {
             // Bandcamp в каскаде отдаёт только FLAC ($0/купленные) — в lossy-формате
             // пропускается, как hires/ia/netease/zvuk.
             if kind == "bandcamp" && !self.lossless_now() {
-                self.cascade(kind, "skipped", tr("участвует только в flac/«как есть»", "only used for FLAC/«as is»"));
+                self.cascade(
+                    kind,
+                    "skipped",
+                    tr(
+                        "участвует только в flac/«как есть»",
+                        "only used for FLAC/«as is»",
+                    ),
+                );
                 continue;
             }
             // Hitmoz отдаёт только lossy MP3 — в строгом lossless-проходе «высокого»
             // пропускается (в Medium/lossy-фоллбэке yandex_strict == false и он работает).
             if kind == "hitmoz" && yandex_strict {
-                self.cascade(kind, "skipped", tr("hitmoz — только lossy (MP3)", "Hitmoz — lossy only (MP3)"));
+                self.cascade(
+                    kind,
+                    "skipped",
+                    tr("hitmoz — только lossy (MP3)", "Hitmoz — lossy only (MP3)"),
+                );
                 continue;
             }
             match kind {
                 // В обычном режиме исходный VK/Яндекс уже пробовали выше. В строгом — ищем на его позиции.
                 "vk" if !self.s.custom_source_priority && t.key.starts_with("vk:") => {}
-                "yandex" if !self.s.custom_source_priority && t.key.starts_with("yandex:") => {}
+                "yandex" if !self.s.custom_source_priority && t.key.starts_with("yandex:")
+                    && !lossy_fallback => {}
                 "vk" | "yandex" => queries.push((kind, label, base.clone())),
                 // P2P: один запрос на источник, без дублей с кавычками.
                 #[cfg(feature = "p2p")]
@@ -1534,9 +2083,7 @@ impl Downloader {
                 // Bandcamp и Hitmoz качают напрямую через свои страницы/API —
                 // строка поиска им нужна только внутри.
                 "deezer" | "hires" | "khinsider" | "ia" | "netease" | "zvuk" | "bandcamp"
-                | "hitmoz" => {
-                    queries.push((kind, label, base.clone()))
-                }
+                | "hitmoz" => queries.push((kind, label, base.clone())),
                 _ => {
                     if let (Some(isrc), "ytmusic") = (&want.isrc, kind) {
                         queries.push(("ytmusic", label, format!("\"{isrc}\"")));
@@ -1583,6 +2130,10 @@ impl Downloader {
         // Попытка источника из yt-dlp-поиска копится по его запросам (обычный и в кавычках) —
         // в каскад уходит одна запись на источник; перед переходом к следующему она выгружается.
         let mut pending: Option<(&str, String, String)> = None;
+        let mut current = None;
+        let mut catalog = CatalogChecks::default();
+        let mut ledger_blocked = false;
+        let mut lossy_only = false;
         let result = 'search: {
             for (kind, label, q) in queries {
                 if let Err(c) = self.check_cancel() {
@@ -1593,33 +2144,84 @@ impl Downloader {
                     let (pk, st, rs) = pending.take().unwrap();
                     self.cascade(pk, &st, rs);
                 }
+                if current != Some(kind) {
+                    if let Some(previous) = current.replace(kind) {
+                        std::mem::take(&mut catalog).finish(ledger, previous);
+                    }
+                    let lossless = match kind {
+                        "yandex" => {
+                            yandex_strict
+                                || (self.music_preset() == MusicPreset::Custom
+                                    && self.audio_format() == "flac")
+                        }
+                        "deezer" => yandex_strict,
+                        "khinsider" => crate::accounts::lossless(&self.s),
+                        "soulseek" | "trackers" | "hires" | "ia" | "netease" | "zvuk"
+                        | "bandcamp" => true,
+                        _ => false,
+                    };
+                    ledger_blocked = self.ledger_skips(ledger, kind, lossless, None);
+                    lossy_only = lossy_fallback
+                        || (!lossless && ledger.skip(kind, true, None) == Some(Skip::FakeSpectrum));
+                }
+                if ledger_blocked {
+                    continue;
+                }
                 // YouTube breaker: анти-бот/таймауты замораживают источник на 15 минут —
                 // пропускаем мгновенно все его запросы (обычный и «в кавычках»).
                 if matches!(kind, "youtube" | "ytmusic") && crate::pool_breaker::yt_is_open(kind) {
+                    catalog.observe(CatalogReply::Inconclusive);
                     if yt_skip_said.insert(kind) {
                         self.cascade(kind, "skipped", yt_frozen_message());
                     }
                     continue;
                 }
+                let _step =
+                    super::MusicStep::new(&self.cancel, std::time::Duration::from_secs(240));
+                let spectrum = SourceSpectrum {
+                    ledger,
+                    kind,
+                    tournament: false,
+                };
                 // Soulseek/трекеры: поиск и скачивание одним вызовом движка P2P.
                 #[cfg(feature = "p2p")]
                 if matches!(kind, "soulseek" | "trackers") {
                     if p2p_only.as_deref().is_some_and(|o| o != kind) {
                         continue;
                     }
-                    self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+                    let location = crate::i18n::music_source_location(kind);
+                    self.p.message = tr_format!(
+                        "Ищу {location}: {}",
+                        "searching {location}: {}",
+                        want.display()
+                    );
                     self.emit();
                     match self.music_p2p_track(&p2p_query, &want, dir, name, kind) {
                         Ok(g) => {
-                            if !self.anti_fake_ok(&g.path, &want, &g.from) {
-                                self.cascade(kind, "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
-                                last_err = tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy").into();
+                            if !self.check_source_spectrum(&g.path, want, &g.from, ledger, kind, false) {
+                                self.cascade(
+                                    kind,
+                                    "failed",
+                                    tr(
+                                        "flac пережат из lossy (спектр)",
+                                        "fake lossless upscaled from lossy (spectrum check)",
+                                    ),
+                                );
+                                last_err = tr(
+                                    "нашёлся flac, но пережат из lossy",
+                                    "found FLAC, but it was upscaled from lossy",
+                                )
+                                .into();
                             } else {
                                 // Тот ли это трек по звуку (эталон — каскад
                                 // preview/каталоги/ленивый нативный, один на всех кандидатов).
                                 match self.sample_check(&mut sample, &want, &g.path, label) {
                                     Ok(_) => {
-                                        self.cascade(kind, "ok", tr_format!("взял на {label}", "downloaded from {label}"));
+                                        self.cascade(
+                                            kind,
+                                            "ok",
+                                            tr_format!("взял {location}", "downloaded {location}"),
+                                        );
                                         break 'search Ok(g);
                                     }
                                     Err(reason) => {
@@ -1650,26 +2252,24 @@ impl Downloader {
                 // Deezer: пул публичных ARL качает напрямую, без yt-dlp. Сбой его фида
                 // не должен ронять остальные источники — идём дальше.
                 if kind == "deezer" {
-                    self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+                    self.p.message =
+                        tr_format!("Ищу: {label} — {}", "searching {label}: {}", want.display());
                     self.emit();
-                    match self.music_deezer_track(&want, dir, name) {
-                        Ok(g) => {
-                            if !self.anti_fake_ok(&g.path, &want, "Deezer") {
-                                self.cascade(kind, "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
-                                last_err = tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy").into();
-                            } else {
-                                match self.sample_check(&mut sample, &want, &g.path, label) {
-                                    Ok(_) => {
-                                        self.cascade(kind, "ok", tr_format!("взял с {label}", "downloaded from {label}"));
-                                        break 'search Ok(g);
-                                    }
-                                    Err(reason) => {
-                                        self.cascade(kind, "failed", reason.clone());
-                                        last_err = reason;
-                                    }
-                                }
+                    match self.music_deezer_track(want, dir, name, Some(spectrum), lossy_only) {
+                        Ok(g) => match self.sample_check(&mut sample, &want, &g.path, label) {
+                            Ok(_) => {
+                                self.cascade(
+                                    kind,
+                                    "ok",
+                                    tr_format!("взял: {label}", "downloaded from {label}"),
+                                );
+                                break 'search Ok(g);
                             }
-                        }
+                            Err(reason) => {
+                                self.cascade(kind, "failed", reason.clone());
+                                last_err = reason;
+                            }
+                        },
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
                             // Причина в журнал: молчаливый переход к следующему источнику
@@ -1683,17 +2283,38 @@ impl Downloader {
                 }
                 // Hi-Res шлюз (Tidal/Qobuz): настоящий lossless без входа пользователя.
                 if kind == "hires" {
-                    self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+                    self.p.message =
+                        tr_format!("Ищу: {label} — {}", "searching {label}: {}", want.display());
                     self.emit();
-                    match self.music_hires_track(&want, dir, name) {
+                    match self.music_hires_track(&want, dir, name, dead_hosts) {
                         Ok(g) => {
-                            if !self.anti_fake_ok(&g.path, &want, tr("Hi-Res шлюз", "Hi-Res gateway")) {
-                                self.cascade(kind, "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
-                                last_err = tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy").into();
+                            if !self.check_source_spectrum(
+                                &g.path,
+                                want,
+                                tr("Hi-Res шлюз", "Hi-Res gateway"),
+                                ledger, kind, false,
+                            ) {
+                                self.cascade(
+                                    kind,
+                                    "failed",
+                                    tr(
+                                        "flac пережат из lossy (спектр)",
+                                        "fake lossless upscaled from lossy (spectrum check)",
+                                    ),
+                                );
+                                last_err = tr(
+                                    "нашёлся flac, но пережат из lossy",
+                                    "found FLAC, but it was upscaled from lossy",
+                                )
+                                .into();
                             } else {
                                 match self.sample_check(&mut sample, &want, &g.path, label) {
                                     Ok(_) => {
-                                        self.cascade(kind, "ok", tr_format!("взял с {label}", "downloaded from {label}"));
+                                        self.cascade(
+                                            kind,
+                                            "ok",
+                                            tr_format!("взял: {label}", "downloaded from {label}"),
+                                        );
                                         break 'search Ok(g);
                                     }
                                     Err(reason) => {
@@ -1714,16 +2335,17 @@ impl Downloader {
                 }
                 // KHInsider: осты игр, FLAC (в lossless) или MP3 (в lossy), без входа.
                 if kind == "khinsider" {
-                    self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+                    self.p.message =
+                        tr_format!("Ищу: {label} — {}", "searching {label}: {}", want.display());
                     self.emit();
-                    match self.music_khinsider_track(&want, num, dir, name) {
+                    match self.music_khinsider_track(want, num, dir, name, Some(spectrum)) {
                         Ok(g) => {
-                            if self.anti_fake_ok(&g.path, &want, "KHInsider") {
-                                self.cascade(kind, "ok", tr_format!("взял с {label}", "downloaded from {label}"));
-                                break 'search Ok(g);
-                            }
-                            self.cascade(kind, "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
-                            last_err = tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy").into();
+                            self.cascade(
+                                kind,
+                                "ok",
+                                tr_format!("взял: {label}", "downloaded from {label}"),
+                            );
+                            break 'search Ok(g);
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
@@ -1736,16 +2358,17 @@ impl Downloader {
                 }
                 // Internet Archive: только оригинальные FLAC-раздачи (в lossless).
                 if kind == "ia" {
-                    self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+                    self.p.message =
+                        tr_format!("Ищу: {label} — {}", "searching {label}: {}", want.display());
                     self.emit();
-                    match self.music_ia_track(&want, num, dir, name, 10) {
+                    match self.music_ia_track(want, num, dir, name, 10, Some(spectrum)) {
                         Ok(g) => {
-                            if self.anti_fake_ok(&g.path, &want, "Internet Archive") {
-                                self.cascade(kind, "ok", tr_format!("взял с {label}", "downloaded from {label}"));
-                                break 'search Ok(g);
-                            }
-                            self.cascade(kind, "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
-                            last_err = tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy").into();
+                            self.cascade(
+                                kind,
+                                "ok",
+                                tr_format!("взял: {label}", "downloaded from {label}"),
+                            );
+                            break 'search Ok(g);
                         }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
@@ -1758,17 +2381,33 @@ impl Downloader {
                 }
                 // NetEase: пул публичных шлюзов, только настоящий FLAC (jymaster → lossless).
                 if kind == "netease" {
-                    self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+                    self.p.message =
+                        tr_format!("Ищу: {label} — {}", "searching {label}: {}", want.display());
                     self.emit();
                     match self.music_netease_track(&want, dir, name) {
                         Ok(g) => {
-                            if !self.anti_fake_ok(&g.path, &want, label) {
-                                self.cascade(kind, "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
-                                last_err = tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy").into();
+                            if !self.check_source_spectrum(&g.path, want, label, ledger, kind, false) {
+                                self.cascade(
+                                    kind,
+                                    "failed",
+                                    tr(
+                                        "flac пережат из lossy (спектр)",
+                                        "fake lossless upscaled from lossy (spectrum check)",
+                                    ),
+                                );
+                                last_err = tr(
+                                    "нашёлся flac, но пережат из lossy",
+                                    "found FLAC, but it was upscaled from lossy",
+                                )
+                                .into();
                             } else {
                                 match self.sample_check(&mut sample, &want, &g.path, label) {
                                     Ok(_) => {
-                                        self.cascade(kind, "ok", tr_format!("взял с {label}", "downloaded from {label}"));
+                                        self.cascade(
+                                            kind,
+                                            "ok",
+                                            tr_format!("взял: {label}", "downloaded from {label}"),
+                                        );
                                         break 'search Ok(g);
                                     }
                                     Err(reason) => {
@@ -1789,17 +2428,33 @@ impl Downloader {
                 }
                 // Звук: прямой FLAC по своему токену (без токена источник пропущен выше).
                 if kind == "zvuk" {
-                    self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+                    self.p.message =
+                        tr_format!("Ищу: {label} — {}", "searching {label}: {}", want.display());
                     self.emit();
                     match self.music_zvuk_track(&want, dir, name) {
                         Ok(g) => {
-                            if !self.anti_fake_ok(&g.path, &want, label) {
-                                self.cascade(kind, "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
-                                last_err = tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy").into();
+                            if !self.check_source_spectrum(&g.path, want, label, ledger, kind, false) {
+                                self.cascade(
+                                    kind,
+                                    "failed",
+                                    tr(
+                                        "flac пережат из lossy (спектр)",
+                                        "fake lossless upscaled from lossy (spectrum check)",
+                                    ),
+                                );
+                                last_err = tr(
+                                    "нашёлся flac, но пережат из lossy",
+                                    "found FLAC, but it was upscaled from lossy",
+                                )
+                                .into();
                             } else {
                                 match self.sample_check(&mut sample, &want, &g.path, label) {
                                     Ok(_) => {
-                                        self.cascade(kind, "ok", tr_format!("взял с {label}", "downloaded from {label}"));
+                                        self.cascade(
+                                            kind,
+                                            "ok",
+                                            tr_format!("взял: {label}", "downloaded from {label}"),
+                                        );
                                         break 'search Ok(g);
                                     }
                                     Err(reason) => {
@@ -1821,12 +2476,17 @@ impl Downloader {
                 // Hitmoz: зеркала с прямыми MP3, без входа. Теги ставит сама
                 // track-функция; спектральная проверка для lossy MP3 не нужна.
                 if kind == "hitmoz" {
-                    self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+                    self.p.message =
+                        tr_format!("Ищу: {label} — {}", "searching {label}: {}", want.display());
                     self.emit();
                     match self.music_hitmoz_track(&want, num, dir, name) {
                         Ok(g) => match self.sample_check(&mut sample, &want, &g.path, label) {
                             Ok(_) => {
-                                self.cascade(kind, "ok", tr_format!("взял с {label}", "downloaded from {label}"));
+                                self.cascade(
+                                    kind,
+                                    "ok",
+                                    tr_format!("взял: {label}", "downloaded from {label}"),
+                                );
                                 break 'search Ok(g);
                             }
                             Err(reason) => {
@@ -1846,31 +2506,31 @@ impl Downloader {
                 // Bandcamp: быстрый поиск/$0-куплен проверка в общем бюджете ~8 с;
                 // платный релиз — мгновенный `skipped`, превью не качается никогда.
                 if kind == "bandcamp" {
-                    self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+                    self.p.message =
+                        tr_format!("Ищу: {label} — {}", "searching {label}: {}", want.display());
                     self.emit();
-                    match self.music_bandcamp_track(&want, num, dir, name) {
-                        Ok(g) => {
-                            if !self.anti_fake_ok(&g.path, &want, label) {
-                                self.cascade(kind, "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
-                                last_err = tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy").into();
-                            } else {
-                                match self.sample_check(&mut sample, &want, &g.path, label) {
-                                    Ok(_) => {
-                                        self.cascade(kind, "ok", tr_format!("взял с {label}", "downloaded from {label}"));
-                                        break 'search Ok(g);
-                                    }
-                                    Err(reason) => {
-                                        self.cascade(kind, "failed", reason.clone());
-                                        last_err = reason;
-                                    }
-                                }
+                    match self.music_bandcamp_track(want, num, dir, name, Some(spectrum), bc) {
+                        Ok(g) => match self.sample_check(&mut sample, &want, &g.path, label) {
+                            Ok(_) => {
+                                self.cascade(
+                                    kind,
+                                    "ok",
+                                    tr_format!("взял: {label}", "downloaded from {label}"),
+                                );
+                                break 'search Ok(g);
                             }
-                        }
+                            Err(reason) => {
+                                self.cascade(kind, "failed", reason.clone());
+                                last_err = reason;
+                            }
+                        },
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m))
                             if m.contains(crate::bandcamp_dl::paid_skip_reason()) =>
                         {
-                            self.log(tr_format!("«{}»: Bandcamp — {} — ищу дальше.", "«{}»: Bandcamp — {} — trying other sources.",
+                            self.log(tr_format!(
+                                "«{}»: Bandcamp — {} — ищу дальше.",
+                                "«{}»: Bandcamp — {} — trying other sources.",
                                 want.display(),
                                 crate::bandcamp_dl::paid_skip_reason()
                             ));
@@ -1891,7 +2551,8 @@ impl Downloader {
                     }
                     continue;
                 }
-                self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+                self.p.message =
+                    tr_format!("Ищу: {label} — {}", "searching {label}: {}", want.display());
                 self.emit();
                 // YouTube: замер времени поиска и учёт провалов breaker'а
                 // (анти-бот открывает сразу, таймауты — счётчиком).
@@ -1913,8 +2574,13 @@ impl Downloader {
                         _ => {}
                     }
                 }
+                catalog.observe(if super::music_step_remaining().is_some_and(|left| left.is_zero()) {
+                    CatalogReply::Inconclusive
+                } else {
+                    CatalogSearch::reply(&search)
+                });
                 let cands = match search {
-                    Ok(c) => c,
+                    Ok(search) => search.candidates,
                     Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => {
                         if !self.net_source_down(kind, label, &m) {
@@ -1931,6 +2597,13 @@ impl Downloader {
                     }
                 };
                 for (url, title, uploader, dur) in cands.into_iter().take(4) {
+                    if super::music_step_remaining().is_some_and(|left| left.is_zero()) {
+                        let reason =
+                            tr("время источника вышло", "source time budget expired").to_string();
+                        pending = Some((kind, "failed".into(), reason.clone()));
+                        last_err = reason;
+                        break;
+                    }
                     // Один и тот же кандидат из разных запросов — проверяем один раз.
                     if !tried.insert(url.clone()) {
                         continue;
@@ -1955,18 +2628,25 @@ impl Downloader {
                             if !yandex_candidate_ok(&want, &title, &uploader, dur) {
                                 continue;
                             }
-                            match crate::yandex_acc::file_url(id, self.lossless_now()) {
+                            match crate::yandex_acc::file_url(id, self.lossless_now() && !lossy_only) {
                                 Ok((u, codec)) => {
+                                    if lossy_only && crate::yandex_acc::is_flac_codec(&codec) {
+                                        continue;
+                                    }
                                     // Строгий проход (эшелон 1 «высокого»/«hi-res») не берёт
                                     // сжатый поток: Яндекс отдал mp3/aac — lossless у трека
                                     // нет, каскад ищет настоящий FLAC дальше.
-                                    let yformat = if yandex_strict {
+                                    let yformat = if lossy_only {
+                                        "best".to_string()
+                                    } else if yandex_strict {
                                         "flac".to_string()
                                     } else {
                                         self.audio_format()
                                     };
                                     if !yandex_codec_ok(&yformat, &codec) {
-                                        let m = tr_format!("Яндекс отдал {codec}, а нужен формат «{yformat}»", "Yandex returned {codec}, need «{yformat}»"
+                                        let m = tr_format!(
+                                            "Яндекс отдал {codec}, а нужен формат «{yformat}»",
+                                            "Yandex returned {codec}, need «{yformat}»"
                                         );
                                         pending = Some((kind, "failed".into(), m.clone()));
                                         last_err = m;
@@ -2017,9 +2697,27 @@ impl Downloader {
                             continue;
                         }
                     };
+                    if lossy_only && crate::media::info_has_lossless_audio(&info) {
+                        continue;
+                    }
                     let ct = str_of(&info, &["track", "title"]);
                     let ca = str_of(&info, &["artist", "creator", "uploader", "channel"]);
                     let cd = info.get("duration").and_then(Value::as_f64);
+                    let candidate_album = str_of(&info, &["album"]);
+                    let candidate_year = info
+                        .get("release_year")
+                        .and_then(Value::as_u64)
+                        .or_else(|| info.get("year").and_then(Value::as_u64))
+                        .or_else(|| {
+                            str_of(&info, &["upload_date"])
+                                .get(..4)
+                                .and_then(|y| y.parse().ok())
+                        })
+                        .and_then(|y| u32::try_from(y).ok());
+                    let candidate_track = info
+                        .get("track_number")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok());
                     // «оригинал без цензуры»: на YouTube/YouTube Music/SoundCloud релизы
                     // после 2026-05-01 — это очищенные версии по умолчанию, открытая
                     // попадает в выдачу редко. Ранние — пропускаем гейт целиком.
@@ -2029,7 +2727,11 @@ impl Downloader {
                         && matches!(kind, "youtube" | "ytmusic" | "soundcloud")
                     {
                         let upload_date = info.get("upload_date").and_then(Value::as_str);
-                        let cand_title = if ct.is_empty() { title.as_str() } else { ct.as_str() };
+                        let cand_title = if ct.is_empty() {
+                            title.as_str()
+                        } else {
+                            ct.as_str()
+                        };
                         if !crate::music::uncensored_upload_ok(cand_title, upload_date) {
                             let m = tr("релиз после 2026-05-01 без пометки uncensored — при «оригинал без цензуры» пропуск", "release after 2026-05-01 not marked uncensored — skipped with «uncensored original» on").to_string();
                             pending = Some((kind, "failed".into(), m.clone()));
@@ -2053,7 +2755,11 @@ impl Downloader {
                                     "failed".into(),
                                     tr("длительность файла не та", "file duration mismatch").into(),
                                 ));
-                                last_err = tr("на Яндексе длительность файла не совпала", "Yandex file duration mismatch").into();
+                                last_err = tr(
+                                    "на Яндексе длительность файла не совпала",
+                                    "Yandex file duration mismatch",
+                                )
+                                .into();
                                 continue;
                             }
                         }
@@ -2069,10 +2775,21 @@ impl Downloader {
                                 p
                             };
                             // Апскейл из lossy в .flac — выбрасываем и идём к следующему источнику.
-                            if !self.anti_fake_ok(&p, &want, label) {
-                                pending =
-                                    Some((kind, "failed".into(), tr("flac пережат из lossy", "fake lossless upscaled from lossy").into()));
-                                last_err = tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy").into();
+                            if !self.check_source_spectrum(&p, want, label, ledger, kind, false) {
+                                pending = Some((
+                                    kind,
+                                    "failed".into(),
+                                    tr(
+                                        "flac пережат из lossy",
+                                        "fake lossless upscaled from lossy",
+                                    )
+                                    .into(),
+                                ));
+                                last_err = tr(
+                                    "нашёлся flac, но пережат из lossy",
+                                    "found FLAC, but it was upscaled from lossy",
+                                )
+                                .into();
                                 continue;
                             }
                             // Проверка по звуку: тот ли это трек, а не кавер, ремикс или «sped up».
@@ -2092,7 +2809,7 @@ impl Downloader {
                                     ct.clone()
                                 };
                                 if sim < self.same_min(&cand) {
-                                    self.log(tr_format!("«{}»: на {label} нашёлся «{ct}», но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.", "«{}»: {label} returned «{ct}», but the audio didn't match the original (similarity {:.0}%{}) — still looking.",
+                                    self.log(tr_format!("«{}» — {label}: нашёлся «{ct}», но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.", "«{}»: {label} returned «{ct}», but the audio didn't match the original (similarity {:.0}%{}) — still looking.",
                                         want.display(),
                                         sim * 100.0,
                                         sample
@@ -2105,13 +2822,19 @@ impl Downloader {
                                     pending = Some((
                                         kind,
                                         "failed".into(),
-                                        tr("звук не совпал с оригиналом", "audio didn't match the original").into(),
+                                        tr(
+                                            "звук не совпал с оригиналом",
+                                            "audio didn't match the original",
+                                        )
+                                        .into(),
                                     ));
                                     last_err =
                                         tr("нашлись похожие, но звук не совпал с оригиналом", "found similar tracks, but the audio didn't match the original").into();
                                     continue;
                                 }
-                                note = tr_format!(", звук совпал с оригиналом на {:.0}%{}", ", audio matched the original at {:.0}%{}",
+                                note = tr_format!(
+                                    ", звук совпал с оригиналом на {:.0}%{}",
+                                    ", audio matched the original at {:.0}%{}",
                                     sim * 100.0,
                                     sample
                                         .source()
@@ -2120,14 +2843,40 @@ impl Downloader {
                                 );
                             }
                             if t.source.is_some() || !label.is_empty() {
-                                self.log(tr_format!("«{}» — взял с {label}{note}.", "«{}» — downloaded from {label}{note}.", want.display()));
+                                self.log(tr_format!(
+                                    "{label}: скачал «{}»{note}.",
+                                    "{label}: downloaded «{}»{note}.",
+                                    want.display()
+                                ));
+                            }
+                            if want.title.is_empty() && !ct.is_empty() {
+                                want.title = ct;
+                            }
+                            if want.artist.is_empty() && !ca.is_empty() {
+                                want.artist = ca.trim_end_matches(" - Topic").to_string();
+                            }
+                            if want.duration.is_none() {
+                                want.duration = cd;
+                            }
+                            if want.album.is_empty() && !candidate_album.is_empty() {
+                                want.album = candidate_album;
+                            }
+                            if want.year.is_none() {
+                                want.year = candidate_year;
+                            }
+                            if want.track_number.is_none() {
+                                want.track_number = candidate_track;
                             }
                             let from = if t.source.is_some() {
                                 tr_format!("{label} (замена)", "{label} (replacement)")
                             } else {
                                 label.to_string()
                             };
-                            self.cascade(kind, "ok", tr_format!("взял с {label}", "downloaded from {label}"));
+                            self.cascade(
+                                kind,
+                                "ok",
+                                tr_format!("взял: {label}", "downloaded from {label}"),
+                            );
                             break 'search Ok(Got {
                                 path: p,
                                 from,
@@ -2150,8 +2899,16 @@ impl Downloader {
                 }
                 // Кандидаты кончились, ничего не взяли — попытка источника не удалась.
                 if pending.is_none() {
-                    pending = Some((kind, "failed".into(), tr("ничего похожего не нашлось", "no match found").into()));
+                    pending = Some((
+                        kind,
+                        "failed".into(),
+                        tr("ничего похожего не нашлось", "no match found").into(),
+                    ));
                 }
+            }
+            self.check_cancel()?;
+            if let Some(previous) = current {
+                catalog.finish(ledger, previous);
             }
             // Последняя попытка, не выгруженная в каскад, — она же причина отказа.
             if let Some((pk, st, rs)) = pending.take() {
@@ -2160,28 +2917,52 @@ impl Downloader {
             // Bandcamp: каскад не нашёл — yt-dlp по странице трека, в самую последнюю
             // очередь: оригинальный поток сервиса (mp3-128) без апконверта во FLAC.
             if t.key.starts_with("bandcamp:") {
-                if let Some(src) = &t.source {
-                    self.p.message = tr_format!("Пробую сам Bandcamp: {}", "trying Bandcamp directly: {}", want.display());
+                if let Some(src) = t.source.as_ref()
+                    .filter(|_| !self.ledger_skips(ledger, "bandcamp", false, None))
+                    // Платный релиз уже отсечён выше: yt-dlp его не повторяет.
+                    .filter(|src| bc.fallback_page(src).is_some())
+                {
+                    self.p.message = tr_format!(
+                        "Пробую сам Bandcamp: {}",
+                        "trying Bandcamp directly: {}",
+                        want.display()
+                    );
                     self.emit();
                     let got = self.music_info(src);
                     match got {
                         Ok(info) => {
+                            if crate::media::info_has_lossless_audio(&info)
+                                && ledger.skip("bandcamp", true, None) == Some(Skip::FakeSpectrum)
+                            {
+                                break 'search fail(last_err);
+                            }
                             let got = self.music_download(info, &want, num, dir, name, true);
                             match got {
                                 Ok(p) => {
-                                    if self.anti_fake_ok(&p, &want, "Bandcamp") {
-                                        self.cascade("bandcamp", "ok", tr("взял с Bandcamp", "downloaded from Bandcamp"));
+                                    if self.check_source_spectrum(&p, want, "Bandcamp", ledger, "bandcamp", false) {
+                                        self.cascade(
+                                            "bandcamp",
+                                            "ok",
+                                            tr("взял с Bandcamp", "downloaded from Bandcamp"),
+                                        );
                                         break 'search Ok(Got {
                                             path: p,
                                             from: "Bandcamp".into(),
                                             url: src.clone(),
                                         });
                                     }
-                                    last_err = tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy").into();
+                                    last_err = tr(
+                                        "нашёлся flac, но пережат из lossy",
+                                        "found FLAC, but it was upscaled from lossy",
+                                    )
+                                    .into();
                                     self.cascade(
                                         "bandcamp",
                                         "failed",
-                                        tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"),
+                                        tr(
+                                            "flac пережат из lossy (спектр)",
+                                            "fake lossless upscaled from lossy (spectrum check)",
+                                        ),
                                     );
                                 }
                                 Err(DlError::Cancelled(m)) => {
@@ -2225,10 +3006,16 @@ impl Downloader {
             // (мёртвые отдельные шлюзы), это провал источников, а не оффлайн: иначе внешний
             // цикл «Связь оборвалась — жду» будет крутиться при живой сети.
             if is_network_error(&last_err) && crate::net::online() {
-                self.log(tr_format!("Последняя ошибка источников: {}", "last source error: {}",
+                self.log(tr_format!(
+                    "Последняя ошибка источников: {}",
+                    "last source error: {}",
                     first_line(&last_err)
                 ));
-                last_err = tr("источники не отвечают (сеть в порядке)", "sources aren't responding (network is fine)").into();
+                last_err = tr(
+                    "источники не отвечают (сеть в порядке)",
+                    "sources aren't responding (network is fine)",
+                )
+                .into();
             }
             fail(last_err)
         };
@@ -2258,8 +3045,12 @@ impl Downloader {
         self.p.message = tr("Получаю метаданные раздачи…", "loading torrent metadata…").into();
         self.emit();
         let dir = self.out();
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| DlError::Failed(tr_format!("Не удалось создать папку: {e}", "couldn't create folder: {e}")))?;
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            DlError::Failed(tr_format!(
+                "Не удалось создать папку: {e}",
+                "couldn't create folder: {e}"
+            ))
+        })?;
         // Токен отмены для async-кода: следим за CancelHandle задания из потока.
         let token = CancellationToken::new();
         let (watch_token, cancel_handle) = (token.clone(), self.cancel.clone());
@@ -2345,7 +3136,12 @@ impl Downloader {
             files.push(p.to_string_lossy().into_owned());
         }
         self.results.extend(files.iter().cloned());
-        let msg = tr_format!("BitTorrent: {} файл(ов) в {}", "BitTorrent: {} file(s) in {}", files.len(), dir.display());
+        let msg = tr_format!(
+            "BitTorrent: {} файл(ов) в {}",
+            "BitTorrent: {} file(s) in {}",
+            files.len(),
+            dir.display()
+        );
         self.log(msg.clone());
         self.p = Progress {
             stage: "done".into(),
@@ -2361,7 +3157,14 @@ impl Downloader {
 
     /// Deezer без входа: общий пул публичных ARL сам находит и обновляет токены,
     /// FLAC (если формат lossless и токены умеют), иначе MP3 320.
-    fn music_deezer_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+    fn music_deezer_track(
+        &mut self,
+        want: &Track,
+        dir: &Path,
+        name: Option<&str>,
+        spectrum: Option<SourceSpectrum<'_>>,
+        lossy_only: bool,
+    ) -> R<Got> {
         fn dl(
             pool: &crate::deezer_dl::ArlPool,
             queries: &[crate::deezer_dl::Query],
@@ -2381,13 +3184,16 @@ impl Downloader {
         let pool = crate::deezer_dl::global();
         if !own.is_empty() && !pool.contains(&own) {
             if let Err(e) = pool.add_arl(&own) {
-                self.log(tr_format!("Deezer: свой ARL не принят — {e}", "Deezer: your ARL token was rejected — {e}"));
+                self.log(tr_format!(
+                    "Deezer: свой ARL не принят — {e}",
+                    "Deezer: your ARL token was rejected — {e}"
+                ));
             }
         }
         // Расширение подставится по факту: .flac или .mp3.
         let target = dir.join(track_stem(want, name));
         let artist = want.artist.split(',').next().unwrap_or("").trim();
-        let lossless = crate::accounts::lossless(&self.s);
+        let lossless = !lossy_only && crate::accounts::lossless(&self.s);
         // ISRC точнее поиска по названию, но есть не у каждого трека.
         let isrc = want
             .isrc
@@ -2401,41 +3207,61 @@ impl Downloader {
             None => vec![search_query],
         };
         let logged = std::cell::RefCell::new(Vec::new());
-        let mut got = None;
         let mut err = String::new();
+        let mut downloaded = false;
         // Личный ARL breaker не открывает: у пользователя свой канал, его отказ —
         // повод разобраться, а не молча пропустить источник.
         let guarded = own.is_empty();
-        match dl(pool, &queries, &target, lossless, &logged) {
-            Ok(d) => {
-                crate::pool_breaker::record_success("deezer");
-                got = Some(d);
+        // The API returns the first successful download. In the cascade or
+        // shootout, validate it before falling back to the next catalog query.
+        let batch_size = if spectrum.is_some() { 1 } else { queries.len() };
+        for batch in queries.chunks(batch_size) {
+            self.check_cancel()?;
+            if super::music_step_remaining().is_some_and(|left| left.is_zero()) {
+                return fail(tr("время источника вышло", "source time budget expired"));
             }
-            Err(e) => err = e,
+            let result = dl(pool, batch, &target, lossless, &logged);
+            for m in logged.borrow_mut().drain(..) {
+                self.log(m);
+            }
+            let d = match result {
+                Ok(d) => d,
+                Err(e) => {
+                    err = e;
+                    continue;
+                }
+            };
+            downloaded = true;
+            crate::pool_breaker::record_success("deezer");
+            let got = Got {
+                path: d.path,
+                from: "Deezer".into(),
+                url: format!("https://www.deezer.com/track/{}", d.sng_id),
+            };
+            if spectrum.is_some_and(|check| !check.accept(self, want, &got)) {
+                err = spectrum_rejected().into();
+                continue;
+            }
+            self.log(tr_format!(
+                "«{}» — взял с Deezer ({}).",
+                "«{}» — downloaded from Deezer ({}).",
+                want.display(),
+                d.format
+            ));
+            return Ok(got);
         }
-        for m in logged.into_inner() {
-            self.log(m);
-        }
-        let Some(d) = got else {
+        if !downloaded {
             // Публичный пул умер (нет токенов, сеть) — считаем провал; два подряд
             // открывают breaker на 20 минут, и пул пропускается мгновенно.
             crate::pool_breaker::record_pool_failure("deezer", !guarded, &err);
-            return fail(err);
-        };
-        self.log(tr_format!("«{}» — взял с Deezer ({}).", "«{}» — downloaded from Deezer ({}).",
-            want.display(),
-            d.format
-        ));
-        Ok(Got {
-            path: d.path,
-            from: "Deezer".into(),
-            url: format!("https://www.deezer.com/track/{}", d.sng_id),
-        })
+        }
+        fail(err)
     }
 
     /// Hi-Res шлюз (Tidal/Qobuz): настоящий lossless-FLAC без входа пользователя.
     /// Шлюзы перебираются сами, непригодные (lossy/чужой трек) отбрасываются внутри.
-    fn music_hires_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+    fn music_hires_track(&mut self, want: &Track, dir: &Path, name: Option<&str>,
+        dead_hosts: &mut std::collections::HashSet<String>) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let dst = dir.join(format!("{}.flac", track_stem(want, name)));
         let artist = want.artist.split(',').next().unwrap_or("").trim();
@@ -2453,10 +3279,12 @@ impl Downloader {
         let custom_gw = std::env::var(crate::lossless_gw::ENV_GATEWAYS)
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
-        match crate::lossless_gw::download_lossless_gateway(&q, &dst) {
+        match crate::lossless_gw::download_lossless_gateway_track(&q, &dst, dead_hosts) {
             Ok(true) => {
                 crate::pool_breaker::record_success("hires");
-                self.log(tr_format!("«{}» — взял с Hi-Res шлюза (Tidal/Qobuz).", "«{}» — downloaded from a Hi-Res gateway (Tidal/Qobuz).",
+                self.log(tr_format!(
+                    "«{}» — взял с Hi-Res шлюза (Tidal/Qobuz).",
+                    "«{}» — downloaded from a Hi-Res gateway (Tidal/Qobuz).",
                     want.display()
                 ));
                 Ok(Got {
@@ -2467,28 +3295,16 @@ impl Downloader {
             }
             Ok(false) => {
                 // «Не нашлось» — штатная работа поиска, счётчик breaker'а не двигает.
-                fail(tr("на Hi-Res шлюзах lossless не нашлось", "lossless not found on Hi-Res gateways"))
+                fail(tr(
+                    "на Hi-Res шлюзах lossless не нашлось",
+                    "lossless not found on Hi-Res gateways",
+                ))
             }
             Err(e) => {
                 crate::pool_breaker::record_pool_failure("hires", custom_gw, &e);
                 fail(e)
             }
         }
-    }
-
-    /// Обложка трека во временный файл для вшивания в секцию из CUE+образа.
-    /// `None` — ссылки нет или скачать не удалось: обложка необязательна.
-    #[cfg(feature = "p2p")]
-    fn p2p_cover_file(&mut self, want: &Track) -> Option<PathBuf> {
-        let url = want.cover.as_deref()?.trim();
-        if url.is_empty() {
-            return None;
-        }
-        let dir = crate::music::music_root(&self.s).join(".parts");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("cover-{}.jpg", rand_u64()));
-        crate::music::download_to(url, &path).ok()?;
-        Some(path)
     }
 
     /// Эталон звука трека для сверки по отпечатку — строгий каскад: 1) `preview_url`
@@ -2530,7 +3346,10 @@ impl Downloader {
             }
         }
         // Нативный поток исходного сервиса — ленивый шаг 3.
-        (self.native_reference_frames(want), tr("эталон сервиса", "source reference"))
+        (
+            self.native_reference_frames(want),
+            tr("эталон сервиса", "source reference"),
+        )
     }
 
     /// Шаг 3 каскада: эталон из нативного потока исходного сервиса — только его
@@ -2672,6 +3491,7 @@ impl Downloader {
         num: usize,
         dir: &Path,
         name: Option<&str>,
+        spectrum: Option<SourceSpectrum<'_>>,
     ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let base = format!(
@@ -2688,7 +3508,10 @@ impl Downloader {
             let album = music::normalize(&want.album);
             albums.sort_by_key(|(_, title)| (music::normalize(title) != album) as u8);
         }
-        let mut last = String::from(tr("на KHInsider похожего трека нет", "no match on KHInsider"));
+        let mut last = String::from(tr(
+            "на KHInsider похожего трека нет",
+            "no match on KHInsider",
+        ));
         // Эталон звука строится один раз — при первом скачанном кандидате.
         let mut sample = crate::fingerprint::ReferenceCache::new();
         for (album, _) in albums.into_iter().take(3) {
@@ -2708,28 +3531,37 @@ impl Downloader {
             };
             // В lossless-формате альбомы без FLAC не подходят: MP3 туда не апскейлится.
             if lossless && !a.has_flac() {
-                last = tr_format!("в альбоме «{album}» нет FLAC", "album «{album}» has no FLAC");
+                last = tr_format!(
+                    "в альбоме «{album}» нет FLAC",
+                    "album «{album}» has no FLAC"
+                );
                 continue;
             }
-            let Some(row) = a
+            for row in a
                 .tracks
                 .iter()
-                .find(|t| music::matches(want, &t.title, "", t.duration))
-            else {
-                continue;
-            };
-            let page = crate::khinsider_dl::track_page_url(&album, &row.slug);
-            self.log(tr_format!("KHInsider: альбом «{}», трек «{}»", "KHInsider: album «{}», track «{}»",
-                a.title, row.title
-            ));
-            // Обложка альбома KHInsider идёт в теги (локальная копия трека —
-            // внешние данные не мутируем).
-            let mut tagged = want.clone();
-            tagged.cover = a.cover.clone();
-            match self.music_khinsider_page(&page, &tagged, num, dir, name, &mut sample) {
-                Ok(g) => return Ok(g),
-                Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
-                Err(DlError::Failed(m)) => last = m,
+                .filter(|t| music::matches(want, &t.title, "", t.duration))
+            {
+                self.check_cancel()?;
+                let page = crate::khinsider_dl::track_page_url(&album, &row.slug);
+                self.log(tr_format!(
+                    "KHInsider: альбом «{}», трек «{}»",
+                    "KHInsider: album «{}», track «{}»",
+                    a.title,
+                    row.title
+                ));
+                // Обложка альбома KHInsider идёт в теги (локальная копия трека —
+                // внешние данные не мутируем).
+                let mut tagged = want.clone();
+                tagged.cover = a.cover.clone();
+                match self.music_khinsider_page(&page, &tagged, num, dir, name, &mut sample) {
+                    Ok(g) if spectrum.is_none_or(|check| check.accept(self, want, &g)) => {
+                        return Ok(g);
+                    }
+                    Ok(_) => last = spectrum_rejected().into(),
+                    Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
+                    Err(DlError::Failed(m)) => last = m,
+                }
             }
         }
         fail(last)
@@ -2746,7 +3578,10 @@ impl Downloader {
     ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let Some((album, slug)) = key.split_once(':') else {
-            return fail(tr("не понял ключ трека KHInsider", "couldn't read the KHInsider track key"));
+            return fail(tr(
+                "не понял ключ трека KHInsider",
+                "couldn't read the KHInsider track key",
+            ));
         };
         let mut sample = crate::fingerprint::ReferenceCache::new();
         self.music_khinsider_page(
@@ -2764,7 +3599,7 @@ impl Downloader {
         &mut self,
         page_url: &str,
         want: &Track,
-        num: usize,
+        _num: usize,
         dir: &Path,
         name: Option<&str>,
         sample: &mut crate::fingerprint::ReferenceCache,
@@ -2775,13 +3610,21 @@ impl Downloader {
         let (url, ext) =
             crate::khinsider_dl::pick_file(&page.files, lossless).ok_or_else(|| {
                 DlError::Failed(if lossless {
-                    tr("на KHInsider нет FLAC (только MP3) — в lossless не годится", "no FLAC on KHInsider (MP3 only) — skipped for lossless").into()
+                    tr(
+                        "на KHInsider нет FLAC (только MP3) — в lossless не годится",
+                        "no FLAC on KHInsider (MP3 only) — skipped for lossless",
+                    )
+                    .into()
                 } else {
                     tr("на KHInsider нет MP3", "no MP3 on KHInsider").into()
                 })
             })?;
         let dst = dir.join(format!("{}.{ext}", track_stem(want, name)));
-        self.p.message = tr_format!("Скачиваю с KHInsider: {}", "downloading from KHInsider: {}", want.display());
+        self.p.message = tr_format!(
+            "Скачиваю с KHInsider: {}",
+            "downloading from KHInsider: {}",
+            want.display()
+        );
         self.emit();
         crate::khinsider_dl::download(&url, &ext, &dst).map_err(DlError::Failed)?;
         // Проверка по звуку: тот ли это трек, а не однофамилец из чужого альбома
@@ -2795,11 +3638,15 @@ impl Downloader {
                 ));
                 let _ = std::fs::remove_file(&dst);
                 let _ = std::fs::remove_file(dst.with_extension("lrc"));
-                return fail(tr("звук не совпал с оригиналом", "audio didn't match the original"));
+                return fail(tr(
+                    "звук не совпал с оригиналом",
+                    "audio didn't match the original",
+                ));
             }
         }
-        self.tag_direct_file(&dst, want, num, "KHInsider");
-        self.log(tr_format!("«{}» — взял с KHInsider ({}).", "«{}» — downloaded from KHInsider ({}).",
+        self.log(tr_format!(
+            "«{}» — взял с KHInsider ({}).",
+            "«{}» — downloaded from KHInsider ({}).",
             want.display(),
             ext.to_uppercase()
         ));
@@ -2815,7 +3662,7 @@ impl Downloader {
     fn music_hitmoz_track(
         &mut self,
         want: &Track,
-        num: usize,
+        _num: usize,
         dir: &Path,
         name: Option<&str>,
     ) -> R<Got> {
@@ -2836,11 +3683,18 @@ impl Downloader {
         }
         let hit = cands.remove(0);
         let dst = dir.join(format!("{}.mp3", track_stem(want, name)));
-        self.p.message = tr_format!("Скачиваю с Hitmoz: {}", "downloading from Hitmoz: {}", want.display());
+        self.p.message = tr_format!(
+            "Скачиваю с Hitmoz: {}",
+            "downloading from Hitmoz: {}",
+            want.display()
+        );
         self.emit();
         crate::hitmoz_dl::download_hit(&hit, &dst, want.duration).map_err(DlError::Failed)?;
-        self.tag_direct_file(&dst, want, num, "Hitmoz (MP3)");
-        self.log(tr_format!("«{}» — взял с Hitmoz (MP3).", "«{}» — downloaded from Hitmoz (MP3).", want.display()));
+        self.log(tr_format!(
+            "«{}» — взял с Hitmoz (MP3).",
+            "«{}» — downloaded from Hitmoz (MP3).",
+            want.display()
+        ));
         Ok(Got {
             path: dst,
             from: "Hitmoz (MP3)".into(),
@@ -2866,6 +3720,7 @@ impl Downloader {
         dir: &Path,
         name: Option<&str>,
         rows: usize,
+        spectrum: Option<SourceSpectrum<'_>>,
     ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let artist = want.artist.split(',').next().unwrap_or("").trim();
@@ -2873,7 +3728,11 @@ impl Downloader {
         let stem = track_stem(want, name);
         let mut state = IaSearchState {
             checked: std::collections::HashSet::new(),
-            last: String::from(tr("в Internet Archive похожего FLAC нет", "no matching FLAC on Internet Archive")),
+            catalog: CatalogChecks::default(),
+            last: String::from(tr(
+                "в Internet Archive похожего FLAC нет",
+                "no matching FLAC on Internet Archive",
+            )),
         };
         let mut got: Option<Got> = None;
         // Латинские алиасы исполнителя: авторы раздач archive.org обычно латиницей,
@@ -2895,6 +3754,7 @@ impl Downloader {
                 &mut sample,
                 &mut state,
                 rows,
+                spectrum,
             )?;
         }
         // 2) Алиасы (ромадзи/английское написание, MusicBrainz → iTunes): названия
@@ -2918,6 +3778,7 @@ impl Downloader {
                     &mut sample,
                     &mut state,
                     rows,
+                    spectrum,
                 )?;
                 if got.is_some() {
                     break;
@@ -2940,12 +3801,18 @@ impl Downloader {
                     &mut sample,
                     &mut state,
                     rows,
+                    spectrum,
                 )?;
             }
         }
         match got {
             Some(g) => Ok(g),
-            None => fail(std::mem::take(&mut state.last)),
+            None => {
+                if let Some(check) = spectrum {
+                    check.finish_catalog(state.catalog, self);
+                }
+                fail(state.last)
+            }
         }
     }
 
@@ -2961,17 +3828,22 @@ impl Downloader {
         q: &str,
         aliases: &[String],
         want: &Track,
-        num: usize,
+        _num: usize,
         dir: &Path,
         stem: &str,
         artist_aliases: &[String],
         sample: &mut crate::fingerprint::ReferenceCache,
         state: &mut IaSearchState,
         rows: usize,
+        spectrum: Option<SourceSpectrum<'_>>,
     ) -> R<Option<Got>> {
-        let cands = match crate::ia_dl::search_items(q, rows) {
-            Ok(c) => c,
+        let cands = match search_ia_catalog(q, rows) {
+            Ok((candidates, reply)) => {
+                state.catalog.observe(reply);
+                candidates
+            }
             Err(e) => {
+                state.catalog.observe(CatalogReply::Inconclusive);
                 if crate::net::is_network_error(&e) {
                     return Err(DlError::Failed(e));
                 }
@@ -2980,6 +3852,10 @@ impl Downloader {
             }
         };
         for cand in cands {
+            if super::music_step_remaining().is_some_and(|left| left.is_zero()) {
+                state.last = tr("время источника вышло", "source time budget expired").into();
+                break;
+            }
             if !state.checked.insert(cand.id.clone()) {
                 continue; // уже проверяли в предыдущем запросе
             }
@@ -2987,7 +3863,9 @@ impl Downloader {
             if crate::ia_dl::junk_identifier(&cand.id, want) {
                 continue;
             }
-            self.p.message = tr_format!("Internet Archive: «{}» — проверяю раздачу…", "Internet Archive: «{}» — checking item…",
+            self.p.message = tr_format!(
+                "Internet Archive: «{}» — проверяю раздачу…",
+                "Internet Archive: «{}» — checking item…",
                 if cand.title.is_empty() {
                     cand.id.clone()
                 } else {
@@ -3010,7 +3888,9 @@ impl Downloader {
             let is_wav = f.name.to_ascii_lowercase().ends_with(".wav");
             let dst = dir.join(format!("{stem}.{}", if is_wav { "wav" } else { "flac" }));
             let url = crate::ia_dl::download_url(&item.id, &f.name);
-            self.log(tr_format!("Internet Archive: «{}» — файл «{}»{}", "Internet Archive: «{}» — file «{}»{}",
+            self.log(tr_format!(
+                "Internet Archive: «{}» — файл «{}»{}",
+                "Internet Archive: «{}» — file «{}»{}",
                 item.title,
                 crate::ia_dl::file_title(f),
                 if is_wav {
@@ -3019,7 +3899,11 @@ impl Downloader {
                     ""
                 }
             ));
-            self.p.message = tr_format!("Скачиваю с Internet Archive: {}", "downloading from Internet Archive: {}", want.display());
+            self.p.message = tr_format!(
+                "Скачиваю с Internet Archive: {}",
+                "downloading from Internet Archive: {}",
+                want.display()
+            );
             self.emit();
             match crate::ia_dl::download(&url, &dst) {
                 Ok(()) => {
@@ -3034,7 +3918,9 @@ impl Downloader {
                                 ));
                                 let _ = std::fs::remove_file(&dst);
                                 let _ = std::fs::remove_file(dst.with_extension("lrc"));
-                                state.last = tr_format!("длительность не совпала ({real:.0} с вместо {wd:.0} с)", "duration mismatch ({real:.0} s instead of {wd:.0} s)"
+                                state.last = tr_format!(
+                                    "длительность не совпала ({real:.0} с вместо {wd:.0} с)",
+                                    "duration mismatch ({real:.0} s instead of {wd:.0} s)"
                                 );
                                 continue;
                             }
@@ -3051,21 +3937,30 @@ impl Downloader {
                             ));
                             let _ = std::fs::remove_file(&dst);
                             let _ = std::fs::remove_file(dst.with_extension("lrc"));
-                            state.last = tr("звук не совпал с оригиналом", "audio didn't match the original").into();
+                            state.last = tr(
+                                "звук не совпал с оригиналом",
+                                "audio didn't match the original",
+                            )
+                            .into();
                             continue;
                         }
                     }
                     let path = self.wav_to_flac(&dst)?;
-                    self.tag_direct_file(&path, want, num, "Internet Archive");
-                    self.log(tr_format!("«{}» — взял с Internet Archive («{}»).", "«{}» — downloaded from Internet Archive («{}»).",
+                    self.log(tr_format!(
+                        "«{}» — взял с Internet Archive («{}»).",
+                        "«{}» — downloaded from Internet Archive («{}»).",
                         want.display(),
                         item.title
                     ));
-                    return Ok(Some(Got {
+                    let g = Got {
                         path,
                         from: "Internet Archive".into(),
                         url: crate::ia_dl::details_url(&item.id),
-                    }));
+                    };
+                    if spectrum.is_none_or(|check| check.accept(self, want, &g)) {
+                        return Ok(Some(g));
+                    }
+                    state.last = spectrum_rejected().into();
                 }
                 Err(e) => state.last = e,
             }
@@ -3078,25 +3973,38 @@ impl Downloader {
         &mut self,
         key: &str,
         want: &Track,
-        num: usize,
+        _num: usize,
         dir: &Path,
         name: Option<&str>,
     ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let Some((id, file)) = key.split_once(':') else {
-            return fail(tr("не понял ключ трека Internet Archive", "couldn't read the Internet Archive track key"));
+            return fail(tr(
+                "не понял ключ трека Internet Archive",
+                "couldn't read the Internet Archive track key",
+            ));
         };
         // Только FLAC-файлы и только archive.org: ключ мог прийти из старого списка.
         if !file.to_ascii_lowercase().ends_with(".flac") {
-            return fail(tr("в ключе Internet Archive не FLAC-файл", "Internet Archive key doesn't point to a FLAC file"));
+            return fail(tr(
+                "в ключе Internet Archive не FLAC-файл",
+                "Internet Archive key doesn't point to a FLAC file",
+            ));
         }
         let dst = dir.join(format!("{}.flac", track_stem(want, name)));
-        self.p.message = tr_format!("Скачиваю с Internet Archive: {}", "downloading from Internet Archive: {}", want.display());
+        self.p.message = tr_format!(
+            "Скачиваю с Internet Archive: {}",
+            "downloading from Internet Archive: {}",
+            want.display()
+        );
         self.emit();
         let url = crate::ia_dl::download_url(id, file);
         crate::ia_dl::download(&url, &dst).map_err(DlError::Failed)?;
-        self.tag_direct_file(&dst, want, num, "Internet Archive");
-        self.log(tr_format!("«{}» — взял с Internet Archive.", "«{}» — downloaded from Internet Archive.", want.display()));
+        self.log(tr_format!(
+            "«{}» — взял с Internet Archive.",
+            "«{}» — downloaded from Internet Archive.",
+            want.display()
+        ));
         Ok(Got {
             path: dst,
             from: "Internet Archive".into(),
@@ -3104,9 +4012,42 @@ impl Downloader {
         })
     }
 
+    /// Вход Bandcamp активен: кука identity есть и включена галочка «Bandcamp от аккаунта».
+    fn bandcamp_active(&self) -> bool {
+        crate::accounts::logged_in("bandcamp") && crate::accounts::wanted(&self.s, "bandcamp")
+    }
+
+    /// Маршрут Bandcamp текущего трека: кука активного аккаунта и пустой индекс
+    /// коллекции (грузится лениво, один раз на аккаунт за задачу).
+    fn bandcamp_route(&mut self) -> BandcampRoute {
+        let cookie = if self.bandcamp_active() {
+            crate::accounts::cookies_file("bandcamp")
+                .and_then(|f| crate::bandcamp_dl::cookie_header(&f))
+        } else {
+            None
+        };
+        BandcampRoute::new(cookie, Default::default())
+    }
+
+    /// Дочитать коллекцию купленного в общий индекс маршрута: без куки запросов
+    /// ноль, отмена задачи и таймауты запросов соблюдаются внутри загрузки.
+    fn bandcamp_load(&mut self, route: &mut BandcampRoute) {
+        if route.owned_loaded() || route.cookie().is_none() {
+            return;
+        }
+        let cancel = self.cancel.clone();
+        let owned = crate::bandcamp_dl::load_collection(
+            true,
+            route.cookie(),
+            || cancel.is_cancelled(),
+        );
+        route.set_owned(owned);
+    }
+
     /// Трек Bandcamp по ключу списка (`bandcamp:<страница трека>`): FLAC со страницы
-    /// релиза, если он $0 (freeDownloadPage) или куплен и включён вход (кука identity).
-    /// Файл приходит во временной папке — переносится в `dir` под именем трека.
+    /// релиза, если он $0 (freeDownloadPage), куплен по странице/коллекции или
+    /// включён вход (кука identity). Файл приходит во временной папке — переносится
+    /// в `dir` под именем трека.
     fn music_bandcamp_key(
         &mut self,
         page: &str,
@@ -3114,13 +4055,17 @@ impl Downloader {
         num: usize,
         dir: &Path,
         name: Option<&str>,
+        route: &mut BandcampRoute,
     ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
-        // Вход активен: кука identity есть и включена галочка «Bandcamp от аккаунта».
-        let logged =
-            crate::accounts::logged_in("bandcamp") && crate::accounts::wanted(&self.s, "bandcamp");
-        let tr =
-            crate::bandcamp_dl::fetch_tralbum(page, &|m| self.log(m)).map_err(DlError::Failed)?;
+        let logged = self.bandcamp_active();
+        let html = crate::bandcamp_dl::fetch(page, logged, &|m| self.log(m))
+            .map_err(DlError::Failed)?;
+        // Платный некуюпленный релиз отсекается до страницы скачивания и yt-dlp;
+        // купленный по коллекции получает подтверждение покупки.
+        let tr = route
+            .parse_candidate(page, &html, crate::bandcamp_dl::preview_of)
+            .map_err(DlError::Failed)?;
         // Прямой путь: обычный (не быстрый) фетчер страницы скачивания и куки,
         // как было до каскадного поиска; доступность релиза решает общий хелпер.
         self.music_bandcamp_tralbum(
@@ -3131,7 +4076,7 @@ impl Downloader {
             dir,
             name,
             logged,
-            true,
+            logged,
             false,
             Some(&want.title),
         )
@@ -3147,7 +4092,7 @@ impl Downloader {
         tr: &crate::bandcamp_dl::Tralbum,
         page: &str,
         want: &Track,
-        num: usize,
+        _num: usize,
         dir: &Path,
         name: Option<&str>,
         account_active: bool,
@@ -3182,17 +4127,22 @@ impl Downloader {
         let raw = got.map_err(DlError::Failed)?;
         // WAV (резервный lossless-формат) при формате «flac» перекодируется в FLAC.
         let path = self.wav_to_flac(&raw)?;
-        self.tag_direct_file(&path, want, num, "Bandcamp");
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("flac")
             .to_string();
         let dst = dir.join(format!("{}.{ext}", track_stem(want, name)));
-        std::fs::copy(&path, &dst)
-            .map_err(|e| DlError::Failed(tr_format!("не перенести файл: {e}", "couldn't move file: {e}")))?;
+        std::fs::copy(&path, &dst).map_err(|e| {
+            DlError::Failed(tr_format!(
+                "не перенести файл: {e}",
+                "couldn't move file: {e}"
+            ))
+        })?;
         let _ = std::fs::remove_file(&path); // временная папка целиком уберёт guard `_tmp`
-        self.log(tr_format!("«{}» — взял с Bandcamp ({}).", "«{}» — downloaded from Bandcamp ({}).",
+        self.log(tr_format!(
+            "«{}» — взял с Bandcamp ({}).",
+            "«{}» — downloaded from Bandcamp ({}).",
             want.display(),
             ext.to_uppercase()
         ));
@@ -3214,20 +4164,54 @@ impl Downloader {
         num: usize,
         dir: &Path,
         name: Option<&str>,
+        spectrum: Option<SourceSpectrum<'_>>,
+        route: &mut BandcampRoute,
     ) -> R<Got> {
         let _ = std::fs::create_dir_all(dir);
         let artist = want.artist.split(',').next().unwrap_or("").trim();
         let base = format!("{artist} {}", want.title).trim().to_string();
         if base.is_empty() {
-            return fail(tr("на Bandcamp похожего не нашлось", "no match on Bandcamp"));
+            return fail(tr(
+                "на Bandcamp похожего не нашлось",
+                "no match on Bandcamp",
+            ));
         }
         // Вход активен: кука identity есть и включена галочка «Bandcamp от аккаунта» —
         // только тогда запросы уходят с куками и видны купленные релизы.
-        let account_active =
-            crate::accounts::logged_in("bandcamp") && crate::accounts::wanted(&self.s, "bandcamp");
+        let account_active = self.bandcamp_active();
+        // Подтверждённый коллекцией купленный релиз уже разобран при подъёме
+        // bandcamp в порядке: страницу заново не ищем и превью не качаем.
+        if let Some((page, tr)) = route.prepared_release() {
+            if let Some(m) = crate::bandcamp_dl::matching_track(&tr, want) {
+                let pick = m.title.clone();
+                match self.music_bandcamp_tralbum(
+                    &tr,
+                    &page,
+                    want,
+                    num,
+                    dir,
+                    name,
+                    account_active,
+                    account_active,
+                    true,
+                    Some(&pick),
+                ) {
+                    Ok(g) => {
+                        if spectrum.is_none_or(|check| check.accept(self, want, &g)) {
+                            return Ok(g);
+                        }
+                    }
+                    Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
+                    Err(DlError::Failed(_)) => {}
+                }
+            }
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         let Some(t0) = bandcamp_timeout_left(deadline) else {
-            return fail(tr("сеть: Bandcamp не ответил вовремя", "network: Bandcamp timed out"));
+            return fail(tr(
+                "сеть: Bandcamp не ответил вовремя",
+                "network: Bandcamp timed out",
+            ));
         };
         let raw =
             crate::bandcamp_dl::search_candidates(&base, account_active, t0, &|m| self.log(m))
@@ -3263,7 +4247,10 @@ impl Downloader {
             }
         }
         if picked.is_empty() {
-            return fail(tr("на Bandcamp похожего не нашлось", "no match on Bandcamp"));
+            return fail(tr(
+                "на Bandcamp похожего не нашлось",
+                "no match on Bandcamp",
+            ));
         }
         let mut last = tr("на Bandcamp похожего не нашлось", "no match on Bandcamp").to_string();
         let mut paid_seen = false;
@@ -3272,16 +4259,38 @@ impl Downloader {
             let Some(timeout) = bandcamp_timeout_left(deadline) else {
                 break;
             };
-            self.p.message = tr_format!("Bandcamp: проверяю «{}»…", "Bandcamp: checking «{}»…", cand.title);
+            self.p.message = tr_format!(
+                "Bandcamp: проверяю «{}»…",
+                "Bandcamp: checking «{}»…",
+                cand.title
+            );
             self.emit();
-            let tr = match crate::bandcamp_dl::fetch_tralbum_fast(
+            let html = match crate::bandcamp_dl::fetch_fast(
                 &cand.url,
                 account_active,
                 timeout,
                 &|m| self.log(m),
             ) {
-                Ok(t) => t,
+                Ok(h) => h,
                 Err(e) if is_network_error(&e) => return fail(e),
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            // Единая проверка прав: платный некуюпленный релиз отсекается здесь,
+            // до извлечения потока/страницы скачивания; страница помечается.
+            let tr = match route.parse_candidate(
+                &cand.url,
+                &html,
+                crate::bandcamp_dl::preview_of,
+            ) {
+                Ok(t) => t,
+                Err(e) if e == crate::bandcamp_dl::paid_skip_reason() => {
+                    paid_seen = true;
+                    last = e;
+                    continue;
+                }
                 Err(e) => {
                     last = e;
                     continue;
@@ -3289,7 +4298,11 @@ impl Downloader {
             };
             let matched = crate::bandcamp_dl::matching_track(&tr, &want_q);
             if tr.tracks.len() > 1 && matched.is_none() {
-                last = tr_format!("на Bandcamp нет трека «{}»", "Bandcamp doesn't have the track «{}»", want.title);
+                last = tr_format!(
+                    "на Bandcamp нет трека «{}»",
+                    "Bandcamp doesn't have the track «{}»",
+                    want.title
+                );
                 continue;
             }
             if let Some(m) = matched {
@@ -3302,15 +4315,19 @@ impl Downloader {
                     continue;
                 }
             }
-            // Платный и не куплен — мгновенный пропуск: ни превью, ни файла.
+            // Страница без страницы скачивания (не $0 и не куплена) — не качаем.
             if !tr.downloadable_for(account_active) {
-                paid_seen = true;
+                last = crate::i18n::tr(
+                    "нет прямого скачивания (не $0 и не куплен)",
+                    "no direct download (neither $0 nor purchased)",
+                )
+                .into();
                 continue;
             }
             let pick = matched
                 .map(|m| m.title.clone())
                 .unwrap_or_else(|| want.title.clone());
-            return self.music_bandcamp_tralbum(
+            let g = self.music_bandcamp_tralbum(
                 &tr,
                 &cand.url,
                 want,
@@ -3321,7 +4338,11 @@ impl Downloader {
                 account_active,
                 true,
                 Some(&pick),
-            );
+            )?;
+            if spectrum.is_none_or(|check| check.accept(self, want, &g)) {
+                return Ok(g);
+            }
+            last = spectrum_rejected().into();
         }
         if paid_seen {
             return fail(crate::bandcamp_dl::paid_skip_reason());
@@ -3349,7 +4370,9 @@ impl Downloader {
         let cookie = (!cookie.is_empty()).then_some(cookie);
         match crate::netease_gw::download_lossless(&q, &dst, cookie) {
             Ok(true) => {
-                self.log(tr_format!("«{}» — взял с NetEase ({}).", "«{}» — downloaded from NetEase ({}).",
+                self.log(tr_format!(
+                    "«{}» — взял с NetEase ({}).",
+                    "«{}» — downloaded from NetEase ({}).",
                     want.display(),
                     if cookie.is_some() {
                         tr("резерв MUSIC_U", "MUSIC_U fallback")
@@ -3363,7 +4386,10 @@ impl Downloader {
                     url: format!("netease:{}", want.display()),
                 })
             }
-            Ok(false) => fail(tr("на шлюзах NetEase lossless не нашёлся", "lossless not found on NetEase gateways")),
+            Ok(false) => fail(tr(
+                "на шлюзах NetEase lossless не нашёлся",
+                "lossless not found on NetEase gateways",
+            )),
             Err(e) => fail(e),
         }
     }
@@ -3374,7 +4400,10 @@ impl Downloader {
         let _ = std::fs::create_dir_all(dir);
         let dst = dir.join(format!("{}.flac", track_stem(want, name)));
         let Some(token) = crate::zvuk_dl::token_of(&self.s).map(str::to_string) else {
-            return fail(tr("нужен токен «Звука» (Настройки → Аккаунты → Звук)", "«Zvuk» token needed (settings → accounts → zvuk)"));
+            return fail(tr(
+                "нужен токен «Звука» (Настройки → Аккаунты → Звук)",
+                "«Zvuk» token needed (settings → accounts → zvuk)",
+            ));
         };
         // Трек из каталога «Звука» — прямой id, замена не нужна.
         let id = want
@@ -3391,7 +4420,11 @@ impl Downloader {
         };
         match crate::zvuk_dl::download(&token, &q, id.as_deref(), &dst, &|m| self.log(m)) {
             Ok(true) => {
-                self.log(tr_format!("«{}» — взял со Звука (flac).", "«{}» — downloaded from Zvuk (FLAC).", want.display()));
+                self.log(tr_format!(
+                    "«{}» — взял со Звука (flac).",
+                    "«{}» — downloaded from Zvuk (FLAC).",
+                    want.display()
+                ));
                 Ok(Got {
                     path: dst,
                     from: tr("Звук", "Zvuk").into(),
@@ -3401,7 +4434,10 @@ impl Downloader {
                     },
                 })
             }
-            Ok(false) => fail(tr("на «Звуке» FLAC недоступен (нет подписки или прав)", "on «Zvuk» FLAC unavailable (no subscription or permissions)")),
+            Ok(false) => fail(tr(
+                "на «Звуке» FLAC недоступен (нет подписки или прав)",
+                "on «Zvuk» FLAC unavailable (no subscription or permissions)",
+            )),
             Err(e) => fail(e),
         }
     }
@@ -3417,7 +4453,11 @@ impl Downloader {
         candidate: &Path,
     ) -> Option<f32> {
         if !sample.is_resolved() {
-            self.p.message = tr_format!("Беру образец звука: {}", "fetching audio preview: {}", want.display());
+            self.p.message = tr_format!(
+                "Беру образец звука: {}",
+                "fetching audio preview: {}",
+                want.display()
+            );
             self.emit();
             let (frames, source) = self.build_reference_frames(want);
             sample.set_with_source(frames, source);
@@ -3425,7 +4465,11 @@ impl Downloader {
         if sample.frames().is_none() {
             return None;
         }
-        self.p.message = tr_format!("Сверяю по звуку: {}", "checking audio match: {}", want.display());
+        self.p.message = tr_format!(
+            "Сверяю по звуку: {}",
+            "checking audio match: {}",
+            want.display()
+        );
         self.emit();
         sample.compare_candidate(candidate)
     }
@@ -3458,7 +4502,7 @@ impl Downloader {
                 // «…не совпал с оригиналом (сходство 40%, эталон Deezer) — ищу дальше.»
                 // Ярлык читается ПОСЛЕ сверки: на первом кандидате эталон строится
                 // прямо внутри `reference_similarity` — до вызова его ещё нет.
-                self.log(tr_format!("«{}»: на {label} нашёлся трек, но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.", "«{}»: found a track on {label}, but the audio didn't match the original (similarity {:.0}%{}) — still looking.",
+                self.log(tr_format!("«{}» — {label}: нашёлся трек, но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.", "«{}»: found a track on {label}, but the audio didn't match the original (similarity {:.0}%{}) — still looking.",
                     want.display(),
                     sim * 100.0,
                     sample
@@ -3468,7 +4512,11 @@ impl Downloader {
                 ));
                 let _ = std::fs::remove_file(p);
                 let _ = std::fs::remove_file(p.with_extension("lrc"));
-                Err(tr("нашлись похожие, но звук не совпал с оригиналом", "found similar tracks, but the audio didn't match the original").into())
+                Err(tr(
+                    "нашлись похожие, но звук не совпал с оригиналом",
+                    "found similar tracks, but the audio didn't match the original",
+                )
+                .into())
             }
             Some(sim) => {
                 // «…, звук совпал с оригиналом на 95% (эталон Deezer)»
@@ -3476,7 +4524,9 @@ impl Downloader {
                     .source()
                     .map(|s| format!(" ({s})"))
                     .unwrap_or_default();
-                Ok(tr_format!(", звук совпал с оригиналом на {:.0}%{}", ", audio matched the original at {:.0}%{}",
+                Ok(tr_format!(
+                    ", звук совпал с оригиналом на {:.0}%{}",
+                    ", audio matched the original at {:.0}%{}",
                     sim * 100.0,
                     mark
                 ))
@@ -3511,15 +4561,20 @@ impl Downloader {
             }
         });
         let owner = self.asked.clone();
+        let search_timeout =
+            super::music_step_remaining().unwrap_or(std::time::Duration::from_secs(240));
         let result = crate::p2p::block_on(async {
-            match kind {
-                "soulseek" => crate::p2p::stream_soulseek(query, token.clone(), &owner).await,
-                _ => crate::p2p::stream_tracker_track(query, token.clone(), &owner).await,
-            }
+            tokio::time::timeout(search_timeout, async {
+                match kind {
+                    "soulseek" => crate::p2p::stream_soulseek(query, token.clone(), &owner).await,
+                    _ => crate::p2p::stream_tracker_track(query, token.clone(), &owner).await,
+                }
+            })
+            .await
         });
         let streamed = match result {
-            Ok(stream) => stream,
-            Err(e) => {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
                 token.cancel();
                 let _ = watcher.join();
                 return Err(if e.is_cancelled() {
@@ -3527,6 +4582,11 @@ impl Downloader {
                 } else {
                     DlError::Failed(e.to_string())
                 });
+            }
+            Err(_) => {
+                token.cancel();
+                let _ = watcher.join();
+                return fail(tr("время источника вышло", "source time budget expired"));
             }
         };
         let crate::p2p::StreamedAudio {
@@ -3542,12 +4602,6 @@ impl Downloader {
         let total = stream.size;
         // Длительность секции для прогресса: out_time против INDEX-границ трека.
         let section_total = section.and_then(|s| s.end_sec.map(|end| (end - s.start_sec).max(0.0)));
-        // Обложка для вшивания — только у секции (целый FLAC сохраняется как есть).
-        let cover = if section.is_some() {
-            self.p2p_cover_file(want)
-        } else {
-            None
-        };
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -3564,8 +4618,12 @@ impl Downloader {
                         stream.url.clone(),
                         "-map".into(),
                         "0:a:0".into(),
+                        "-map".into(),
+                        "0:v:disp:attached_pic?".into(),
                         "-c:a".into(),
                         "flac".into(),
+                        "-c:v".into(),
+                        "copy".into(),
                         "-compression_level".into(),
                         "5".into(),
                         "-f".into(),
@@ -3577,7 +4635,11 @@ impl Downloader {
                         stream.url.clone(),
                         "-map".into(),
                         "0:a:0".into(),
+                        "-map".into(),
+                        "0:v:disp:attached_pic?".into(),
                         "-c:a".into(),
+                        "copy".into(),
+                        "-c:v".into(),
                         "copy".into(),
                         "-f".into(),
                         "flac".into(),
@@ -3595,7 +4657,14 @@ impl Downloader {
                     "-i".into(),
                     stream.url.clone(),
                 ]);
-                args.extend(["-map".into(), "0:a:0".into()]);
+                args.extend([
+                    "-map".into(),
+                    "0:a:0".into(),
+                    "-map".into(),
+                    "0:v:disp:attached_pic?".into(),
+                    "-c:v".into(),
+                    "copy".into(),
+                ]);
                 if let Some(dur) = section_total {
                     args.extend(["-t".into(), format!("{dur:.3}")]);
                 }
@@ -3609,17 +4678,6 @@ impl Downloader {
                     if !value.is_empty() {
                         args.extend(["-metadata".into(), format!("{key}={value}")]);
                     }
-                }
-                if let Some(cover) = &cover {
-                    args.extend(["-i".into(), cover.to_string_lossy().into_owned()]);
-                    args.extend([
-                        "-map".into(),
-                        "1:v:0".into(),
-                        "-c:v:0".into(),
-                        "copy".into(),
-                        "-disposition:v:0".into(),
-                        "attached_pic".into(),
-                    ]);
                 }
             }
         }
@@ -3664,28 +4722,36 @@ impl Downloader {
                 }
             },
         );
-        // Сначала закрываем HTTP и останавливаем writer, затем очищаем именно этот источник.
-        crate::p2p::block_on(stream.close());
+        // Сначала останавливаем writer и закрываем HTTP, затем очищаем именно этот источник.
         token.cancel();
+        crate::p2p::block_on(async {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), stream.close()).await;
+        });
         let _ = watcher.join();
+        let cleanup = || {
+            crate::p2p::block_on(async {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    crate::p2p::cleanup_locator(&locator),
+                )
+                .await;
+            });
+        };
         let (ok, code) = match ffmpeg {
             Ok(done) => done,
             Err(e) => {
-                if let Some(cover) = &cover {
-                    let _ = std::fs::remove_file(cover);
-                }
                 let _ = std::fs::remove_file(&destination);
                 return Err(e);
             }
         };
-        if let Some(cover) = &cover {
-            let _ = std::fs::remove_file(cover);
-        }
         if !ok {
             let _ = std::fs::remove_file(&destination);
-            crate::p2p::block_on(crate::p2p::cleanup_locator(&locator));
+            cleanup();
             return fail(if last_ffmpeg_error.is_empty() {
-                tr_format!("FFmpeg завершился с кодом {code:?}", "FFmpeg exited with code {code:?}")
+                tr_format!(
+                    "FFmpeg завершился с кодом {code:?}",
+                    "FFmpeg exited with code {code:?}"
+                )
             } else {
                 last_ffmpeg_error
             });
@@ -3698,21 +4764,22 @@ impl Downloader {
             .unwrap_or(false);
         if !valid_flac {
             let _ = std::fs::remove_file(&destination);
-            crate::p2p::block_on(crate::p2p::cleanup_locator(&locator));
-            return fail(tr("FFmpeg не создал корректный FLAC-файл", "FFmpeg didn't produce a valid FLAC file"));
+            cleanup();
+            return fail(tr(
+                "FFmpeg не создал корректный FLAC-файл",
+                "FFmpeg didn't produce a valid FLAC file",
+            ));
         }
-        crate::p2p::block_on(crate::p2p::cleanup_locator(&locator));
-        let label = if kind == "soulseek" {
-            "Soulseek"
-        } else {
-            tr("трекерах", "trackers")
-        };
-        self.log(tr_format!("«{}» — взял на {label} ({source_description}).", "«{}» — downloaded from {label} ({source_description}).",
+        cleanup();
+        let location = crate::i18n::music_source_location(kind);
+        self.log(tr_format!(
+            "«{}» — взял {location} ({source_description}).",
+            "«{}» — downloaded {location} ({source_description}).",
             want.display()
         ));
         Ok(Got {
             path: destination,
-            from: label.to_string(),
+            from: crate::i18n::music_source_label(kind).into(),
             url: format!("{kind}:{}", query.text()),
         })
     }
@@ -3726,26 +4793,37 @@ impl Downloader {
         dir: &Path,
         name: Option<&str>,
         strict: bool,
+        lossy_only: bool,
     ) -> R<Got> {
-        self.p.message = tr_format!("Беру с Яндекса: {}", "downloading from Yandex: {}", want.display());
+        self.p.message = tr_format!(
+            "Беру с Яндекса: {}",
+            "downloading from Yandex: {}",
+            want.display()
+        );
         self.emit();
         // strict — lossless-пресет на первом проходе: Яндекс отдаёт FLAC или трек пропускается.
         let fmt = self.audio_format();
         let strict_flac = fmt == "flac" || (strict && fmt == "best");
-        let lossless = strict_flac || fmt == "best";
+        let lossless = !lossy_only && (strict_flac || fmt == "best");
         let (url, codec) = crate::yandex_acc::file_url(id, lossless).map_err(DlError::Failed)?;
         // Строгий проход («flac») берёт только lossless-потоки; «как есть» берёт нативный поток как есть
         // (FLAC, а если lossless у трека нет — mp3/aac).
         let codec_format = if strict_flac { "flac" } else { fmt.as_str() };
-        if !yandex_codec_ok(codec_format, &codec) {
-            return fail(tr_format!("Яндекс отдал {codec}, а нужен lossless — ищу настоящий FLAC дальше.", "Yandex returned {codec}, need lossless — still looking for genuine FLAC."
+        if (lossy_only && crate::yandex_acc::is_flac_codec(&codec))
+            || !yandex_codec_ok(codec_format, &codec)
+        {
+            return fail(tr_format!(
+                "Яндекс отдал {codec}, а нужен lossless — ищу настоящий FLAC дальше.",
+                "Yandex returned {codec}, need lossless — still looking for genuine FLAC."
             ));
         }
         let info = self.music_info(&url)?;
         let p = self.music_download(info, want, num, dir, name, false)?;
         // flac-mp4: FLAC в контейнере MP4 — пересобрать в обычный .flac без перекодирования.
         let p = self.flac_mp4_remux(&p)?;
-        self.log(tr_format!("«{}» — взял с Яндекс Музыки ({codec}).", "«{}» — downloaded from Yandex Music ({codec}).",
+        self.log(tr_format!(
+            "«{}» — взял с Яндекс Музыки ({codec}).",
+            "«{}» — downloaded from Yandex Music ({codec}).",
             want.display()
         ));
         Ok(Got {
@@ -3773,15 +4851,25 @@ impl Downloader {
             return Ok(src.to_path_buf()); // обычный aac/m4a — не трогаем
         }
         self.check_cancel()?;
-        self.p.message = tr_format!("Собираю FLAC из MP4: {}", "extracting FLAC from MP4: {}", src.display());
+        self.p.message = tr_format!(
+            "Собираю FLAC из MP4: {}",
+            "extracting FLAC from MP4: {}",
+            src.display()
+        );
         self.emit();
         match flac_mp4_remux_file(&crate::appinfo::tool("ffmpeg"), src) {
             Ok(dst) => {
-                self.log(tr_format!("FLAC из MP4 собран: {}", "extracted FLAC from MP4: {}", dst.display()));
+                self.log(tr_format!(
+                    "FLAC из MP4 собран: {}",
+                    "extracted FLAC from MP4: {}",
+                    dst.display()
+                ));
                 Ok(dst)
             }
             Err(m) => {
-                self.log(tr_format!("FLAC из MP4 собрать не удалось ({m}) — файл оставлен как есть.", "couldn't extract FLAC from MP4 ({m}) — kept the original file."
+                self.log(tr_format!(
+                    "FLAC из MP4 собрать не удалось ({m}) — файл оставлен как есть.",
+                    "couldn't extract FLAC from MP4 ({m}) — kept the original file."
                 ));
                 Ok(src.to_path_buf())
             }
@@ -3790,9 +4878,31 @@ impl Downloader {
 
     /// Спектральная проверка lossless-кандидата (настройка «отсеивать фейковый flac»).
     /// false — файл выброшен (удалён, причина в журнале); true — проверки не было или файл настоящий.
-    fn anti_fake_ok(&mut self, p: &Path, want: &Track, source: &str) -> bool {
+    fn check_source_spectrum(
+        &mut self,
+        p: &Path,
+        want: &Track,
+        label: &str,
+        ledger: &TrackLedger,
+        kind: &str,
+        reject_unreadable: bool,
+    ) -> bool {
+        let verdict = self.anti_fake_check(p, want, label, reject_unreadable);
+        if !self.cancel.is_cancelled() {
+            ledger.record_spectrum(kind, &verdict);
+        }
+        verdict.accepted(reject_unreadable)
+    }
+
+    fn anti_fake_check(
+        &mut self,
+        p: &Path,
+        want: &Track,
+        source: &str,
+        reject_unreadable: bool,
+    ) -> TournamentAudioVerdict {
         if !self.anti_fake_on() {
-            return true;
+            return TournamentAudioVerdict::NotChecked;
         }
         // Формат «flac» — проверяем любой lossless-файл, «как есть» — только .flac;
         // lossy (mp3/m4a/opus) спектром не судят, там срез и так есть.
@@ -3806,25 +4916,44 @@ impl Downloader {
             _ => false,
         };
         if !applies {
-            return true;
+            return TournamentAudioVerdict::NotChecked;
         }
-        self.p.message = tr_format!("Проверяю спектр: {}", "checking spectrum: {}", want.display());
+        self.p.message = tr_format!(
+            "Проверяю спектр: {}",
+            "checking spectrum: {}",
+            want.display()
+        );
         self.emit();
-        match crate::media::is_authentic_lossless(&crate::appinfo::tool("ffmpeg"), p) {
-            Ok(true) => true,
-            Ok(false) => {
-                self.log(tr_format!("пропуск фейкового FLAC (апскейл из lossy): {source}", "skipping fake lossless (upscaled from lossy): {source}"
+        let verdict = classify_tournament_audio(crate::media::is_authentic_lossless(
+            &crate::appinfo::tool("ffmpeg"),
+            p,
+        ));
+        match &verdict {
+            TournamentAudioVerdict::Fake => {
+                self.log(tr_format!(
+                    "пропуск фейкового FLAC (апскейл из lossy): {source}",
+                    "skipping fake lossless (upscaled from lossy): {source}"
                 ));
                 let _ = std::fs::remove_file(p);
                 let _ = std::fs::remove_file(p.with_extension("lrc"));
-                false
             }
-            Err(m) => {
-                self.log(tr_format!("Проверку спектра не удалось сделать ({m}) — оставляю файл.", "spectrum check failed ({m}) — keeping the file."
+            TournamentAudioVerdict::Unreadable(m) if reject_unreadable => {
+                self.log(tr_format!(
+                    "не удалось прочитать аудио при спектральной проверке ({m}): {source}",
+                    "couldn't read audio during spectrum check ({m}): {source}"
                 ));
-                true
+                let _ = std::fs::remove_file(p);
+                let _ = std::fs::remove_file(p.with_extension("lrc"));
             }
+            TournamentAudioVerdict::Unreadable(m) => {
+                self.log(tr_format!(
+                    "Проверку спектра не удалось сделать ({m}) — оставляю файл.",
+                    "spectrum check failed ({m}) — keeping the file."
+                ));
+            }
+            TournamentAudioVerdict::Genuine | TournamentAudioVerdict::NotChecked => {}
         }
+        verdict
     }
 
     /// Скачанный `.wav` при формате «flac» перекодируется через ffmpeg в чистый FLAC —
@@ -3842,7 +4971,11 @@ impl Downloader {
         }
         self.check_cancel()?;
         let dst = src.with_extension("flac");
-        self.p.message = tr_format!("Перекодирую WAV → FLAC: {}", "converting WAV → FLAC: {}", src.display());
+        self.p.message = tr_format!(
+            "Перекодирую WAV → FLAC: {}",
+            "converting WAV → FLAC: {}",
+            src.display()
+        );
         self.emit();
         let out = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
             .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
@@ -3850,7 +4983,12 @@ impl Downloader {
             .args(["-c:a", "flac", "-compression_level", "5"])
             .arg(&dst)
             .output()
-            .map_err(|e| DlError::Failed(tr_format!("ffmpeg не запустился: {e}", "couldn't start ffmpeg: {e}")))?;
+            .map_err(|e| {
+                DlError::Failed(tr_format!(
+                    "ffmpeg не запустился: {e}",
+                    "couldn't start ffmpeg: {e}"
+                ))
+            })?;
         let size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
         if !out.status.success() || size == 0 {
             let _ = std::fs::remove_file(&dst);
@@ -3861,7 +4999,9 @@ impl Downloader {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            return fail(tr_format!("WAV → FLAC: ffmpeg не перекодировал{}", "WAV → FLAC: ffmpeg couldn't convert{}",
+            return fail(tr_format!(
+                "WAV → FLAC: ffmpeg не перекодировал{}",
+                "WAV → FLAC: ffmpeg couldn't convert{}",
                 if err.is_empty() {
                     String::new()
                 } else {
@@ -3870,182 +5010,189 @@ impl Downloader {
             ));
         }
         let _ = std::fs::remove_file(src);
-        self.log(tr_format!("Перекодировал WAV → FLAC: {}", "converted WAV → FLAC: {}", dst.display()));
+        self.log(tr_format!(
+            "Перекодировал WAV → FLAC: {}",
+            "converted WAV → FLAC: {}",
+            dst.display()
+        ));
         Ok(dst)
     }
 
-    /// Пост-обработка файла прямого источника (Internet Archive, KHInsider, Bandcamp,
-    /// WAV→FLAC): теги через ffmpeg со стрим-копированием аудио (`-c:a copy`), обложка,
-    /// `.lrc`. Никогда не роняет скачивание: любая ошибка — только строка в журнал,
-    /// файл остаётся как есть. Имя файла не меняется (архив и переиспользование треков).
-    fn tag_direct_file(&mut self, path: &Path, want: &Track, num: usize, from: &str) {
-        if self.check_cancel().is_err() {
+    /// Общая постобработка только принятого победителя: заполнение недостающей
+    /// метаинформации, обложка, теги и текст. Все этапы best-effort.
+    fn finalize_music_track(&mut self, path: &Path, want: &mut Track, _num: usize, from: &str) {
+        if self.check_cancel().is_err() || !path.is_file() {
             return;
         }
-        // Тегировать имеет смысл только аудиоконтейнеры; файла мог уже не быть
-        // (проверка спектра удалила его — например, WAV из раздачи с lossy-источником).
+        let mut cover_path = None;
+        {
+            let _metadata_step =
+                super::MusicStep::new(&self.cancel, std::time::Duration::from_secs(20));
+            music::enrich_metadata(want, &self.cancel.flag, |url| {
+                if self.cancel.is_cancelled() {
+                    return false;
+                }
+                let root = music::music_root(&self.s).join(".parts");
+                let _ = std::fs::create_dir_all(&root);
+                let Ok(response) = crate::http::get(url)
+                    .connect_timeout(2)
+                    .timeout(4)
+                    .send_limited(12 * 1024 * 1024)
+                else {
+                    return false;
+                };
+                if !(200..300).contains(&response.status) || response.body.is_empty() {
+                    return false;
+                }
+                let bytes = response.body;
+                let ext = if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+                    "jpg"
+                } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    "png"
+                } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                    "webp"
+                } else {
+                    return false;
+                };
+                let cover = root.join(format!("cover-{}.{}", rand_u64(), ext));
+                if std::fs::write(&cover, &bytes).is_err() {
+                    let _ = std::fs::remove_file(&cover);
+                    return false;
+                }
+                cover_path = Some(cover);
+                true
+            });
+        }
+
+        let lyrics = {
+            let _lyrics_step =
+                super::MusicStep::new(&self.cancel, std::time::Duration::from_secs(7));
+            if self.lyrics_on() && !want.title.is_empty() && !self.cancel.is_cancelled() {
+                let found = music::lrclib(want);
+                if found.is_none() {
+                    crate::netease_gw::lyrics_lrc(want, Some(&self.s.netease_music_u))
+                        .map(|lrc| (Some(lrc.clone()), Some(lrc_to_plain(&lrc))))
+                } else {
+                    found.map(|(synced, plain)| {
+                        let plain = plain.or_else(|| synced.as_deref().map(lrc_to_plain));
+                        (synced, plain)
+                    })
+                }
+            } else {
+                None
+            }
+        };
+        let plain_lyrics = lyrics
+            .as_ref()
+            .and_then(|(_, plain)| plain.as_deref())
+            .filter(|text| !text.trim().is_empty());
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if !["flac", "mp3", "m4a", "ogg", "opus", "wav"].contains(&ext.as_str()) || !path.is_file()
-        {
-            return;
-        }
-        // Обложка трека или альбома: скачивается во временный файл и вшивается отдельным
-        // входом ffmpeg; нет ссылки или скачать не удалось — только теги.
-        let mut cover: Option<PathBuf> = None;
-        if let Some(url) = want
-            .cover
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-        {
-            let dir = music::music_root(&self.s).join(".parts");
-            let _ = std::fs::create_dir_all(&dir);
-            let file = dir.join(format!("cover-{}.jpg", rand_u64()));
-            match music::download_to(url, &file) {
-                Ok(()) => cover = Some(file),
-                Err(e) => self.log(tr_format!("{from}: обложку скачать не удалось ({e}) — без неё.", "{from}: couldn't download cover art ({e}) — continuing without it."
-                )),
-            }
-        }
-        let tmp = path.with_extension(format!("vgdtag.{ext}"));
-        let args = tag_ffmpeg_args(path, &tmp, cover.as_deref(), want, num);
-        self.p.message = tr_format!("Вшиваю теги: {}", "embedding tags: {}", want.display());
-        self.emit();
-        let ran = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
-            .args(&args)
-            .output();
-        let ok = match &ran {
-            Ok(o) => {
-                o.status.success() && std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) > 0
-            }
-            Err(_) => false,
-        };
-        if ok {
-            // Готовый файл поверх исходного (имя то же — архив не ломается).
-            std::fs::rename(&tmp, path).unwrap_or_else(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                self.log(tr_format!("{from}: теги вписаны, но файл не заменить ({e}).", "{from}: tags written, but couldn't replace the file ({e})."));
-            });
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-            let err = match ran {
-                Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
-                Err(e) => e.to_string(),
-            };
-            let err = err
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("");
-            self.log(tr_format!("{from}: теги вписать не удалось{} — файл оставлен как есть.", "{from}: couldn't write tags{} — kept the original file.",
-                if err.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({err})")
+        if ["flac", "mp3", "m4a", "ogg", "opus", "wav"].contains(&ext.as_str()) {
+            let cover = cover_path.as_deref().filter(|p| p.is_file());
+            let tmp = path.with_extension(format!("vgdtag-{}.{}", rand_u64(), ext));
+            let run_tag = |cover: Option<&Path>, tmp: &Path| {
+                let mut args = crate::media::tag_ffmpeg_args(path, tmp, cover, want);
+                if let Some(lyrics) = plain_lyrics {
+                    if let Some(output) = args.pop() {
+                        args.extend(["-metadata".into(), format!("lyrics={lyrics}"), output]);
+                    }
                 }
-            ));
-        }
-        if let Some(c) = &cover {
-            let _ = std::fs::remove_file(c);
-        }
-        // Текст песни: сначала LRCLIB, иначе — NetEase (как в music_download).
-        if self.lyrics_on() && !want.title.is_empty() {
-            let mut synced = music::lrclib(want).and_then(|(s, _)| s);
-            if synced.is_none() {
-                synced = crate::netease_gw::lyrics_lrc(want, Some(&self.s.netease_music_u));
+                let mut cmd = crate::appinfo::command(crate::appinfo::tool("ffmpeg"));
+                cmd.args(args);
+                crate::media::command_output(
+                    &mut cmd,
+                    super::music_step_remaining().unwrap_or(std::time::Duration::from_secs(40)),
+                    Some(&self.cancel.flag),
+                )
+            };
+            if !self.cancel.is_cancelled() {
+                match run_tag(cover, &tmp) {
+                    Ok(out)
+                        if out.status.success()
+                            && std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) > 0 =>
+                    {
+                        if let Err(e) = std::fs::rename(&tmp, path) {
+                            let _ = std::fs::remove_file(&tmp);
+                            self.log(tr_format!(
+                                "{from}: теги вписаны, но файл не заменить ({e}).",
+                                "{from}: tags written, but couldn't replace the file ({e})."
+                            ));
+                        }
+                    }
+                    _ if cover.is_some() && !self.cancel.is_cancelled() => {
+                        let _ = std::fs::remove_file(&tmp);
+                        // External artwork can be rejected by some muxers; retry tags
+                        // without it so an embedded donor picture is retained.
+                        if let Ok(out) = run_tag(None, &tmp) {
+                            if out.status.success()
+                                && std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) > 0
+                            {
+                                if std::fs::rename(&tmp, path).is_err() {
+                                    let _ = std::fs::remove_file(&tmp);
+                                }
+                            } else {
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(&tmp);
+                        self.log(tr_format!(
+                            "{from}: теги вписать не удалось — файл оставлен как есть.",
+                            "{from}: couldn't write tags — kept the original file."
+                        ));
+                    }
+                }
             }
+        }
+
+        if let Some((synced, plain)) = lyrics {
             if let Some(lrc) = synced.filter(|l| !l.trim().is_empty()) {
                 let _ = std::fs::write(path.with_extension("lrc"), &lrc);
-                self.log(tr_format!("{from}: текст песни найден (.lrc рядом).", "{from}: lyrics found (.lrc saved alongside track)."));
+                self.log(tr_format!(
+                    "{from}: текст песни найден (.lrc рядом).",
+                    "{from}: lyrics found (.lrc saved alongside track)."
+                ));
+            } else if let Some(plain) = plain.filter(|s| !s.trim().is_empty()) {
+                // Plain lyrics retain their old embedded-tag behavior; don't create
+                // a timestamp-free .lrc sidecar.
+                self.log(tr_format!(
+                    "{from}: текст песни найден.",
+                    "{from}: lyrics found."
+                ));
+                let _ = plain;
             }
         }
-    }
-
-    /// У скачанного FLAC (любой источник: NetEase, Soulseek, P2P, IA) пустые базовые
-    /// Vorbis-теги TITLE/ARTIST — дописать из `Track` со стрим-копированием (`-c:a copy`).
-    /// Номер трека (и альбом) не трогаются: настоящий номер в альбоме неизвестен —
-    /// порядковый индекс плейлиста им быть не должен. Ошибки — только журнал.
-    fn ensure_flac_tags(&mut self, path: &Path, want: &Track, from: &str) {
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        if ext != "flac" || !path.is_file() {
-            return;
-        }
-        let tags = flac_base_tags(path);
-        let empty = |v: Option<&String>| v.map_or(true, |v| v.trim().is_empty());
-        let need_title = empty(tags.get("title"));
-        let need_artist = empty(tags.get("artist"));
-        if !need_title && !need_artist {
-            return;
-        }
-        self.p.message = tr_format!("Дописываю теги: {}", "filling in tags: {}", want.display());
-        self.emit();
-        let tmp = path.with_extension("vgdtag.flac");
-        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]
-            .map(String::from)
-            .to_vec();
-        args.push(path.to_string_lossy().into_owned());
-        args.extend(["-map".into(), "0:a".into(), "-c:a".into(), "copy".into()]);
-        // Дописываем только пустое: непустой тег файла не перезаписывается.
-        if need_title && !want.title.trim().is_empty() {
-            args.extend(["-metadata".into(), format!("title={}", want.title.trim())]);
-        }
-        if need_artist && !want.artist.trim().is_empty() {
-            args.extend(["-metadata".into(), format!("artist={}", want.artist.trim())]);
-        }
-        args.push(tmp.to_string_lossy().into_owned());
-        let ran = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
-            .args(&args)
-            .output();
-        let ok = match &ran {
-            Ok(o) => {
-                o.status.success() && std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) > 0
-            }
-            Err(_) => false,
-        };
-        if ok {
-            std::fs::rename(&tmp, path).unwrap_or_else(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                self.log(tr_format!("{from}: теги дописаны, но файл не заменить ({e}).", "{from}: filled in tags, but couldn't replace the file ({e})."));
-            });
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-            self.log(tr_format!("{from}: пустые теги дописать не удалось — файл оставлен как есть.", "{from}: couldn't fill in missing tags — kept the original file."
-            ));
+        if let Some(cover) = cover_path {
+            let _ = std::fs::remove_file(cover);
         }
     }
 
     /// Поиск: (ссылка, название) лучших совпадений.
-    fn music_search(
-        &mut self,
-        kind: &str,
-        q: &str,
-    ) -> R<Vec<(String, String, String, Option<f64>)>> {
+    fn music_search(&mut self, kind: &str, q: &str) -> R<CatalogSearch> {
         if kind == "audius" {
-            return music::audius_search(q).map_err(DlError::Failed);
+            return music::audius_search(q)
+                .map(|hits| CatalogSearch::new(hits, false))
+                .map_err(DlError::Failed);
         }
         if kind == "yandex" {
-            return crate::yandex_acc::search(q)
-                .map(|v| {
-                    v.into_iter()
-                        .map(|(id, title, artist, dur)| {
-                            (format!("yandexid:{id}"), title, artist, dur)
-                        })
-                        .collect()
-                })
-                .map_err(DlError::Failed);
+            return search_yandex_catalog(q);
         }
         if kind == "vk" {
             return crate::vk::search(q, 8)
                 .map(|v| {
-                    v.into_iter()
+                    let hits = v
+                        .into_iter()
                         .map(|h| (h.url, h.title, h.artist, h.duration))
-                        .collect()
+                        .collect();
+                    // The WebView adapters can filter entries without playable
+                    // URLs; an empty filtered list doesn't prove absence.
+                    CatalogSearch::new(hits, false)
                 })
                 .map_err(DlError::Failed);
         }
@@ -4083,8 +5230,11 @@ impl Downloader {
             );
         }
         let v = super::parse_json(&r.stdout)?;
-        Ok(v.get("entries")
-            .and_then(Value::as_array)
+        let entries = v.get("entries").and_then(Value::as_array);
+        // Empty *playlist response*, not an unrelated or malformed JSON
+        // object, a filtered list, or a partial response with yt-dlp errors.
+        let empty = r.errors.is_empty() && entries.is_some_and(Vec::is_empty);
+        let candidates = entries
             .into_iter()
             .flatten()
             .filter_map(|e| {
@@ -4098,7 +5248,8 @@ impl Downloader {
                     )
                 })
             })
-            .collect())
+            .collect();
+        Ok(CatalogSearch::new(candidates, empty))
     }
 
     /// Только название, автор, длительность — даже у защищённого (DRM) трека, который не скачать.
@@ -4140,16 +5291,16 @@ impl Downloader {
                     Err(DlError::Failed(m)) => m,
                     Err(c) => return Err(c),
                 },
-                Ok(r) => r
-                    .errors
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| tr("yt-dlp завершился с ошибкой", "yt-dlp exited with an error").into()),
+                Ok(r) => r.errors.last().cloned().unwrap_or_else(|| {
+                    tr("yt-dlp завершился с ошибкой", "yt-dlp exited with an error").into()
+                }),
                 Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
                 Err(DlError::Failed(m)) => m,
                 Err(c) => return Err(c),
             };
-            self.log(tr_format!("С вашим аккаунтом не открылось ({}) — пробую без входа.", "couldn't access with your account ({}) — trying without signing in.",
+            self.log(tr_format!(
+                "С вашим аккаунтом не открылось ({}) — пробую без входа.",
+                "couldn't access with your account ({}) — trying without signing in.",
                 first_line(&err)
             ));
         }
@@ -4171,7 +5322,7 @@ impl Downloader {
         &mut self,
         mut info: Value,
         t: &Track,
-        num: usize,
+        _num: usize,
         dir: &Path,
         prefix: Option<&str>,
         keep_original: bool,
@@ -4201,49 +5352,15 @@ impl Downloader {
         if !t.album.is_empty() {
             info["album"] = json!(t.album);
         }
-        info["track_number"] = json!(num);
-        // Текст песни (LRCLIB): yt-dlp сам впишет поле meta_lyrics в тег файла (--embed-metadata).
-        let mut synced_lyrics = None;
-        if self.lyrics_on() {
-            self.p.message = tr_format!("Ищу текст: {}", "looking up lyrics: {}", t.display());
-            self.emit();
-            let found = music::lrclib(t);
-            if let Some((synced, plain)) = &found {
-                let text = plain
-                    .clone()
-                    .unwrap_or_else(|| lrc_to_plain(synced.as_deref().unwrap_or("")));
-                if !text.trim().is_empty() {
-                    info["meta_lyrics"] = json!(text);
-                    self.log(tr_format!("Текст песни найден{}", "lyrics found{}",
-                        if synced.is_some() {
-                            tr(" (с таймингом — .lrc рядом)", "(synced — .lrc saved alongside track)")
-                        } else {
-                            ""
-                        }
-                    ));
-                }
-                synced_lyrics = synced.clone();
-            }
-            // LRCLIB не нашёл — запасной текст с NetEase (метки времени в миллисекундах).
-            if found.is_none() {
-                if let Some(lrc) = crate::netease_gw::lyrics_lrc(t, Some(&self.s.netease_music_u)) {
-                    info["meta_lyrics"] = json!(lrc_to_plain(&lrc));
-                    self.log(tr("Текст песни найден на NetEase (с таймингом — .lrc рядом)", "lyrics found on NetEase (synced — .lrc saved alongside track)"));
-                    synced_lyrics = Some(lrc);
-                }
-            }
-        }
-        if let Some(c) = &t.cover {
-            // Квадратная обложка альбома из Spotify/Яндекса вместо кадра из видео.
-            info["thumbnails"] = json!([{ "url": c, "id": "cover", "preference": 100 }]);
-            info["thumbnail"] = json!(c);
-        }
+        // Yt-dlp keeps its native thumbnail fallback. Catalog art and lyrics are
+        // resolved once, only after this file wins the source tournament.
         let root = music::music_root(&self.s);
         let parts = root.join(".parts");
         crate::appinfo::hidden_dir(&parts);
         let json_path = parts.join(format!("music-{}.json", rand_u64()));
-        std::fs::write(&json_path, serde_json::to_vec(&info).unwrap_or_default())
-            .map_err(|e| DlError::Failed(tr_format!("временный файл: {e}", "temporary file: {e}")))?;
+        std::fs::write(&json_path, serde_json::to_vec(&info).unwrap_or_default()).map_err(|e| {
+            DlError::Failed(tr_format!("временный файл: {e}", "temporary file: {e}"))
+        })?;
         let mut args: Vec<String> = vec![
             "--load-info-json".into(), json_path.to_string_lossy().into_owned(),
             "-f".into(), account.as_ref().map(|(k, _)| account_format(k)).unwrap_or("bestaudio/best").into(), "-x".into(),
@@ -4305,21 +5422,14 @@ impl Downloader {
         let _ = std::fs::remove_file(&json_path);
         let r = r?;
         if !r.ok {
-            return fail(
-                r.errors
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| tr("yt-dlp завершился с ошибкой", "yt-dlp exited with an error").into()),
-            );
+            return fail(r.errors.last().cloned().unwrap_or_else(|| {
+                tr("yt-dlp завершился с ошибкой", "yt-dlp exited with an error").into()
+            }));
         }
         match final_path {
             Some(p) if Path::new(&p).exists() => {
                 self.log(tr_format!("Трек: {}", "track: {}", p));
                 let path = PathBuf::from(p);
-                if let Some(lrc) = &synced_lyrics {
-                    // .lrc рядом — для плееров с бегущим текстом
-                    let _ = std::fs::write(path.with_extension("lrc"), lrc);
-                }
                 Ok(path)
             }
             _ => fail(
@@ -4386,11 +5496,11 @@ impl Downloader {
                 self.bench_ytdlp_source(want, source, dir, num, phases)
             }
             "deezer" => self.bench_direct(dir, phases, |me| {
-                me.music_deezer_track(want, dir, None)
+                me.music_deezer_track(want, dir, None, None, false)
                     .map_err(bench_dl_string)
             }),
             "hires" => self.bench_direct(dir, phases, |me| {
-                me.music_hires_track(want, dir, None)
+                me.music_hires_track(want, dir, None, &mut std::collections::HashSet::new())
                     .map_err(bench_dl_string)
             }),
             "netease" => self.bench_direct(dir, phases, |me| {
@@ -4402,15 +5512,16 @@ impl Downloader {
                     .map_err(bench_dl_string)
             }),
             "khinsider" => self.bench_direct(dir, phases, |me| {
-                me.music_khinsider_track(want, num, dir, None)
+                me.music_khinsider_track(want, num, dir, None, None)
                     .map_err(bench_dl_string)
             }),
             "ia" => self.bench_direct(dir, phases, |me| {
-                me.music_ia_track(want, num, dir, None, 10)
+                me.music_ia_track(want, num, dir, None, 10, None)
                     .map_err(bench_dl_string)
             }),
             "bandcamp" => self.bench_direct(dir, phases, |me| {
-                me.music_bandcamp_track(want, num, dir, None)
+                let mut bc = me.bandcamp_route();
+                me.music_bandcamp_track(want, num, dir, None, None, &mut bc)
                     .map_err(bench_dl_string)
             }),
             "hitmoz" => self.bench_direct(dir, phases, |me| {
@@ -4438,8 +5549,13 @@ impl Downloader {
                 })
             }
             #[cfg(not(feature = "p2p"))]
-            "soulseek" | "trackers" => Err(tr("P2P нет в этой сборке", "P2P unavailable in this build").into()),
-            other => Err(tr_format!("неизвестный источник «{other}»", "unknown source «{other}»")),
+            "soulseek" | "trackers" => {
+                Err(tr("P2P нет в этой сборке", "P2P unavailable in this build").into())
+            }
+            other => Err(tr_format!(
+                "неизвестный источник «{other}»",
+                "unknown source «{other}»"
+            )),
         }
     }
 
@@ -4504,7 +5620,7 @@ impl Downloader {
         num: usize,
         phases: &mut crate::bench::PhaseTimings,
     ) -> Result<crate::bench::BenchAttempt, String> {
-        let label = source_label(kind);
+        let label = crate::i18n::music_source_label(kind);
         let artist1 = want
             .artist
             .split(',')
@@ -4525,11 +5641,12 @@ impl Downloader {
         }
         let mut last_err = tr("ничего похожего не нашлось", "no match found").to_string();
         for q in &queries {
-            self.p.message = tr_format!("Ищу на {label}: {}", "searching {label}: {}", want.display());
+            self.p.message =
+                tr_format!("Ищу: {label} — {}", "searching {label}: {}", want.display());
             self.emit();
             let t0 = std::time::Instant::now();
             let cands = match self.music_search(kind, q) {
-                Ok(c) => c,
+                Ok(search) => search.candidates,
                 Err(e) => {
                     phases.add_search(t0.elapsed());
                     last_err = bench_dl_string(e);
@@ -4556,7 +5673,10 @@ impl Downloader {
                         match resolved {
                             Ok((u, codec)) => {
                                 if !yandex_codec_ok(&self.audio_format(), &codec) {
-                                    last_err = tr_format!("Яндекс отдал {codec}, а нужен lossless", "Yandex returned {codec}, need lossless");
+                                    last_err = tr_format!(
+                                        "Яндекс отдал {codec}, а нужен lossless",
+                                        "Yandex returned {codec}, need lossless"
+                                    );
                                     continue;
                                 }
                                 u
@@ -4590,7 +5710,11 @@ impl Downloader {
                 if kind == "yandex" {
                     if let (Some(a), Some(b)) = (want.duration, cd) {
                         if (a - b).abs() > 4.0 {
-                            last_err = tr("на Яндексе длительность файла не совпала", "Yandex file duration mismatch").into();
+                            last_err = tr(
+                                "на Яндексе длительность файла не совпала",
+                                "Yandex file duration mismatch",
+                            )
+                            .into();
                             continue;
                         }
                     }
@@ -4634,10 +5758,13 @@ impl Downloader {
     fn run_hires_tournament(
         &mut self,
         t: &Track,
-        want: &Track,
+        want: &mut Track,
         num: usize,
         dir: &Path,
         name: Option<&str>,
+        dead_hosts: &mut std::collections::HashSet<String>,
+        ledger: &TrackLedger,
+        bc: &mut BandcampRoute,
     ) -> R<Got> {
         let mut sample = if self.fingerprint_on() {
             crate::fingerprint::ReferenceCache::new()
@@ -4648,6 +5775,12 @@ impl Downloader {
         // Все кандидаты турнира — под RAII-guard: любой ранний выход (отмена, ошибка
         // сети, паника) убирает скачанное и не оставляет полугигабайтный мусор.
         let mut tmps = TmpFiles::default();
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return fail(tr_format!(
+                "не удалось создать папку загрузки: {e}",
+                "couldn't create download directory: {e}"
+            ));
+        }
         let drop_candidate = |g: &Got| {
             let _ = std::fs::remove_file(&g.path);
             let _ = std::fs::remove_file(g.path.with_extension("lrc"));
@@ -4657,36 +5790,63 @@ impl Downloader {
         // трекеры выше Яндекс/Звук и для кириллицы.
         let region = crate::music::detect_track_region(&want.artist, &want.title);
         let uncensored = self.prefer_uncensored_on();
-        for kind in high_order_region(
-            hires_order(&self.s),
-            region,
-            uncensored,
-            true,
-        ) {
+        let mut order = high_order_region(hires_order(&self.s), region, uncensored, true);
+        // После региональной перестановки: подтверждённый коллекцией купленный
+        // трек/альбом поднимает bandcamp на 0, остальной порядок турнира цел.
+        self.bandcamp_load(bc);
+        {
+            let active = self.bandcamp_active();
+            let mut fetch = |url: &str, timeout: u64| {
+                crate::bandcamp_dl::fetch_tralbum_fast(url, active, timeout, &|m| self.log(m))
+            };
+            bc.promote(
+                &mut order,
+                MusicPreset::HiRes,
+                self.s.custom_source_priority,
+                true,
+                want,
+                &mut fetch,
+            );
+        }
+        for kind in order {
+            self.check_cancel()?;
             if best.as_ref().is_some_and(|(r, _, _)| *r >= 4) {
                 break; // ранний выход: честный 24-bit/96 уже есть и верифицирован
             }
-            let label = source_label(kind);
-            // Ранг ≥2 уже есть: источники, которые почти всегда отдают 16/44.1,
-            // больше не тратим — остались только шансы на ранг 4.
-            if best.as_ref().is_some_and(|(r, _, _)| *r >= 2)
-                && matches!(kind, "deezer" | "yandex" | "bandcamp")
-            {
-                self.cascade(kind, "skipped", tr("у турнира уже есть кандидат не хуже", "shootout already has an equal or better candidate"));
+            let label = crate::i18n::music_source_label(kind);
+            if self.ledger_skips(ledger, kind, true, best.as_ref().map(|(rank, _, _)| *rank)) {
                 continue;
             }
-            self.p.message = tr_format!("Турнир Hi-Res, {label}: {}", "Hi-Res shootout, {label}: {}", want.display());
+            self.p.message = tr_format!(
+                "Турнир Hi-Res, {label}: {}",
+                "Hi-Res shootout, {label}: {}",
+                want.display()
+            );
             self.emit();
-            match self.try_hires_source(kind, want, num, dir, name, &mut sample) {
-                Ok(g) => {
-                    tmps.track(&g.path);
-                    let q = hires_quality(&g.path).unwrap_or(crate::media::AudioQuality {
-                        bit_depth: 0,
-                        sample_rate: 0,
-                        padded: false,
-                        upsampled: false,
-                    });
+            let stage_dir = match create_hires_stage_dir(dir, kind) {
+                Ok(path) => path,
+                Err(e) => {
+                self.log(tr_format!("не удалось создать временную папку турнира: {e}", "couldn't create shootout staging directory: {e}"));
+                self.cascade(kind, "failed", first_line(&e.to_string()));
+                continue;
+                }
+            };
+            tmps.track_dir(&stage_dir);
+            match self.try_hires_source(
+                kind,
+                want,
+                num,
+                &stage_dir,
+                name,
+                &mut sample,
+                dead_hosts,
+                ledger,
+                bc,
+            ) {
+                Ok((g, q)) => {
+                    self.check_cancel()?;
                     let rank = crate::media::hires_rank(&q);
+                    ledger.record_quality(kind, rank);
                     let text = crate::media::hires_quality_text(&q);
                     let beaten = best.as_ref().is_some_and(|(r, _, _)| *r >= rank);
                     if beaten {
@@ -4694,25 +5854,32 @@ impl Downloader {
                         self.log(tr_format!("«{}»: {label} — {text} (ранг {rank}), но уже есть кандидат ранга {keep} — удаляю.", "«{}»: {label} — {text} (rank {rank}), already have rank {keep} — deleting this copy.",
                             want.display()
                         ));
-                        self.cascade(kind, "failed", tr_format!("качество ниже: {text}", "lower quality: {text}"));
+                        self.cascade(
+                            kind,
+                            "failed",
+                            tr_format!("качество ниже: {text}", "lower quality: {text}"),
+                        );
                         drop_candidate(&g);
-                        tmps.release(&g.path);
                         continue;
                     }
                     if let Some((_, old, _)) = best.take() {
                         drop_candidate(&old);
-                        tmps.release(&old.path);
                     }
-                    self.log(tr_format!("«{}»: {label} — {text} (ранг {rank}) — лучший кандидат пока.", "«{}»: {label} — {text} (rank {rank}) — best candidate so far.",
+                    self.log(tr_format!(
+                        "«{}»: {label} — {text} (ранг {rank}) — лучший кандидат пока.",
+                        "«{}»: {label} — {text} (rank {rank}) — best candidate so far.",
                         want.display()
                     ));
-                    self.cascade(kind, "ok", tr_format!("кандидат: {text}", "candidate: {text}"));
+                    self.cascade(
+                        kind,
+                        "ok",
+                        tr_format!("кандидат: {text}", "candidate: {text}"),
+                    );
                     best = Some((rank, g, text));
                 }
                 Err(DlError::Cancelled(m)) => {
                     if let Some((_, old, _)) = best.take() {
                         drop_candidate(&old);
-                        tmps.release(&old.path);
                     }
                     return Err(DlError::Cancelled(m));
                 }
@@ -4720,7 +5887,6 @@ impl Downloader {
                     if is_network_error(&m) && !self.net_source_down(kind, label, &m) {
                         if let Some((_, old, _)) = best.take() {
                             drop_candidate(&old);
-                            tmps.release(&old.path);
                         }
                         return fail(m);
                     }
@@ -4730,9 +5896,21 @@ impl Downloader {
             }
         }
         match best {
-            Some((_, g, text)) => {
-                tmps.release(&g.path);
-                self.log(tr_format!("«{}» — победил в турнире Hi-Res: {} ({text}).", "«{}» — Hi-Res shootout winner: {} ({text}).",
+            Some((_, mut g, text)) => {
+                match promote_hires_winner(&g.path, dir) {
+                    Ok((path, sidecar_warning)) => {
+                        g.path = path;
+                        if let Some(warning) = sidecar_warning {
+                            self.log(warning);
+                        }
+                    }
+                    Err(e) => {
+                        return fail(tr_format!("не удалось сохранить победителя турнира: {e}", "couldn't promote shootout winner: {e}"));
+                    }
+                }
+                self.log(tr_format!(
+                    "«{}» — победил в турнире Hi-Res: {} ({text}).",
+                    "«{}» — Hi-Res shootout winner: {} ({text}).",
                     want.display(),
                     g.from
                 ));
@@ -4748,7 +5926,7 @@ impl Downloader {
                     );
                     let region = crate::music::detect_track_region(&want.artist, &want.title);
                     let order = lossy_order_for(&self.s, region);
-                    self.run_cascade(t, want, num, dir, name, &order, false, &mut sample)
+                    self.run_cascade(t, want, num, dir, name, &order, false, &mut sample, dead_hosts, ledger, bc)
                 }
             },
         }
@@ -4759,16 +5937,25 @@ impl Downloader {
     /// в турнире собирает до 20 кандидатов.
     fn try_hires_source(
         &mut self,
-        kind: &str,
+        kind: &'static str,
         want: &Track,
         num: usize,
         dir: &Path,
         name: Option<&str>,
         sample: &mut crate::fingerprint::ReferenceCache,
-    ) -> R<Got> {
-        let label = source_label(kind);
+        dead_hosts: &mut std::collections::HashSet<String>,
+        ledger: &TrackLedger,
+        bc: &mut BandcampRoute,
+    ) -> R<(Got, crate::media::AudioQuality)> {
+        let _step = super::MusicStep::new(&self.cancel, std::time::Duration::from_secs(240));
+        let label = crate::i18n::music_source_label(kind);
+        let spectrum = SourceSpectrum {
+            ledger,
+            kind,
+            tournament: true,
+        };
         let _ = std::fs::create_dir_all(dir);
-        match kind {
+        let g = match kind {
             // Яндекс: кандидаты с кодеком FLAC — остальные не турнирные.
             "yandex" => {
                 let base = format!(
@@ -4778,8 +5965,17 @@ impl Downloader {
                 )
                 .trim()
                 .to_string();
-                let cands = self.music_search("yandex", &base)?;
-                for (url, title, uploader, dur) in cands.into_iter().take(4) {
+                let search = self.music_search(kind, &base)?;
+                let mut catalog = CatalogChecks::default();
+                catalog.observe(search.reply);
+                spectrum.finish_catalog(catalog, self);
+                let mut last =
+                    String::from(tr("на Яндексе FLAC не нашёлся", "FLAC not found on Yandex"));
+                for (url, title, uploader, dur) in search.candidates.into_iter().take(4) {
+                    self.check_cancel()?;
+                    if super::music_step_remaining().is_some_and(|left| left.is_zero()) {
+                        break;
+                    }
                     let Some(id) = url.strip_prefix("yandexid:") else {
                         continue;
                     };
@@ -4794,18 +5990,18 @@ impl Downloader {
                     let info = self.music_info(&u)?;
                     let p = self.music_download(info, want, num, dir, name, false)?;
                     let p = self.flac_mp4_remux(&p)?;
-                    if !self.anti_fake_ok(&p, want, label) {
-                        continue;
-                    }
-                    self.sample_check(sample, want, &p, label)
-                        .map_err(DlError::Failed)?;
-                    return Ok(Got {
+                    let g = Got {
                         path: p,
                         from: label.into(),
                         url: u,
-                    });
+                    };
+                    match self.verify_hires_candidate(g, want, spectrum, sample, false) {
+                        Ok(verified) => return Ok(verified),
+                        Err(DlError::Failed(reason)) => last = reason,
+                        Err(e) => return Err(e),
+                    }
                 }
-                fail(tr("на Яндексе FLAC не нашёлся", "FLAC not found on Yandex"))
+                return fail(last);
             }
             // P2P: один вызов движка; Soulseek — широкое окно и до 20 кандидатов.
             #[cfg(feature = "p2p")]
@@ -4823,82 +6019,87 @@ impl Downloader {
                     duration: want.duration.map(std::time::Duration::from_secs_f64),
                     limit: if kind == "soulseek" { 20 } else { 4 },
                 };
-                let g = self.music_p2p_track(&query, want, dir, name, kind)?;
-                if !self.anti_fake_ok(&g.path, want, label) {
-                    return fail(tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy"));
-                }
-                self.sample_check(sample, want, &g.path, label)
-                    .map_err(DlError::Failed)?;
-                Ok(g)
+                self.music_p2p_track(&query, want, dir, name, kind)?
             }
             #[cfg(not(feature = "p2p"))]
-            "soulseek" | "trackers" => fail(tr("P2P нет в этой сборке", "P2P unavailable in this build")),
+            "soulseek" | "trackers" => {
+                return fail(tr("P2P нет в этой сборке", "P2P unavailable in this build"));
+            }
             // Прямые FLAC-источники: поиск и скачивание внутри своих функций.
-            "deezer" => {
-                let g = self.music_deezer_track(want, dir, name)?;
-                if !self.anti_fake_ok(&g.path, want, label) {
-                    return fail(tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy"));
-                }
-                self.sample_check(sample, want, &g.path, label)
-                    .map_err(DlError::Failed)?;
-                Ok(g)
+            "deezer" => self.music_deezer_track(want, dir, name, Some(spectrum), false)?,
+            "hires" => self.music_hires_track(want, dir, name, dead_hosts)?,
+            "netease" => self.music_netease_track(want, dir, name)?,
+            "zvuk" => self.music_zvuk_track(want, dir, name)?,
+            "bandcamp" => self.music_bandcamp_track(want, num, dir, name, Some(spectrum), bc)?,
+            "ia" => self.music_ia_track(want, num, dir, name, 25, Some(spectrum))?,
+            "khinsider" => self.music_khinsider_track(want, num, dir, name, Some(spectrum))?,
+            other => {
+                return fail(tr_format!(
+                    "неизвестный источник турнира «{other}»",
+                    "unknown shootout source «{other}»"
+                ));
             }
-            "hires" => {
-                let g = self.music_hires_track(want, dir, name)?;
-                if !self.anti_fake_ok(&g.path, want, label) {
-                    return fail(tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy"));
-                }
-                self.sample_check(sample, want, &g.path, label)
-                    .map_err(DlError::Failed)?;
-                Ok(g)
-            }
-            "netease" => {
-                let g = self.music_netease_track(want, dir, name)?;
-                if !self.anti_fake_ok(&g.path, want, label) {
-                    return fail(tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy"));
-                }
-                self.sample_check(sample, want, &g.path, label)
-                    .map_err(DlError::Failed)?;
-                Ok(g)
-            }
-            "zvuk" => {
-                let g = self.music_zvuk_track(want, dir, name)?;
-                if !self.anti_fake_ok(&g.path, want, label) {
-                    return fail(tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy"));
-                }
-                self.sample_check(sample, want, &g.path, label)
-                    .map_err(DlError::Failed)?;
-                Ok(g)
-            }
-            "bandcamp" => {
-                let g = self.music_bandcamp_track(want, num, dir, name)?;
-                if !self.anti_fake_ok(&g.path, want, label) {
-                    return fail(tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy"));
-                }
-                self.sample_check(sample, want, &g.path, label)
-                    .map_err(DlError::Failed)?;
-                Ok(g)
-            }
-            "ia" => {
-                let g = self.music_ia_track(want, num, dir, name, 25)?;
-                if !self.anti_fake_ok(&g.path, want, label) {
-                    return fail(tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy"));
-                }
-                self.sample_check(sample, want, &g.path, label)
-                    .map_err(DlError::Failed)?;
-                Ok(g)
-            }
-            "khinsider" => {
-                let g = self.music_khinsider_track(want, num, dir, name)?;
-                if !self.anti_fake_ok(&g.path, want, label) {
-                    return fail(tr("нашёлся flac, но пережат из lossy", "found FLAC, but it was upscaled from lossy"));
-                }
-                self.sample_check(sample, want, &g.path, label)
-                    .map_err(DlError::Failed)?;
-                Ok(g)
-            }
-            other => fail(tr_format!("неизвестный источник турнира «{other}»", "unknown shootout source «{other}»")),
+        };
+        let spectrum_checked = matches!(kind, "deezer" | "bandcamp" | "ia" | "khinsider");
+        self.verify_hires_candidate(g, want, spectrum, sample, spectrum_checked)
+    }
+
+    fn verify_hires_candidate(
+        &mut self,
+        g: Got,
+        want: &Track,
+        spectrum: SourceSpectrum<'_>,
+        sample: &mut crate::fingerprint::ReferenceCache,
+        spectrum_checked: bool,
+    ) -> R<(Got, crate::media::AudioQuality)> {
+        self.check_cancel()?;
+        if !spectrum_checked && !spectrum.accept(self, want, &g) {
+            return fail(spectrum_rejected());
         }
+        let label = crate::i18n::music_source_label(spectrum.kind);
+        self.sample_check(sample, want, &g.path, label)
+            .map_err(DlError::Failed)?;
+        let Some(quality) = hires_quality(&g.path) else {
+            self.log(tr_format!(
+                "«{}»: {label} — файл не удалось прочитать как аудио, удаляю.",
+                "«{}»: {label} — audio file is unreadable, deleting it.",
+                want.display()
+            ));
+            let _ = std::fs::remove_file(&g.path);
+            let _ = std::fs::remove_file(g.path.with_extension("lrc"));
+            return fail(tr("файл не читается", "audio file is unreadable"));
+        };
+        Ok((g, quality))
+    }
+}
+
+fn spectrum_rejected() -> &'static str {
+    tr("поиск не удался", "search failed")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TournamentAudioVerdict {
+    NotChecked,
+    Genuine,
+    Fake,
+    Unreadable(String),
+}
+
+impl TournamentAudioVerdict {
+    fn accepted(&self, reject_unreadable: bool) -> bool {
+        match self {
+            Self::NotChecked | Self::Genuine => true,
+            Self::Fake => false,
+            Self::Unreadable(_) => !reject_unreadable,
+        }
+    }
+}
+
+fn classify_tournament_audio(result: Result<bool, String>) -> TournamentAudioVerdict {
+    match result {
+        Ok(true) => TournamentAudioVerdict::Genuine,
+        Ok(false) => TournamentAudioVerdict::Fake,
+        Err(cause) => TournamentAudioVerdict::Unreadable(cause),
     }
 }
 
@@ -4940,60 +6141,34 @@ fn account_quality(key: &str, info: &Value) -> Option<String> {
     let abr = info.get("abr").and_then(Value::as_f64).unwrap_or(0.0);
     match key {
         "youtube" if id == "141" => Some("YouTube Music Premium — AAC 256 kbps".into()),
-        "soundcloud" if id == "download" => Some(tr("SoundCloud — оригинальный файл автора", "SoundCloud — original file from the creator").into()),
+        "soundcloud" if id == "download" => Some(
+            tr(
+                "SoundCloud — оригинальный файл автора",
+                "SoundCloud — original file from the creator",
+            )
+            .into(),
+        ),
         "soundcloud" if abr >= 250.0 => Some("SoundCloud Go+ — AAC 256 kbps".into()),
         _ => None,
     }
 }
 
-/// Аргументы ffmpeg для вшивания тегов и обложки со стрим-копированием аудио
-/// (`-c:a copy` — звук не перекодируется). Обложка — отдельным входом (перекодируется
-/// в mjpeg, чтобы подошёл любой формат картинки); `num > 0` — номер трека.
+/// Legacy test adapter for the shared media arguments. Playlist indexes are
+/// deliberately not converted into track numbers.
+#[cfg(test)]
 fn tag_ffmpeg_args(
     src: &Path,
     tmp: &Path,
     cover: Option<&Path>,
     t: &Track,
-    num: usize,
+    _num: usize,
 ) -> Vec<String> {
-    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]
-        .map(String::from)
-        .to_vec();
-    args.push(src.to_string_lossy().into_owned());
-    if let Some(c) = cover {
-        args.extend(["-i".into(), c.to_string_lossy().into_owned()]);
-    }
-    args.extend(["-map".into(), "0:a".into()]);
-    if cover.is_some() {
-        args.extend([
-            "-map".into(),
-            "1:v".into(),
-            "-c:v".into(),
-            "mjpeg".into(),
-            "-disposition:v:0".into(),
-            "attached_pic".into(),
-        ]);
-    }
-    args.extend(["-c:a".into(), "copy".into()]);
-    for (key, value) in [
-        ("artist", t.artist.trim()),
-        ("title", t.title.trim()),
-        ("album", t.album.trim()),
-    ] {
-        if !value.is_empty() {
-            args.extend(["-metadata".into(), format!("{key}={value}")]);
-        }
-    }
-    // Номер трека (тег track_number) — только когда он известен.
-    if num > 0 {
-        args.extend(["-metadata".into(), format!("track={num}")]);
-    }
-    args.push(tmp.to_string_lossy().into_owned());
-    args
+    crate::media::tag_ffmpeg_args(src, tmp, cover, t)
 }
 
 /// Базовые Vorbis-теги FLAC по выводу `ffmpeg -i` (строки вида «    title  : …»).
 /// Пусто/отсутствует — тега нет или он пустой.
+#[cfg(test)]
 fn flac_base_tags(path: &Path) -> std::collections::HashMap<String, String> {
     let out = crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
         .args(["-hide_banner", "-nostdin", "-i"])
@@ -5038,8 +6213,7 @@ fn lossy_order(s: &crate::settings::Settings) -> Vec<&'static str> {
     ["yandex", "vk", "hitmoz", "soundcloud", "youtube", "ytmusic"]
         .into_iter()
         .filter(|k| {
-            crate::accounts::active(s, k)
-                || matches!(*k, "hitmoz" | "soundcloud" | "youtube")
+            crate::accounts::active(s, k) || matches!(*k, "hitmoz" | "soundcloud" | "youtube")
         })
         .collect()
 }
@@ -5049,7 +6223,10 @@ fn lossy_order(s: &crate::settings::Settings) -> Vec<&'static str> {
 /// нет — перестановка честный no-op), vk следом за ним; CJK — netease наверх,
 /// если участвует (в lossy его нет — no-op, код остаётся честным на будущее).
 /// `Global` — прежний порядок.
-fn lossy_order_for(s: &crate::settings::Settings, region: crate::music::TrackRegion) -> Vec<&'static str> {
+fn lossy_order_for(
+    s: &crate::settings::Settings,
+    region: crate::music::TrackRegion,
+) -> Vec<&'static str> {
     let mut out = lossy_order(s);
     match region {
         crate::music::TrackRegion::Cyrillic => {
@@ -5262,22 +6439,71 @@ fn hires_order_steps(
 fn hires_quality(path: &Path) -> Option<crate::media::AudioQuality> {
     let probe = crate::bench::probe_downloaded(path);
     // lossy (без заявленной разрядности) — турниру не участник.
-    if probe.declared_bit_depth == 0 {
+    if probe.declared_bit_depth == 0 || probe.sample_rate_hz == 0 || probe.actual_duration_s <= 0.0 {
         return None;
     }
     let dur = probe.actual_duration_s;
-    let (bit_depth, padded) = crate::media::decode_s32_middle(path, dur)
-        .map(|s| crate::media::effective_bit_depth(&s, probe.declared_bit_depth))
-        .unwrap_or((probe.declared_bit_depth, false));
-    let upsampled = crate::media::decode_f32_middle(path, dur)
-        .map(|s| crate::media::is_upsampled_hires(&s, probe.sample_rate_hz))
-        .unwrap_or(false);
+    // A genuinely short/quiet file can lack enough samples for a useful spectral
+    // verdict; retain its declared quality. A failed decode of a normal window is
+    // not evidence that the candidate is readable.
+    let (bit_depth, padded) = match crate::media::decode_s32_middle(path, dur) {
+        Some(samples) if !samples.is_empty() => {
+            crate::media::effective_bit_depth(&samples, probe.declared_bit_depth)
+        }
+        _ if dur < 1.0 => (probe.declared_bit_depth, false),
+        _ => return None,
+    };
+    let upsampled = match crate::media::decode_f32_middle(path, dur) {
+        Some(s) if !s.is_empty() => crate::media::is_upsampled_hires(&s, probe.sample_rate_hz),
+        _ if dur < 1.0 => false,
+        _ => return None,
+    };
     Some(crate::media::AudioQuality {
         bit_depth,
         sample_rate: probe.sample_rate_hz,
         padded,
         upsampled,
     })
+}
+
+fn promote_hires_winner(
+    source: &Path,
+    output_dir: &Path,
+) -> Result<(PathBuf, Option<String>), String> {
+    let name = source.file_name().ok_or_else(|| "winner has no filename".to_string())?;
+    let target = output_dir.join(name);
+    std::fs::rename(source, &target).map_err(|e| e.to_string())?;
+    let from_lrc = source.with_extension("lrc");
+    let to_lrc = target.with_extension("lrc");
+    let warning = if from_lrc.is_file() {
+        std::fs::rename(&from_lrc, &to_lrc)
+            .err()
+            .map(|e| tr_format!(
+                "победитель сохранён, но текст песни не перемещён: {e}",
+                "winner was saved, but lyrics could not be moved: {e}"
+            ))
+    } else {
+        None
+    };
+    Ok((target, warning))
+}
+
+fn create_hires_stage_dir(output_dir: &Path, source: &str) -> std::io::Result<PathBuf> {
+    static NEXT_STAGE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    loop {
+        let stage = output_dir.join(format!(
+            ".vgd-hires-{}-{}-{}",
+            std::process::id(),
+            NEXT_STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            safe_name(source, 24)
+        ));
+        match std::fs::create_dir(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 trait IfEmptyElse {
@@ -5436,7 +6662,10 @@ mod tests {
     fn region_reorders_lossy_cascade() {
         let s = Settings::default();
         // Global — прежний порядок (старые тесты и вызовы не ломаются).
-        assert_eq!(lossy_order_for(&s, crate::music::TrackRegion::Global), lossy_order(&s));
+        assert_eq!(
+            lossy_order_for(&s, crate::music::TrackRegion::Global),
+            lossy_order(&s)
+        );
         // Кириллица: hitmoz (16-й источник) после yandex — без аккаунтов первым.
         let o = lossy_order_for(&s, crate::music::TrackRegion::Cyrillic);
         assert_eq!(o, vec!["hitmoz", "soundcloud", "youtube"]);
@@ -5712,6 +6941,22 @@ mod tests {
     }
 
     #[test]
+    fn cascade_suppresses_only_identical_consecutive_attempts() {
+        let mut dl = Downloader::new(
+            crate::settings::Settings::default(),
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(|_| {}),
+        );
+        dl.cascade("youtube", "failed", "timeout\nextra detail");
+        dl.cascade("youtube", "failed", "timeout\nanother detail");
+        assert_eq!(dl.p.cascade.len(), 1);
+        dl.cascade("youtube", "skipped", "timeout");
+        dl.cascade("youtube", "failed", "timeout");
+        assert_eq!(dl.p.cascade.len(), 3);
+        assert_eq!(dl.p.cascade[0].reason, "timeout");
+    }
+
+    #[test]
     fn archived_track_with_audio_is_present() {
         let dir = TestDir::new("present");
         let archive = dir.0.join(ARCHIVE);
@@ -5845,6 +7090,50 @@ mod tests {
         assert!(winner.exists());
     }
 
+    #[test]
+    fn hires_staging_promotion_keeps_selected_candidate_and_lyrics() {
+        let root = std::env::temp_dir().join(format!(
+            "vgd-hires-stage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let a = root.join("source-a");
+        let b = root.join("source-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let selected = a.join("song.flac");
+        let rejected = b.join("song.flac");
+        std::fs::write(root.join("song.flac"), b"previous file").unwrap();
+        std::fs::write(&selected, b"selected winner").unwrap();
+        std::fs::write(selected.with_extension("lrc"), b"winner lyrics").unwrap();
+        std::fs::write(&rejected, b"later candidate").unwrap();
+        let (final_path, warning) = promote_hires_winner(&selected, &root).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"selected winner");
+        assert_eq!(std::fs::read(final_path.with_extension("lrc")).unwrap(), b"winner lyrics");
+        assert_eq!(std::fs::read(rejected).unwrap(), b"later candidate");
+        let no_lrc_source = a.join("without-lyrics.flac");
+        std::fs::write(&no_lrc_source, b"audio").unwrap();
+        let existing_lrc = root.join("without-lyrics.lrc");
+        std::fs::write(&existing_lrc, b"user lyrics").unwrap();
+        let (_, warning) = promote_hires_winner(&no_lrc_source, &root).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(std::fs::read(existing_lrc).unwrap(), b"user lyrics");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hires_unreadable_audio_verdict_preserves_error_cause() {
+        assert_eq!(
+            classify_tournament_audio(Err("ffmpeg couldn't read the audio".into())),
+            TournamentAudioVerdict::Unreadable("ffmpeg couldn't read the audio".into())
+        );
+        assert_eq!(
+            classify_tournament_audio(Ok(false)),
+            TournamentAudioVerdict::Fake
+        );
+    }
+
     /// Зачистка сиротских `.tmp`/`.part` не трогает свежие файлы (могла идти
     /// параллельная загрузка) и не задевает аудиофайлы.
     #[test]
@@ -5890,6 +7179,7 @@ mod tests {
             artist: "Artist".into(),
             title: "Title".into(),
             album: "Album".into(),
+            track_number: Some(5),
             ..Default::default()
         };
         let args = tag_ffmpeg_args(
@@ -6046,9 +7336,28 @@ mod tests {
             return; // в среде нет ffmpeg — контейнерная логика проверена выше
         }
         let dir = TestDir::new("flacmp4");
-        let gen = |path: &Path, codec: &str| {
-            let out = crate::appinfo::command(&ffmpeg)
-                .args([
+        let cover = dir.0.join("cover.jpg");
+        let cover_gen = crate::appinfo::command(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=32x32:d=1",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&cover)
+            .output()
+            .unwrap();
+        let has_cover = cover_gen.status.success();
+        let gen = |path: &Path, codec: &str, with_cover: bool| {
+            let mut cmd = crate::appinfo::command(&ffmpeg);
+            cmd.args([
                     "-hide_banner",
                     "-loglevel",
                     "error",
@@ -6058,16 +7367,24 @@ mod tests {
                     "lavfi",
                     "-i",
                     "sine=frequency=440:duration=1",
-                    "-c:a",
-                    codec,
-                ])
-                .arg(path)
-                .output()
-                .unwrap();
+                ]);
+            if with_cover {
+                cmd.args(["-i", cover.to_str().unwrap(), "-map", "0:a", "-map", "1:v"]);
+            }
+            cmd.args(["-c:a", codec]);
+            if with_cover {
+                cmd.args([
+                    "-c:v",
+                    "mjpeg",
+                    "-disposition:v:0",
+                    "attached_pic",
+                ]);
+            }
+            let out = cmd.arg(path).output().unwrap();
             out.status.success()
         };
         let mp4 = dir.0.join("track.mp4");
-        if !gen(&mp4, "flac") {
+        if !gen(&mp4, "flac", has_cover) {
             return; // сборка flac-in-mp4 не поддержана этой сборкой ffmpeg
         }
         assert!(is_flac_in_mp4("mp4", "", Some("flac")));
@@ -6075,10 +7392,23 @@ mod tests {
         assert_eq!(flac.extension().and_then(|e| e.to_str()), Some("flac"));
         let head = std::fs::read(&flac).unwrap();
         assert_eq!(&head[..4], b"fLaC");
+        if has_cover {
+            let probe = crate::appinfo::command(&ffmpeg)
+                .args(["-hide_banner", "-nostdin", "-i"])
+                .arg(&flac)
+                .output()
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&probe.stderr)
+                    .to_ascii_lowercase()
+                    .contains("(attached pic)"),
+                "FLAC remux should preserve its attached-picture stream"
+            );
+        }
         assert!(!mp4.exists(), "исходный mp4 убран после пересборки");
         // Обычный m4a с AAC — не трогается.
         let m4a = dir.0.join("song.m4a");
-        if gen(&m4a, "aac") {
+        if gen(&m4a, "aac", false) {
             let before = std::fs::read(&m4a).unwrap();
             assert_eq!(
                 flac_mp4_remux_file(&ffmpeg, &m4a).unwrap(),

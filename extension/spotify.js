@@ -51,28 +51,50 @@
    *  (p.scdn.co/mp3-preview) — эталон для сверки по звуку в программе. */
   async function embedMeta(id) {
     try {
-      const r = await fetch("/embed/track/" + id, { credentials: "omit" });
+      const r = await fetch("/embed/track/" + id, { credentials: "omit", signal: AbortSignal.timeout(4000) });
       if (!r.ok) return null;
       const m = /<script id="__NEXT_DATA__"[^>]*>([^<]+)<\/script>/.exec(await r.text());
       if (!m) return null;
       const e = JSON.parse(m[1])?.props?.pageProps?.state?.data?.entity;
       if (!e?.name) return null;
+      const album = e.album || e.albumOfTrack || {};
+      const imageSources = (value) => {
+        if (Array.isArray(value)) return value.flatMap(imageSources);
+        if (typeof value === "string") return [value];
+        return value && typeof value.url === "string" ? [value] : [];
+      };
+      const images = imageSources(e.visualIdentity?.image)
+        .concat(imageSources(e.coverArt?.sources), imageSources(album.visualIdentity?.image), imageSources(album.coverArt?.sources), imageSources(album.images));
+      images.sort((a, b) => (Number(b?.maxWidth || b?.width) || 0) - (Number(a?.maxWidth || a?.width) || 0));
+      let cover = typeof images[0] === "string" ? images[0] : images[0]?.url;
+      if (/^spotify:image:[0-9a-f]{32}(?:[0-9a-f]{8})?$/i.test(cover || "")) cover = "https://i.scdn.co/image/" + cover.split(":").pop();
+      const release = album.releaseDate || album.release_date || album.date || e.releaseDate;
+      const year = Number(/^(\d{4})/.exec(typeof release === "string" ? release : release?.isoString || release?.date || "")?.[1]);
       return {
         title: e.name,
         artist: (e.artists || []).map((a) => a.name).filter(Boolean).join(", "),
         duration: e.duration ? Math.round(e.duration / 1000) : undefined,
-        preview_url: e.audioPreview?.url?.startsWith("http") ? e.audioPreview.url : undefined,
+        album: album.name || undefined,
+        cover,
+        isrc: e.externalIds?.isrc || e.external_ids?.isrc || e.isrc || undefined,
+        year: Number.isInteger(year) && year > 0 ? year : undefined,
+        track_number: Number.isInteger(Number(e.trackNumber ?? e.track_number)) && Number(e.trackNumber ?? e.track_number) > 0
+          ? Number(e.trackNumber ?? e.track_number) : undefined,
+        preview_url: [e.audioPreview?.url, e.preview?.url, e.previewUrl, e.preview_url].find((x) => typeof x === "string" && x.startsWith("http")),
       };
     } catch {
       return null;
     }
   }
 
-  /** Дополнить трек из встраиваемого плеера, если исполнителя или отрывка не хватает. */
+  /** Дополнить недостающие поля из встраиваемого плеера, не затирая уже найденные DOM-данные. */
   async function enrich(t) {
-    if (t?.id && (!t.artist || !t.preview_url)) {
+    if (t?.id && (!t.artist || !t.album || !t.cover || !t.preview_url || !t.isrc || !t.year || !t.track_number || !t.duration)) {
       try {
-        Object.assign(t, Object.fromEntries(Object.entries((await embedMeta(t.id)) || {}).filter(([, v]) => v !== undefined)));
+        const info = await embedMeta(t.id);
+        for (const [key, value] of Object.entries(info || {})) {
+          if ((t[key] === undefined || t[key] === "") && value !== undefined && value !== "") t[key] = value;
+        }
       } catch {}
     }
     return t;
@@ -114,12 +136,15 @@
       .trim();
     const album = r.querySelector('a[href*="/album/"]');
     const albumText = album?.textContent.trim() || (cells.length >= 4 ? cells[2]?.textContent.trim() : "") || (isAlbum() ? listName() : "");
+    const image = r.querySelector('img[alt], img[src]');
+    const cover = image?.currentSrc || image?.src || "";
     return {
       idx: row ? +row.getAttribute("aria-rowindex") : 0,
       id,
       title,
       artist: linkedArtists.join(", ") || textArtists || pageArtist(),
       album: albumText,
+      cover: cover.startsWith("https://i.scdn.co/image/") ? cover : undefined,
       duration: VGD.toSeconds(rowDuration(r)?.textContent),
     };
   }

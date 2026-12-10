@@ -2,7 +2,7 @@
 //! Без параметров берутся настройки из окна программы.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -56,6 +56,11 @@ fn help(s: &Settings) -> String {
   vgd spotify              поставить кнопки «скачать» в приложение Spotify (Spicetify; совместимо со SpotX)
   vgd sync                 проверить подписки (из окна программы) и скачать новые видео —
                            удобно для Планировщика заданий Windows
+  vgd retag <файл|папка> [--dry-run] [--force]
+                           дописать недостающие обложку, альбом, год и номер
+                           трека без перекодирования звука (flac/mp3/m4a/opus)
+      --dry-run            только показать, что было бы обновлено
+      --force              перезаписать и уже существующие теги/обложку
       --music-format <ф>   музыка: best (как есть) / mp3 / m4a / flac
       --source-priority <список>  строгий порядок через запятую: vk,yandex,ytmusic,soundcloud,audius,youtube,soulseek,trackers
       --no-custom-source-priority  использовать обычный автоматический порядок источников
@@ -107,6 +112,9 @@ struct Args {
     sync: bool,
     spotify: bool,
     yandex: bool,
+    retag: bool,
+    dry_run: bool,
+    force: bool,
     help: bool,
     bench: bool,
     bench_sources: Option<String>,
@@ -150,6 +158,9 @@ fn parse() -> Result<Args, lexopt::Error> {
         sync: false,
         spotify: false,
         yandex: false,
+        retag: false,
+        dry_run: false,
+        force: false,
         bench: false,
         bench_sources: None,
         bench_format: None,
@@ -200,9 +211,12 @@ fn parse() -> Result<Args, lexopt::Error> {
             Long("no-resume") => a.bench_resume = false,
             Long("source-priority") => a.source_priority = Some(p.value()?.string()?),
             Long("no-custom-source-priority") => a.no_custom_source_priority = true,
+            Long("dry-run") => a.dry_run = true,
+            Long("force") => a.force = true,
             Value(v) if v == "sync" && a.urls.is_empty() => a.sync = true,
             Value(v) if v == "spotify" && a.urls.is_empty() => a.spotify = true,
             Value(v) if v == "yandex" && a.urls.is_empty() => a.yandex = true,
+            Value(v) if v == "retag" && a.urls.is_empty() => a.retag = true,
             Value(v) if v == "bench" && a.urls.is_empty() => a.bench = true,
             Value(v) => {
                 let v = v.string()?;
@@ -303,6 +317,19 @@ fn main() -> ExitCode {
     if a.help {
         print!("{}", help(&s));
         return ExitCode::SUCCESS;
+    }
+    if a.retag {
+        return retag_run(&a);
+    }
+    if a.dry_run || a.force {
+        eprintln!(
+            "{}",
+            tr(
+                "vgd: --dry-run/--force работают только с подкомандой retag",
+                "vgd: --dry-run/--force are only valid with the retag subcommand"
+            )
+        );
+        return ExitCode::from(2);
     }
     if a.bench {
         return bench_run(&s, &a);
@@ -626,6 +653,28 @@ fn sync(s: &mut Settings) -> ExitCode {
     }
 }
 
+/// `vgd retag <файл|папка> [--dry-run] [--force]`: дописать недостающие обложку,
+/// альбом, год и номер трека без перекодирования звука. `Settings::load` в `main`
+/// уже включил доменную политику прокси (`ProxyMode::AutoSelective`).
+fn retag_run(a: &Args) -> ExitCode {
+    let Some(root) = a.urls.first() else {
+        eprintln!(
+            "{}",
+            tr(
+                "vgd retag: укажите файл или папку",
+                "vgd retag: pass a file or directory"
+            )
+        );
+        return ExitCode::from(2);
+    };
+    // Keep the parsed path verbatim (in particular, don't canonicalize a
+    // relative path before passing it through to the shared implementation).
+    vgd::media::retag_batch(Path::new(root), a.dry_run, a.force, |line| {
+        println!("{line}");
+    });
+    ExitCode::SUCCESS
+}
+
 fn sort_existing(root: &str, yes: bool, _cookies: Option<&str>) -> ExitCode {
     let root_p = PathBuf::from(root);
     let plan = match plan_existing(&root_p, &|m| println!("{m}"), None) {
@@ -662,4 +711,22 @@ fn sort_existing(root: &str, yes: bool, _cookies: Option<&str>) -> ExitCode {
         apply_plan(&plan, &|m| println!("{m}"));
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn retag_filename_fallback_keeps_hyphens_in_title() {
+        let (n, artist, title) =
+            vgd::media::parse_filename_meta("248 - Kikuo - 愛して 愛して 愛して.flac");
+        assert_eq!(n, Some(248));
+        assert_eq!(artist, "Kikuo");
+        assert_eq!(title, "愛して 愛して 愛して");
+
+        let (n, artist, title) = vgd::media::parse_filename_meta("Artist - Title - Remix");
+        assert_eq!(n, None);
+        assert_eq!(artist, "Artist");
+        assert_eq!(title, "Title - Remix");
+    }
+
 }

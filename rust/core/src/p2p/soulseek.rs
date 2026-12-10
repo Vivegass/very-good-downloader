@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use soulseek_client::soulseek_proto::peer::{File as SlskFile, SearchResponse};
 use soulseek_client::transfer;
 use soulseek_client::{Client, Config};
+use soulseek_client::config::{ConfigBuilder, KeepAlive};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -145,6 +146,18 @@ impl WatchState {
     }
 }
 
+fn client_config(listen_port: u16) -> ConfigBuilder {
+    let keepalive = || KeepAlive::new(Duration::from_secs(8), Duration::from_secs(3), 3);
+    Config::builder()
+        .listen_port(listen_port)
+        .peer_connection(|c| c.keepalive(keepalive()).write_timeout(Duration::from_secs(15)))
+        .transfer_connection(|c| {
+            c.keepalive(keepalive())
+                .inactivity_timeout(Duration::from_secs(10))
+                .write_timeout(Duration::from_secs(15))
+        })
+}
+
 impl SoulseekProvider {
     pub async fn new(settings: &Settings, cache_dir: PathBuf) -> Result<Self, P2pError> {
         let username = settings.slsk_username.trim().to_string();
@@ -157,9 +170,7 @@ impl SoulseekProvider {
         let socks = super::resolve_p2p_socks(settings).await?;
         let (server_proxy, peer_proxy, transfer_proxy, distributed_proxy) =
             soulseek_proxy_roles(&settings.proxy_mode, socks.is_some());
-        let mut config = Config::builder()
-            .listen_port(settings.slsk_listen_port)
-            .transfer_connection(|c| c.inactivity_timeout(Duration::from_secs(10)));
+        let mut config = client_config(settings.slsk_listen_port);
         if let Some(socks) = &socks {
             // Через прокси идут только роли из `soulseek_proxy_roles`: в селективном
             // режиме это server-соединение, а peer/transfer/distributed остаются
@@ -209,15 +220,14 @@ impl SoulseekProvider {
     }
 
     async fn ensure_connected(&self, cancel: &CancellationToken) -> Result<(), P2pError> {
-        let _guard = self.connect_lock.lock().await;
+        let _guard = cancellable(self.connect_lock.lock(), cancel).await?;
         if self.client.read().await.state().is_logged_in() {
             return Ok(());
         }
         info!("connecting to Soulseek");
-        // Без фоллбэка (нет SOCKS, сервер уже через прокси, режим Direct) —
-        // один прямой вход без искусственного потолка, как раньше.
+        // Без фоллбэка (нет SOCKS, сервер уже через прокси, режим Direct) — один вход.
         let Some(fb) = &self.fallback else {
-            return match self.try_connect(cancel, None).await {
+            return match self.try_connect(cancel, PROXY_CONNECT_TIMEOUT).await {
                 Ok(()) => {
                     info!("Soulseek connected");
                     Ok(())
@@ -228,9 +238,13 @@ impl SoulseekProvider {
         // Прямой вход с коротким потолком: если сервер недоступен напрямую
         // (блокировка/DPI/фаервол), задача не должна висеть минуту — переходим
         // на server-прокси.
-        if let Ok(()) = self.try_connect(cancel, Some(DIRECT_CONNECT_TIMEOUT)).await {
-            info!("Soulseek connected");
-            return Ok(());
+        match self.try_connect(cancel, DIRECT_CONNECT_TIMEOUT).await {
+            Ok(()) => {
+                info!("Soulseek connected");
+                return Ok(());
+            }
+            Err(error) if error.is_cancelled() => return Err(error),
+            Err(_) => {}
         }
         if self.client.read().await.state().is_logged_in() {
             return Ok(()); // прямой вход всё же успел
@@ -238,14 +252,12 @@ impl SoulseekProvider {
         // Пересобираем клиента: только server-соединение через SOCKS5, пиры
         // остаются прямыми. Одна попытка.
         info!("{}", tr("Soulseek: прямой вход не удался — пробую через прокси сервера", "Soulseek: direct sign-in failed — trying the server proxy"));
-        let config = Config::builder()
-            .listen_port(fb.listen_port)
-            .transfer_connection(|c| c.inactivity_timeout(Duration::from_secs(10)))
+        let config = client_config(fb.listen_port)
             .server_connection(|c| c.proxy(slsk_proxy(&fb.socks)))
             .build()
             .map_err(|e| P2pError::Configuration(format!("Soulseek: {e}")))?;
         *self.client.write().await = Client::new(config);
-        match self.try_connect(cancel, Some(PROXY_CONNECT_TIMEOUT)).await {
+        match self.try_connect(cancel, PROXY_CONNECT_TIMEOUT).await {
             Ok(()) => {
                 info!("{}", tr("Soulseek connected (через прокси сервера)", "Soulseek connected (via server proxy)"));
                 Ok(())
@@ -255,46 +267,35 @@ impl SoulseekProvider {
                 // Прокси тоже не помог — восстанавливаем прямой клиент, чтобы
                 // следующая попытка не осталась в невалидном состоянии.
                 self.rebuild_direct_client().await;
-                self.try_connect(cancel, None).await
+                self.try_connect(cancel, PROXY_CONNECT_TIMEOUT).await
             }
         }
     }
 
-    /// Одна попытка входа на сервер (с опциональным потолком ожидания).
+    /// Одна попытка входа на сервер с общим потолком ожидания.
     async fn try_connect(
         &self,
         cancel: &CancellationToken,
-        limit: Option<Duration>,
+        limit: Duration,
     ) -> Result<(), P2pError> {
         let fut = async {
             let client = self.client.read().await;
             cancellable(client.connect(&self.username, &self.password), cancel).await
         };
-        match limit {
-            Some(t) => match tokio::time::timeout(t, fut).await {
-                Ok(Ok(Ok(()))) => Ok(()),
-                Ok(Ok(Err(e))) => Err(map_client_error(tr("Soulseek: не удалось подключиться", "Soulseek: couldn't connect"), e)),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err(P2pError::Timeout(tr_format!("Soulseek: сервер не ответил за {} с", "Soulseek: server didn't respond within {} s",
-                    t.as_secs()
-                ))),
-            },
-            None => match fut.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(map_client_error(tr("Soulseek: не удалось подключиться", "Soulseek: couldn't connect"), e)),
-                Err(e) => Err(e),
-            },
+        match tokio::time::timeout(limit, fut).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(e))) => Err(map_client_error(tr("Soulseek: не удалось подключиться", "Soulseek: couldn't connect"), e)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(P2pError::Timeout(tr_format!("Soulseek: сервер не ответил за {} с", "Soulseek: server didn't respond within {} s",
+                limit.as_secs()
+            ))),
         }
     }
 
     /// Клиент без прокси (как собран в `new`) — после неудачного фоллбэка.
     async fn rebuild_direct_client(&self) {
         if let Some(fb) = &self.fallback {
-            if let Ok(config) = Config::builder()
-                .listen_port(fb.listen_port)
-                .transfer_connection(|c| c.inactivity_timeout(Duration::from_secs(10)))
-                .build()
-            {
+            if let Ok(config) = client_config(fb.listen_port).build() {
                 *self.client.write().await = Client::new(config);
             }
         }

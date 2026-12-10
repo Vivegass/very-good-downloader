@@ -192,7 +192,7 @@ impl Pal {
 thread_local! {
     static PAL: std::cell::Cell<Pal> = std::cell::Cell::new(Pal::of(&theme::dark()));
     /// поиск по настройкам: пока Some — row() записывает сюда (группа, пункт, пояснение)
-    static SET_INDEX: std::cell::RefCell<Option<Vec<(String, String, String)>>> = const { std::cell::RefCell::new(None) };
+    static SET_INDEX: std::cell::RefCell<Option<Vec<(String, String, String, String)>>> = const { std::cell::RefCell::new(None) };
     /// группа настроек, которую сейчас рисуем
     static SET_GROUP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// пока собираем указатель — все группы открыты
@@ -435,6 +435,7 @@ enum Event {
     Queue(QEvent),
     Log(String),
     Status(String),
+    RetagDone,
     SortPlan(Vec<(PathBuf, PathBuf)>),
     YtdlpVersion(String),
     /// ссылки из браузера, Spotify или второго запуска программы; «показать окно»
@@ -662,6 +663,7 @@ struct App {
     confirm_exit: bool,
     exiting: bool,
     side_task: bool,
+    retag_in_flight: bool,
     ytdlp: String,
     logo: Option<egui::TextureHandle>,
     ctx: egui::Context,
@@ -861,6 +863,7 @@ impl App {
             confirm_exit: false,
             exiting: false,
             side_task: false,
+            retag_in_flight: false,
             ytdlp: "…".into(),
             logo,
             ctx: cc.egui_ctx.clone(),
@@ -1678,6 +1681,40 @@ impl App {
             .map(|d| d.display().to_string())
     }
 
+    /// Picker and retagging both stay off the egui thread.
+    fn retag_music(&mut self, ctx: &egui::Context) {
+        if self.retag_in_flight || self.side_task || self.busy() {
+            return;
+        }
+        self.retag_in_flight = true;
+        let music_root = vgd::music::music_root(&self.s);
+        let out_dir = PathBuf::from(&self.s.out_dir);
+        let default_out = PathBuf::from(vgd::settings::default_out());
+        let start_candidates = [
+            music_root,
+            out_dir,
+            default_out,
+        ];
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(start) = start_candidates.into_iter().find(|path| path.is_dir()) {
+                dialog = dialog.set_directory(start);
+            }
+            if let Some(root) = dialog.pick_folder() {
+                let log_tx = tx.clone();
+                let log_ctx = ctx.clone();
+                vgd::media::retag_batch(&root, false, false, |line| {
+                    let _ = log_tx.send(Event::Log(line));
+                    log_ctx.request_repaint();
+                });
+            }
+            let _ = tx.send(Event::RetagDone);
+            ctx.request_repaint();
+        });
+    }
+
     fn open_topics(&mut self) {
         self.topics_edit = Some(
             load_topics()
@@ -1775,6 +1812,9 @@ impl App {
                     Outcome::Progress(_) => {}
                 },
                 Event::Log(m) => self.add_log(m),
+                Event::RetagDone => {
+                    self.retag_in_flight = false;
+                }
                 Event::Update(e) => self.on_update_event(e),
                 Event::Catalog(q, r) => {
                     if q == self.cat.asked {
@@ -4049,7 +4089,12 @@ fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui
     let group = SET_GROUP.with(|g| g.borrow().clone());
     SET_INDEX.with(|i| {
         if let Some(v) = i.borrow_mut().as_mut() {
-            v.push((group.clone(), label.to_string(), tip.to_string()));
+            v.push((
+                group.clone(),
+                label.to_string(),
+                tip.to_string(),
+                String::new(),
+            ));
         }
     });
     let r = ui.allocate_ui_with_layout(

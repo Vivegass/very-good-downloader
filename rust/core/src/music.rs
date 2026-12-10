@@ -27,6 +27,8 @@ pub struct Track {
     pub album: String,
     /// секунды
     pub duration: Option<f64>,
+    pub year: Option<u32>,
+    pub track_number: Option<u32>,
     pub isrc: Option<String>,
     /// 30-секундный отрывок (mp3) от самого сервиса — эталон для проверки по звуку.
     /// Скачивание трека Spotify этим не является: сервис сам отдаёт короткий preview.
@@ -671,18 +673,512 @@ fn spotify_entity_track(e: &Value, id: &str) -> Option<Track> {
             })
             .unwrap_or_default(),
         title,
+        album: s(&e["albumOfTrack"], "name")
+            .if_empty(&s(e, "albumOfTrack"))
+            .if_empty(&s(&e["album"], "name")),
         duration: e["duration"].as_f64().map(|ms| ms / 1000.0),
+        year: spotify_year(e),
+        track_number: e["trackNumber"].as_u64().map(|n| n as u32),
         preview_url: e["audioPreview"]["url"]
             .as_str()
             .filter(|u| u.starts_with("http"))
             .map(String::from),
-        cover: e["coverArt"]["sources"]
-            .as_array()
-            .and_then(|a| a.first())
-            .map(|c| s(c, "url")),
+        cover: spotify_cover(e),
         key: format!("spotify:{id}"),
         ..Default::default()
     })
+}
+
+/// Retag-only query cleanup. Do not feed this into normal download matching:
+/// existing track identity and title remain authoritative for ordinary flows.
+pub(crate) fn retag_query(t: &Track) -> Track {
+    let mut q = t.clone();
+    q.artist = t
+        .artist
+        .split(|c| c == ',' || c == '&')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower_artist = q.artist.to_ascii_lowercase();
+    let feat = [" feat.", " ft."]
+        .iter()
+        .filter_map(|needle| lower_artist.find(needle))
+        .min();
+    if let Some(i) = feat {
+        q.artist.truncate(i);
+    }
+    q.artist = q.artist.trim().to_string();
+    let mut title = t.title.trim().trim_end_matches('.').trim_end().to_string();
+    loop {
+        let lower = title.to_ascii_lowercase();
+        let suffixes = [
+            "remastered",
+            "remaster",
+            "deluxe edition",
+            "expanded edition",
+            "anniversary edition",
+            "official audio",
+        ];
+        let recognized = |value: &str| {
+            let value = value.trim().trim_end_matches('.').trim();
+            let lower = value.to_ascii_lowercase();
+            lower.ends_with(" edition")
+                || suffixes.iter().any(|suffix| {
+                    lower == *suffix
+                        || lower.strip_prefix(suffix).is_some_and(|tail| {
+                            tail.trim()
+                                .trim_start_matches([' ', '-', ':'])
+                                .chars()
+                                .all(|c| c.is_ascii_digit())
+                        })
+                })
+        };
+        let mut cut = None;
+        for (open, close) in [('(', ')'), ('[', ']')] {
+            if lower.ends_with(close) {
+                if let Some(start) = lower.rfind(open) {
+                    if recognized(&title[start + 1..title.len() - 1]) {
+                        cut = Some(start);
+                    }
+                }
+            }
+        }
+        if let Some((head, tail)) = title.rsplit_once(" - ") {
+            if recognized(tail) {
+                cut = Some(head.len());
+            }
+        }
+        if let Some(end) = cut {
+            title.truncate(end);
+            title = title.trim_end_matches([' ', '.', '-', '—', '–']).to_string();
+        } else {
+            break;
+        }
+    }
+    q.title = title;
+    q
+}
+
+/// Apply retag lookup results while preserving the original track identity.
+/// Retry with simplified artist/title only after a primary miss.
+pub(crate) fn retag_enrich_with(
+    t: &mut Track,
+    mut lookup: impl FnMut(&Track) -> (Option<Track>, bool),
+) {
+    let merge = |target: &mut Track, found: Option<Track>, cover_accepted: bool| {
+        let before = (
+            target.album.clone(),
+            target.year,
+            target.track_number,
+            target.isrc.clone(),
+        );
+        if let Some(found) = found {
+            if target.album.trim().is_empty() && !found.album.trim().is_empty() {
+                target.album = found.album;
+            }
+            if target.year.is_none() {
+                target.year = found.year;
+            }
+            if target.track_number.is_none() {
+                target.track_number = found.track_number;
+            }
+            if target.isrc.is_none() {
+                target.isrc = found.isrc;
+            }
+            if cover_accepted && target.cover.is_none() {
+                target.cover = found.cover;
+            }
+        }
+        before
+            != (
+                target.album.clone(),
+                target.year,
+                target.track_number,
+                target.isrc.clone(),
+            )
+            || cover_accepted
+    };
+    let primary = t.clone();
+    let (fresh, cover) = lookup(&primary);
+    if merge(t, fresh, cover) {
+        return;
+    }
+    let fallback = retag_query(&primary);
+    if !fallback.artist.trim().is_empty()
+        && !fallback.title.trim().is_empty()
+        && (fallback.artist != primary.artist || fallback.title != primary.title)
+    {
+        let (fresh, cover) = lookup(&fallback);
+        merge(t, fresh, cover);
+    }
+}
+
+pub(crate) fn retag_enrich(
+    t: &mut Track,
+    mut accept_cover: impl FnMut(&str) -> bool,
+) {
+    retag_enrich_with(t, |query| {
+        let mut fresh = query.clone();
+        let cover_accepted = std::cell::Cell::new(false);
+        enrich_metadata(&mut fresh, &AtomicBool::new(false), |url| {
+            let accepted = accept_cover(url);
+            cover_accepted.set(accepted || cover_accepted.get());
+            accepted
+        });
+        (Some(fresh), cover_accepted.get())
+    });
+}
+
+fn spotify_cover(e: &Value) -> Option<String> {
+    let sources = e["visualIdentity"]["image"]
+        .as_array()
+        .or_else(|| e["coverArt"]["sources"].as_array())?;
+    sources
+        .iter()
+        .max_by_key(|image| {
+            image["maxWidth"]
+                .as_u64()
+                .or_else(|| image["width"].as_u64())
+                .unwrap_or(0)
+                .max(
+                    image["maxHeight"]
+                        .as_u64()
+                        .or_else(|| image["height"].as_u64())
+                        .unwrap_or(0),
+                )
+        })
+        .and_then(|image| normalize_cover(&s(image, "url")))
+}
+
+/// Fill missing catalog metadata and try cover candidates in catalog order. The
+/// callback is the caller's image validator/downloader; a cover is accepted only
+/// when it returns true. Network stages are deliberately short and never retried.
+pub fn enrich_metadata(
+    t: &mut Track,
+    cancel: &AtomicBool,
+    mut accept_cover: impl FnMut(&str) -> bool,
+) {
+    let mut seen = std::collections::HashSet::new();
+    let mut chosen_cover = None;
+    let cover_accepted = std::cell::Cell::new(false);
+    let mut consider_cover = |url: Option<String>| {
+        if cover_accepted.get() {
+            return;
+        }
+        let Some(url) = url.and_then(|u| normalize_cover(&u)) else { return };
+        if seen.insert(url.clone()) && accept_cover(&url) {
+            chosen_cover = Some(url);
+            cover_accepted.set(true);
+        }
+    };
+    // Test the already-known source first. A failed low-resolution primary stays
+    // as a tagging fallback; a new successful candidate replaces it.
+    consider_cover(t.cover.clone());
+    if !metadata_enrichment_needed(t, cover_accepted.get()) && !cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let spotify_id = spotify_track_id(t).map(str::to_string);
+    if !cancel.load(Ordering::Relaxed) {
+        if let Some(id) = spotify_id.as_deref() {
+            if let Some(html) = metadata_text(&format!("https://open.spotify.com/embed/track/{id}")) {
+                if let Some(entity) = spotify_entity_from_html(&html) {
+                    if let Some(fresh) = spotify_entity_track(&entity, id) {
+                        backfill_track(t, &fresh);
+                        if t.year.is_none() {
+                            t.year = spotify_year(&entity);
+                        }
+                        consider_cover(spotify_cover(&entity));
+                    }
+                }
+            }
+            if !cover_accepted.get() && !cancel.load(Ordering::Relaxed) {
+                if let Some(v) = metadata_json(&format!(
+                    "https://open.spotify.com/oembed?url=https://open.spotify.com/track/{id}"
+                )) {
+                    consider_cover(v["thumbnail_url"].as_str().map(String::from));
+                }
+            }
+        }
+    }
+
+    if metadata_enrichment_needed(t, cover_accepted.get()) && !cancel.load(Ordering::Relaxed) {
+        if let Some(v) = metadata_json(&format!(
+            "https://api.deezer.com/search?q={}&limit=5",
+            qenc(&format!("{} {}", t.artist, t.title))
+        )) {
+            let hit = v["data"].as_array().into_iter().flatten().find(|d| {
+                let title = s(d, "title");
+                let artist = s(&d["artist"], "name");
+                metadata_candidate_match(t, &title, &artist, d["duration"].as_f64())
+                    && (t.album.is_empty()
+                        || s(&d["album"], "title").is_empty()
+                        || normalize(&s(&d["album"], "title")) == normalize(&t.album))
+            });
+            if let Some(hit) = hit {
+                let id = hit["id"].as_i64();
+                consider_cover(
+                    hit["album"]["cover_xl"]
+                        .as_str()
+                        .or_else(|| hit["album"]["cover_big"].as_str())
+                        .map(String::from),
+                );
+                metadata_fill_from_deezer(t, hit);
+                if metadata_enrichment_needed(t, cover_accepted.get())
+                    && !cancel.load(Ordering::Relaxed)
+                {
+                    if let Some(id) = id {
+                        if let Some(detail) =
+                            metadata_json(&format!("https://api.deezer.com/track/{id}"))
+                        {
+                            if t.isrc.is_none() {
+                                t.isrc = nonempty(&detail["isrc"]);
+                            }
+                            if t.preview_url.is_none() {
+                                t.preview_url = nonempty(&detail["preview"]);
+                            }
+                            if t.album.is_empty() {
+                                t.album = s(&detail["album"], "title");
+                            }
+                            if t.year.is_none() {
+                                t.year = deezer_year(&detail)
+                                    .or_else(|| deezer_year(&detail["album"]));
+                            }
+                            if t.track_number.is_none() {
+                                t.track_number =
+                                    detail["track_position"].as_u64().map(|n| n as u32);
+                            }
+                            consider_cover(
+                                detail["album"]["cover_xl"]
+                                    .as_str()
+                                    .or_else(|| detail["album"]["cover_big"].as_str())
+                                    .map(String::from),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if metadata_enrichment_needed(t, cover_accepted.get()) && !cancel.load(Ordering::Relaxed) {
+        let storefront = if t.title.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}')) {
+            "&country=JP"
+        } else {
+            ""
+        };
+        if let Some(v) = metadata_json(&format!(
+            "https://itunes.apple.com/search?term={}&entity=song&limit=10{storefront}",
+            qenc(&format!("{} {}", t.artist, t.title)),
+        )) {
+            if let Some(hit) = v["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| itunes_metadata_match(t, r))
+            {
+                if t.album.is_empty() {
+                    t.album = s(hit, "collectionName");
+                }
+                if t.year.is_none() {
+                    t.year = hit["releaseDate"].as_str().and_then(parse_year);
+                }
+                if t.track_number.is_none() {
+                    t.track_number = hit["trackNumber"].as_u64().map(|n| n as u32);
+                }
+                if t.preview_url.is_none() {
+                    t.preview_url = nonempty(&hit["previewUrl"]);
+                }
+                consider_cover(apple_art(&s(hit, "artworkUrl100")));
+                // iTunes results don't include ISRC; catalog detail remains the
+                // better source for that field.
+            }
+        }
+    }
+
+    if (t.album.is_empty() || t.year.is_none() || !cover_accepted.get()) && !cancel.load(Ordering::Relaxed) {
+        musicbrainz_cover(t, !cover_accepted.get(), &mut consider_cover);
+    }
+    if let Some(cover) = chosen_cover {
+        t.cover = Some(cover);
+    }
+}
+
+fn metadata_complete(t: &Track) -> bool {
+    !t.album.trim().is_empty()
+        && t.year.is_some()
+        && t.track_number.is_some()
+        && own_preview_url(t).is_some()
+}
+
+fn metadata_enrichment_needed(t: &Track, accepted_cover: bool) -> bool {
+    !metadata_complete(t) || !accepted_cover
+}
+
+fn metadata_candidate_match(t: &Track, title: &str, artist: &str, duration: Option<f64>) -> bool {
+    if !matches(t, title, artist, duration) {
+        return false;
+    }
+    if t.artist.trim().is_empty() {
+        return true;
+    }
+    let want = normalize(t.artist.split(',').next().unwrap_or(""));
+    let got = normalize(artist.split(',').next().unwrap_or(""));
+    !want.is_empty()
+        && (want == got
+            || want.strip_prefix("the ") == Some(got.as_str())
+            || got.strip_prefix("the ") == Some(want.as_str()))
+}
+
+fn itunes_metadata_match(t: &Track, hit: &Value) -> bool {
+    let album = normalize(&s(hit, "collectionName"));
+    let wanted_album = normalize(&t.album);
+    if !wanted_album.is_empty() && !album.is_empty() && album != wanted_album {
+        return false;
+    }
+    let title = s(hit, "trackName");
+    let duration = hit["trackTimeMillis"].as_f64().map(|ms| ms / 1000.0);
+    if metadata_candidate_match(t, &title, &s(hit, "artistName"), duration) {
+        return true;
+    }
+    // Storefronts can transliterate the artist and append the vocal credit. Require
+    // the same known release, title and duration before using that catalog entry.
+    t.title.chars().any(is_cjk)
+        && !wanted_album.is_empty()
+        && album == wanted_album
+        && normalize(&title) == normalize(&t.title)
+        && duration.zip(t.duration).is_some_and(|(a, b)| (a - b).abs() <= 5.0)
+        && hit["releaseDate"].as_str().and_then(parse_year).zip(t.year)
+            .is_none_or(|(a, b)| a == b)
+}
+
+fn metadata_text(url: &str) -> Option<String> {
+    let response = crate::http::get(url)
+        .ua(UA)
+        .connect_timeout(3)
+        .timeout(4)
+        .send()
+        .ok()?;
+    (200..300).contains(&response.status).then(|| response.text())
+}
+
+fn metadata_json(url: &str) -> Option<Value> {
+    serde_json::from_str(&metadata_text(url)?).ok()
+}
+
+fn spotify_entity_from_html(html: &str) -> Option<Value> {
+    let start = html.find("<script id=\"__NEXT_DATA__\"")?;
+    let body_start = html[start..].find('>')? + start + 1;
+    let end = html[body_start..].find("</script>")? + body_start;
+    let d: Value = serde_json::from_str(&html[body_start..end]).ok()?;
+    let entity = &d["props"]["pageProps"]["state"]["data"]["entity"];
+    (!entity.is_null()).then(|| entity.clone())
+}
+
+fn spotify_year(e: &Value) -> Option<u32> {
+    e["releaseDate"]["isoString"]
+        .as_str()
+        .or_else(|| e["releaseDate"].as_str())
+        .and_then(parse_year)
+}
+
+fn parse_year(s: &str) -> Option<u32> {
+    s.get(..4)?.parse().ok()
+}
+
+fn nonempty(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(String::from)
+}
+
+fn deezer_year(v: &Value) -> Option<u32> {
+    v["release_date"].as_str().and_then(parse_year)
+}
+
+fn metadata_fill_from_deezer(t: &mut Track, d: &Value) {
+    if t.album.is_empty() {
+        t.album = s(&d["album"], "title");
+    }
+    if t.isrc.is_none() {
+        t.isrc = nonempty(&d["isrc"]);
+    }
+    if t.preview_url.is_none() {
+        t.preview_url = nonempty(&d["preview"]);
+    }
+    if t.year.is_none() {
+        t.year = deezer_year(d).or_else(|| deezer_year(&d["album"]));
+    }
+    if t.track_number.is_none() {
+        t.track_number = d["track_position"].as_u64().map(|n| n as u32);
+    }
+}
+
+fn musicbrainz_cover(t: &mut Track, need_cover: bool, consider_cover: &mut impl FnMut(Option<String>)) {
+    let query = format!("recording:\"{}\" AND artist:\"{}\"", t.title, t.artist);
+    let url = format!(
+        "https://musicbrainz.org/ws/2/recording/?query={}&fmt=json&limit=5",
+        qenc(&query)
+    );
+    let Some(v) = metadata_json(&url) else { return };
+    let Some(recording) = v["recordings"].as_array().into_iter().flatten().find(|r| {
+        metadata_candidate_match(
+            t,
+            &s(r, "title"),
+            r["artist-credit"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| s(&a["artist"], "name"))
+                .collect::<Vec<_>>()
+                .join(", ")
+                .as_str(),
+            r["length"].as_f64().map(|ms| ms / 1000.0),
+        )
+    }) else {
+        return;
+    };
+    if t.isrc.is_none() {
+        t.isrc = recording["isrcs"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .map(String::from);
+    }
+    if t.year.is_none() {
+        t.year = recording["first-release-date"]
+            .as_str()
+            .and_then(parse_year);
+    }
+    let matched_release = recording["releases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| {
+            t.album.trim().is_empty() || normalize(&s(r, "title")) == normalize(&t.album)
+        });
+    let Some(release) = matched_release else {
+        return;
+    };
+    if t.album.is_empty() {
+        t.album = s(release, "title");
+    }
+    let Some(id) = release["id"].as_str().filter(|_| need_cover) else {
+        return;
+    };
+    if let Some(cover) = metadata_json(&format!(
+        "https://coverartarchive.org/release/{id}"
+    ))
+    .and_then(|v| {
+        let front = v["images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|image| image["front"].as_bool() == Some(true))?;
+        front["thumbnails"]["1200"].as_str().or_else(|| front["image"].as_str()).map(String::from)
+    }) {
+        consider_cover(Some(cover));
+    }
 }
 
 /// Один трек по id из встраиваемого плеера: для допрашивания треков списка без исполнителя.
@@ -744,10 +1240,7 @@ fn spotify_embed(kind: &str, id: &str) -> Result<MusicList, String> {
         return Err(tr("Spotify: плейлист не найден или закрыт", "Spotify: playlist not found or private").into());
     }
     let name = s(e, "name").to_string();
-    let entity_cover = e["coverArt"]["sources"]
-        .as_array()
-        .and_then(|a| a.first())
-        .map(|c| s(c, "url"));
+    let entity_cover = spotify_cover(e);
     let mut tracks = Vec::new();
     if kind == "track" {
         tracks.extend(spotify_entity_track(e, id));
@@ -852,6 +1345,8 @@ fn spotify_track(
             .map(String::from)
             .unwrap_or_else(|| s(&t["album"], "name")),
         duration: t["duration_ms"].as_f64().map(|ms| ms / 1000.0),
+        year: t["album"]["release_date"].as_str().and_then(parse_year),
+        track_number: t["track_number"].as_u64().map(|n| n as u32),
         isrc: t["external_ids"]["isrc"].as_str().map(String::from),
         // 30-секундный отрывок: Spotify отдаёт его там, где он у записи есть.
         preview_url: t["preview_url"]
@@ -931,6 +1426,8 @@ fn apple_lookup_track(t: &Value) -> Option<Track> {
         title: s(t, "trackName"),
         album: s(t, "collectionName"),
         duration: t["trackTimeMillis"].as_f64().map(|ms| ms / 1000.0),
+        year: t["releaseDate"].as_str().and_then(parse_year),
+        track_number: t["trackNumber"].as_u64().map(|n| n as u32),
         isrc: None,
         // Apple/iTunes сами отдают 30-секундный отрывок каждой записи.
         preview_url: t["previewUrl"]
@@ -1081,6 +1578,8 @@ fn apple_playlist(url: &str) -> Result<MusicList, String> {
                     .map(|x| s(x, "title"))
                     .unwrap_or_default(),
                 duration: it["duration"].as_f64().map(|ms| ms / 1000.0),
+                year: None,
+                track_number: None,
                 isrc: None,
                 preview_url: None,
                 cover: apple_art(&s(&it["artwork"]["dictionary"], "url")),
@@ -1141,6 +1640,8 @@ fn yandex_track(t: &Value) -> Option<Track> {
             .map(|a| s(a, "title"))
             .unwrap_or_default(),
         duration: t["durationMs"].as_f64().map(|ms| ms / 1000.0),
+        year: None,
+        track_number: None,
         isrc: None,
         preview_url: None,
         cover,
@@ -1289,6 +1790,12 @@ fn backfill_track(t: &mut Track, fresh: &Track) {
     if t.duration.is_none() {
         t.duration = fresh.duration;
     }
+    if t.year.is_none() {
+        t.year = fresh.year;
+    }
+    if t.track_number.is_none() {
+        t.track_number = fresh.track_number;
+    }
     if t.preview_url.is_none() {
         t.preview_url = fresh.preview_url.clone();
     }
@@ -1311,7 +1818,7 @@ fn spotify_list_backfill(tracks: &mut [Track]) {
         .filter(|(_, t)| {
             t.key.starts_with("spotify:")
                 && t.key.len() > "spotify:".len()
-                && (t.artist.is_empty() || t.preview_url.is_none() || t.duration.is_none())
+                && (t.artist.is_empty() || t.duration.is_none())
         })
         .map(|(i, _)| i)
         .take(SPOTIFY_BACKFILL_LIMIT)
@@ -1369,7 +1876,12 @@ fn read_list(path: &Path) -> Result<MusicList, String> {
                 title,
                 album: s(t, "album"),
                 duration: t["duration"].as_f64(),
-                isrc: None,
+                year: t["year"].as_u64().map(|n| n as u32),
+                track_number: t["track_number"]
+                    .as_u64()
+                    .or_else(|| t["trackNumber"].as_u64())
+                    .map(|n| n as u32),
+                isrc: t["isrc"].as_str().filter(|x| !x.is_empty()).map(String::from),
                 preview_url: t["preview_url"]
                     .as_str()
                     .or_else(|| t["preview"].as_str())
@@ -1907,6 +2419,11 @@ fn deezer_track(t: &Value, album: Option<&str>, cover: Option<&String>) -> Optio
             .map(String::from)
             .unwrap_or_else(|| s(&t["album"], "title")),
         duration: t["duration"].as_f64(),
+        year: t["release_date"]
+            .as_str()
+            .or_else(|| t["album"]["release_date"].as_str())
+            .and_then(parse_year),
+        track_number: t["track_position"].as_u64().map(|n| n as u32),
         isrc: t["isrc"]
             .as_str()
             .filter(|x| !x.is_empty())
@@ -2629,6 +3146,8 @@ fn tidal(url: &str, log: &dyn Fn(String)) -> Result<MusicList, String> {
                 title: s(&ld, "name"),
                 album: s(&ld["inAlbum"], "name"),
                 duration: ld["duration"].as_str().and_then(iso_duration),
+                year: ld["datePublished"].as_str().and_then(parse_year),
+                track_number: ld["position"].as_u64().map(|n| n as u32),
                 isrc: ld["isrcCode"].as_str().filter(|x| !x.is_empty()).map(String::from),
                 preview_url: None,
                 cover: ld["image"].as_str().map(String::from),
@@ -2888,6 +3407,192 @@ fn splice_key(w: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retag_simplifies_remaster_and_multi_artist_queries() {
+        let queen = Track { artist: "Queen".into(), title: "Killer Queen - Remastered 2011.".into(), ..Default::default() };
+        let q = retag_query(&queen);
+        assert_eq!(q.artist, "Queen");
+        assert_eq!(q.title, "Killer Queen");
+        let ost = Track { artist: "Various Artists, OST & Guest feat. Singer".into(), title: "Opening [Official Audio]".into(), ..Default::default() };
+        let q = retag_query(&ost);
+        assert_eq!(q.artist, "Various Artists");
+        assert_eq!(q.title, "Opening");
+    }
+
+    #[test]
+    fn retag_retries_only_after_miss_and_preserves_identity() {
+        let mut t = Track {
+            artist: "Queen".into(), title: "Killer Queen - Remastered 2011".into(),
+            duration: Some(181.0), album: String::new(), ..Default::default()
+        };
+        let mut queries = Vec::new();
+        retag_enrich_with(&mut t, |q| {
+            queries.push((q.artist.clone(), q.title.clone()));
+            if queries.len() == 1 { return (None, false); }
+            (Some(Track {
+                artist: "Wrong artist".into(), title: "Wrong title".into(),
+                album: "Sheer Heart Attack".into(), year: Some(1974),
+                duration: Some(1.0), source: Some("not copied".into()), ..Default::default()
+            }), false)
+        });
+        assert_eq!(queries, [
+            ("Queen".into(), "Killer Queen - Remastered 2011".into()),
+            ("Queen".into(), "Killer Queen".into())
+        ]);
+        assert_eq!(t.album, "Sheer Heart Attack");
+        assert_eq!(t.artist, "Queen");
+        assert_eq!(t.title, "Killer Queen - Remastered 2011");
+        assert_eq!(t.duration, Some(181.0));
+
+        let mut released = Track {
+            artist: "Queen".into(),
+            title: "Killer Queen".into(),
+            album: "A Night at the Opera".into(),
+            ..Default::default()
+        };
+        retag_enrich_with(&mut released, |_| {
+            (Some(Track {
+                album: "Sheer Heart Attack".into(),
+                year: Some(1974),
+                ..Default::default()
+            }), false)
+        });
+        assert_eq!(released.album, "A Night at the Opera");
+        assert_eq!(released.year, Some(1974));
+
+        let mut no_retry = Track { artist: "Artist".into(), title: "Title".into(), ..Default::default() };
+        let mut count = 0;
+        retag_enrich_with(&mut no_retry, |_| {
+            count += 1;
+            (Some(Track { album: "Album".into(), ..Default::default() }), false)
+        });
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn retag_query_ascii_offsets_keep_unicode_artist_safe() {
+        let input = Track {
+            artist: "İstanbul feat. Guest".into(),
+            title: "Song (Remastered 2020)".into(),
+            ..Default::default()
+        };
+        let query = retag_query(&input);
+        assert_eq!(query.artist, "İstanbul");
+        assert_eq!(query.title, "Song");
+    }
+
+    #[test]
+    fn spotify_live_entity_metadata_and_high_res_visual_identity() {
+        let entity = json!({
+            "name": "Song",
+            "artists": [{"name": "Artist"}],
+            "duration": 201000,
+            "releaseDate": {"isoString": "2021-08-03"},
+            "audioPreview": {"url": "https://p.scdn.co/mp3-preview/sample"},
+            "visualIdentity": {"image": [
+                {"url": "https://i.scdn.co/image/low", "maxWidth": 64, "maxHeight": 64},
+                {"url": "https://i.scdn.co/image/mid", "maxWidth": 300, "maxHeight": 300},
+                {"url": "https://i.scdn.co/image/high", "maxWidth": 640, "maxHeight": 640}
+            ]}
+        });
+        let t = spotify_entity_track(&entity, "3ty4jnVIJ9My8ZnXFMc0Fg").unwrap();
+        assert_eq!(t.year, Some(2021));
+        assert_eq!(t.duration, Some(201.0));
+        assert_eq!(t.preview_url.as_deref(), Some("https://p.scdn.co/mp3-preview/sample"));
+        assert_eq!(t.cover.as_deref(), Some("https://i.scdn.co/image/high"));
+    }
+
+    #[test]
+    fn complete_metadata_still_needs_cover_fallback_after_primary_failure() {
+        let t = Track {
+            album: "Album".into(),
+            year: Some(2024),
+            preview_url: Some("https://preview.example/audio.mp3".into()),
+            isrc: Some("USABC1234567".into()),
+            track_number: Some(1),
+            ..Default::default()
+        };
+        assert!(metadata_complete(&t));
+        assert!(metadata_enrichment_needed(&t, false));
+        assert!(!metadata_enrichment_needed(&t, true));
+    }
+
+    #[test]
+    fn itunes_localized_release_matches_without_accepting_the_single() {
+        let wanted = Track {
+            artist: "Kikuo".into(),
+            title: "愛して 愛して 愛して".into(),
+            album: "きくおミク3".into(),
+            duration: Some(252.0),
+            year: Some(2013),
+            ..Default::default()
+        };
+        let mut hit = json!({
+            "artistName": "きくお",
+            "trackName": "愛して 愛して 愛して (Feat. 初音ミク)",
+            "collectionName": "きくおミク3 (Feat. 初音ミク)",
+            "trackTimeMillis": 252000,
+            "releaseDate": "2013-09-11T12:00:00Z",
+            "trackNumber": 2
+        });
+        assert!(itunes_metadata_match(&wanted, &hit));
+        hit["collectionName"] = json!("愛して愛して愛して (feat. 初音ミク) - Single");
+        assert!(!itunes_metadata_match(&wanted, &hit));
+    }
+
+    #[test]
+    fn metadata_candidate_matching_rejects_wrong_artist_and_release() {
+        let t = Track {
+            artist: "The Artist".into(),
+            title: "Known Song".into(),
+            album: "Original Album".into(),
+            duration: Some(180.0),
+            ..Default::default()
+        };
+        assert!(metadata_candidate_match(
+            &t,
+            "Known Song",
+            "The Artist",
+            Some(181.0)
+        ));
+        assert!(!metadata_candidate_match(
+            &t,
+            "Known Song",
+            "Other Artist",
+            Some(180.0)
+        ));
+        assert!(!metadata_candidate_match(
+            &t,
+            "Known Song",
+            "The Artist",
+            Some(200.0)
+        ));
+    }
+
+    #[test]
+    fn spool_list_preserves_isrc_year_and_track_number_compatibly() {
+        let old = json!({"name":"old","service":"Spotify","tracks":[
+            {"id":"oldid","title":"Old"}
+        ]});
+        let new = json!({"name":"new","service":"Spotify","tracks":[
+            {"id":"newid","title":"New","isrc":"USABC1234567","year":2024,"track_number":7}
+        ]});
+        let dir = std::env::temp_dir();
+        let old_path = dir.join(format!("vgd-music-old-{}.json", std::process::id()));
+        let new_path = dir.join(format!("vgd-music-new-{}.json", std::process::id()));
+        std::fs::write(&old_path, old.to_string()).unwrap();
+        std::fs::write(&new_path, new.to_string()).unwrap();
+        let old_track = read_list(&old_path).unwrap().tracks.remove(0);
+        let new_track = read_list(&new_path).unwrap().tracks.remove(0);
+        let _ = std::fs::remove_file(old_path);
+        let _ = std::fs::remove_file(new_path);
+        assert_eq!(old_track.isrc, None);
+        assert_eq!(old_track.year, None);
+        assert_eq!(new_track.isrc.as_deref(), Some("USABC1234567"));
+        assert_eq!(new_track.year, Some(2024));
+        assert_eq!(new_track.track_number, Some(7));
+    }
 
     #[test]
     fn vk_list_with_streams() {

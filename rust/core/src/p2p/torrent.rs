@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use librqbit::ManagedTorrent;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerOptions, Session,
-    SessionOptions,
+    PeerConnectionOptions, SessionOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -77,10 +77,15 @@ impl TorrentProvider {
             // \x13BitTorrent protocol больше не режется ТСПУ). uTP и входящий
             // порт при этом гасятся: uTP-пакеты с plaintext-сигнатурой мимо
             // прокси слать нельзя.
-            connect: socks.as_ref().map(|socks| ConnectionOptions {
-                proxy_url: Some(socks.to_socks5_url()),
+            connect: Some(ConnectionOptions {
+                proxy_url: socks.as_ref().map(|socks| socks.to_socks5_url()),
                 enable_tcp: true,
-                peer_opts: None,
+                peer_opts: Some(PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(10)),
+                    read_write_timeout: Some(Duration::from_secs(10)),
+                    keep_alive_interval: Some(Duration::from_secs(30)),
+                    ..Default::default()
+                }),
             }),
             listen: if socks.is_some() {
                 None
