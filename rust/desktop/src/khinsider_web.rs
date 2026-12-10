@@ -6,18 +6,19 @@
 //! пользователя. Связь с процессом — строки JSON: запросы в stdin, ответы в stdout. Пароль
 //! программа не видит: проверку пользователь проходит сам, сессия хранится в папке WebView2.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, SyncSender, channel};
 use std::time::{Duration, Instant};
 
 use crate::appinfo::{command, data_dir};
-use vgd_core::khinsider_dl::{KhinsiderBackend, KHINSIDER_AGENT_JS, UA};
 use crate::i18n::tr;
 use crate::tr_format;
+use crate::web_agent;
+use vgd_core::khinsider_dl::{KHINSIDER_AGENT_JS, KhinsiderBackend, UA};
 
 fn webview_dir() -> PathBuf {
     data_dir().join("webview2")
@@ -55,7 +56,7 @@ pub fn open_login() -> Result<(), String> {
 
 struct Agent {
     child: Child,
-    stdin: ChildStdin,
+    requests: SyncSender<Value>,
     rx: Receiver<Value>,
     next: u64,
 }
@@ -64,23 +65,30 @@ static AGENT: Mutex<Option<Agent>> = Mutex::new(None);
 /// Последняя неудача запуска (нет связи, проверка не пройдена): не пробуем снова для каждой страницы.
 static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
-fn start_agent() -> Result<Agent, String> {
-    let exe = gui_exe().ok_or(tr("не найдено окно программы для страниц khinsider", "app window for khinsider pages not found"))?;
+fn terminate_agent(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn start_agent(end: Instant) -> Result<Agent, String> {
+    let exe = gui_exe().ok_or(tr(
+        "не найдено окно программы для страниц khinsider",
+        "app window for khinsider pages not found",
+    ))?;
     let mut child = command(exe)
         .arg("--khinsider-agent")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| tr_format!("не запустился агент khinsider: {e}", "couldn't start the khinsider agent: {e}"))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or(tr("нет stdin", "no stdin"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or(tr("нет stdout", "no stdout"))?;
+        .map_err(|e| {
+            tr_format!(
+                "не запустился агент khinsider: {e}",
+                "couldn't start the khinsider agent: {e}"
+            )
+        })?;
+    let stdin = child.stdin.take().ok_or(tr("нет stdin", "no stdin"))?;
+    let stdout = child.stdout.take().ok_or(tr("нет stdout", "no stdout"))?;
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -93,7 +101,7 @@ fn start_agent() -> Result<Agent, String> {
     });
     let mut a = Agent {
         child,
-        stdin,
+        requests: web_agent::request_pipe(stdin),
         rx,
         next: 1,
     };
@@ -101,14 +109,11 @@ fn start_agent() -> Result<Agent, String> {
     // Промежуточные состояния («челлендж автопроходится») — не фатально: агент сам
     // пришлёт ready. На expired даём запас — фоновая проверка может автопройтись
     // сразу после опроса и перезагрузить страницу в готовую.
-    let start = Instant::now();
-    let end = start + Duration::from_secs(40);
     let mut expired_at: Option<Instant> = None;
     loop {
-        let hard_end = expired_at.map_or(end, |t| t + Duration::from_secs(15));
-        let left = hard_end.saturating_duration_since(Instant::now());
-        match a.rx.recv_timeout(left) {
-            Ok(v) if v["type"] == "state" => {
+        let hard_end = expired_at.map_or(end, |t| end.min(t + Duration::from_secs(15)));
+        match web_agent::receive(&a.rx, hard_end) {
+            Some(v) if v["type"] == "state" => {
                 if v["state"].as_str() == Some(vgd_core::khinsider_dl::STATE_READY) {
                     return Ok(a);
                 }
@@ -118,15 +123,23 @@ fn start_agent() -> Result<Agent, String> {
                     expired_at = Some(Instant::now());
                 }
             }
-            Ok(_) => {}
-            Err(_) => break,
+            Some(_) => {}
+            None => break,
         }
     }
-    let _ = a.child.kill();
+    terminate_agent(&mut a.child);
     Err(if expired_at.is_some() {
-        tr("cloudflare_expired: проверка cloudflare в окне агента не пройдена", "cloudflare_expired: cloudflare check in the agent window didn't pass").to_string()
+        tr(
+            "cloudflare_expired: проверка cloudflare в окне агента не пройдена",
+            "cloudflare_expired: cloudflare check in the agent window didn't pass",
+        )
+        .to_string()
     } else {
-        tr("страница khinsider не загрузилась (нет связи или нужен webview2)", "khinsider page didn't load (offline or webview2 required)").to_string()
+        tr(
+            "страница khinsider не загрузилась (нет связи или нужен webview2)",
+            "khinsider page didn't load (offline or webview2 required)",
+        )
+        .to_string()
     })
 }
 
@@ -146,7 +159,9 @@ pub fn install() {
 
 /// HTML страницы khinsider. Первый вызов запускает фоновый процесс (несколько секунд), дальше — быстро.
 fn call(url: &str) -> Result<String, String> {
-    let mut guard = AGENT.lock().unwrap_or_else(|e| e.into_inner());
+    let end = Instant::now() + Duration::from_secs(85);
+    let timed_out = || tr("сеть: khinsider не ответил вовремя", "network: khinsider didn't respond in time").into();
+    let mut guard = web_agent::lock(&AGENT, end).ok_or_else(timed_out)?;
     if guard
         .as_mut()
         .is_some_and(|a| a.child.try_wait().ok().flatten().is_some())
@@ -160,13 +175,15 @@ fn call(url: &str) -> Result<String, String> {
                 return Err(e.clone());
             }
         }
-        match start_agent() {
+        match start_agent(end.min(Instant::now() + Duration::from_secs(40))) {
             Ok(a) => {
                 *failed = None;
                 *guard = Some(a);
             }
             Err(e) => {
-                *failed = Some((Instant::now(), e.clone()));
+                if !vgd_core::downloader::music_step_cancelled() {
+                    *failed = Some((Instant::now(), e.clone()));
+                }
                 return Err(e);
             }
         }
@@ -175,21 +192,20 @@ fn call(url: &str) -> Result<String, String> {
     let rid = a.next;
     a.next += 1;
     let req = json!({ "rid": rid, "url": url });
-    if writeln!(a.stdin, "{req}")
-        .and_then(|_| a.stdin.flush())
-        .is_err()
-    {
+    if a.requests.try_send(req).is_err() {
+        terminate_agent(&mut a.child);
         *guard = None;
-        return Err(tr("запрос khinsider прервался", "khinsider request was interrupted").into());
+        return Err(tr(
+            "запрос khinsider прервался",
+            "khinsider request was interrupted",
+        )
+        .into());
     }
     // Челлендж сам проходится навигацией: челлендж (до 8 с) + навигация + fetch.
-    let end = Instant::now() + Duration::from_secs(45);
+    let end = end.min(Instant::now() + Duration::from_secs(45));
     loop {
-        match a
-            .rx
-            .recv_timeout(end.saturating_duration_since(Instant::now()))
-        {
-            Ok(v) if v["rid"].as_u64() == Some(rid) => {
+        match web_agent::receive(&a.rx, end) {
+            Some(v) if v["rid"].as_u64() == Some(rid) => {
                 if let Some(e) = v["error"].as_str() {
                     let reason = v["reason"].as_str().unwrap_or("");
                     return Err(if e == "cloudflare_expired" {
@@ -200,11 +216,11 @@ fn call(url: &str) -> Result<String, String> {
                 }
                 return Ok(v["text"].as_str().unwrap_or("").to_string());
             }
-            Ok(_) => {}
-            Err(_) => {
-                let _ = a.child.kill();
+            Some(_) => {}
+            None => {
+                terminate_agent(&mut a.child);
                 *guard = None;
-                return Err(tr("khinsider не ответил за 45 с", "khinsider didn't respond within 45 s").into());
+                return Err(timed_out());
             }
         }
     }
@@ -234,7 +250,10 @@ pub fn run_window(login: bool) -> Result<(), String> {
         (1280.0, 800.0)
     };
     let window = WindowBuilder::new()
-        .with_title(tr("Проверка KHInsider — Very Good Downloader", "khinsider verification — very good downloader"))
+        .with_title(tr(
+            "Проверка KHInsider — Very Good Downloader",
+            "khinsider verification — very good downloader",
+        ))
         .with_inner_size(tao::dpi::LogicalSize::new(w, h))
         .with_visible(login)
         .build(&event_loop)

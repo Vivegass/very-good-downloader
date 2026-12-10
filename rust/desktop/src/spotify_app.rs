@@ -359,27 +359,22 @@ fn extension_outdated() -> bool {
     let Some(dir) = spotify_dir() else {
         return false;
     };
-    let same = |a: &str, b: &str| a.replace('\r', "") == b.replace('\r', "");
-    std::fs::read_to_string(
+    std::fs::read(
         dir.join("Apps")
             .join("xpui")
             .join("extensions")
             .join(EXT_NAME),
     )
-    .is_ok_and(|have| !same(&have, EXTENSION_JS))
+    .is_ok_and(|have| have != EXTENSION_JS.as_bytes())
 }
 
 /// Аддон `vgd.js` в папке расширений Spicetify (`%APPDATA%\spicetify\Extensions`):
 /// `None` — файла нет (не установлен), `Some(true)` — совпадает с вшитым,
 /// `Some(false)` — стоит старая версия.
 pub fn extension_match() -> Option<bool> {
-    let file = env_dir("APPDATA")
-        .join("spicetify")
-        .join("Extensions")
-        .join(EXT_NAME);
-    let have = std::fs::read_to_string(&file).ok()?;
-    let same = |a: &str, b: &str| a.replace('\r', "") == b.replace('\r', "");
-    Some(same(&have, EXTENSION_JS))
+    let file = config_dir().join("Extensions").join(EXT_NAME);
+    let have = std::fs::read(file).ok()?;
+    Some(have == EXTENSION_JS.as_bytes())
 }
 
 /// Обновить или установить только аддон `vgd.js` в папке расширений Spicetify

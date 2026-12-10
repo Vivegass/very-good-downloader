@@ -321,7 +321,7 @@ pub struct Settings {
 }
 
 /// Встроенный список доменов для режима «авто по доменам» ([`ProxyMode::AutoSelective`]).
-pub const DEFAULT_PROXY_HOSTS: [&str; 16] = [
+pub const DEFAULT_PROXY_HOSTS: [&str; 17] = [
     "youtube.com",
     "googlevideo.com",
     "ytimg.com",
@@ -330,6 +330,7 @@ pub const DEFAULT_PROXY_HOSTS: [&str; 16] = [
     "sndcdn.com",
     "spotify.com",
     "scdn.co",
+    "spotifycdn.com",
     "deezer.com",
     "dzcdn.net",
     "archive.org",
@@ -582,6 +583,7 @@ impl Settings {
         // 1.4: папка по умолчанию «Видео\YouTube» → «Видео\Very Good Downloader» (переезжает вместе с содержимым).
         // Процессная политика прокси (net.rs): актуальна сразу после загрузки настроек.
         crate::net::set_proxy_policy(s.proxy_mode, s.effective_proxy_hosts());
+        crate::net::set_configured_proxy(&s.p2p_socks);
         if s.out_dir.eq_ignore_ascii_case(&old_default_out()) {
             let new = default_out();
             if !Path::new(&new).exists() && Path::new(&s.out_dir).exists() {
@@ -986,10 +988,11 @@ mod tests {
         assert!(d.proxy_hosts.is_empty());
         assert!(d.yt_po_token.is_empty());
         assert!(!d.prefer_uncensored);
-        // Пустой список настроек = встроенный дефолт из 16 доменов.
+        // Пустой список настроек = встроенный список доменов.
         assert_eq!(d.effective_proxy_hosts(), default_proxy_hosts());
-        assert_eq!(default_proxy_hosts().len(), 16);
+        assert_eq!(default_proxy_hosts().len(), 17);
         assert!(default_proxy_hosts().iter().any(|h| h == "googlevideo.com"));
+        assert!(default_proxy_hosts().iter().any(|h| h == "spotifycdn.com"));
         // Свои домены и режим «весь трафик» читаются; enum — snake_case.
         let s: Settings = serde_json::from_str(
             r#"{"proxy_mode":"global","proxy_hosts":["vk.com","yandex.net"],"yt_po_token":"tok","prefer_uncensored":true}"#,

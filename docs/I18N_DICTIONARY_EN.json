@@ -1679,6 +1679,21 @@
     "en": "put tracks found on other services in «_из других мест»",
     "where": "settings_ui.rs"
   },
+  "settings.row.retag_folder.name": {
+    "ru": "дозаполнить обложки и теги в папке",
+    "en": "backfill missing covers & tags in folder",
+    "where": "settings_ui.rs"
+  },
+  "settings.row.retag_folder.help": {
+    "ru": "найти и добавить недостающие обложки и теги файлов в папке музыки без перекодирования",
+    "en": "find and add missing covers and tags to audio files in a music folder without re-encoding",
+    "where": "settings_ui.rs"
+  },
+  "settings.row.retag_folder.pick": {
+    "ru": "выбрать папку…",
+    "en": "choose folder…",
+    "where": "settings_ui.rs"
+  },
   "settings.section.music.priority": {
     "ru": "приоритет источников звука",
     "en": "audio source priority",
@@ -3475,8 +3490,8 @@
     "where": "vk_web.rs"
   },
   "webview.vk.err.timeout": {
-    "ru": "VK не ответил за 30 с",
-    "en": "vk didn't respond within 30 s",
+    "ru": "сеть: VK не ответил вовремя",
+    "en": "network: vk didn't respond in time",
     "where": "vk_web.rs"
   },
   "webview.khinsider.title": {
@@ -3510,8 +3525,8 @@
     "where": "khinsider_web.rs"
   },
   "webview.khinsider.err.timeout": {
-    "ru": "khinsider не ответил за 45 с",
-    "en": "khinsider didn't respond within 45 s",
+    "ru": "сеть: khinsider не ответил вовремя",
+    "en": "network: khinsider didn't respond in time",
     "where": "khinsider_web.rs"
   },
   "webview.spotify.err.spawn": {
@@ -6660,8 +6675,8 @@
     "where": "music_dl.rs"
   },
   "casc.dl.progress.search_on": {
-    "ru": "Ищу на {label}: {}",
-    "en": "searching {label}: {}",
+    "ru": "Ищу {location}: {}",
+    "en": "searching {location}: {}",
     "where": "music_dl.rs"
   },
   "casc.dl.progress.specify_track": {
@@ -6705,8 +6720,8 @@
     "where": "music_dl.rs"
   },
   "casc.dl.attempt.ok.on": {
-    "ru": "взял на {label}",
-    "en": "downloaded from {label}",
+    "ru": "взял {location}",
+    "en": "downloaded {location}",
     "where": "music_dl.rs"
   },
   "casc.dl.attempt.ok.bandcamp": {
@@ -6800,8 +6815,8 @@
     "where": "music_dl.rs"
   },
   "casc.dl.log.took_p2p": {
-    "ru": "«{}» — взял на {label} ({source_description}).",
-    "en": "«{}» — downloaded from {label} ({source_description}).",
+    "ru": "«{}» — взял {location} ({source_description}).",
+    "en": "«{}» — downloaded {location} ({source_description}).",
     "where": "music_dl.rs"
   },
   "casc.dl.log.took_quality": {
@@ -7180,7 +7195,7 @@
     "where": "music_dl.rs"
   },
   "casc.dl.net.source_down": {
-    "ru": "Связи с {label} нет ({line}) — интернет в целом жив, идём дальше по каскаду.",
+    "ru": "{label}: нет связи ({line}) — интернет в целом жив, идём дальше по каскаду.",
     "en": "can't reach {label} ({line}) — internet is up, moving on to the next source.",
     "where": "music_dl.rs"
   },
@@ -7289,6 +7304,36 @@
     "en": "spectrum check failed ({m}) — keeping the file.",
     "where": "music_dl.rs"
   },
+  "casc.dl.hires.staging_error": {
+    "ru": "не удалось создать временную папку турнира: {e}",
+    "en": "couldn't create shootout staging directory: {e}",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.hires.promote_error": {
+    "ru": "не удалось сохранить победителя турнира: {e}",
+    "en": "couldn't promote shootout winner: {e}",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.hires.unreadable": {
+    "ru": "«{}»: {label} — файл не удалось прочитать как аудио, удаляю.",
+    "en": "«{}»: {label} — audio file is unreadable, deleting it.",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.hires.unreadable_reason": {
+    "ru": "файл не читается",
+    "en": "audio file is unreadable",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.hires.spectrum_unreadable": {
+    "ru": "не удалось прочитать аудио при спектральной проверке ({m}): {source}",
+    "en": "couldn't read audio during spectrum check ({m}): {source}",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.hires.lyrics_move_error": {
+    "ru": "победитель сохранён, но текст песни не перемещён: {e}",
+    "en": "winner was saved, but lyrics could not be moved: {e}",
+    "where": "music_dl.rs"
+  },
   "casc.dl.fp.progress_sample": {
     "ru": "Беру образец звука: {}",
     "en": "fetching audio preview: {}",
@@ -7300,12 +7345,12 @@
     "where": "music_dl.rs"
   },
   "casc.dl.fp.mismatch_candidate": {
-    "ru": "«{}»: на {label} нашёлся «{ct}», но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.",
+    "ru": "«{}» — {label}: нашёлся «{ct}», но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.",
     "en": "«{}»: {label} returned «{ct}», but the audio didn't match the original (similarity {:.0}%{}) — still looking.",
     "where": "music_dl.rs"
   },
   "casc.dl.fp.mismatch_track": {
-    "ru": "«{}»: на {label} нашёлся трек, но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.",
+    "ru": "«{}» — {label}: нашёлся трек, но звук не совпал с оригиналом (сходство {:.0}%{}) — ищу дальше.",
     "en": "«{}»: found a track on {label}, but the audio didn't match the original (similarity {:.0}%{}) — still looking.",
     "where": "music_dl.rs"
   },
@@ -7544,15 +7589,25 @@
     "en": "loading torrent metadata…",
     "where": "music_dl.rs"
   },
-  "casc.dl.label.yandex_music_dat": {
-    "ru": "Яндекс Музыке",
-    "en": "Yandex Music",
+  "casc.dl.progress.finalize": {
+    "ru": "сохраняю теги и обложку / .lrc",
+    "en": "saving tags, cover art / .lrc",
     "where": "music_dl.rs"
   },
-  "casc.dl.label.trackers_dat": {
-    "ru": "трекерах",
+  "casc.dl.label.trackers": {
+    "ru": "трекеры",
     "en": "trackers",
-    "where": "music_dl.rs"
+    "where": "i18n.rs"
+  },
+  "casc.dl.location.trackers": {
+    "ru": "на трекерах",
+    "en": "on trackers",
+    "where": "i18n.rs"
+  },
+  "casc.dl.location.yandex_music": {
+    "ru": "на Яндекс Музыке",
+    "en": "on Yandex Music",
+    "where": "i18n.rs"
   },
   "casc.dl.label.zvuk": {
     "ru": "Звук",
@@ -7562,7 +7617,7 @@
   "casc.dl.label.yandex_music": {
     "ru": "Яндекс Музыка",
     "en": "Yandex Music",
-    "where": "music_dl.rs"
+    "where": "i18n.rs"
   },
   "casc.dl.label.site": {
     "ru": "сайт",
@@ -9126,7 +9181,47 @@
   },
   "core.media.11": {
     "ru": "ffmpeg не прочитал звук файла",
-    "en": "ffmpeg couldn't decode the file's audio",
+    "en": "ffmpeg couldn't read the audio",
+    "where": "media.rs"
+  },
+  "core.media.retag.no_files": {
+    "ru": "vgd retag: аудиофайлов (flac/mp3/m4a/opus) не найдено",
+    "en": "vgd retag: no audio files (flac/mp3/m4a/opus) found",
+    "where": "media.rs"
+  },
+  "core.media.retag.start": {
+    "ru": "▶ retag: файлов",
+    "en": "▶ retag: files",
+    "where": "media.rs"
+  },
+  "core.media.retag.unreadable": {
+    "ru": "не аудио или ffmpeg не прочитал",
+    "en": "not audio or ffmpeg couldn't read it",
+    "where": "media.rs"
+  },
+  "core.media.retag.no_change": {
+    "ru": "новых данных нет",
+    "en": "nothing new found",
+    "where": "media.rs"
+  },
+  "core.media.retag.total": {
+    "ru": "Итого",
+    "en": "total",
+    "where": "media.rs"
+  },
+  "core.media.retag.updated": {
+    "ru": "обновлено",
+    "en": "updated",
+    "where": "media.rs"
+  },
+  "core.media.retag.skipped": {
+    "ru": "пропущено",
+    "en": "skipped",
+    "where": "media.rs"
+  },
+  "core.media.retag.missed": {
+    "ru": "без данных",
+    "en": "missed",
     "where": "media.rs"
   },
   "core.theme.01": {
@@ -9992,6 +10087,11 @@
   "src.lossless.pool.03": {
     "ru": "ни один шлюз не ответил",
     "en": "none of the gateways responded",
+    "where": "lossless_gw.rs"
+  },
+  "src.lossless.pool.track_excluded": {
+    "ru": "все шлюзы исключены для этого трека",
+    "en": "all gateways are excluded for this track",
     "where": "lossless_gw.rs"
   },
   "src.lossless.manifest.01": {

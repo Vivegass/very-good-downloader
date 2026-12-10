@@ -117,7 +117,7 @@ pub fn current_proxy() -> Option<Proxy> {
 }
 
 #[cfg(windows)]
-fn system_proxy() -> Option<Proxy> {
+fn system_proxy_entry() -> Option<(Proxy, &'static str)> {
     use winreg::enums::HKEY_CURRENT_USER;
     let key = winreg::RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
@@ -128,34 +128,46 @@ fn system_proxy() -> Option<Proxy> {
     }
     let server: String = key.get_value("ProxyServer").ok()?;
     // «127.0.0.1:10808» или «http=127.0.0.1:8080;https=127.0.0.1:8080;socks=…»
-    let pick = if server.contains('=') {
+    let (pick, scheme) = if server.contains('=') {
         let parts: Vec<(&str, &str)> = server
             .split(';')
             .filter_map(|p| p.split_once('='))
             .collect();
         ["https", "http", "socks"]
             .iter()
-            .find_map(|want| {
+            .find_map(|&want| {
                 parts
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case(want))
-                    .map(|(_, v)| *v)
+                    .map(|(_, v)| (*v, if want == "socks" { "socks5h" } else { "http" }))
             })?
-            .to_string()
     } else {
-        server
+        let scheme = if server.starts_with("socks5://") || server.starts_with("socks5h://") {
+            "socks5h"
+        } else {
+            "http"
+        };
+        (server.as_str(), scheme)
     };
-    let (host, port) = parse(&pick, 80)?;
-    Some(Proxy {
-        host,
-        port,
-        source: crate::i18n::tr("системный прокси Windows", "Windows system proxy").into(),
-    })
+    let default_port = if scheme == "http" { 80 } else { 1080 };
+    let (host, port) = parse(pick, default_port)?;
+    Some((
+        Proxy {
+            host,
+            port,
+            source: crate::i18n::tr("системный прокси Windows", "Windows system proxy").into(),
+        },
+        scheme,
+    ))
 }
 
 #[cfg(not(windows))]
-fn system_proxy() -> Option<Proxy> {
+fn system_proxy_entry() -> Option<(Proxy, &'static str)> {
     None
+}
+
+fn system_proxy() -> Option<Proxy> {
+    system_proxy_entry().map(|(proxy, _)| proxy)
 }
 
 /// Обрыв связи (переключили VPN, пропал Wi-Fi): такое видео/трек надо повторить, а не считать ошибкой.
@@ -329,7 +341,113 @@ pub fn detected_proxy_url(s: &Settings) -> Option<String> {
     ]) {
         return Some(val);
     }
-    current_proxy().map(|p| format!("http://{}", p.addr()))
+    system_proxy_entry().map(|(proxy, scheme)| format!("{scheme}://{}", proxy.addr()))
+}
+
+fn configured_proxy_slot() -> &'static RwLock<Option<String>> {
+    static SLOT: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Keep the explicitly configured service proxy available to first-party HTTP
+/// requests without making callers depend on settings storage or AppData.
+pub fn set_configured_proxy(raw: &str) {
+    let raw = raw.trim();
+    let proxy = if raw.is_empty() {
+        None
+    } else if raw.contains("://") {
+        Some(raw.to_string())
+    } else {
+        Some(format!("socks5://{raw}"))
+    };
+    if let Ok(mut slot) = configured_proxy_slot().write() {
+        *slot = proxy;
+    }
+}
+
+/// Proxy routing for an HTTP request. `None` intentionally means direct,
+/// including an explicit Direct/selective-bypass decision.
+pub(crate) fn request_proxy(url: &str, public_read: bool) -> Result<Option<ureq::Proxy>, ureq::Error> {
+    let policy = proxy_policy();
+    if let Some((mode, hosts)) = &policy {
+        if !should_use_proxy(mode, hosts, url) {
+            return Ok(None);
+        }
+        if let Some(proxy) = configured_proxy_slot().read().ok().and_then(|slot| slot.clone()) {
+            return ureq::Proxy::new(&proxy).map(Some);
+        }
+    }
+    if let Some(proxy) = ureq::Proxy::try_from_env() {
+        return Ok(Some(proxy));
+    }
+    if let Some((proxy, scheme)) = system_proxy_entry() {
+        return ureq::Proxy::new(&format!("{scheme}://{}", proxy.addr())).map(Some);
+    }
+    if public_read && policy.is_some_and(|(mode, _)| mode == ProxyMode::AutoSelective) {
+        return spotify_local_proxy(url);
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn spotify_local_proxy(url: &str) -> Result<Option<ureq::Proxy>, ureq::Error> {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    // TUN-only setups can expose this SOCKS listener without exporting proxy settings.
+    // Probe only for public Spotify metadata and assets, never for account requests.
+    if !spotify_public_resource(url) {
+        return Ok(None);
+    }
+    let host = url_host(url);
+    if env_any(&["NO_PROXY", "no_proxy"]).is_some_and(|(_, exceptions)| {
+        exceptions.split(',').map(str::trim).any(|entry| {
+            entry == "*"
+                || host.eq_ignore_ascii_case(entry)
+                || entry.trim_start_matches('*').strip_prefix('.')
+                    .is_some_and(|suffix| !host.eq_ignore_ascii_case(suffix) && host_matches(&host, suffix))
+        })
+    }) {
+        return Ok(None);
+    }
+    let budget = crate::downloader::music_step_remaining().unwrap_or(Duration::from_millis(100));
+    let timeout = budget.min(Duration::from_millis(100));
+    if timeout.is_zero() {
+        return Ok(None);
+    }
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10808);
+    let Ok(mut socket) = TcpStream::connect_timeout(&addr.into(), timeout) else {
+        return Ok(None);
+    };
+    let mut reply = [0; 2];
+    if socket.set_read_timeout(Some(timeout)).is_ok()
+        && socket.set_write_timeout(Some(timeout)).is_ok()
+        && socket.write_all(&[5, 1, 0]).is_ok()
+        && socket.read_exact(&mut reply).is_ok()
+        && reply == [5, 0]
+    {
+        ureq::Proxy::new("socks5h://127.0.0.1:10808").map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(windows))]
+fn spotify_local_proxy(_: &str) -> Result<Option<ureq::Proxy>, ureq::Error> {
+    Ok(None)
+}
+
+#[cfg(any(windows, test))]
+fn spotify_public_resource(url: &str) -> bool {
+    let Some((authority, path)) = url.strip_prefix("https://").and_then(|rest| rest.split_once('/')) else {
+        return false;
+    };
+    match authority {
+        "open.spotify.com" => path.starts_with("embed/") || path.starts_with("oembed?"),
+        "i.scdn.co" | "image-cdn-fa.spotifycdn.com" => path.starts_with("image/"),
+        "p.scdn.co" => path.starts_with("mp3-preview/"),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +531,11 @@ mod tests {
             &hosts,
             "https://soundcloud.com/artist/track"
         ));
+        assert!(should_use_proxy(
+            &auto,
+            &hosts,
+            "https://image-cdn.fa.spotifycdn.com/image/cover"
+        ));
         // Прямые домены побеждают список сервисов.
         assert!(
             !should_use_proxy(&auto, &hosts, "https://strm.yandex.net/x"),
@@ -430,6 +553,17 @@ mod tests {
         ));
         // Всё, чего нет в списке, — напрямую.
         assert!(!should_use_proxy(&auto, &hosts, "https://example.com/x"));
+        // Explicit custom host lists replace defaults rather than extending them.
+        assert!(!should_use_proxy(
+            &auto,
+            &["example.org".into()],
+            "https://i.scdn.co/image"
+        ));
+        assert!(should_use_proxy(
+            &auto,
+            &["example.org".into()],
+            "https://example.org/item"
+        ));
         // Режим «напрямую» и «весь трафик».
         assert!(!should_use_proxy(
             &ProxyMode::Direct,
@@ -457,5 +591,33 @@ mod tests {
         if let Some((m, h)) = saved {
             set_proxy_policy(m, h);
         }
+    }
+
+    #[test]
+    fn configured_proxy_normalizes_bare_socks_address() {
+        let saved = configured_proxy_slot()
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone());
+        set_configured_proxy("127.0.0.1:10808");
+        assert_eq!(
+            configured_proxy_slot().read().unwrap().as_deref(),
+            Some("socks5://127.0.0.1:10808")
+        );
+        if let Ok(mut slot) = configured_proxy_slot().write() {
+            *slot = saved;
+        }
+    }
+
+    #[test]
+    fn local_spotify_proxy_is_limited_to_public_endpoints() {
+        assert!(spotify_public_resource("https://open.spotify.com/embed/track/id"));
+        assert!(spotify_public_resource("https://open.spotify.com/oembed?url=x"));
+        assert!(spotify_public_resource("https://p.scdn.co/mp3-preview/id"));
+        assert!(spotify_public_resource("https://image-cdn-fa.spotifycdn.com/image/id"));
+        assert!(!spotify_public_resource("https://accounts.spotify.com/api/token"));
+        assert!(!spotify_public_resource("https://api.spotify.com/v1/tracks/id"));
+        assert!(!spotify_public_resource("https://i.scdn.co.example.org/image/id"));
+        assert!(!spotify_public_resource("https://user@open.spotify.com/embed/track/id"));
     }
 }

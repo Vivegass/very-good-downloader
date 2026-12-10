@@ -147,10 +147,19 @@ pub struct Gateway {
 /// Итог одной попытки через шлюз.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TryError {
-    /// Шлюз временно болен (403/429/5xx, Cloudflare, таймаут) — кулдаун и следующая точка.
+    /// Network/reset, timeout, 5xx or Cloudflare death; cool it and exclude this
+    /// hostname for the current track.
     Cooldown(String),
+    /// 403/429 retain the gateway's global cooldown without track-local host exclusion.
+    CooldownNoTrack(String),
     /// Здесь трека нет (404, пустой поиск, несовместимый ответ) — следующая точка без кулдауна.
     Skip(String),
+}
+#[derive(Debug)]
+enum TrackPoolError {
+    Excluded,
+    NoMatch,
+    Failed(String),
 }
 
 /// Пул шлюзов: перебор по порядку, кулдаун больным экземплярам, мгновенный переезд к следующему.
@@ -294,42 +303,118 @@ impl GatewayPool {
     /// `Cooldown` кладёт шлюз на паузу и сразу переходит к следующему, `Skip` — просто дальше.
     pub fn try_each<T>(
         &self,
-        mut op: impl FnMut(&str, ApiKind) -> Result<T, TryError>,
+        op: impl FnMut(&str, ApiKind) -> Result<T, TryError>,
     ) -> Result<T, String> {
-        let now = Instant::now();
-        let empty = {
-            let gws = self.lock();
-            gws.is_empty()
-        };
-        if empty {
-            return Err(tr("шлюзы lossless не заданы", "lossless gateways not configured").into());
+        self.try_each_track(&mut std::collections::HashSet::new(), op)
+    }
+
+    /// Like `try_each`, but remembers failed hostnames for the caller's full
+    /// track scope. Aliases on that host are not separately requested.
+    pub fn try_each_track<T>(
+        &self,
+        dead_hosts: &mut std::collections::HashSet<String>,
+        op: impl FnMut(&str, ApiKind) -> Result<T, TryError>,
+    ) -> Result<T, String> {
+        match self.try_each_track_until(dead_hosts, op, |_| true) {
+            Ok(value) => Ok(value),
+            Err(TrackPoolError::Excluded) => Err(tr(
+                "все шлюзы исключены для этого трека",
+                "all gateways are excluded for this track",
+            )
+            .into()),
+            Err(TrackPoolError::NoMatch) => Err(tr(
+                "ни один шлюз не ответил",
+                "none of the gateways responded",
+            )
+            .into()),
+            Err(TrackPoolError::Failed(error)) => Err(error),
         }
-        let snap: Vec<(usize, String, ApiKind)> = {
+    }
+
+    fn try_each_track_until<T>(
+        &self,
+        dead_hosts: &mut std::collections::HashSet<String>,
+        mut op: impl FnMut(&str, ApiKind) -> Result<T, TryError>,
+        is_done: impl Fn(&T) -> bool,
+    ) -> Result<T, TrackPoolError> {
+        let now = Instant::now();
+        let all: Vec<(usize, String, ApiKind, bool)> = {
             let gws = self.lock();
             gws.iter()
                 .enumerate()
-                .filter(|(_, g)| g.cool_until.is_none_or(|t| now >= t))
-                .map(|(i, g)| (i, g.base.clone(), g.kind))
+                .map(|(i, g)| {
+                    (
+                        i,
+                        g.base.clone(),
+                        g.kind,
+                        g.cool_until.is_none_or(|t| now >= t),
+                    )
+                })
                 .collect()
         };
+        if all.is_empty() {
+            return Err(TrackPoolError::Failed(
+                tr("шлюзы lossless не заданы", "lossless gateways not configured").into(),
+            ));
+        }
+        if all.iter().all(|(_, base, _, _)| dead_hosts.contains(&gateway_host(base))) {
+            return Err(TrackPoolError::Excluded);
+        }
+        let snap: Vec<_> = all
+            .into_iter()
+            .filter(|(_, base, _, available)| {
+                *available && !dead_hosts.contains(&gateway_host(base))
+            })
+            .collect();
         if snap.is_empty() {
-            return Err(tr("все шлюзы lossless на кулдауне — позже попробую снова", "all lossless gateways are on cooldown — will retry later").into());
+            return Err(TrackPoolError::Failed(
+                tr(
+                    "все шлюзы lossless на кулдауне — позже попробую снова",
+                    "all lossless gateways are on cooldown — will retry later",
+                )
+                .into(),
+            ));
         }
         let mut last = tr("ни один шлюз не ответил", "none of the gateways responded").to_string();
-        for (idx, base, kind) in snap {
+        let mut saw_soft_miss = false;
+        let mut saw_cooldown = false;
+        for (idx, base, kind, _) in snap {
+            let host = gateway_host(&base);
+            if dead_hosts.contains(&host) {
+                continue;
+            }
             match op(&base, kind) {
                 Ok(v) => {
                     self.heal(idx);
-                    return Ok(v);
+                    if is_done(&v) {
+                        return Ok(v);
+                    }
+                    saw_soft_miss = true;
                 }
                 Err(TryError::Cooldown(m)) => {
                     self.cool(idx, now);
+                    dead_hosts.insert(host);
+                    saw_cooldown = true;
                     last = format!("{base}: {m}");
                 }
-                Err(TryError::Skip(m)) => last = format!("{base}: {m}"),
+                Err(TryError::CooldownNoTrack(m)) => {
+                    self.cool(idx, now);
+                    saw_cooldown = true;
+                    last = format!("{base}: {m}");
+                }
+                Err(TryError::Skip(m)) => {
+                    saw_soft_miss = true;
+                    last = format!("{base}: {m}");
+                }
             }
         }
-        Err(last)
+        if saw_cooldown {
+            Err(TrackPoolError::Failed(last))
+        } else if saw_soft_miss {
+            Err(TrackPoolError::NoMatch)
+        } else {
+            Err(TrackPoolError::Failed(last))
+        }
     }
 
     fn global_cell() -> &'static OnceLock<GatewayPool> {
@@ -341,6 +426,25 @@ impl GatewayPool {
     pub fn global() -> &'static GatewayPool {
         Self::global_cell().get_or_init(GatewayPool::from_env)
     }
+}
+
+fn gateway_host(base: &str) -> String {
+    let authority = base
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    host.to_ascii_lowercase()
 }
 
 /// Список адресов из строки окружения: запятые, точки с запятой и переводы строк.
@@ -444,26 +548,53 @@ struct Candidate {
 /// `Ok(true)` — файл готов и проверен; `Ok(false)` — lossless не нашёлся ни на одном шлюзе;
 /// `Err` — все шлюзы недоступны (сеть, кулдауны).
 pub fn download_lossless_gateway(q: &TrackQuery, dst: &Path) -> Result<bool, String> {
+    download_lossless_gateway_track(q, dst, &mut std::collections::HashSet::new())
+}
+
+/// Track-scoped gateway entry point. The caller retains `dead_hosts` over
+/// same-track recovery attempts so aliases are not retried after a network death.
+pub fn download_lossless_gateway_track(
+    q: &TrackQuery,
+    dst: &Path,
+    dead_hosts: &mut std::collections::HashSet<String>,
+) -> Result<bool, String> {
     let pool = GatewayPool::global();
     pool.refresh_from_feeds();
-    download_with_pool(pool, q, dst)
+    download_with_pool_track(pool, q, dst, dead_hosts)
 }
 
 /// То же с явным пулом (для проверок и отдельных списков шлюзов).
 pub fn download_with_pool(pool: &GatewayPool, q: &TrackQuery, dst: &Path) -> Result<bool, String> {
-    pool.try_each(|base, kind| {
-        attempt(
-            &Gateway {
-                base: base.to_string(),
-                kind,
-                cool_until: None,
-                fails: 0,
-            },
-            q,
-            dst,
-        )
-    })
-    .map(|found| found.is_some())
+    download_with_pool_track(pool, q, dst, &mut std::collections::HashSet::new())
+}
+
+pub fn download_with_pool_track(
+    pool: &GatewayPool,
+    q: &TrackQuery,
+    dst: &Path,
+    dead_hosts: &mut std::collections::HashSet<String>,
+) -> Result<bool, String> {
+    let result = pool.try_each_track_until(
+        dead_hosts,
+        |base, kind| {
+            attempt(
+                &Gateway {
+                    base: base.to_string(),
+                    kind,
+                    cool_until: None,
+                    fails: 0,
+                },
+                q,
+                dst,
+            )
+        },
+        Option::is_some,
+    );
+    match result {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) | Err(TrackPoolError::Excluded | TrackPoolError::NoMatch) => Ok(false),
+        Err(TrackPoolError::Failed(error)) => Err(error),
+    }
 }
 
 /// Один шлюз: найти кандидатов и скачать первый подходящий поток.
@@ -477,6 +608,7 @@ fn attempt(gw: &Gateway, q: &TrackQuery, dst: &Path) -> Result<Option<PathBuf>, 
             let v = match fetch_json_any(&urls) {
                 Ok(v) => v,
                 Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
+                Err(TryError::CooldownNoTrack(m)) => return Err(TryError::CooldownNoTrack(m)),
                 Err(TryError::Skip(_)) => continue, // этой ступени у шлюза нет — следующая
             };
             if response_is_lossy(&v) {
@@ -485,12 +617,14 @@ fn attempt(gw: &Gateway, q: &TrackQuery, dst: &Path) -> Result<Option<PathBuf>, 
             let urls = match extract_stream_urls(&v) {
                 Ok(u) => u,
                 Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
+                Err(TryError::CooldownNoTrack(m)) => return Err(TryError::CooldownNoTrack(m)),
                 Err(TryError::Skip(_)) => continue,
             };
             for u in urls.iter().take(2) {
                 match download_stream(u, dst) {
                     Ok(()) => return Ok(Some(dst.to_path_buf())),
                     Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
+                    Err(TryError::CooldownNoTrack(m)) => return Err(TryError::CooldownNoTrack(m)),
                     Err(TryError::Skip(_)) => continue,
                 }
             }
@@ -516,6 +650,7 @@ fn resolve_candidates(gw: &Gateway, q: &TrackQuery) -> Result<Vec<Candidate>, Tr
                     }
                 }
                 Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
+                Err(TryError::CooldownNoTrack(m)) => return Err(TryError::CooldownNoTrack(m)),
                 Err(TryError::Skip(_)) => {} // ISRC-пути нет — обычный поиск
             }
         }
@@ -1019,7 +1154,7 @@ fn window_find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Код ответа: 403/429/5xx — шлюз болен, остальное — «здесь нет».
 fn classify_status(code: u16) -> TryError {
     match code {
-        403 | 429 => TryError::Cooldown(crate::tr_format!(
+        403 | 429 => TryError::CooldownNoTrack(crate::tr_format!(
             "шлюз отказал ({})",
             "gateway refused ({})",
             code
@@ -1074,6 +1209,7 @@ fn fetch_json_any(urls: &[String]) -> Result<Value, TryError> {
         match fetch_json(u) {
             Ok(v) => return Ok(v),
             Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
+            Err(TryError::CooldownNoTrack(m)) => return Err(TryError::CooldownNoTrack(m)),
             Err(TryError::Skip(m)) => last = TryError::Skip(m),
         }
     }
@@ -1508,6 +1644,111 @@ mod tests {
     }
 
     // ---------- (d) кулдаун и порядок перебора ----------
+
+    #[test]
+    fn dead_gateway_host_skips_aliases_but_keeps_other_hosts_and_track_scope() {
+        let pool = GatewayPool::new(vec![
+            "https://Example.test/api".into(),
+            "https://example.test/other".into(),
+            "https://alternate.test/api".into(),
+        ]);
+        let mut dead = std::collections::HashSet::new();
+        let mut calls = Vec::new();
+        let r: Result<u32, String> = pool.try_each_track(&mut dead, |base, _| {
+            calls.push(base.to_string());
+            if base.contains("Example.test") || base.contains("example.test") {
+                Err(TryError::Cooldown("timeout".into()))
+            } else {
+                Ok(9)
+            }
+        });
+        assert_eq!(r, Ok(9));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(dead, ["example.test".to_string()].into());
+        // The per-track blacklist is not inherited by a new track, even while
+        // ordinary global breaker state remains unchanged by this local skip.
+        calls.clear();
+        let fresh = GatewayPool::new(vec![
+            "https://Example.test/api".into(),
+            "https://example.test/other".into(),
+            "https://alternate.test/api".into(),
+        ]);
+        let r: Result<u32, String> =
+            fresh.try_each_track(&mut std::collections::HashSet::new(), |base, _| {
+            calls.push(base.to_string());
+            Err(TryError::Skip("ordinary miss".into()))
+        });
+        assert!(r.is_err());
+        assert_eq!(calls.len(), 3);
+    }
+
+    #[test]
+    fn dead_gateway_host_preserves_403_429_alias_behavior() {
+        let pool = GatewayPool::new(vec![
+            "https://same.test/first".into(),
+            "https://SAME.test/second".into(),
+            "https://other.test/api".into(),
+        ]);
+        let mut dead = std::collections::HashSet::new();
+        let mut calls = Vec::new();
+        let r: Result<u32, String> = pool.try_each_track(&mut dead, |base, _| {
+            calls.push(base.to_string());
+            if base.ends_with("/first") {
+                Err(TryError::CooldownNoTrack("429".into()))
+            } else {
+                Ok(1)
+            }
+        });
+        assert_eq!(r, Ok(1));
+        assert_eq!(calls.len(), 2);
+        assert!(dead.is_empty());
+    }
+
+    #[test]
+    fn dead_gateway_host_exclusions_override_global_cooldown() {
+        let pool = GatewayPool::with_cooldown(
+            ["https://first.test/api", "https://second.test/api"],
+            Duration::from_secs(60),
+        );
+        let mut dead = ["first.test".into(), "second.test".into()]
+            .into_iter()
+            .collect();
+        let mut calls = 0;
+        let result = pool.try_each_track_until(
+            &mut dead,
+            |_, _| {
+                calls += 1;
+                Ok::<_, TryError>(())
+            },
+            |_| true,
+        );
+        assert!(matches!(result, Err(TrackPoolError::Excluded)));
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn dead_gateway_host_ordinary_miss_continues_to_alternate() {
+        let pool = GatewayPool::new(vec![
+            "https://first.test/api".into(),
+            "https://second.test/api".into(),
+        ]);
+        let mut dead = std::collections::HashSet::new();
+        let mut calls = Vec::new();
+        let result = pool.try_each_track_until(
+            &mut dead,
+            |base, _| {
+                calls.push(base.to_string());
+                if base.contains("first") {
+                    Ok(None)
+                } else {
+                    Ok(Some(7))
+                }
+            },
+            Option::is_some,
+        );
+        assert_eq!(result.unwrap(), Some(7));
+        assert_eq!(calls.len(), 2);
+    }
 
     #[test]
     fn failover_skips_cooled_endpoints() {

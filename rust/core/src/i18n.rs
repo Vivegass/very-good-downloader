@@ -219,6 +219,53 @@ pub fn tr(ru: &'static str, en: &'static str) -> &'static str {
     }
 }
 
+/// Nominative labels used in source status and cascade rows (not the localized
+/// prepositional forms needed when describing where a track was found).
+pub(crate) fn music_source_label(kind: &str) -> &'static str {
+    match kind {
+        "vk" => "VK",
+        "yandex" => tr("Яндекс Музыка", "Yandex Music"),
+        "ytmusic" => "YouTube Music",
+        "soundcloud" => "SoundCloud",
+        "audius" => "Audius",
+        "soulseek" => "Soulseek",
+        "trackers" => tr("трекеры", "trackers"),
+        "deezer" => "Deezer",
+        "hires" => "Hi-Res (Tidal/Qobuz)",
+        "khinsider" => "KHInsider",
+        "ia" => "Internet Archive",
+        "netease" => "NetEase",
+        "zvuk" => tr("Звук", "Zvuk"),
+        "bandcamp" => "Bandcamp",
+        "hitmoz" => "Hitmoz",
+        _ => "YouTube",
+    }
+}
+
+/// Correct prepositional label for the few source messages that explicitly use
+/// “on/from”; ordinary status and winner rows should use [`music_source_label`].
+#[allow(dead_code)]
+pub(crate) fn music_source_location(kind: &str) -> &'static str {
+    match kind {
+        "soulseek" => tr("на Soulseek", "on Soulseek"),
+        "trackers" => tr("на трекерах", "on trackers"),
+        "vk" => tr("из VK", "from VK"),
+        "yandex" => tr("на Яндекс Музыке", "on Yandex Music"),
+        "ytmusic" => tr("из YouTube Music", "from YouTube Music"),
+        "soundcloud" => tr("из SoundCloud", "from SoundCloud"),
+        "audius" => tr("из Audius", "from Audius"),
+        "deezer" => tr("из Deezer", "from Deezer"),
+        "hires" => tr("из Hi-Res", "from Hi-Res"),
+        "khinsider" => tr("из KHInsider", "from KHInsider"),
+        "ia" => tr("из Internet Archive", "from Internet Archive"),
+        "netease" => tr("из NetEase", "from NetEase"),
+        "zvuk" => tr("из Звука", "from Zvuk"),
+        "bandcamp" => tr("из Bandcamp", "from Bandcamp"),
+        "hitmoz" => tr("из Hitmoz", "from Hitmoz"),
+        _ => tr("из YouTube", "from YouTube"),
+    }
+}
+
 /// `format!` с двумя шаблонами: `tr_format!("скачано {}", "downloaded {}", n)`.
 ///
 /// Оба шаблона обязаны иметь одинаковые плейсхолдеры (это проверяет словарь),
@@ -236,11 +283,7 @@ macro_rules! tr_format {
 /// Форматирующая пара: `trf("скачано {n}", "downloaded {n}", &[("n", "3")])`.
 ///
 /// Заменяет `{name}` на значение; неизвестные плейсхолдеры остаются как есть.
-pub fn trf(
-    ru: &'static str,
-    en: &'static str,
-    args: &[(&str, &str)],
-) -> String {
+pub fn trf(ru: &'static str, en: &'static str, args: &[(&str, &str)]) -> String {
     let mut text = tr(ru, en).to_string();
     for (name, value) in args {
         let key = format!("{{{name}}}");
@@ -288,7 +331,10 @@ mod tests {
             Lang::Ru => "скачано 3",
             Lang::En => "downloaded 3",
         };
-        assert_eq!(crate::tr_format!("скачано {}", "downloaded {}", 3), expected);
+        assert_eq!(
+            crate::tr_format!("скачано {}", "downloaded {}", 3),
+            expected
+        );
     }
 
     #[test]

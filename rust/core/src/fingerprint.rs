@@ -16,6 +16,8 @@
 //! ровно один раз; любая ошибка шага 3 — просто `None` (эталона нет), не сбой.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::appinfo::{command, tool};
 
@@ -48,23 +50,30 @@ pub const REF_RW_TIMEOUT: &str = "8000000";
 
 /// Звук файла (или ссылки) моно 11 025 Гц, не длиннее `max_secs`.
 pub fn decode(src: &Path, max_secs: u32) -> Option<Vec<f32>> {
-    let out = command(tool("ffmpeg"))
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(src)
-        .args([
-            "-t",
-            &max_secs.to_string(),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            &RATE.to_string(),
-            "-f",
-            "s16le",
-            "-",
-        ])
-        .output()
-        .ok()?;
+    decode_cancellable(src, max_secs, None)
+}
+
+fn decode_cancellable(src: &Path, max_secs: u32, cancel: Option<&AtomicBool>) -> Option<Vec<f32>> {
+    let out = crate::media::command_output(
+        &mut command(tool("ffmpeg"))
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(src)
+            .args([
+                "-t",
+                &max_secs.to_string(),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                &RATE.to_string(),
+                "-f",
+                "s16le",
+                "-",
+            ]),
+        Duration::from_secs(600),
+        cancel,
+    )
+    .ok()?;
     if !out.status.success() || out.stdout.len() < FRAME * 4 {
         return None;
     }
@@ -116,13 +125,24 @@ pub fn remote_window_args(url: &str, seek_secs: u32, max_secs: u32) -> Vec<Strin
 /// `[seek_secs, seek_secs + max_secs)` — весь файл не скачивается.
 /// Любой сбой (сеть, кодек, таймаут `-rw_timeout`) — `None`.
 pub fn decode_remote_window(url: &str, seek_secs: u32, max_secs: u32) -> Option<Vec<f32>> {
+    decode_remote_window_cancellable(url, seek_secs, max_secs, None)
+}
+
+fn decode_remote_window_cancellable(
+    url: &str,
+    seek_secs: u32,
+    max_secs: u32,
+    cancel: Option<&AtomicBool>,
+) -> Option<Vec<f32>> {
     if url.trim().is_empty() {
         return None;
     }
-    let out = command(tool("ffmpeg"))
-        .args(remote_window_args(url, seek_secs, max_secs))
-        .output()
-        .ok()?;
+    let out = crate::media::command_output(
+        &mut command(tool("ffmpeg")).args(remote_window_args(url, seek_secs, max_secs)),
+        Duration::from_secs(45),
+        cancel,
+    )
+    .ok()?;
     if !out.status.success() || out.stdout.len() < FRAME * 4 {
         return None;
     }
@@ -143,7 +163,52 @@ pub fn frames_of_remote(url: &str, seek_secs: u32, max_secs: u32) -> Option<Refe
 /// Кадры короткого превью (Spotify/Deezer/iTunes/Bandcamp/SoundCloud): с самого
 /// начала отрывка, до 60 с (как раньше `compare` читал образец файлом).
 pub fn frames_of_preview_url(url: &str) -> Option<ReferenceFrames> {
-    frames_of_remote(url, 0, 60)
+    frames_of_preview_url_cancellable(url, &AtomicBool::new(false))
+}
+
+/// Cancellable preview decode. Fetch through the app HTTP client so proxy policy
+/// (notably for Spotify's p.scdn.co previews) is respected; the body is capped.
+pub(crate) fn frames_of_preview_url_cancellable(
+    url: &str,
+    cancel: &AtomicBool,
+) -> Option<ReferenceFrames> {
+    const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+    if cancel.load(Ordering::SeqCst) || crate::downloader::music_step_cancelled() {
+        return None;
+    }
+    let response = crate::http::get(url)
+        .timeout(10)
+        .send_limited(MAX_PREVIEW_BYTES)
+        .ok()?;
+    if !(200..300).contains(&response.status)
+        || response.body.is_empty()
+        || cancel.load(Ordering::SeqCst)
+        || crate::downloader::music_step_cancelled()
+    {
+        return None;
+    }
+    static NEXT_PREVIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let path = std::env::temp_dir().join(format!(
+        "vgd-preview-{}-{}.mp3",
+        std::process::id(),
+        NEXT_PREVIEW.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    let write = std::io::Write::write_all(&mut file, &response.body);
+    drop(file);
+    if write.is_err() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let frames = decode_cancellable(&path, 60, Some(cancel))
+        .map(|samples| fingerprint(&samples))
+        .filter(|f| f.len() >= MIN_REFERENCE_FRAMES);
+    let _ = std::fs::remove_file(path);
+    frames
 }
 
 /// Кадры окна нативного полного потока (`REF_SEEK_SECS` + `REF_WINDOW_SECS`):
@@ -151,6 +216,24 @@ pub fn frames_of_preview_url(url: &str) -> Option<ReferenceFrames> {
 pub fn frames_of_native_window(url: &str) -> Option<ReferenceFrames> {
     frames_of_remote(url, REF_SEEK_SECS, REF_WINDOW_SECS)
         .or_else(|| frames_of_remote(url, 0, REF_WINDOW_SECS))
+}
+
+/// Cancellable native-stream reference extraction. Each ffmpeg attempt has an
+/// absolute deadline; cancellation suppresses the fallback attempt.
+pub fn frames_of_native_window_cancellable(
+    url: &str,
+    cancel: &AtomicBool,
+) -> Option<ReferenceFrames> {
+    let first = decode_remote_window_cancellable(url, REF_SEEK_SECS, REF_WINDOW_SECS, Some(cancel))
+        .map(|samples| fingerprint(&samples))
+        .filter(|f| f.len() >= MIN_REFERENCE_FRAMES);
+    if first.is_some() || cancel.load(Ordering::SeqCst) || crate::downloader::music_step_cancelled()
+    {
+        return first;
+    }
+    decode_remote_window_cancellable(url, 0, REF_WINDOW_SECS, Some(cancel))
+        .map(|samples| fingerprint(&samples))
+        .filter(|f| f.len() >= MIN_REFERENCE_FRAMES)
 }
 
 /// Каскад эталона в строгом порядке: превью самого сервиса → публичные каталоги

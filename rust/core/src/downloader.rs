@@ -8,6 +8,7 @@
 //! 5. Запись в `.ytdl_archive.txt` — только после всей обработки (иначе при повторе видео перекачается).
 
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -90,11 +91,17 @@ fn fail<T>(msg: impl Into<String>) -> R<T> {
 pub struct CancelHandle {
     flag: Arc<AtomicBool>,
     child: Arc<Mutex<Vec<u32>>>,
+    http: Arc<Mutex<Vec<std::sync::Weak<ureq::Agent>>>>,
 }
 
 impl CancelHandle {
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
+        for agent in std::mem::take(&mut *self.http.lock().unwrap()) {
+            if let Some(agent) = agent.upgrade() {
+                agent.as_ref().clone().shutdown();
+            }
+        }
         let pids = self.child.lock().unwrap().clone();
         for pid in pids {
             kill_tree(pid);
@@ -106,17 +113,105 @@ impl CancelHandle {
     }
 }
 
+struct MusicStepState {
+    deadline: Instant,
+    cancel: CancelHandle,
+}
+
+thread_local! {
+    static MUSIC_STEP: RefCell<Option<MusicStepState>> = const { RefCell::new(None) };
+}
+
+/// Shares a deadline with the synchronous HTTP and media calls made by one source attempt.
+struct MusicStep(Option<MusicStepState>);
+
+impl MusicStep {
+    fn new(cancel: &CancelHandle, timeout: Duration) -> Self {
+        Self::with_deadline(cancel, timeout, true)
+    }
+
+    fn independent(cancel: &CancelHandle, timeout: Duration) -> Self {
+        Self::with_deadline(cancel, timeout, false)
+    }
+
+    fn with_deadline(cancel: &CancelHandle, timeout: Duration, inherit: bool) -> Self {
+        let mut deadline = Instant::now() + timeout;
+        MUSIC_STEP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(outer) = slot.as_ref().filter(|_| inherit) {
+                deadline = deadline.min(outer.deadline);
+            }
+            Self(slot.replace(MusicStepState {
+                deadline,
+                cancel: cancel.clone(),
+            }))
+        })
+    }
+}
+
+impl Drop for MusicStep {
+    fn drop(&mut self) {
+        MUSIC_STEP.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+#[doc(hidden)]
+pub fn music_step_remaining() -> Option<Duration> {
+    MUSIC_STEP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|step| step.deadline.saturating_duration_since(Instant::now()))
+    })
+}
+
+#[doc(hidden)]
+pub fn music_step_cancelled() -> bool {
+    MUSIC_STEP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|step| step.cancel.is_cancelled())
+    })
+}
+
+pub(crate) fn register_music_http_agent(agent: ureq::Agent) -> Arc<ureq::Agent> {
+    let agent = Arc::new(agent);
+    MUSIC_STEP.with(|slot| {
+        if let Some(step) = slot.borrow().as_ref() {
+            let mut active = step.cancel.http.lock().unwrap();
+            if step.cancel.is_cancelled() {
+                agent.as_ref().clone().shutdown();
+            } else {
+                active.retain(|entry| entry.strong_count() > 0);
+                active.push(Arc::downgrade(&agent));
+            }
+        }
+    });
+    agent
+}
+
 /// yt-dlp.exe — это распаковщик + процесс Python + ffmpeg; гасим всё дерево.
 #[cfg(windows)]
-fn kill_tree(pid: u32) {
-    let _ = command("taskkill")
+pub(crate) fn kill_tree(pid: u32) {
+    let Ok(mut taskkill) = command("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .output();
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn() else { return };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while matches!(taskkill.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            let _ = taskkill.kill();
+            let _ = taskkill.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Linux/Android: процесс запущен в своей группе (`appinfo::command`) — гасим всю группу.
 #[cfg(unix)]
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     // SAFETY: kill() только посылает сигнал; отрицательный pid — группа процессов.
     unsafe {
         libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
@@ -407,6 +502,7 @@ impl Downloader {
         // Процессная политика прокси (net.rs): per-job режим из JobOpts, иначе из настроек.
         let mode = self.opts.proxy_mode.unwrap_or(self.s.proxy_mode);
         crate::net::set_proxy_policy(mode, self.s.effective_proxy_hosts());
+        crate::net::set_configured_proxy(&self.s.p2p_socks);
         // Своя папка музыки на эту задачу (карточка «параметры»): общие настройки не меняются.
         if let Some(dir) = self.opts.music_out_dir.clone() {
             self.s.music_out_dir = dir;
@@ -1569,8 +1665,9 @@ impl Downloader {
         // --encoding: иначе пути с кириллицей yt-dlp печатает в кодировке консоли (cp1251).
         // --no-warnings: мелкие предупреждения ([generic] URL could be a direct video link
         // и подобные) не должны попадать в пользовательский журнал.
-        let mut full: Vec<String> =
-            vec!["--encoding".into(), "utf-8".into(), "--no-warnings".into()];
+        let mut full: Vec<String> = ["--encoding", "utf-8", "--no-warnings", "--socket-timeout", "15"]
+            .map(String::from)
+            .to_vec();
         full.extend_from_slice(args);
         let (ok, _) = self.spawn_lines(tool("yt-dlp"), &full, false, |me, line, is_err| {
             if line.starts_with("VGDP|") || line.starts_with("VGDF|") {
@@ -1629,6 +1726,9 @@ impl Downloader {
         mut on_line: impl FnMut(&mut Self, &str, bool),
     ) -> R<(bool, Option<i32>)> {
         self.check_cancel()?;
+        if music_step_remaining().is_some_and(|remaining| remaining.is_zero()) {
+            return fail(tr("сеть: истекло время операции", "network: operation timed out"));
+        }
         let mut child: Child = command(&program)
             .args(args)
             .stdin(Stdio::null())
@@ -1641,7 +1741,6 @@ impl Downloader {
         let pid = child.id();
         self.cancel.child.lock().unwrap().push(pid);
         let (tx, rx) = mpsc::channel::<(bool, String)>();
-        let mut readers = Vec::new();
         for (is_err, pipe) in [
             (
                 false,
@@ -1661,19 +1760,48 @@ impl Downloader {
             let Some(pipe) = pipe else { continue };
             let tx = tx.clone();
             let flag = is_err && !merge_stderr;
-            readers.push(std::thread::spawn(move || read_lines(pipe, flag, tx)));
+            std::thread::spawn(move || read_lines(pipe, flag, tx));
         }
         drop(tx);
-        for (is_err, line) in rx {
-            on_line(self, &line, is_err);
+        let poll = Duration::from_millis(150);
+        let idle_timeout = Duration::from_secs(120);
+        let mut last_output = Instant::now();
+        let mut pipes_closed = false;
+        let result = loop {
+            if let Err(cancelled) = self.check_cancel() {
+                break Err(cancelled);
+            }
+            if last_output.elapsed() >= idle_timeout
+                || music_step_remaining().is_some_and(|remaining| remaining.is_zero())
+            {
+                break fail(tr_format!("сеть: истекло время работы {}", "network: {} timed out", program.display()));
+            }
+            if pipes_closed {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => std::thread::sleep(poll),
+                    Err(e) => break fail(e.to_string()),
+                }
+            } else {
+                match rx.recv_timeout(poll) {
+                    Ok((is_err, line)) => {
+                        last_output = Instant::now();
+                        on_line(self, &line, is_err);
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => pipes_closed = true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        };
+        if result.is_err() {
+            // Descendants can hold the output pipes open after the parent has stopped.
+            kill_tree(pid);
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        for r in readers {
-            let _ = r.join();
-        }
-        let status = child.wait();
         self.cancel.child.lock().unwrap().retain(|p| *p != pid);
         self.check_cancel()?;
-        let status = status.map_err(|e| DlError::Failed(e.to_string()))?;
+        let status = result?;
         Ok((status.success(), status.code()))
     }
 }
@@ -1691,7 +1819,9 @@ fn read_lines(pipe: Box<dyn Read + Send>, is_err: bool, tx: mpsc::Sender<(bool, 
         for &b in &chunk[..n] {
             if b == b'\n' || b == b'\r' {
                 if !buf.is_empty() {
-                    let _ = tx.send((is_err, String::from_utf8_lossy(&buf).into_owned()));
+                    if tx.send((is_err, String::from_utf8_lossy(&buf).into_owned())).is_err() {
+                        return;
+                    }
                     buf.clear();
                 }
             } else {
@@ -2384,6 +2514,31 @@ fn update_ytdlp_in_place(log: &dyn Fn(String)) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn music_cancellation_interrupts_a_stalled_http_response() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancelHandle::default();
+        let client_cancel = cancel.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let _step = MusicStep::new(&client_cancel, Duration::from_secs(10));
+            let result = crate::http::get(&format!("http://{addr}/"))
+                .direct()
+                .send();
+            done_tx.send(result.is_err()).unwrap();
+        });
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut bytes = [0; 128];
+        assert!(socket.read(&mut bytes).unwrap() > 0);
+
+        cancel.cancel();
+
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+        client.join().unwrap();
+    }
 
     #[test]
     fn login() {

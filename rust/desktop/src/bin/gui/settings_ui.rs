@@ -156,7 +156,17 @@ pub(crate) fn indexed_row<'a>(
     badge: Option<ui_kit::StatusBadge<'a>>,
     add: impl FnOnce(&mut egui::Ui),
 ) {
-    indexed_row_inner(ui, label, tip, None, badge, add);
+    indexed_row_inner(ui, label, tip, None, badge, "", add);
+}
+
+fn indexed_row_with_keywords<'a>(
+    ui: &mut egui::Ui,
+    label: &'a str,
+    tip: &'a str,
+    keywords: &'a str,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    indexed_row_inner(ui, label, tip, None, None, keywords, add);
 }
 
 fn indexed_caption_row<'a>(
@@ -166,7 +176,7 @@ fn indexed_caption_row<'a>(
     caption: &'a str,
     add: impl FnOnce(&mut egui::Ui),
 ) {
-    indexed_row_inner(ui, label, tip, Some(caption), None, add);
+    indexed_row_inner(ui, label, tip, Some(caption), None, "", add);
 }
 
 fn indexed_row_inner<'a>(
@@ -175,12 +185,18 @@ fn indexed_row_inner<'a>(
     tip: &'a str,
     caption: Option<&'a str>,
     badge: Option<ui_kit::StatusBadge<'a>>,
+    keywords: &'a str,
     add: impl FnOnce(&mut egui::Ui),
 ) {
     let group = SET_GROUP.with(|g| g.borrow().clone());
     SET_INDEX.with(|index| {
         if let Some(rows) = index.borrow_mut().as_mut() {
-            rows.push((group.clone(), label.to_string(), tip.to_string()));
+            rows.push((
+                group.clone(),
+                label.to_string(),
+                tip.to_string(),
+                keywords.to_string(),
+            ));
         }
     });
     let mut row = ui_kit::SettingRow::new(label);
@@ -277,15 +293,15 @@ impl App {
             let words: Vec<&str> = query.split_whitespace().collect();
             let mut seen = std::collections::HashSet::new();
             all.into_iter()
-                .filter(|(group, label, tip)| {
-                    let hay = format!("{group} {label} {tip}")
+                .filter(|(group, label, tip, keywords)| {
+                    let hay = format!("{group} {label} {tip} {keywords}")
                         .to_lowercase()
                         .replace('ё', "е");
                     words
                         .iter()
                         .all(|word| hay.contains(&word.replace('ё', "е")))
                 })
-                .filter(|(group, label, _)| seen.insert((group.clone(), label.clone())))
+                .filter(|(group, label, _, _)| seen.insert((group.clone(), label.clone())))
                 .collect::<Vec<_>>()
         };
 
@@ -334,7 +350,7 @@ impl App {
                             let mut go = None;
                             ui_kit::SettingCard::show(ui, |ui| {
                                 let mut last_group = String::new();
-                                for (group, label, tip) in &found {
+                                for (group, label, tip, _) in &found {
                                     if *group != last_group {
                                         if !last_group.is_empty() {
                                             ui_kit::SettingCard::divider(ui);
@@ -425,7 +441,7 @@ impl App {
             match tab {
                 SettingsTab::General => self.ui_settings_general(ui, ctx),
                 SettingsTab::Video => self.ui_settings_video(ui),
-                SettingsTab::Music => self.ui_settings_music(ui),
+                SettingsTab::Music => self.ui_settings_music(ui, ctx),
                 SettingsTab::Accounts => self.ui_settings_accounts(ui),
                 SettingsTab::Appearance => self.ui_settings_appearance(ui, ctx),
             }
@@ -744,7 +760,7 @@ impl App {
         });
     }
 
-    fn ui_settings_music(&mut self, ui: &mut egui::Ui) {
+    fn ui_settings_music(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let force = SET_FORCE_OPEN.with(|force| force.get());
         section(ui, SettingsTab::Music, tr("формат и файлы", "format and files"));
         ui_kit::SettingCard::show(ui, |ui| {
@@ -813,6 +829,28 @@ impl App {
                     let mut enabled = !self.s.music_no_replace;
                     if ui_kit::Switch::show(ui, &mut enabled) {
                         self.s.music_no_replace = !enabled;
+                    }
+                },
+            );
+            ui_kit::SettingCard::divider(ui);
+            indexed_row_with_keywords(
+                ui,
+                tr(
+                    "дозаполнить обложки и теги в папке",
+                    "backfill missing covers & tags in folder",
+                ),
+                tr(
+                    "найти и добавить недостающие обложки и теги файлов в папке музыки без перекодирования",
+                    "find and add missing covers and tags to audio files in a music folder without re-encoding",
+                ),
+                "обложки теги retag covers tags backfill",
+                |ui| {
+                    if small_button(tr("выбрать папку…", "choose folder…"))
+                        .enabled(!self.side_task && !self.busy() && !self.retag_in_flight)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.retag_music(ctx);
                     }
                 },
             );

@@ -6,19 +6,19 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::header::{
-    HeaderValue, ACCEPT_RANGES, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    ACCEPT_RANGES, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderValue, RANGE,
 };
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
@@ -28,6 +28,9 @@ use tracing::{debug, warn};
 use super::{P2pError, ProviderKind};
 
 const CHUNK: usize = 128 * 1024;
+/// Bound each file/peer operation so a stalled source after a VPN restart
+/// cannot leave an FFmpeg range request alive indefinitely.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
 type BoxStream =
     Pin<Box<dyn tokio_stream::Stream<Item = Result<Frame<Bytes>, std::io::Error>> + Send>>;
@@ -216,8 +219,11 @@ async fn bind(state: AppState) -> Result<Arc<StreamServer>, P2pError> {
                     async move { Ok::<_, Infallible>(handle(request, state).await) }
                 });
                 let io = TokioIo::new(socket);
-                let connection =
-                    hyper::server::conn::http1::Builder::new().serve_connection(io, service);
+                let connection = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(8))
+                    .keep_alive(false)
+                    .serve_connection(io, service);
                 tokio::select! {
                     _ = cancel.cancelled() => {}
                     result = connection => {
@@ -328,7 +334,7 @@ async fn send_prefix(
                 "Soulseek download failed before file creation",
             ));
         }
-        match tokio::fs::File::open(&state.path).await {
+        match cancellable_io(tokio::fs::File::open(&state.path), &cancel).await {
             Ok(f) => break f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tokio::select! {
@@ -340,13 +346,21 @@ async fn send_prefix(
             Err(e) => return Err(e),
         }
     };
-    file.seek(std::io::SeekFrom::Start(range.start)).await?;
+    match cancellable_io(file.seek(std::io::SeekFrom::Start(range.start)), &cancel).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(()),
+        Err(e) => return Err(e),
+    }
     let mut buffer = vec![0u8; CHUNK];
     while position <= end {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let available = file.metadata().await?.len();
+        let available = match cancellable_io(file.metadata(), &cancel).await {
+            Ok(metadata) => metadata.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(()),
+            Err(e) => return Err(e),
+        };
         if position >= available {
             if state.failed.load(Ordering::Acquire) {
                 return Err(std::io::Error::new(
@@ -364,7 +378,11 @@ async fn send_prefix(
         let wanted = ((end - position + 1) as usize)
             .min(CHUNK)
             .min((available - position) as usize);
-        let read = file.read(&mut buffer[..wanted]).await?;
+        let read = match cancellable_io(file.read(&mut buffer[..wanted]), &cancel).await {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(()),
+            Err(e) => return Err(e),
+        };
         if read == 0 {
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
@@ -373,11 +391,10 @@ async fn send_prefix(
             }
             continue;
         }
-        if tx
-            .send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read]))))
-            .await
-            .is_err()
-        {
+        if tokio::select! {
+            _ = cancel.cancelled() => true,
+            result = tx.send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read])))) => result.is_err(),
+        } {
             return Ok(());
         }
         position += read as u64;
@@ -393,11 +410,16 @@ async fn send_seekable(
 ) -> std::io::Result<()> {
     // Своё соединение с сидами на каждый HTTP-запрос: параллельные Range от
     // ffmpeg (начало + конец файла) не мешают друг другу.
-    let mut reader = tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
-        res = (factory)() => res?,
+    let mut reader = match cancellable_io((factory)(), &cancel).await {
+        Ok(reader) => reader,
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(()),
+        Err(e) => return Err(e),
     };
-    reader.seek(std::io::SeekFrom::Start(range.start)).await?;
+    match cancellable_io(reader.seek(std::io::SeekFrom::Start(range.start)), &cancel).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(()),
+        Err(e) => return Err(e),
+    }
     let mut left = range.len;
     let mut buffer = vec![0u8; CHUNK];
     while left > 0 {
@@ -405,9 +427,10 @@ async fn send_seekable(
             return Ok(());
         }
         let wanted = left.min(CHUNK as u64) as usize;
-        let read = tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
-            result = reader.read(&mut buffer[..wanted]) => result?,
+        let read = match cancellable_io(reader.read(&mut buffer[..wanted]), &cancel).await {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(()),
+            Err(e) => return Err(e),
         };
         if read == 0 {
             return Err(std::io::Error::new(
@@ -415,16 +438,30 @@ async fn send_seekable(
                 "torrent stream ended early",
             ));
         }
-        if tx
-            .send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read]))))
-            .await
-            .is_err()
-        {
+        if tokio::select! {
+            _ = cancel.cancelled() => true,
+            result = tx.send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read])))) => result.is_err(),
+        } {
             return Ok(());
         }
         left -= read as u64;
     }
     Ok(())
+}
+
+/// Cancellation plus an idle timeout for one asynchronous I/O operation.
+async fn cancellable_io<T>(
+    future: impl Future<Output = std::io::Result<T>>,
+    cancel: &CancellationToken,
+) -> std::io::Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stream cancelled")),
+        result = tokio::time::timeout(IO_TIMEOUT, future) => match result {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "stream I/O stalled")),
+        },
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -558,5 +595,13 @@ mod tests {
         assert!(parse_range("bytes=4-2", 10).is_none());
         assert!(parse_range("bytes=0-1,4-5", 10).is_none());
         assert!(parse_range("items=0-1", 10).is_none());
+    }
+
+    #[tokio::test]
+    async fn seekable_io_cancellation_interrupts_pending_operation() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = cancellable_io(std::future::pending::<std::io::Result<()>>(), &cancel).await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
     }
 }

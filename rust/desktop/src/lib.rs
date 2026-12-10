@@ -16,6 +16,7 @@ pub mod spotify_app;
 pub mod updater;
 pub mod vk_web;
 pub mod watch;
+mod web_agent;
 
 /// Темы: всё из ядра + инструкция «КАК СДЕЛАТЬ ТЕМУ.html» (картинки нужны только окну).
 pub mod theme {

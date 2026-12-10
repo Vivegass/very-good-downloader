@@ -63,15 +63,41 @@
   const coverUrl = (cover) => {
     if (typeof cover !== "string" || !cover.trim()) return undefined;
     let url = cover.trim();
-    const m = /^spotify:image:([0-9a-f]{32})$/i.exec(url);
+    const m = /^spotify:image:([0-9a-f]{32}(?:[0-9a-f]{8})?)$/i.exec(url);
     if (m) url = "https://i.scdn.co/image/" + m[1];
     if (/^https?:\/\/i\.scdn\.co\/image\//i.test(url)) {
       url = url.replace("ab67616d00001e02", "ab67616d0000b273").replace("ab67616d00004851", "ab67616d0000b273");
     }
     return url;
   };
-  const bestImage = (src) =>
-    coverUrl(Array.isArray(src) && src.length ? [...src].sort((a, b) => (b?.width || b?.maxWidth || 0) - (a?.width || a?.maxWidth || 0))[0]?.url : undefined);
+  const imageSources = (value) => {
+    if (Array.isArray(value)) return value.flatMap(imageSources);
+    if (typeof value === "string") return [value];
+    if (!value || typeof value !== "object") return [];
+    if (typeof value.url === "string") return [value];
+    return [];
+  };
+  const bestImage = (...values) => {
+    const sources = values.flatMap(imageSources);
+    sources.sort((a, b) => (num(b?.maxWidth ?? b?.width) || 0) - (num(a?.maxWidth ?? a?.width) || 0));
+    return sources.map((image) => coverUrl(typeof image === "string" ? image : image.url)).find(Boolean);
+  };
+  const releaseYear = (...values) => {
+    for (const value of values) {
+      const raw = value?.isoString || value?.date || value?.year || value;
+      const match = /^(\d{4})/.exec(String(raw || ""));
+      if (match) return +match[1];
+    }
+    return undefined;
+  };
+  const trackNumber = (value) => {
+    const n = num(value?.trackNumber ?? value?.track_number);
+    return Number.isInteger(n) && n > 0 ? n : undefined;
+  };
+  const isrcOf = (value) => first(value?.externalIds?.isrc, value?.external_ids?.isrc, value?.isrc);
+  const albumCover = (trackData, albumData) =>
+    bestImage(trackData?.visualIdentity?.image, trackData?.coverArt?.sources, trackData?.albumOfTrack?.coverArt?.sources,
+      trackData?.album?.images, albumData?.visualIdentity?.image, albumData?.coverArt?.sources, albumData?.images);
 
   // spotify:local:artist:album:title:seconds — метаданные могут быть только в самом URI.
   const localMetadata = (uri) => {
@@ -94,8 +120,8 @@
   };
 
   /** Трек в формате списка программы (как у расширения браузера). */
-  const track = (uri, title, artist, album, ms, cover, idx, preview) =>
-    title ? { id: /^spotify:track:/i.test(uri || "") ? idOf(uri) : "", title, artist: artist || "", album: album || "", duration: ms ? Math.round(ms / 1000) : undefined, cover: coverUrl(cover), idx, preview_url: typeof preview === "string" && preview.startsWith("http") ? preview : undefined } : null;
+  const track = (uri, title, artist, album, ms, cover, idx, preview, extra = {}) =>
+    title ? { id: /^spotify:track:/i.test(uri || "") ? idOf(uri) : "", title, artist: artist || "", album: album || "", duration: ms ? Math.round(ms / 1000) : undefined, cover: coverUrl(cover), idx, preview_url: typeof preview === "string" && preview.startsWith("http") ? preview : undefined, year: releaseYear(extra.releaseDate, extra.release_date, extra.year), track_number: trackNumber(extra), isrc: isrcOf(extra) || undefined } : null;
 
   // ---------- связь с программой ----------
 
@@ -236,20 +262,26 @@
     if (it?.uri === uri) {
       const m = it.metadata || {};
       return track(uri, first(it.name, m.title), artistNames(it.artists).join(", ") || m.artist_name, first(it.album?.name, m.album_title),
-        it.duration?.milliseconds || num(m.duration), first(m.image_xlarge_url, m.image_large_url, m.image_url), undefined,
-        first(m.preview_url, it.preview_url));
+        it.duration?.milliseconds || num(m.duration), bestImage(it.album?.visualIdentity?.image, it.album?.coverArt?.sources, it.album?.images, m.image_xlarge_url, m.image_large_url, m.image_url), undefined,
+        first(m.preview_url, it.preview_url, it.preview?.url), {
+          ...(it.album || {}), ...m, trackNumber: it.trackNumber ?? m.track_number,
+          externalIds: it.externalIds || m.externalIds, releaseDate: it.album?.releaseDate || m.releaseDate,
+        });
     }
     try {
       const r = await gql("getTrack", { uri });
       const t = r?.data?.trackUnion;
       if (t?.name) {
         return track(uri, t.name, artistNames(t.firstArtist?.items?.concat(t.otherArtists?.items || []) || t.artists?.items).join(", "),
-          t.albumOfTrack?.name, t.duration?.totalMilliseconds, bestImage(t.albumOfTrack?.coverArt?.sources), undefined,
-          first(t.previewUrl, t.preview_url));
+          t.albumOfTrack?.name, t.duration?.totalMilliseconds, albumCover(t), undefined,
+          first(t.preview?.url, t.previewUrl, t.preview_url, t.audioPreview?.url), {
+            ...t, ...(t.albumOfTrack || {}), releaseDate: t.albumOfTrack?.date || t.albumOfTrack?.releaseDate,
+          });
       }
     } catch {}
     const t = await S.CosmosAsync.get("https://api.spotify.com/v1/tracks/" + idOf(uri));
-    return track(uri, t?.name, artistNames(t?.artists).join(", "), t?.album?.name, t?.duration_ms, bestImage(t?.album?.images), undefined, t?.preview_url);
+    return track(uri, t?.name, artistNames(t?.artists).join(", "), t?.album?.name, t?.duration_ms, albumCover(t), undefined,
+      first(t?.preview_url, t?.preview?.url, t?.audioPreview?.url), { ...t, ...(t?.album || {}) });
   }
 
   async function tracksInfo(uris) {
@@ -260,7 +292,8 @@
       try {
         const r = await S.CosmosAsync.get("https://api.spotify.com/v1/tracks?ids=" + part.map(idOf).join(","));
         r.tracks.forEach((t, k) =>
-          out.push(t && track(part[k], t.name, artistNames(t.artists).join(", "), t.album?.name, t.duration_ms, bestImage(t.album?.images), undefined, t.preview_url)));
+          out.push(t && track(part[k], t.name, artistNames(t.artists).join(", "), t.album?.name, t.duration_ms, albumCover(t), undefined,
+            first(t.preview_url, t.preview?.url), { ...t, ...(t.album || {}) })));
       } catch {
         for (const u of part) out.push(await trackInfo(u).catch(() => null));
       }
@@ -288,9 +321,11 @@
             first(artistNames(d?.artists?.items || d?.identityTrait?.contributors?.items).join(", "), local.artist),
             first(d?.albumOfTrack?.name, d?.identityTrait?.contentHierarchyParent?.identityTrait?.name, local.album),
             d?.trackDuration?.totalMilliseconds ?? d?.duration?.totalMilliseconds ?? local.ms,
-            bestImage(d?.albumOfTrack?.coverArt?.sources), offset + itemIndex + 1,
+            albumCover(d), offset + itemIndex + 1,
             // Отрывок трека, если GraphQL его отдал (иначе доберёт программа в music.rs::spotify_list_backfill).
-            first(d?.preview?.url, d?.previewUrl, d?.preview_url));
+            first(d?.preview?.url, d?.previewUrl, d?.preview_url, d?.audioPreview?.url), {
+              ...d, ...(d?.albumOfTrack || {}), releaseDate: d?.albumOfTrack?.date || d?.albumOfTrack?.releaseDate,
+            });
           if (item) tracks.push(item);
         }
         if (!items.length) break;
@@ -313,7 +348,8 @@
             const local = localMetadata(i?.uri);
             return track(i?.uri, first(i?.name, local.title),
               first(artistNames(i?.artists).join(", "), local.artist), first(i?.album?.name, local.album),
-              i?.duration?.milliseconds ?? i?.duration_ms ?? local.ms, bestImage(i?.album?.images), k + 1);
+              i?.duration?.milliseconds ?? i?.duration_ms ?? local.ms, albumCover(i), k + 1,
+              first(i?.preview?.url, i?.preview_url, i?.audioPreview?.url), { ...i, ...(i?.album || {}) });
           })
           .filter(Boolean);
         if (tracks.length) return { name: meta?.name || (await playlistName(uri)), tracks, total };
@@ -332,7 +368,8 @@
         const local = localMetadata(t?.uri);
         const item = track(t?.uri, first(t?.name, local.title),
           first(artistNames(t?.artists).join(", "), local.artist), first(t?.album?.name, local.album),
-          t?.duration_ms ?? local.ms, bestImage(t?.album?.images), offset + itemIndex + 1);
+          t?.duration_ms ?? local.ms, albumCover(t), offset + itemIndex + 1,
+          first(t?.preview_url, t?.preview?.url), { ...t, ...(t?.album || {}) });
         if (item) tracks.push(item);
       }
       offset += items.length;
@@ -369,7 +406,8 @@
       const r = await S.CosmosAsync.get(url);
       for (const it of r?.items || []) {
         const t = it?.track;
-        if (t?.uri) tracks.push(track(t.uri, t.name, artistNames(t.artists).join(", "), t.album?.name, t.duration_ms, bestImage(t.album?.images), tracks.length + 1, t.preview_url));
+        if (t?.uri) tracks.push(track(t.uri, t.name, artistNames(t.artists).join(", "), t.album?.name, t.duration_ms, albumCover(t), tracks.length + 1,
+            first(t.preview_url, t.preview?.url), { ...t, ...(t.album || {}) }));
       }
       url = r?.next;
     }
@@ -380,7 +418,7 @@
   async function album(uri) {
     const result = (a, items) => {
       const name = a?.name || t("Альбом", "Album");
-      const cover = bestImage(a?.coverArt?.sources || a?.images);
+      const cover = bestImage(a?.visualIdentity?.image, a?.coverArt?.sources, a?.images);
       const albumArtists = artistNames(a?.artists?.items || a?.artists).join(", ");
       return {
         name,
@@ -391,7 +429,10 @@
           const local = localMetadata(t?.uri);
           const artists = first(artistNames(t?.artists?.items || t?.artists || t?.identityTrait?.contributors?.items).join(", "), local.artist, albumArtists);
           return track(t?.uri, first(t?.name, local.title), artists, name,
-            t?.duration?.totalMilliseconds ?? t?.trackDuration?.totalMilliseconds ?? t?.duration_ms ?? local.ms, cover, k + 1);
+            t?.duration?.totalMilliseconds ?? t?.trackDuration?.totalMilliseconds ?? t?.duration_ms ?? local.ms,
+            bestImage(albumCover(t, a), cover), k + 1, first(t?.preview?.url, t?.previewUrl, t?.preview_url, t?.audioPreview?.url), {
+              ...t, releaseDate: a?.date || a?.releaseDate || t?.releaseDate,
+            });
         }).filter(Boolean),
       };
     };
@@ -709,6 +750,44 @@
     const limit = num(total);
     const domTracks = await collectDomTracks(limit);
     const merged = mergeTracks(tracks, domTracks).filter((t) => !limit || (t.idx >= 1 && t.idx <= limit));
+    // Enrich missing metadata in batches; Cosmos failures must never discard a successful list.
+    const missing = merged.filter((t) => t.id && (!t.album || !t.cover || !t.preview_url || !t.isrc || !t.year || !t.track_number));
+    const ids = [...new Set(missing.map((t) => t.id))];
+    const details = new Map();
+    for (let i = 0; i < ids.length; i += PAGE) {
+      const batch = ids.slice(i, i + PAGE);
+      let timeout;
+      try {
+        const response = await Promise.race([
+          S.CosmosAsync.get("https://api.spotify.com/v1/tracks?ids=" + batch.join(",")),
+          new Promise((resolve) => { timeout = setTimeout(() => resolve(null), 3000); }),
+        ]);
+        if (!Array.isArray(response?.tracks)) break;
+        for (const source of response.tracks) {
+          const id = source?.linked_from?.id || source?.id || idOf(source?.uri);
+          if (batch.includes(id)) details.set(id, source);
+        }
+      } catch {
+        break;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+    for (const item of missing) {
+      const source = details.get(item.id);
+      if (!source) continue;
+      const values = {
+        album: source.album?.name,
+        cover: albumCover(source),
+        preview_url: first(source.preview_url, source.preview?.url),
+        isrc: isrcOf(source),
+        year: releaseYear(source.album?.release_date, source.album?.releaseDate),
+        track_number: trackNumber(source),
+      };
+      for (const [key, value] of Object.entries(values)) {
+        if ((item[key] === undefined || item[key] === "") && value !== undefined && value !== "") item[key] = value;
+      }
+    }
     // unfilteredTotalLength / totalLength — точный размер исходного списка, включая локальные и клипы.
     console.info("VGD: собран список", { api: tracks.length, total: limit || tracks.length, dom: domTracks.length, итого: merged.length });
     return merged;
