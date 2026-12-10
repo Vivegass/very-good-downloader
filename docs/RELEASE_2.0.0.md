@@ -53,7 +53,7 @@
 
 ## English
 
-> [**⬇ Download v2.0.0 (Windows & Android)**](https://github.com)
+> [**⬇ Download v2.0.0 (Windows & Android)**](#download)
 
 Unified release for Windows and Android (includes everything planned for 1.18 and 1.19).
 
@@ -95,3 +95,7 @@ Transfer settings, tokens, and cookies to your phone with a single QR scan (work
 - **Misc:** in-app Yandex Music device-code login, interactive source status guide, auto-opening `chrome://extensions` during extension setup.
 <a id="download"></a>
 ## Download
+
+> [**⬇ Download v2.0.0 (Windows)**](https://github.com/Vivegass/very-good-downloader/releases/download/v2.0.0/VeryGoodDownloader-Setup-2.0.0.exe)
+> [**⬇ Download v2.0.0 (Android)**](https://github.com/Vivegass/very-good-downloader/releases/download/v2.0.0/VeryGoodDownloader-android-2.0.0-arm64.apk)
+> [**⬇ Download v2.0.0 (Portable)**](https://github.com/Vivegass/very-good-downloader/releases/download/v2.0.0/VeryGoodDownloader-2.0.0-portable.zip)
