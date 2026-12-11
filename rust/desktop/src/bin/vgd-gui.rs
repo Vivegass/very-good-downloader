@@ -31,6 +31,8 @@ mod appearance;
 mod music_guide;
 #[path = "gui/settings_ui.rs"]
 mod settings_ui;
+#[path = "gui/theme_assets.rs"]
+mod theme_assets;
 #[path = "gui/ui_kit.rs"]
 mod ui_kit;
 #[path = "gui/update_ui.rs"]
@@ -272,7 +274,8 @@ fn card_shadow() -> egui::Shadow {
 
 /// Заголовок страницы.
 fn heading(text: &str, size: f32) -> RichText {
-    let r = RichText::new(text).size(size).color(pal().text);
+    let display = localized_display(text);
+    let r = RichText::new(display).size(size).color(pal().text);
     if pal().lay.bold {
         r.family(bold())
     } else {
@@ -284,6 +287,65 @@ fn heading(text: &str, size: f32) -> RichText {
 fn paint_background(ui: &egui::Ui) {
     let p = pal();
     let rect = ui.max_rect();
+    let v2_background = THEME_RESOURCES.with(|r| r.borrow().window_background().cloned());
+    if let Some(background) = v2_background {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0, background.solid.map(rgb).unwrap_or(p.bg));
+        if let Some(gradient) = background.gradient {
+            if let Some(colors) = gradient.colors {
+                let colors: Vec<_> = colors.into_iter().map(rgb).collect();
+                if !colors.is_empty() {
+                    theme_assets::paint_gradient(
+                        painter,
+                        rect,
+                        &colors,
+                        gradient.angle_deg.unwrap_or(90.0),
+                    );
+                }
+            }
+        }
+        if let Some(image) = background.image {
+            if let Some(tex) = THEME_RESOURCES.with(|r| r.borrow().texture("window_background").cloned()) {
+                let [w, h] = tex.size();
+                let image_aspect = w as f32 / h.max(1) as f32;
+                let rect_aspect = rect.width() / rect.height().max(1.0);
+                let uv = if image.mode == Some(theme::ImageMode::Tile) {
+                    egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(rect.width() / w.max(1) as f32, rect.height() / h.max(1) as f32),
+                    )
+                } else if image_aspect > rect_aspect {
+                    let f = rect_aspect / image_aspect;
+                    egui::Rect::from_min_max(egui::pos2((1.0 - f) / 2.0, 0.0), egui::pos2((1.0 + f) / 2.0, 1.0))
+                } else {
+                    let f = image_aspect / rect_aspect;
+                    egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - f) / 2.0), egui::pos2(1.0, (1.0 + f) / 2.0))
+                };
+                painter.image(
+                    tex.id(),
+                    rect,
+                    uv,
+                    Color32::WHITE.gamma_multiply(image.opacity.unwrap_or(1.0).clamp(0.0, 1.0)),
+                );
+            }
+        }
+        return;
+    }
+    if let Some(v2) = THEME_RESOURCES.with(|r| {
+        r.borrow().texture("window_background").cloned()
+    }) {
+        let [w, h] = v2.size();
+        let image_aspect = w as f32 / h.max(1) as f32;
+        let rect_aspect = rect.width() / rect.height().max(1.0);
+        let uv = if image_aspect > rect_aspect {
+            let f = rect_aspect / image_aspect;
+            egui::Rect::from_min_max(egui::pos2((1.0 - f) / 2.0, 0.0), egui::pos2((1.0 + f) / 2.0, 1.0))
+        } else {
+            let f = image_aspect / rect_aspect;
+            egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - f) / 2.0), egui::pos2(1.0, (1.0 + f) / 2.0))
+        };
+        ui.painter().image(v2.id(), rect, uv, Color32::WHITE);
+    }
     if p.lay.bg_n >= 2 {
         let mut m = egui::Mesh::default();
         let n = p.lay.bg_n;
@@ -759,7 +821,7 @@ impl App {
             }
         }
         let theme = theme::load(&s.theme);
-        apply_theme(&cc.egui_ctx, &theme);
+        apply_theme(&cc.egui_ctx, &s.theme, &theme);
         // инструкция по темам — в папку тем (только если её нет или она старее)
         std::thread::spawn(|| {
             let _ = theme::guide::ensure(&theme::dir());
@@ -4079,8 +4141,7 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn divider(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0, pal().divider);
+    ui_kit::SettingCard::divider(ui);
 }
 
 /// Строка: подпись слева (подсказка при наведении через `ui_kit::HelpTip`),
@@ -4097,21 +4158,28 @@ fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui
             ));
         }
     });
-    let r = ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), dens(38.0)),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_min_height(dens(38.0));
-            ui.label(RichText::new(label).size(13.0).color(pal().text));
-            if !tip.is_empty() {
-                // Подсказка дизайн-системы: иконка `(?)`, всплывает по hover или
-                // закрепляется поповером по клику — пояснение больше не занимает
-                // постоянное место под строкой.
-                ui_kit::HelpTip::new(tip).show(ui);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), add);
-        },
-    );
+    let r = if desktop_v2().and_then(|v| v.rows).is_some() {
+        let row = ui_kit::SettingRow::new(label);
+        if tip.is_empty() {
+            row.show(ui, add)
+        } else {
+            row.help(tip).show(ui, add)
+        }
+    } else {
+        let display_label = localized_display(label);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), dens(38.0)),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_height(dens(38.0));
+                ui.label(RichText::new(display_label).size(13.0).color(pal().text));
+                if !tip.is_empty() {
+                    ui_kit::HelpTip::new(tip).show(ui);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), add);
+            },
+        )
+    };
     // Пункт, выбранный в поиске по настройкам: прокрутить к нему и подсветить на пару секунд.
     let now = ui.input(|i| i.time);
     let hit = SET_JUMP.with(|j| {
@@ -4149,6 +4217,9 @@ fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui
 
 /// Переключатель-тумблер.
 fn toggle(ui: &mut egui::Ui, value: &mut bool) -> bool {
+    if let Some(style) = desktop_v2().and_then(|v| v.controls.and_then(|c| c.switch_style)) {
+        return ui_kit::themed_toggle(ui, value, style);
+    }
     if pal().lay.m3_switch {
         return toggle_m3(ui, value);
     }
@@ -4888,18 +4959,67 @@ thread_local! {
     static FONT_KEY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// картинка фона темы (layout.background_image) и её имя
     static BG_IMG: std::cell::RefCell<(String, Option<egui::TextureHandle>)> = const { std::cell::RefCell::new((String::new(), None)) };
+    static THEME_RESOURCES: std::cell::RefCell<theme_assets::ThemeResources> = std::cell::RefCell::new(theme_assets::ThemeResources::default());
+    static THEME_PIXEL_SNAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ACTIVE_DESKTOP_V2: std::cell::RefCell<Option<vgd::theme::DesktopThemeV2>> = const { std::cell::RefCell::new(None) };
+}
+
+fn desktop_v2() -> Option<vgd::theme::DesktopThemeV2> {
+    ACTIVE_DESKTOP_V2.with(|theme| theme.borrow().clone())
+}
+
+fn with_theme_resources<R>(f: impl FnOnce(&theme_assets::ThemeResources) -> R) -> R {
+    THEME_RESOURCES.with(|resources| f(&resources.borrow()))
+}
+
+fn localized_display(text: &str) -> String {
+    let mode = desktop_v2().and_then(|v| v.typography.and_then(|t| t.text_case));
+    if mode.is_some() {
+        theme_assets::apply_text_case(text, mode)
+    } else if pal().lay.upper {
+        text.to_uppercase()
+    } else {
+        text.to_owned()
+    }
 }
 
 /// Применить тему: цвета, скругление, раскладку; шрифты и картинка фона — только если они сменились.
-fn apply_theme(ctx: &egui::Context, t: &Theme) {
+fn apply_theme(ctx: &egui::Context, key: &str, t: &Theme) {
     PAL.with(|p| p.set(Pal::of(t)));
-    let key = format!(
-        "{}|{}|{}|{}",
-        t.font, t.icons, t.layout.font_scale, t.layout.bold_headings
-    );
+    ACTIVE_DESKTOP_V2.with(|v| *v.borrow_mut() = t.desktop_v2.clone());
+    let source = if let Some(stem) = key.strip_prefix(theme::FILE_PREFIX) {
+        theme::ThemeSource::File { stem: stem.to_owned() }
+    } else if let Some(dirname) = key.strip_prefix(theme::PACK_PREFIX) {
+        theme::ThemeSource::Package { dirname: dirname.to_owned() }
+    } else {
+        theme::ThemeSource::Builtin { key: key.to_owned() }
+    };
+    let loaded = theme::LoadedTheme { source, theme: t.clone() };
+    let prepared = THEME_RESOURCES.with(|r| {
+        r.borrow_mut().apply(ctx, &loaded, &theme::dir(), 0)
+    });
+    if let Ok(_) = prepared {
+        let (regular, bold) = THEME_RESOURCES.with(|r| {
+            let r = r.borrow();
+            let (a, b) = r.fonts();
+            (a.map(|x| x.to_vec()), b.map(|x| x.to_vec()))
+        });
+        let typography = t.desktop_v2.as_ref().and_then(|v| v.typography.as_ref());
+        let scale = typography.and_then(|x| x.font_scale).unwrap_or(t.layout.font_scale);
+        let snap = typography.and_then(|x| x.pixel_snap).unwrap_or(false);
+        THEME_PIXEL_SNAP.with(|s| s.set(snap));
+        if typography.and_then(|x| x.pixel_snap).is_some() {
+            ctx.tessellation_options_mut(|options| options.round_text_to_pixels = snap);
+        }
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            key, t.font, t.icons, scale, t.layout.bold_headings,
+            font_bytes_key(regular.as_deref()), font_bytes_key(bold.as_deref())
+        );
     if FONT_KEY.with(|k| *k.borrow() != key) {
-        setup_fonts(ctx, t);
+        setup_fonts(ctx, t, regular.as_deref(), bold.as_deref(), scale);
         FONT_KEY.with(|k| *k.borrow_mut() = key);
+    }
     }
     let img = t.layout.background_image.clone();
     if BG_IMG.with(|b| b.borrow().0 != img) {
@@ -4923,11 +5043,17 @@ fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
-fn setup_fonts(ctx: &egui::Context, t: &Theme) {
+fn font_bytes_key(bytes: Option<&[u8]>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn setup_fonts(ctx: &egui::Context, t: &Theme, custom_regular: Option<&[u8]>, custom_bold: Option<&[u8]>, scale: f32) {
     let mut fonts = FontDefinitions::default();
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
     let dir = PathBuf::from(windir).join("Fonts");
-    let scale = t.layout.font_scale;
     let data = |bytes: Vec<u8>, s: f32| {
         Arc::new(
             FontData::from_owned(bytes).tweak(egui::epaint::text::FontTweak {
@@ -4959,6 +5085,12 @@ fn setup_fonts(ctx: &egui::Context, t: &Theme) {
     let mono = files
         .iter()
         .find_map(|f| std::fs::read(dir.join(f)).ok().map(|b| (*f, b)));
+    if let Some(bytes) = custom_regular {
+        fonts.font_data.insert("theme_regular".into(), data(bytes.to_vec(), scale));
+        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().insert(0, "theme_regular".into());
+        }
+    }
     if let Some((_, bytes)) = &mono {
         fonts
             .font_data
@@ -5005,6 +5137,12 @@ fn setup_fonts(ctx: &egui::Context, t: &Theme) {
             .map(|b| data(b, scale)),
     };
     let mut bold_fam = Vec::new();
+    if let Some(bytes) = custom_bold {
+        fonts.font_data.insert("theme_bold".into(), data(bytes.to_vec(), scale));
+        bold_fam.push("theme_bold".into());
+    } else if custom_regular.is_some() {
+        bold_fam.push("theme_regular".into());
+    }
     if let Some(b) = b {
         fonts.font_data.insert("bold".into(), b);
         bold_fam.push("bold".to_string());
