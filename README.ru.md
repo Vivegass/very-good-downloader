@@ -6,7 +6,7 @@
 
 Вставляешь ссылку или пишешь название — программа находит лучшую доступную копию, проверяет качество и сохраняет с тегами, обложкой и текстом.
 
-[**⬇ Скачать последний релиз**](https://github.com/Vivegass/very-good-downloader/releases) · [Что нового в 2.0.0](docs/RELEASE_2.0.0.md)
+[**⬇ Скачать последний релиз**](https://github.com/Vivegass/very-good-downloader/releases) · [Что нового в 2.2.0](CHANGELOG.md#220---2026-12-11)
 
 ---
 
@@ -95,3 +95,11 @@
 - **Windows:** скачайте установщик `.exe` или `portable.zip` со страницы релизов (`yt-dlp` и `ffmpeg` уже внутри).
 - **Android:** установите `.apk` (Android 8+). Поддерживается фоновая загрузка, плитка быстрого скачивания из буфера и темы Material You / One UI / HyperOS / iOS.
 - **Сборка из исходников:** подробные команды для Windows (`rust\build.ps1`), Rust (`cargo test --workspace`) и Android (`gradlew.bat assembleDebug`) описаны в [ARCHITECTURE.md](ARCHITECTURE.md) и [android/README.md](android/README.md).
+
+---
+
+## Темы (Windows)
+
+**Theme Engine v2** поддерживает дополнительные наборы: `theme-deltarune-friend.zip` (Dark World [FRIEND]) и `theme-deltarune-castle-funk.zip` (Castle Funk).
+
+Установка: распакуйте архив, оставив рядом папку `assets/`, затем выберите `theme.json` пакета в приложении через **настройки → вид и обновления → оформление → свои темы → импорт…**. Сам ZIP напрямую не принимается.

@@ -8,6 +8,22 @@ Versions `1.18` and `1.19` were never shipped as separate releases: everything p
 landed in the anniversary **`2.0.0`**. The full release note for GitHub Releases (and the in-app
 "what's new" window) lives in [docs/RELEASE_2.0.0.md](docs/RELEASE_2.0.0.md).
 
+## [2.2.0] - 2026-12-11
+
+### Русский
+
+- **Движок тем v2 на Windows.** Тема теперь может быть пакетом: папка с `theme.json` и ресурсами в `assets/` — 9-slice рамки, свои шрифты (они приоритетнее встроенных), маскоты на верхней кромке (`perched`) и спрайт в углу главного экрана (`home_corner_sprite`). Пакет выбирается как `pack:<id>`, одиночный JSON — как `file:<id>`; старые темы и настройки читаются без миграции благодаря `#[serde(default)]`.
+- **Примеры тем отдельными архивами.** Базовые установщики Windows и Android примеры не включают. Опциональные архивы: `theme-deltarune-friend.zip` — «Dark World [FRIEND]» (корневая папка `deltarune_friend`) и `theme-deltarune-castle-funk.zip` — «Castle Funk» (корневая папка `deltarune_castle_funk`).
+- **Как установить.** Скачайте `theme-deltarune-friend.zip` или `theme-deltarune-castle-funk.zip` из Assets релиза v2.2.0 на GitHub, распакуйте архив и откройте `настройки` → вкладка `вид и обновления` → `оформление` → `свои темы` → `импорт…`; выберите `<id>/theme.json` (диалог принимает только JSON, рядом должна лежать папка `assets/`). Успешный импорт копирует тему в `%APPDATA%\VeryGoodDownloader\themes\` и сразу её включает. Другой способ: распакуйте папку `<id>` прямо в `%APPDATA%\VeryGoodDownloader\themes\` и выберите тему в селекторе `тема`.
+- **Как сделать свою.** Скопируйте распакованную папку под новым id, измените отображаемое имя и пути в `theme.json`, замените `.ttf` и PNG в `assets`.
+
+### English
+
+- **Theme engine v2 on Windows.** A theme can now be a package: a folder with `theme.json` and resources under `assets/` — 9-slice frames, custom fonts (they take precedence over the built-in ones), mascots perched on the top edge (`perched`) and a home-screen corner sprite (`home_corner_sprite`). A package is selected as `pack:<id>`, a standalone JSON as `file:<id>`; existing themes and settings load without migration thanks to `#[serde(default)]`.
+- **Example themes as separate archives.** The base Windows and Android installers don't include examples. Optional archives: `theme-deltarune-friend.zip` — "Dark World [FRIEND]" (root folder `deltarune_friend`) and `theme-deltarune-castle-funk.zip` — "Castle Funk" (root folder `deltarune_castle_funk`).
+- **How to install.** Download `theme-deltarune-friend.zip` or `theme-deltarune-castle-funk.zip` from the v2.2.0 GitHub release Assets, extract the archive and open `settings` → `appearance & updates` tab → `appearance` → `custom themes` → `import…`; select `<id>/theme.json` (the file dialog accepts JSON only, and the `assets/` folder must sit next to it). A successful import copies the theme into `%APPDATA%\VeryGoodDownloader\themes\` and activates it immediately. Alternatively, extract the `<id>` folder directly into `%APPDATA%\VeryGoodDownloader\themes\` and pick the theme in the `theme` selector.
+- **How to customize.** Copy the extracted folder under a new id, update the display name and paths in `theme.json`, and replace the `.ttf` and PNG files inside `assets`.
+
 ## [2.1.0] - 2026-12-10
 
 ### Русский

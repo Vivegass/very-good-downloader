@@ -13,7 +13,8 @@ Keep context lean: read ONLY files required for the active task.
 ## 1. Architecture & Workspace Boundaries
 Cross-platform video downloader & 16-source Lossless/Hi-Res music station (Windows + Android, shared Rust core).
 - `rust/core` (`vgd-core`): Platform-independent core. **STRICT:** zero Windows, WebView, or GUI dependencies. Modules: `downloader/` (`mod.rs`, `music_dl.rs`), `music.rs`, `query.rs`, `media.rs`, `fingerprint.rs`, `accounts.rs`, `settings.rs`, `pool_breaker.rs`, `i18n.rs`, `bench.rs`, `p2p/` (`soulseek.rs`, `trackers.rs`, `torrent.rs`, `stream.rs`, `cue.rs`), `*_dl.rs`, `*_gw.rs`.
-- `rust/desktop` (`vgd`): Windows `egui` (`bin/gui/vgd-gui.rs`, `settings_ui.rs`, `ui_kit.rs`, `music_guide.rs`, `update_ui.rs`, `appearance.rs`), CLI (`bin/vgd.rs`), local/LAN IPC (`:38517`, `ipc.rs`, `lan.rs`), `tao/wry` WebView2 agents (`vk_web.rs`, `khinsider_web.rs`), `spotify_app.rs`.
+- `rust/desktop` (`vgd`): Windows `egui` (`bin/vgd-gui.rs`, `settings_ui.rs`, `ui_kit.rs`, `music_guide.rs`, `update_ui.rs`, `appearance.rs`), CLI (`bin/vgd.rs`), local/LAN IPC (`:38517`, `ipc.rs`, `lan.rs`), `tao/wry` WebView2 agents (`vk_web.rs`, `khinsider_web.rs`), `spotify_app.rs`.
+  - **Desktop Theme Engine v2:** `appearance.rs` manages import/export; packages live in `%APPDATA%\VeryGoodDownloader\themes\<id>\theme.json` + `assets/` and are selected as `pack:<id>` (standalone JSON = `file:<id>`); covers 9-slice frames, custom font precedence, `perched` top-edge mascots and `home_corner_sprite`; new fields stay `#[serde(default)]`-compatible and tests use the `theme_v2_` prefix. Details: `ARCHITECTURE.md` → «Desktop Theme Engine v2».
 - `rust/android` (`vgd-android`): Thin UniFFI bridge (`src/lib.rs`) mirroring `vgd-core` public enums/structs for Kotlin (`libvgd.so`).
 - `android/app`: Kotlin + Jetpack Compose Material 3 (Android 8+, `targetSdk 35`). Key files: `Vgd.kt`, `I18n.kt`, `Lan.kt`, `Updater.kt`, `DownloadService.kt`, `SubsWorker.kt`, `VkAgent.kt`, `KhinsiderAgent.kt`, `ShareActivity.kt`, `ScanActivity.kt`, `ui/*`.
 - `extension/`: MV3 browser extension (independent version `1.13.0`, `_locales/{en,ru}/`, `common.js`, `background.js`, site scripts).
@@ -22,7 +23,7 @@ Cross-platform video downloader & 16-source Lossless/Hi-Res music station (Windo
 ## 2. Core Invariants (Non-Negotiable)
 1. **Preserve Working Functionality:** Do NOT alter, refactor, or delete working logic outside the explicitly assigned task scope.
 2. **Zero Unapproved Dependencies:** Do NOT add new crates (`Cargo.toml`), Gradle packages, or npm dependencies unless explicitly approved in the Contract (must preserve `rustls`/Android NDK compatibility).
-3. **Single Version Source:** App version lives ONLY in `rust/Cargo.toml` (`[workspace.package] version = "2.0.0"`). `rust/build.ps1` and `android/app/build.gradle.kts` compute `versionCode` automatically. Never bump version unless explicitly instructed.
+3. **Single Version Source:** App version lives ONLY in `rust/Cargo.toml` (`[workspace.package] version = "2.2.0"`). `rust/build.ps1` and `android/app/build.gradle.kts` compute `versionCode` automatically. Never bump version unless explicitly instructed.
 4. **UniFFI Bridge Sync (`vgd-core` -> `vgd-android`):** Any change to public `vgd-core` structs, enums, or signatures exposed to Android (`Settings`, `CascadeAttempt`, presets, callbacks) MUST update `rust/android/src/lib.rs` and pass Android compilation checks.
 5. **Settings Backwards Compatibility (`settings.rs`):**
    - Every new field MUST have `#[serde(default)]`.

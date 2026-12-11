@@ -1,6 +1,6 @@
 # Very Good Downloader — архитектура
 
-Корень ниже — `YouTubeDownloader/`. Версия общая: `rust/Cargo.toml [workspace.package]` (сейчас `2.0.0`). Ядро Rust общее для Windows/Android; загрузку выполняют внешние `yt-dlp` + `ffmpeg` (`deno` на Windows, QuickJS на Android), а не сам Rust. Дизайн-система desktop-интерфейса описана в `docs/DESIGN_SYSTEM.md`; визуальная карта этого документа — `ARCHITECTUREmap.svg` (markmap).
+Корень ниже — `YouTubeDownloader/`. Версия общая: `rust/Cargo.toml [workspace.package]` (сейчас `2.2.0`). Ядро Rust общее для Windows/Android; загрузку выполняют внешние `yt-dlp` + `ffmpeg` (`deno` на Windows, QuickJS на Android), а не сам Rust. Дизайн-система desktop-интерфейса описана в `docs/DESIGN_SYSTEM.md`; визуальная карта этого документа — `ARCHITECTUREmap.svg` (markmap).
 
 ## 1. Репозиторий и Cargo workspace
 
@@ -51,7 +51,7 @@
 | `media.rs` | `ffmpeg -i` вместо ffprobe: fps, длительность, video ID в комментарии и аудиокодек. Спектральная проверка Anti-Fake FLAC, оценка эффективной разрядности и апсэмплинга для Hi-Res. `TagInfo`/`probe_tags`/`retag_file`/`retag_batch` дозаполняют теги и обложку существующих файлов без перекодирования (`-map 0:a -c:a copy`, безопасный временный файл, dry-run/force); `command_output` выполняет дочерний процесс с абсолютным дедлайном, отменой и ограниченным захватом вывода. |
 | `i18n.rs` | `UiLang::{System,Ru,En}`, определение текущего языка, парные строки `tr`/`tr_format!` для Rust; `trf` подставляет именованные аргументы, `music_source_label`/`music_source_location` дают единые подписи источников в статусах и каскаде. |
 | `sort.rs` | `topics.json`, определение категории/сайта, safe names, слияние похожих ников, `.ytdl_index.json`; plan/apply раскладки существующих файлов. |
-| `theme.rs` | `Theme`, `Layout`, `Rgb`, встроенные темы, sanitize/load/save JSON с комментариями, custom `themes/*.json`, пример темы; M3-схема сериализуется для Android. |
+| `theme.rs` | `Theme`, `Layout`, `Rgb`, `desktop_v2`, встроенные темы, sanitize/load/save JSON с комментариями, `ThemeSource` как `file:<stem>` / `pack:<id>` (пакет — `themes/<id>/theme.json` + `assets/`), проверка имён и путей, пример темы; M3-схема сериализуется для Android. |
 | `theme/m3.rs` | Seed→Material 3 tonal palettes через CIELAB LCh/L* (не полный HCT/CAM16), light/dark roles и success/warning. |
 | `update.rs` | GitHub Releases общий для ОС: semver/beta, выбор platform asset, digest или `.sha256`, Range-докачка/verify; `Prefs` в `update.json`; `VGD_UPDATE_URL` для mock. |
 
@@ -62,7 +62,7 @@
 | `lib.rs` | Реэкспорт core как `vgd::*` + desktop-only модули (`web_agent`). |
 | `web_agent.rs` | Общие для WebView-агентов (VK, KHInsider) ожидания с дедлайном и отменой музыкального шага: захват мьютекса, приём ответа и неблокирующая запись stdin через отдельную нить. |
 | `bin/vgd-gui.rs` | Каркас окна `App`: палитра `Pal`, метрики `Lay`, страницы Download/Settings/Subs/Log, `Queue` и `Event`, трей, clipboard, подписки, каталог/дискография, tickets IPC. Главный экран «Видео / Музыка» выбирает режим по вводу и передаёт параметры карточки через `JobOpts`; main обрабатывает служебные режимы и single instance до создания GUI. Кнопка «дозаполнить обложки и теги» запускает выбор папки и `media::retag_batch` в фоновой нити, строки идут в журнал, `Event::RetagDone` снимает блокировку; поиск по настройкам индексирует дополнительные ключевые слова. |
-| `bin/gui/appearance.rs` | Редактор/импорт/экспорт тем и песочница палитры/форм egui; удаление своих тем из настроек. |
+| `bin/gui/appearance.rs` | Редактор/импорт/экспорт тем (одиночный JSON и пакеты), копирование/переименование/удаление своих тем, песочница палитры/форм egui; импорт из настроек копирует тему в папку тем и сразу применяет её. |
 | `bin/gui/ui_kit.rs` | Библиотека компонентов Cobalt × Material 3: токены отступов/высот, `NavPillItem`, `PageHeader`, `SearchBar`, `CompactInput`, логотип `paint_app_logo`; цвета/метрики только из `Pal`/`Lay`, о состоянии приложения не знает. Нормативные правила — `docs/DESIGN_SYSTEM.md`. |
 | `bin/gui/settings_ui.rs`, `bin/gui/music_guide.rs` | Пять вкладок настроек со сквозным поиском (у строк есть дополнительные ключевые слова), drag&drop порядка источников, настройка и проверка Torznab, диалог кода Яндекса, строка дозаполнения обложек/тегов в папке музыки. Музыкальный гид использует статусы `accounts::readiness_summary` и ведёт к настройкам источника. |
 | `bin/gui/update_ui.rs` | UI проверки/скачивания/установки обновлений, changelog, уведомления. |
@@ -75,8 +75,18 @@
 | `updater.rs` | Windows install flow: installed Setup helper или portable overlay, ожидание выхода/relaunch, `pending.json`/logs и результат после старта. |
 | `watch.rs` | Консольный прогресс фоновой загрузки по `download_log.txt`. |
 | `opener.rs` | Выбор главного файла/папки для Open/Reveal готовой карточки. |
-| `theme/guide.rs`, `guide_files.rs` | Встроенные HTML+PNG инструкции, версионированное извлечение в папку тем. |
+| `theme/guide.rs`, `guide_files.rs` | Встроенные HTML+PNG инструкции по темам (включая пакеты и 9-slice), версионированное извлечение в папку тем. |
 | `build.rs` | Windows icon/version resources через winresource. |
+
+### Desktop Theme Engine v2
+
+- **Источник темы.** `ThemeSource` выбирается ключом `file:<stem>` для одиночного `themes/<stem>.json` или `pack:<id>` для пакета `themes/<id>/theme.json` с ресурсами в `themes/<id>/assets/`; папка тем — `%APPDATA%\VeryGoodDownloader\themes\`. Имя пакета проверяется `safe_name`, а пути ресурсов не могут выходить за папку пакета (включая junction).
+- **9-slice.** `frame_9slice` у поверхностей карточек/контейнеров и строк: PNG из `assets/`, `insets` TRBL и `scale`; без пути или отступов рамка отбрасывается, а размеры текстуры проверяются до отрисовки.
+- **Приоритет шрифтов.** `font_regular`/`font_bold` из `assets/` вставляются в начало семей Proportional и Monospace (выше встроенного моноширинного); при отсутствии `font_bold` используется `font_regular`, затем системный полужирный. `font_scale` ограничен 0.8–1.4.
+- **Маскоты.** `mascot_anchor: perched_top_left` (`MascotAnchor::PerchedTopLeft`) сажает маскота шапки на верхнюю кромку измеренной рамки; строки настроек резервируют место через `show_perched`.
+- **`home_corner_sprite`.** Спрайт главного экрана: `path` из `assets/`, `anchor` `bottom_left|bottom_right`, `scale`; вне главного экрана не рисуется.
+- **Совместимость.** Все поля `desktop_v2` опциональны с `#[serde(default)]`: старые `settings.json` и темы читаются без миграции, а без `desktop_v2` остаётся рендерер v1.
+- **Проверка.** Тесты схемы/загрузки пакетов, рендерера, экранов и гида используют общий префикс `theme_v2_` (фильтр `cargo test ... theme_v2_`).
 
 ### Browser / Spotify JS
 
@@ -171,7 +181,7 @@
 `D = %APPDATA%\VeryGoodDownloader` на Windows; Android `D = filesDir/vgd` через `appinfo::init`.
 
 - `D/settings.json` — общие Settings/Preset/Subscription, выбор темы/источников/аккаунтов; неизвестные JSON fields допустимы, defaults через serde.
-- `D/topics.json` — категории/ключевые слова сортировки; `D/themes/*.json` — custom themes + guide; выбранная custom theme перечитывается GUI.
+- `D/topics.json` — категории/ключевые слова сортировки; `D/themes/` — свои темы (`<stem>.json` или пакеты `<id>/theme.json` + `<id>/assets/`), пример/гид и извлечённая инструкция; выбранная своя тема перечитывается GUI.
 - `D/lists/*.json` — browser/Spicetify track lists и diag; ссылки `vgdlist:` валидны только локально.
 - `D/accounts/{youtube,soundcloud,bandcamp}.txt` — Netscape cookies; `D/yandex_token.json` — OAuth; `D/webview2/`, `D/vk_state.json`, `D/khinsider_state.json` — данные WebView и статусы агентов.
 - `D/update.json` — auto/beta/last_check/skip/known; `D/update/` — assets, portable unpack, `pending.json`, update/setup logs.
