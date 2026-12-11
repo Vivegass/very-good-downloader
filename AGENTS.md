@@ -62,6 +62,7 @@ Follow **Contract -> Scoped Execution -> Receipt** to minimize token usage and p
   1. Isolate parallel workers in separate `git worktree` directories (set shared `CARGO_TARGET_DIR` or clean up worktree `target/` after merge), OR
   2. Group/serialize workers touching the same crate so each worker compiles and passes its `Acceptance Check` cleanly on its own before returning the receipt.
 - **Crate-Separated Parallelism Rule:** In the shared working tree, parallel workers MUST target distinct crates — e.g. one worker in `rust/core` (`vgd-core`) and another in `rust/desktop` (`vgd`) or `rust/android` (`vgd-android`). Never run parallel workers that modify the same crate without separate `git worktree` isolation.
+- **Atomic Worker Budget:** Keep each worker contract focused on **1 mechanism, ≤ 3 write-scope files, and ≤ 3 new tests** so workers finish cleanly in a single pass without hitting step/output limits.
 
 ### Parent Architect Role
 - Locate exact root causes and design types/signatures before spawning workers.

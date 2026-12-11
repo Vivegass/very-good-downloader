@@ -49,10 +49,11 @@
   <a href="#file">2. Как устроен файл темы</a>
   <a href="#colors">3. Цвета — где какой</a>
   <a href="#params">4. Форма и раскладка — все параметры</a>
-  <a href="#recipes">5. Рецепты: от нуля до неузнаваемой темы</a>
-  <a href="#m3">6. Тема из одного цвета (Material 3)</a>
-  <a href="#share">7. Как поделиться темой</a>
-  <a href="#errors">8. Частые ошибки и как вернуть тёмную</a>
+  <a href="#v2">5. Оформление окна v2 (desktop_v2)</a>
+  <a href="#recipes">6. Рецепты: от нуля до неузнаваемой темы</a>
+  <a href="#m3">7. Тема из одного цвета (Material 3)</a>
+  <a href="#share">8. Как поделиться темой</a>
+  <a href="#errors">9. Частые ошибки и как вернуть тёмную</a>
 </nav>
 
 <h2 id="start">1. С чего начать</h2>
@@ -60,12 +61,12 @@
   <li>Откройте <b>настройки → оформление</b>. Выберите тему, на основе которой хотите сделать свою (например, «тёмная»).</li>
   <li>Нажмите <b>«создать»</b>. Появится копия — своя тема, и она сразу выбрана. В папке тем появится её файл <code>.json</code>.</li>
   <li>Цвета, скругление, шрифт и значки можно менять прямо в программе: щелчок по квадратику цвета открывает пипетку, всё видно сразу.</li>
-  <li>Раскладка и форма (навигация сверху или снизу, вид карточек и кнопок, фон-градиент, размер шрифта…) меняются только в файле темы.
+  <li>Раскладка и форма (навигация сверху или снизу, вид карточек и кнопок, фон-градиент, размер шрифта…) и оформление v2 меняются только в файле темы.
       Нажмите <b>«папка тем»</b> и откройте файл своей темы в Блокноте (правой кнопкой → «Открыть с помощью» → «Блокнот»).</li>
   <li>Сохраните файл (Ctrl+S) — <b>окно обновится само примерно через секунду</b>, если эта тема выбрана. Перезапускать программу не нужно.</li>
 </ol>
 <div class="note">Папка тем: <code>%APPDATA%\VeryGoodDownloader\themes\</code> (вставьте эту строку в адресную строку Проводника).
-Одна тема — один файл <code>.json</code>. Новые файлы появляются в списке тем, когда вы его открываете.
+Одна тема — это файл <code>.json</code> или папка-пакет с <code>theme.json</code> и ресурсами в <code>assets/</code> (раздел 5). Новые темы появляются в списке, когда вы открываете папку тем.
 Там же лежит <code>_пример — все поля.json</code> — тема со всеми полями и пояснением к каждому, и эта инструкция.</div>
 
 <h2 id="file">2. Как устроен файл темы</h2>
@@ -79,7 +80,7 @@
   <li>Числа пишутся с точкой: <code>1.5</code>, а не <code>1,5</code>. Да/нет — <code>true</code> / <code>false</code> без кавычек.</li>
   <li>Можно писать комментарии: <code>// до конца строки</code> и <code>/* … */</code>.</li>
   <li>Между полями — запятая, после последнего поля запятой нет.</li>
-  <li>Параметры раскладки лежат внутри <code>"layout": { … }</code>.</li>
+  <li>Параметры раскладки лежат внутри <code>"layout": { … }</code>, тонкое оформление окна — внутри <code>"desktop_v2": { … }</code> (раздел 5).</li>
 </ul>
 <details><summary>Пример со всеми полями и пояснениями (этот же файл лежит в папке тем)</summary>
 <pre><code>// Пример темы Very Good Downloader — все поля с пояснениями.
@@ -175,7 +176,199 @@
 <p>Первые три параметра стоят в файле сразу (как <code>"radius"</code>), остальные — внутри <code>"layout": { … }</code>. Под каждым — скриншоты «до» (тёмная тема) и «после» (изменён только этот параметр).</p>
 <section class="param"><h3>Скругление углов</h3><pre><code>&quot;radius&quot;: 1.0</code></pre><p><b>значения:</b> 0 … 3 (дробные можно: 1.5)</p><p>Во сколько раз скруглять углы карточек, кнопок и окон. 1 — как в тёмной, 0 — квадратные, 2.5 — почти круглые. Внутренние отступы растут вместе со скруглением, чтобы текст не прилипал к углам. Меняется и в программе ползунком.</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до (1.0)" loading="lazy"><figcaption>до (1.0)</figcaption></figure><figure><img src="инструкция/radius-0.png" alt="0" loading="lazy"><figcaption>0</figcaption></figure><figure><img src="инструкция/radius-25.png" alt="2.5" loading="lazy"><figcaption>2.5</figcaption></figure></div></section><section class="param"><h3>Шрифт</h3><pre><code>&quot;font&quot;: &quot;mono&quot;</code></pre><p><b>значения:</b> &quot;mono&quot; — моноширинный (Cascadia Mono / Consolas), &quot;sans&quot; — Segoe UI, &quot;roboto&quot; — Roboto (если не установлен — Segoe UI)</p><p>Шрифт всего окна. Меняется и в программе переключателем.</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до (mono)" loading="lazy"><figcaption>до (mono)</figcaption></figure><figure><img src="инструкция/font-sans.png" alt="sans" loading="lazy"><figcaption>sans</figcaption></figure><figure><img src="инструкция/font-roboto.png" alt="roboto" loading="lazy"><figcaption>roboto</figcaption></figure></div></section><section class="param"><h3>Значки</h3><pre><code>&quot;icons&quot;: &quot;line&quot;</code></pre><p><b>значения:</b> &quot;line&quot; — тонкие значки Windows, &quot;symbols&quot; — обычные знаки ↓ ★ ⚙ ☰</p><p>Набор значков в навигации и на кнопках.</p><div class="figs"><figure><img src="инструкция/base-download.png" alt="до (line)" loading="lazy"><figcaption>до (line)</figcaption></figure><figure><img src="инструкция/icons-symbols.png" alt="symbols" loading="lazy"><figcaption>symbols</figcaption></figure></div></section><section class="param"><h3>Навигация: где</h3><pre><code>&quot;layout&quot;: { &quot;nav&quot;: &quot;left&quot; }</code></pre><p><b>значения:</b> &quot;left&quot; — слева, &quot;top&quot; — полосой сверху, &quot;bottom&quot; — полосой снизу</p><p>Где стоят «скачать / подписки / настройки / журнал».</p><div class="figs"><figure><img src="инструкция/base-download.png" alt="до (left)" loading="lazy"><figcaption>до (left)</figcaption></figure><figure><img src="инструкция/nav-top.png" alt="top" loading="lazy"><figcaption>top</figcaption></figure><figure><img src="инструкция/nav-bottom.png" alt="bottom" loading="lazy"><figcaption>bottom</figcaption></figure></div></section><section class="param"><h3>Навигация: подписи</h3><pre><code>&quot;layout&quot;: { &quot;nav_labels&quot;: true }</code></pre><p><b>значения:</b> true / false</p><p>false — только значки (название видно при наведении).</p><div class="figs"><figure><img src="инструкция/base-download.png" alt="до (true)" loading="lazy"><figcaption>до (true)</figcaption></figure><figure><img src="инструкция/nav-labels-off.png" alt="false" loading="lazy"><figcaption>false</figcaption></figure></div></section><section class="param"><h3>Навигация: ширина</h3><pre><code>&quot;layout&quot;: { &quot;nav_width&quot;: 76 }</code></pre><p><b>значения:</b> 60 … 260 (только для &quot;left&quot;)</p><p>Ширина левой панели. От 140 — значок и подпись в одну строку, как в боковых меню.</p><div class="figs"><figure><img src="инструкция/base-download.png" alt="до (76)" loading="lazy"><figcaption>до (76)</figcaption></figure><figure><img src="инструкция/nav-wide.png" alt="200 + &quot;header&quot;: &quot;name&quot;" loading="lazy"><figcaption>200 + &quot;header&quot;: &quot;name&quot;</figcaption></figure></div></section><section class="param"><h3>Шапка</h3><pre><code>&quot;layout&quot;: { &quot;header&quot;: &quot;logo&quot; }</code></pre><p><b>значения:</b> &quot;logo&quot; — значок программы, &quot;name&quot; — значок и название, &quot;none&quot; — ничего</p><p>Что стоит в начале навигации. Название видно в широкой левой панели и в полосе сверху/снизу.</p><div class="figs"><figure><img src="инструкция/base-download.png" alt="до (logo)" loading="lazy"><figcaption>до (logo)</figcaption></figure><figure><img src="инструкция/header-none.png" alt="none" loading="lazy"><figcaption>none</figcaption></figure><figure><img src="инструкция/nav-wide.png" alt="name (широкая панель)" loading="lazy"><figcaption>name (широкая панель)</figcaption></figure></div></section><section class="param"><h3>Выбранный пункт навигации</h3><pre><code>&quot;layout&quot;: { &quot;nav_indicator&quot;: &quot;block&quot; }</code></pre><p><b>значения:</b> &quot;block&quot; — подсвечен весь пункт, &quot;pill&quot; — «таблетка» вокруг значка (как Navigation Rail в Material 3)</p><p>Как выделяется открытая страница. Цвет «таблетки» — pill.</p><div class="figs"><figure><img src="инструкция/base-download.png" alt="до (block)" loading="lazy"><figcaption>до (block)</figcaption></figure><figure><img src="инструкция/nav-indicator-pill.png" alt="pill" loading="lazy"><figcaption>pill</figcaption></figure></div></section><section class="param"><h3>Ширина колонки</h3><pre><code>&quot;layout&quot;: { &quot;column&quot;: 640 }</code></pre><p><b>значения:</b> 420 … 1200</p><p>Наибольшая ширина колонки с содержимым по центру окна. Заметно, только если окно шире.</p></section><section class="param"><h3>Карточки</h3><pre><code>&quot;layout&quot;: { &quot;cards&quot;: &quot;fill&quot; }</code></pre><p><b>значения:</b> &quot;fill&quot; — залиты цветом surface, &quot;outline&quot; — полупрозрачные с рамкой border, &quot;none&quot; — без фона</p><p>Вид карточек настроек и поля для ссылок.</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до (fill)" loading="lazy"><figcaption>до (fill)</figcaption></figure><figure><img src="инструкция/cards-outline.png" alt="outline" loading="lazy"><figcaption>outline</figcaption></figure><figure><img src="инструкция/cards-none.png" alt="none" loading="lazy"><figcaption>none</figcaption></figure></div></section><section class="param"><h3>Тень и свечение</h3><pre><code>&quot;layout&quot;: { &quot;shadow&quot;: &quot;none&quot; }</code></pre><p><b>значения:</b> &quot;none&quot;, &quot;shadow&quot; — мягкая тень, &quot;glow&quot; — свечение цвета accent</p><p>Под карточками. Тень лучше видна на светлых темах, свечение — на тёмных.</p><div class="figs"><figure><img src="инструкция/shadow-light-base.png" alt="светлая без тени" loading="lazy"><figcaption>светлая без тени</figcaption></figure><figure><img src="инструкция/shadow-shadow.png" alt="shadow" loading="lazy"><figcaption>shadow</figcaption></figure><figure><img src="инструкция/shadow-glow.png" alt="glow (+ outline)" loading="lazy"><figcaption>glow (+ outline)</figcaption></figure></div></section><section class="param"><h3>Плотность</h3><pre><code>&quot;layout&quot;: { &quot;density&quot;: 1.0 }</code></pre><p><b>значения:</b> 0.7 … 1.6</p><p>Высота строк и кнопок: 0.8 — компактно, 1.3 — просторно.</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до (1.0)" loading="lazy"><figcaption>до (1.0)</figcaption></figure><figure><img src="инструкция/density-08.png" alt="0.8" loading="lazy"><figcaption>0.8</figcaption></figure><figure><img src="инструкция/density-14.png" alt="1.4" loading="lazy"><figcaption>1.4</figcaption></figure></div></section><section class="param"><h3>Отступы</h3><pre><code>&quot;layout&quot;: { &quot;padding&quot;: 1.0 }</code></pre><p><b>значения:</b> 0.5 … 2.5</p><p>Внутренние поля карточек и кнопок.</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до (1.0)" loading="lazy"><figcaption>до (1.0)</figcaption></figure><figure><img src="инструкция/padding-18.png" alt="1.8" loading="lazy"><figcaption>1.8</figcaption></figure></div></section><section class="param"><h3>Кнопки</h3><pre><code>&quot;layout&quot;: { &quot;buttons&quot;: &quot;pill&quot; }</code></pre><p><b>значения:</b> &quot;pill&quot; — скруглённые, &quot;rect&quot; — прямоугольные, &quot;outline&quot; — контур, &quot;flat&quot; — без рамок, &quot;tonal&quot; — как в Material 3 (обычные — цветом pill, маленькие — контуром)</p><p>Вид всех кнопок и переключателя вариантов.</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до (pill)" loading="lazy"><figcaption>до (pill)</figcaption></figure><figure><img src="инструкция/buttons-rect.png" alt="rect" loading="lazy"><figcaption>rect</figcaption></figure><figure><img src="инструкция/buttons-outline.png" alt="outline" loading="lazy"><figcaption>outline</figcaption></figure><figure><img src="инструкция/buttons-flat.png" alt="flat" loading="lazy"><figcaption>flat</figcaption></figure><figure><img src="инструкция/buttons-tonal.png" alt="tonal" loading="lazy"><figcaption>tonal</figcaption></figure></div></section><section class="param"><h3>Скругление кнопок</h3><pre><code>&quot;layout&quot;: { &quot;button_radius&quot;: -1 }</code></pre><p><b>значения:</b> -1 — по radius, 0 … 100 — в точках (100 — «таблетка»)</p><p>Отдельно от radius: можно оставить карточки почти квадратными, а кнопки — круглыми.</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до (-1)" loading="lazy"><figcaption>до (-1)</figcaption></figure><figure><img src="инструкция/button-radius-100.png" alt="100" loading="lazy"><figcaption>100</figcaption></figure></div></section><section class="param"><h3>Скругление поля для ссылок</h3><pre><code>&quot;layout&quot;: { &quot;field_radius&quot;: -1 }</code></pre><p><b>значения:</b> -1 — по radius, 0 … 100 — в точках</p><p>Только поле «вставь ссылку».</p><div class="figs"><figure><img src="инструкция/base-download.png" alt="до (-1)" loading="lazy"><figcaption>до (-1)</figcaption></figure><figure><img src="инструкция/field-radius-0.png" alt="0" loading="lazy"><figcaption>0</figcaption></figure></div></section><section class="param"><h3>Тумблеры</h3><pre><code>&quot;layout&quot;: { &quot;switch&quot;: &quot;classic&quot; }</code></pre><p><b>значения:</b> &quot;classic&quot; — как в тёмной, &quot;m3&quot; — крупнее, с рамкой в выключенном виде (Material 3)</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до (classic)" loading="lazy"><figcaption>до (classic)</figcaption></figure><figure><img src="инструкция/switch-m3.png" alt="m3" loading="lazy"><figcaption>m3</figcaption></figure></div></section><section class="param"><h3>Фон-градиент</h3><pre><code>&quot;layout&quot;: { &quot;background&quot;: [&quot;#0d1b4d&quot;, &quot;#2b0d4d&quot;, &quot;#000000&quot;] }</code></pre><p><b>значения:</b> [] — сплошной цвет bg; 2 или 3 цвета — градиент сверху вниз</p><p>Рисуется под содержимым (панель навигации остаётся цветом sidebar).</p><div class="figs"><figure><img src="инструкция/base-download.png" alt="до" loading="lazy"><figcaption>до</figcaption></figure><figure><img src="инструкция/bg-gradient.png" alt="3 цвета" loading="lazy"><figcaption>3 цвета</figcaption></figure></div></section><section class="param"><h3>Картинка фона</h3><pre><code>&quot;layout&quot;: { &quot;background_image&quot;: &quot;фон.png&quot;, &quot;image_opacity&quot;: 0.35 }</code></pre><p><b>значения:</b> имя PNG-файла в папке тем; непрозрачность 0 … 1</p><p>Картинка растягивается на всё окно с сохранением пропорций (лишнее обрезается) и рисуется поверх градиента. Только PNG. Для пробы скопируйте <code>инструкция\фон-пример.png</code> в папку тем и укажите <code>"background_image": "фон-пример.png"</code>.</p><div class="figs"><figure><img src="инструкция/base-download.png" alt="до" loading="lazy"><figcaption>до</figcaption></figure><figure><img src="инструкция/bg-image.png" alt="картинка, 0.35" loading="lazy"><figcaption>картинка, 0.35</figcaption></figure></div></section><section class="param"><h3>Размер шрифта</h3><pre><code>&quot;layout&quot;: { &quot;font_scale&quot;: 1.0 }</code></pre><p><b>значения:</b> 0.8 … 1.4</p><p>Весь текст и значки. Для масштаба всего окна есть «масштаб» в настройках → интерфейс.</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до (1.0)" loading="lazy"><figcaption>до (1.0)</figcaption></figure><figure><img src="инструкция/font-scale-125.png" alt="1.25" loading="lazy"><figcaption>1.25</figcaption></figure></div></section><section class="param"><h3>Жирные заголовки</h3><pre><code>&quot;layout&quot;: { &quot;bold_headings&quot;: false }</code></pre><p><b>значения:</b> true / false</p><p>Заголовки страниц и разделов настроек.</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до" loading="lazy"><figcaption>до</figcaption></figure><figure><img src="инструкция/bold.png" alt="true" loading="lazy"><figcaption>true</figcaption></figure></div></section><section class="param"><h3>Подписи разделов</h3><pre><code>&quot;layout&quot;: { &quot;caps&quot;: &quot;lower&quot; }</code></pre><p><b>значения:</b> &quot;lower&quot; — как есть, &quot;upper&quot; — ПРОПИСНЫМИ</p><div class="figs"><figure><img src="инструкция/base-look.png" alt="до" loading="lazy"><figcaption>до</figcaption></figure><figure><img src="инструкция/caps-upper.png" alt="upper" loading="lazy"><figcaption>upper</figcaption></figure></div></section>
 
-<h2 id="recipes">5. Рецепты: от нуля до неузнаваемой темы</h2>
+<h2 id="v2">5. Оформление окна v2 (desktop_v2)</h2>
+<p>Раздел <code>"desktop_v2": { … }</code> добавляет тонкую настройку окна: свои шрифты, фон, тени, рамки, строки списков, плашки и картинки. Все поля необязательны. Что не указано — берётся из обычной темы (цвета и <code>radius</code> из разделов 3–4) или из стандартного вида; старые поля продолжают работать. Неизвестное значение перечисления или плохой цвет — ошибка загрузки, а числа за пределами диапазона просто ограничиваются.</p>
+
+<h3>Файл или пакет</h3>
+<ul>
+  <li><b>Файл</b> <code>themes/моя-тема.json</code> — всё в одном файле. Цвета, шрифты по имени, раскладку и v2 писать можно; <b>ресурсы (assets) — нельзя</b>.</li>
+  <li><b>Пакет</b> <code>themes/моя-тема/theme.json</code> + папка <code>assets/</code> рядом. В списке тем он зовётся <code>pack:моя-тема</code>. Только пакет может ссылаться на свои картинки и шрифты.</li>
+</ul>
+<pre><code>themes/
+  моя-тема.json              ← обычный файл
+  пиксельная-rpg/            ← пакет
+    theme.json
+    assets/
+      fonts/pixel.ttf
+      frames/card.png</code></pre>
+<p>Путь ресурса пишется <b>относительно assets/</b> и только через прямой слэш: <code>"art/mascot.png"</code>. Нельзя абсолютные пути (<code>C:\…</code>, <code>/…</code>), <code>..</code>, обратный слэш, двоеточие, имена вроде <code>CON</code>/<code>NUL</code>, точку или пробел в конце. Символические ссылки не должны выходить за пределы пакета и папки <code>assets</code>.</p>
+<p>Форматы: шрифты — <code>.ttf</code> / <code>.otf</code>; картинка фона v2 — <code>.png</code> / <code>.jpg</code> / <code>.jpeg</code>; спрайты (9-slice и assets) — <code>.png</code>.</p>
+
+<h3>Все ключи desktop_v2</h3>
+<table>
+  <tr><th>ключ</th><th>значения</th><th>если не указано</th><th>что делает</th></tr>
+  <tr><td><code>typography.font_regular</code></td><td>путь к <code>.ttf/.otf</code></td><td>шрифт темы</td><td>основной шрифт окна</td></tr>
+  <tr><td><code>typography.font_bold</code></td><td>путь к <code>.ttf/.otf</code></td><td>как <code>font_regular</code></td><td>жирный шрифт заголовков</td></tr>
+  <tr><td><code>typography.font_scale</code></td><td>0.8 … 1.4</td><td>1.0</td><td>размер шрифта (множитель)</td></tr>
+  <tr><td><code>typography.pixel_snap</code></td><td>true / false</td><td>false</td><td>привязка к физическим пикселям: чёткий пиксель-арт при любом DPI</td></tr>
+  <tr><td><code>typography.text_case</code></td><td>lowercase / sentence / preserve</td><td>preserve</td><td>регистр подписей интерфейса; данные пользователя не меняются</td></tr>
+  <tr><td><code>window_background.solid</code></td><td>#rrggbb</td><td>цвет <code>bg</code></td><td>сплошной фон окна</td></tr>
+  <tr><td><code>window_background.gradient.colors</code></td><td>2–3 цвета #rrggbb</td><td>—</td><td>градиент фона</td></tr>
+  <tr><td><code>window_background.gradient.angle_deg</code></td><td>градусы</td><td>90</td><td>0 — вправо, 90 — вниз, 180 — влево, 270 — вверх</td></tr>
+  <tr><td><code>window_background.image.path</code></td><td>путь к png/jpg/jpeg</td><td>—</td><td>картинка фона</td></tr>
+  <tr><td><code>window_background.image.mode</code></td><td>cover / tile</td><td>cover</td><td>заполнить с обрезкой / мозаикой</td></tr>
+  <tr><td><code>window_background.image.opacity</code></td><td>0 … 1</td><td>1.0</td><td>прозрачность картинки</td></tr>
+  <tr><td><code>topbar.bg</code></td><td>#rrggbb</td><td>не закрашивается</td><td>фон верхней полосы</td></tr>
+  <tr><td><code>topbar.bottom_border.width</code></td><td>0 … 8</td><td>1</td><td>толщина нижней линии, точки</td></tr>
+  <tr><td><code>topbar.bottom_border.color</code></td><td>#rrggbbaa</td><td>цвет <code>divider</code></td><td>цвет линии</td></tr>
+  <tr><td><code>topbar.shadow</code></td><td>объект shadow</td><td>нет</td><td>тень под полосой</td></tr>
+  <tr><td><code>surfaces.card</code></td><td>объект surface</td><td>обычная карточка</td><td>карточки, поле для ссылок</td></tr>
+  <tr><td><code>surfaces.container</code></td><td>объект surface</td><td>обычный контейнер</td><td>вложенные блоки и панели</td></tr>
+  <tr><td><code>surface.corner_style</code></td><td>rounded / sharp / pixel_stepped</td><td>rounded</td><td>форма углов (pixel_stepped — ступеньки)</td></tr>
+  <tr><td><code>surface.radius</code></td><td>0 … 64</td><td><code>radius</code> темы</td><td>скругление, точки</td></tr>
+  <tr><td><code>surface.shadow</code></td><td>объект shadow</td><td>нет</td><td>тень под поверхностью</td></tr>
+  <tr><td><code>surface.frame_9slice.path</code></td><td>путь к .png</td><td>—</td><td>рамка-девятисрезка</td></tr>
+  <tr><td><code>surface.frame_9slice.insets</code></td><td>[top, right, bottom, left], целые ≥ 0</td><td>[0,0,0,0]</td><td>углы в пикселях картинки; left+right ≤ ширина, top+bottom ≤ высота</td></tr>
+  <tr><td><code>surface.frame_9slice.scale</code></td><td>0.25 … 8</td><td>1.0</td><td>масштаб рамки; без path и insets не применяется</td></tr>
+  <tr><td><code>shadow.offset</code></td><td>[x, y], каждый -64 … 64</td><td>[0, 2]</td><td>смещение тени, точки; y &gt; 0 — вниз</td></tr>
+  <tr><td><code>shadow.blur</code></td><td>0 … 64</td><td>8</td><td>размытие</td></tr>
+  <tr><td><code>shadow.spread</code></td><td>0 … 64</td><td>0</td><td>расширение</td></tr>
+  <tr><td><code>shadow.color</code></td><td>#rrggbbaa</td><td>#00000026</td><td>цвет тени</td></tr>
+  <tr><td><code>rows.row_style</code></td><td>divided / card</td><td>divided</td><td>строки списков: с линией или отдельными карточками</td></tr>
+  <tr><td><code>rows.row_bg</code></td><td>#rrggbb</td><td><code>surface</code></td><td>фон строки</td></tr>
+  <tr><td><code>rows.row_hover_bg</code></td><td>#rrggbb</td><td><code>surface_hi</code></td><td>фон строки при наведении</td></tr>
+  <tr><td><code>rows.padding</code></td><td>[горизонт., вертик.], каждый 0 … 24</td><td>0</td><td>внутренние отступы строки, точки</td></tr>
+  <tr><td><code>rows.row_gap</code></td><td>0 … 24</td><td>1 (divided) / 4 (card)</td><td>промежуток между строками</td></tr>
+  <tr><td><code>rows.surface</code></td><td>объект surface</td><td>нет</td><td>фон, тень и 9-slice строк</td></tr>
+  <tr><td><code>dividers.divider_style</code></td><td>solid / none / dashed / ornament</td><td>solid</td><td>вид разделителей; ornament рисует <code>divider_center_icon</code></td></tr>
+  <tr><td><code>controls.status_style</code></td><td>text / pill</td><td>pill</td><td>статусы текстом или плашкой</td></tr>
+  <tr><td><code>controls.bg_alpha</code></td><td>0 … 1</td><td>1.0</td><td>прозрачность фона плашек</td></tr>
+  <tr><td><code>controls.status_palette.ready</code></td><td>{ "bg": #rrggbb, "fg": #rrggbb }</td><td>цвета темы</td><td>плашка «готово»</td></tr>
+  <tr><td><code>controls.status_palette.neutral</code></td><td>{ "bg", "fg" }</td><td>цвета темы</td><td>обычная плашка</td></tr>
+  <tr><td><code>controls.status_palette.warning</code></td><td>{ "bg", "fg" }</td><td>цвета темы</td><td>«внимание»</td></tr>
+  <tr><td><code>controls.status_palette.error</code></td><td>{ "bg", "fg" }</td><td>цвета темы</td><td>ошибка</td></tr>
+  <tr><td><code>controls.switch_style</code></td><td>m3_pill / ios_smooth / pixel_capsule / square</td><td>classic</td><td>форма тумблеров</td></tr>
+  <tr><td><code>controls.index_badge.bg</code></td><td>#rrggbb</td><td><code>accent</code></td><td>фон номера в очереди</td></tr>
+  <tr><td><code>controls.index_badge.fg</code></td><td>#rrggbb</td><td><code>muted</code> / <code>faint</code></td><td>цвет номера</td></tr>
+  <tr><td><code>controls.index_badge.radius</code></td><td>0 … 64</td><td>таблетка</td><td>скругление значка</td></tr>
+  <tr><td><code>controls.index_badge.border.width</code></td><td>0 … 8</td><td>1</td><td>толщина рамки</td></tr>
+  <tr><td><code>controls.index_badge.border.color</code></td><td>#rrggbbaa</td><td><code>outline</code></td><td>цвет рамки</td></tr>
+  <tr><td><code>assets.texture_filter</code></td><td>linear / nearest</td><td>linear</td><td>сглаживание всех спрайтов; nearest — для пиксель-арта</td></tr>
+  <tr><td><code>assets.app_logo_override</code></td><td>путь к .png</td><td>нет</td><td>своя эмблема вместо значка</td></tr>
+  <tr><td><code>assets.header_mascot</code></td><td>путь к .png</td><td>нет</td><td>картинка у заголовка страницы/раздела</td></tr>
+  <tr><td><code>assets.corner_ornament</code></td><td>путь к .png</td><td>нет</td><td>угол карточки настроек</td></tr>
+  <tr><td><code>assets.divider_center_icon</code></td><td>путь к .png</td><td>нет</td><td>значок в центре разделителя-орнамента</td></tr>
+</table>
+<p>Варианты фона взаимоисключающие: картинка важнее градиента, градиент важнее цвета. Все размеры — в точках, DPI учитывается сам; <code>pixel_snap</code> округляет до физических пикселей. У <code>frame_9slice</code> один общий слот: если задать разные картинки для card, container и rows, применится последняя прочитанная.</p>
+
+<h3>Пример 1: светлый «портал» (обычный файл)</h3>
+<p>Скопируйте в <code>themes/светлый-портал.json</code>. Ресурсы не нужны.</p>
+<pre id="guide-portal"><code>{
+  "name": "светлый портал",
+  "bg": "#f3efff",
+  "surface": "#ffffff",
+  "text": "#2b2340",
+  "muted": "#6b6280",
+  "accent": "#7a5cff",
+  "on_accent": "#ffffff",
+  "desktop_v2": {
+    "typography": { "text_case": "sentence" },
+    "window_background": {
+      "gradient": { "colors": ["#f7f2ff", "#eaf3ff", "#fff2f8"], "angle_deg": 135 }
+    },
+    "topbar": {
+      "bg": "#ffffff",
+      "bottom_border": { "width": 1, "color": "#d9d1f0ff" },
+      "shadow": { "offset": [0, 2], "blur": 10, "spread": 0, "color": "#6b4bd91a" }
+    },
+    "surfaces": {
+      "card": {
+        "corner_style": "rounded",
+        "radius": 18,
+        "shadow": { "offset": [0, 6], "blur": 24, "spread": 0, "color": "#6b4bd926" }
+      },
+      "container": { "radius": 14 }
+    },
+    "rows": {
+      "row_style": "card",
+      "row_bg": "#ffffff",
+      "row_hover_bg": "#f1ecff",
+      "padding": [14, 10],
+      "row_gap": 8,
+      "surface": { "radius": 14, "shadow": { "offset": [0, 2], "blur": 8, "color": "#6b4bd91a" } }
+    },
+    "dividers": { "divider_style": "solid" },
+    "controls": {
+      "status_style": "pill",
+      "bg_alpha": 0.9,
+      "status_palette": {
+        "ready": { "bg": "#d9f7e5", "fg": "#146b3a" },
+        "neutral": { "bg": "#ece9f7", "fg": "#514a66" },
+        "warning": { "bg": "#fff1cc", "fg": "#7a5300" },
+        "error": { "bg": "#ffe0e6", "fg": "#8c1d33" }
+      },
+      "index_badge": { "bg": "#7a5cff", "fg": "#ffffff", "radius": 9 }
+    }
+  }
+}</code></pre>
+
+<h3>Пример 2: пиксельная RPG (пакет)</h3>
+<p>Сначала создайте папку и файлы. <b>Все шрифты и картинки нужно нарисовать/взять самому</b> — программа их не поставляет:</p>
+<pre><code>themes/пиксельная-rpg/
+  theme.json
+  assets/
+    fonts/pixel.ttf
+    fonts/pixel-bold.ttf
+    frames/card.png
+    art/mascot.png
+    art/ornament.png
+    art/divider.png</code></pre>
+<p>Затем сохраните код ниже как <code>theme.json</code> в этой папке:</p>
+<pre id="guide-pixel"><code>{
+  "name": "пиксельная RPG",
+  "bg": "#140f1c",
+  "surface": "#241a2e",
+  "surface_hi": "#31233d",
+  "text": "#f4e8d0",
+  "muted": "#b8a8c8",
+  "accent": "#ffb03a",
+  "on_accent": "#1a1020",
+  "desktop_v2": {
+    "typography": {
+      "font_regular": "fonts/pixel.ttf",
+      "font_bold": "fonts/pixel-bold.ttf",
+      "font_scale": 1.0,
+      "pixel_snap": true,
+      "text_case": "preserve"
+    },
+    "window_background": { "solid": "#140f1c" },
+    "topbar": {
+      "bg": "#1d1428",
+      "bottom_border": { "width": 2, "color": "#4a3560ff" },
+      "shadow": { "offset": [0, 2], "blur": 0, "spread": 0, "color": "#00000080" }
+    },
+    "surfaces": {
+      "card": {
+        "corner_style": "pixel_stepped",
+        "radius": 6,
+        "shadow": { "offset": [3, 3], "blur": 0, "spread": 0, "color": "#00000066" },
+        "frame_9slice": { "path": "frames/card.png", "insets": [8, 8, 8, 8], "scale": 2 }
+      },
+      "container": { "corner_style": "sharp", "radius": 0 }
+    },
+    "rows": { "row_style": "divided", "padding": [10, 4], "row_gap": 2 },
+    "dividers": { "divider_style": "ornament" },
+    "controls": {
+      "status_style": "text",
+      "switch_style": "pixel_capsule",
+      "index_badge": {
+        "bg": "#ffb03a",
+        "fg": "#1a1020",
+        "radius": 0,
+        "border": { "width": 2, "color": "#1a1020ff" }
+      }
+    },
+    "assets": {
+      "texture_filter": "nearest",
+      "header_mascot": "art/mascot.png",
+      "corner_ornament": "art/ornament.png",
+      "divider_center_icon": "art/divider.png"
+    }
+  }
+}</code></pre>
+<p>В <code>assets/</code> кладутся только ваши файлы: <code>.ttf/.otf</code> для шрифтов и <code>.png</code> для спрайтов. Для 9-slice PNG <code>insets</code> ([top, right, bottom, left]) не должны превышать размеры картинки.</p>
+
+<h2 id="recipes">6. Рецепты: от нуля до неузнаваемой темы</h2>
 
 <h3>Рецепт А: «ночной неон» — навигация сверху, градиент, рамки со свечением</h3>
 <div class="steps">
@@ -213,7 +406,7 @@
   <figure><img src="инструкция/b3.png" alt="шаг 3: тени, плоские кнопки, градиент" loading="lazy"><figcaption>шаг 3: тени, плоские кнопки, градиент</figcaption></figure>
 </div>
 
-<h2 id="m3">6. Тема из одного цвета (Material 3)</h2>
+<h2 id="m3">7. Тема из одного цвета (Material 3)</h2>
 <p>Можно не подбирать 28 цветов вручную: задайте один «seed»-цвет — программа построит по правилам Material Design 3 всю палитру (основной, вторичный, третичный цвета, поверхности, рамки, ошибки) и форму M3: кнопки-«таблетки», навигацию с «таблеткой» вокруг значка, тумблеры M3, шрифт Roboto.</p>
 <pre><code>{
   "name": "зелёная m3",
@@ -222,15 +415,16 @@
 <div class="steps"><figure><img src="инструкция/c-dark.png" alt="&quot;dark&quot;: true" loading="lazy"><figcaption>&quot;dark&quot;: true</figcaption></figure><figure><img src="инструкция/c-light.png" alt="&quot;dark&quot;: false" loading="lazy"><figcaption>&quot;dark&quot;: false</figcaption></figure></div>
 <p>Любое поле, указанное в файле явно (например, <code>"accent"</code> или <code>"layout"</code>), перекрывает выведенное из seed. После сохранения из программы в файле появится <code>"scheme"</code> — все роли Material 3; их можно править вручную.</p>
 
-<h2 id="share">7. Как поделиться темой</h2>
+<h2 id="share">8. Как поделиться темой</h2>
 <ul>
-  <li>Тема — <b>один файл</b>. В программе: выберите свою тему → <b>«экспорт…»</b> → сохраните, например, на рабочий стол и отправьте.</li>
+  <li>Тема-файл — <b>один файл</b>. В программе: выберите свою тему → <b>«экспорт…»</b> → сохраните, например, на рабочий стол и отправьте.</li>
+  <li>Тема-пакет отправляется <b>папкой целиком</b>: <code>theme.json</code> + <code>assets/</code>. Получатель кладёт папку в папку тем.</li>
   <li>Друг нажимает <b>«импорт…»</b> и выбирает файл — тема добавляется в папку тем и сразу включается. Или просто кладёт файл в папку тем.</li>
-  <li>Если в теме есть <b>картинка фона</b> (<code>background_image</code>), отправьте и её PNG-файл: его нужно положить в папку тем рядом с темой, под тем же именем. Без картинки тема всё равно откроется — просто без неё.</li>
+  <li>Если в теме есть <b>картинка фона из старой раскладки</b> (<code>layout.background_image</code>), отправьте и её PNG-файл: его нужно положить в папку тем рядом с темой, под тем же именем. Без картинки тема всё равно откроется — просто без неё. Ресурсы v2 (шрифты и спрайты из <code>assets/</code>) едут только вместе с пакетом.</li>
   <li>Шрифты Roboto и Segoe UI берутся из Windows; если Roboto нет — будет Segoe UI.</li>
 </ul>
 
-<h2 id="errors">8. Частые ошибки и как вернуть тёмную</h2>
+<h2 id="errors">9. Частые ошибки и как вернуть тёмную</h2>
 <p>Если в файле опечатка, тема не появится в списке, а под списком тем будет написано, в каком файле и в какой строке ошибка:</p>
 <div class="figs"><figure><img src="инструкция/error.png" alt="файл с опечаткой: тема не появилась в списке, под ним — ошибка" loading="lazy"><figcaption>файл с опечаткой: тема не появилась в списке, под ним — ошибка</figcaption></figure></div>
 <p>Как читать сообщение: <code>expected `,` or `}` — строка 4, столбец 3</code> — «в строке 4 ожидалась запятая или закрывающая скобка». Обычно ошибка — в конце предыдущей строки.</p>
@@ -241,8 +435,12 @@
   <tr><td><code>цвет «…» — нужно #rrggbb</code></td><td>цвет записан не так: нужно <code>"#1a2b3c"</code> — с решёткой и в кавычках</td></tr>
   <tr><td><code>key must be a string</code></td><td>имя поля без кавычек: нужно <code>"accent"</code>, а не <code>accent</code></td></tr>
   <tr><td><code>invalid type: string "1.5", expected f32</code></td><td>число в кавычках: нужно <code>1.5</code> без кавычек</td></tr>
-  <tr><td>тема не меняется</td><td>поле <code>nav</code>, <code>cards</code> и т. п. стоит не внутри <code>"layout": { … }</code>, или в значении опечатка — неизвестные значения заменяются на обычные</td></tr>
-  <tr><td>пропала картинка фона</td><td>файл не в папке тем, не PNG или имя с папкой (<code>"C:\…"</code>) — нужно только имя файла</td></tr>
+  <tr><td>тема не меняется</td><td>поле <code>nav</code>, <code>cards</code> и т. п. стоит не внутри <code>"layout": { … }</code> (или v2-поле — не внутри <code>"desktop_v2"</code>), либо в значении опечатка: у старых полей неизвестные значения заменяются на обычные, у v2-перечислений это ошибка</td></tr>
+  <tr><td>пропала картинка фона</td><td>для старого <code>layout.background_image</code>: файл не в папке тем, не PNG или имя с папкой (<code>"C:\…"</code>) — нужно только имя файла; для v2: нет пакета или файла в <code>assets/</code></td></tr>
+  <tr><td><code>ресурсы темы доступны только из пакета</code></td><td>assets указаны в обычном файле темы: нужна папка с <code>theme.json</code> и <code>assets/</code></td></tr>
+  <tr><td><code>«…»: ожидался файл png</code></td><td>у ресурса не то расширение: шрифт — .ttf/.otf, фон — .png/.jpg/.jpeg, спрайт — .png</td></tr>
+  <tr><td><code>ресурс «…» указывает за пределы папки assets</code></td><td>путь с <code>..</code>, абсолютный или символическая ссылка наружу — пишите путь относительно <code>assets/</code></td></tr>
+  <tr><td><code>unknown variant …</code></td><td>опечатка в значении перечисления v2: нужное слово — в таблице раздела 5</td></tr>
 </table>
 <div class="note"><b>Как вернуть тёмную:</b> настройки → оформление → тема → «тёмная». Если файл выбранной темы удалили или он сломан при запуске программы — программа сама откроется в тёмной теме. Свои темы при этом никуда не деваются.</div>
 <p style="color:var(--muted);margin-top:40px">Эта инструкция обновляется вместе с программой; ваши файлы тем при этом не трогаются.</p>

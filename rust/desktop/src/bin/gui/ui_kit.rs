@@ -27,6 +27,22 @@ const NAV_SAFE_PAD_X: f32 = 12.0;
 const NAV_PILL_MIN_WIDTH: f32 = 88.0;
 const HELP_TIP_MAX_WIDTH: f32 = 320.0;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_OMNIBOX_RECTS: std::cell::RefCell<Vec<egui::Rect>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_HELP_TIPS: std::cell::RefCell<Vec<(egui::Rect, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_take_omnibox_rects() -> Vec<egui::Rect> {
+    TEST_OMNIBOX_RECTS.with(|rects| std::mem::take(&mut *rects.borrow_mut()))
+}
+
+#[cfg(test)]
+pub(crate) fn test_take_help_tips() -> Vec<(egui::Rect, String)> {
+    TEST_HELP_TIPS.with(|tips| std::mem::take(&mut *tips.borrow_mut()))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Spacing {
     pub(crate) xs: f32,
@@ -638,12 +654,21 @@ impl<'a> PageHeader<'a> {
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_min_height(height);
-                 let title = localized_display(self.title);
-                 ui.add(egui::Label::new(text(&title, TextRole::PageTitle)).truncate());
+                 let rect = egui::Rect::from_min_size(ui.min_rect().min, Vec2::new(ui.available_width(), height));
+                 paint_topbar(ui, rect);
+                // Декоративный слот уступает место заголовку и действиям на узком окне.
+                if ui.available_width() >= dens(360.0) {
+                    paint_header_mascot(ui, Vec2::splat(dens(24.0)));
+                }
+                let title = localized_display(self.title);
+                ui.add(egui::Label::new(text(&title, TextRole::PageTitle)).truncate());
                 ui.with_layout(Layout::right_to_left(Align::Center), actions);
             },
         );
-        ui.add_space(Spacing::current().lg);
+        // Высота шапки фиксирована: межвиджетный зазор уже добавлен после неё,
+        // поэтому отступ считается от объявленной высоты, а не сдвигает ось страницы.
+        let gap = (Spacing::current().lg - ui.spacing().item_spacing.y).max(0.0);
+        ui.add_space(gap);
         response
     }
 }
@@ -716,6 +741,10 @@ impl<'a> SearchBar<'a> {
         // растягиваться по доступной высоте ScrollArea или правого layout.
         let (outer_rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), box_h), Sense::hover());
+        #[cfg(test)]
+        if matches!(kind, SearchKind::Omnibox) {
+            TEST_OMNIBOX_RECTS.with(|rects| rects.borrow_mut().push(outer_rect));
+        }
         let mut outer_ui = ui.new_child(egui::UiBuilder::new().max_rect(outer_rect));
         egui::Frame::new()
             .fill(pal().field)
@@ -1201,6 +1230,21 @@ fn card_frame(inner_margin: Margin) -> egui::Frame {
     }
 }
 
+/// Угловой орнамент рисуется поверх карточки в отдельном слое-ребёнке:
+/// он не занимает места в раскладке и не перехватывает щелчки (Sense::hover).
+fn paint_card_corner(ui: &mut egui::Ui, rect: egui::Rect) {
+    let size = dens(20.0);
+    if rect.width() < dens(480.0) {
+        return;
+    }
+    let corner = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - size - dens(6.0), rect.top() + dens(6.0)),
+        Vec2::splat(size),
+    );
+    let mut corner_ui = ui.new_child(egui::UiBuilder::new().max_rect(corner));
+    paint_corner_ornament(&mut corner_ui, Vec2::splat(size));
+}
+
 pub(crate) fn legacy_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     if let Some(surface) = desktop_v2().and_then(|v| v.surfaces.and_then(|s| s.card)) {
         themed_card(ui, surface, margin(12.0, 6.0), add);
@@ -1219,13 +1263,17 @@ impl SettingCard {
         ui: &mut egui::Ui,
         add: impl FnOnce(&mut egui::Ui),
     ) -> egui::InnerResponse<()> {
-        if let Some(surface) = desktop_v2().and_then(|v| v.surfaces.and_then(|s| s.container)) {
-            return themed_card(ui, surface, margin(SPACE_LG, SPACE_MD), add);
-        }
-        card_frame(margin(SPACE_LG, SPACE_MD)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        })
+        let response =
+            if let Some(surface) = desktop_v2().and_then(|v| v.surfaces.and_then(|s| s.container)) {
+                themed_card(ui, surface, margin(SPACE_LG, SPACE_MD), add)
+            } else {
+                card_frame(margin(SPACE_LG, SPACE_MD)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    add(ui);
+                })
+            };
+        paint_card_corner(ui, response.response.rect);
+        response
     }
 
     pub(crate) fn divider(ui: &mut egui::Ui) {
@@ -1642,6 +1690,8 @@ impl<'a> HelpTip<'a> {
 
     pub(crate) fn show(self, ui: &mut egui::Ui) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(dens(20.0)), Sense::click());
+        #[cfg(test)]
+        TEST_HELP_TIPS.with(|tips| tips.borrow_mut().push((rect, self.value.to_owned())));
         let memory_id = egui::Id::unique("help-tip-open");
         let was_open =
             ui.data(|data| data.get_temp::<Option<egui::Id>>(memory_id).flatten() == Some(resp.id));
