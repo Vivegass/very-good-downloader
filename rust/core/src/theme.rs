@@ -12,6 +12,7 @@ use crate::appinfo::data_dir;
 pub mod m3;
 use m3::M3;
 use crate::i18n::tr;
+use crate::tr_format;
 
 /// Цвет «#rrggbb».
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +56,72 @@ impl<'de> Deserialize<'de> for Rgb {
                 "color «{s}» — expected #rrggbb",
                 &[("s", &s)],
             )))
+    }
+}
+
+/// Цвет с прозрачностью: читается «#rrggbb» или «#rrggbbaa», пишется «#rrggbbaa».
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rgba(pub [u8; 4]);
+
+impl Rgba {
+    pub fn to_hex(self) -> String {
+        format!(
+            "#{:02x}{:02x}{:02x}{:02x}",
+            self.0[0], self.0[1], self.0[2], self.0[3]
+        )
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        let h = s.trim().trim_start_matches('#');
+        if h.len() != 6 && h.len() != 8 {
+            return None;
+        }
+        if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut out = [0u8; 4];
+        for i in 0..h.len() / 2 {
+            out[i] = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        if h.len() == 6 {
+            out[3] = 0xff;
+        }
+        Some(Rgba(out))
+    }
+}
+
+impl Serialize for Rgba {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Rgba {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Rgba::parse(&s).ok_or_else(|| {
+            serde::de::Error::custom(crate::i18n::trf(
+                "цвет «{s}» — нужно #rrggbb или #rrggbbaa",
+                "color «{s}» — expected #rrggbb or #rrggbbaa",
+                &[("s", &s)],
+            ))
+        })
+    }
+}
+
+/// Путь к ресурсу темы относительно папки `assets/` пакета.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AssetPath(pub String);
+
+impl AssetPath {
+    pub fn new(s: impl Into<String>) -> Self {
+        AssetPath(s.into())
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -189,6 +256,503 @@ impl Layout {
     }
 }
 
+fn clamp_opt(v: &mut Option<f32>, lo: f32, hi: f32) {
+    match v {
+        Some(x) if x.is_finite() => *x = x.clamp(lo, hi),
+        Some(_) => *v = None,
+        None => {}
+    }
+}
+
+fn clamp_pair(v: &mut Option<[f32; 2]>, lo: f32, hi: f32) {
+    match v {
+        Some(p) if p.iter().all(|x| x.is_finite()) => {
+            p[0] = p[0].clamp(lo, hi);
+            p[1] = p[1].clamp(lo, hi);
+        }
+        Some(_) => *v = None,
+        None => {}
+    }
+}
+
+// ---------- оформление рабочего стола v2 ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextCase {
+    Lowercase,
+    Sentence,
+    Preserve,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageMode {
+    Cover,
+    Tile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerStyle {
+    Rounded,
+    Sharp,
+    PixelStepped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowStyle {
+    Divided,
+    Card,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DividerStyle {
+    Solid,
+    None,
+    Dashed,
+    Ornament,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusStyle {
+    Text,
+    Pill,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchStyle {
+    M3Pill,
+    IosSmooth,
+    PixelCapsule,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureFilter {
+    Linear,
+    Nearest,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DesktopThemeV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typography: Option<Typography>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_background: Option<WindowBackground>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topbar: Option<Topbar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surfaces: Option<Surfaces>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Rows>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dividers: Option<Dividers>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<Controls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<Assets>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Typography {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_regular: Option<AssetPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_bold: Option<AssetPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_snap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_case: Option<TextCase>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WindowBackground {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solid: Option<Rgb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<Gradient>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<BackgroundImage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Gradient {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colors: Option<Vec<Rgb>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundImage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<AssetPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ImageMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Topbar {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<Rgb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_border: Option<Border>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Shadow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Surfaces {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Surface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<Surface>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Surface {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_style: Option<CornerStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Shadow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_9slice: Option<NineSlice>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Shadow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Rgba>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Border {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Rgba>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NineSlice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<AssetPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insets: Option<[u32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Rows {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_style: Option<RowStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_bg: Option<Rgb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_hover_bg: Option<Rgb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_gap: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<Surface>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Dividers {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divider_style: Option<DividerStyle>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Controls {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_style: Option<StatusStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_alpha: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_palette: Option<StatusPalette>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_style: Option<SwitchStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_badge: Option<IndexBadge>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StatusPalette {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<Chip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral: Option<Chip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<Chip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Chip>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Chip {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<Rgb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<Rgb>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct IndexBadge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<Rgb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<Rgb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<Border>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Assets {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_filter: Option<TextureFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_logo_override: Option<AssetPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_mascot: Option<AssetPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_ornament: Option<AssetPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divider_center_icon: Option<AssetPath>,
+}
+
+impl Typography {
+    fn sanitize(&mut self) {
+        clamp_opt(&mut self.font_scale, 0.8, 1.4);
+    }
+}
+
+impl Gradient {
+    fn sanitize(&mut self) {
+        if let Some(c) = &mut self.colors {
+            c.truncate(3);
+        }
+    }
+}
+
+impl BackgroundImage {
+    fn sanitize(&mut self) {
+        clamp_opt(&mut self.opacity, 0.0, 1.0);
+    }
+}
+
+impl Shadow {
+    fn sanitize(&mut self) {
+        clamp_pair(&mut self.offset, -64.0, 64.0);
+        clamp_opt(&mut self.blur, 0.0, 64.0);
+        clamp_opt(&mut self.spread, 0.0, 64.0);
+    }
+}
+
+impl Border {
+    fn sanitize(&mut self) {
+        clamp_opt(&mut self.width, 0.0, 8.0);
+    }
+}
+
+impl NineSlice {
+    fn sanitize(&mut self) {
+        clamp_opt(&mut self.scale, 0.25, 8.0);
+    }
+}
+
+impl Surface {
+    fn sanitize(&mut self) {
+        clamp_opt(&mut self.radius, 0.0, 64.0);
+        if let Some(s) = &mut self.shadow {
+            s.sanitize();
+        }
+        if let Some(n) = &mut self.frame_9slice {
+            n.sanitize();
+            // выбранный срез без пути или без отступов TRBL не имеет смысла
+            let has_path = n.path.as_ref().is_some_and(|p| !p.is_empty());
+            if !has_path || n.insets.is_none() {
+                self.frame_9slice = None;
+            }
+        }
+    }
+}
+
+impl WindowBackground {
+    fn sanitize(&mut self) {
+        if let Some(g) = &mut self.gradient {
+            g.sanitize();
+            // градиенту нужно 2 или 3 цвета
+            if g.colors.as_ref().map_or(true, |c| c.len() < 2) {
+                self.gradient = None;
+            }
+        }
+        if let Some(img) = &mut self.image {
+            img.sanitize();
+            // картинке нужен путь
+            if img.path.as_ref().map_or(true, |p| p.is_empty()) {
+                self.image = None;
+            }
+        }
+        // фон — одна альтернатива; картинка важнее градиента, градиент важнее цвета
+        if self.image.is_some() {
+            self.gradient = None;
+            self.solid = None;
+        } else if self.gradient.is_some() {
+            self.solid = None;
+        }
+    }
+}
+
+impl Topbar {
+    fn sanitize(&mut self) {
+        if let Some(b) = &mut self.bottom_border {
+            b.sanitize();
+        }
+        if let Some(s) = &mut self.shadow {
+            s.sanitize();
+        }
+    }
+}
+
+impl Surfaces {
+    fn sanitize(&mut self) {
+        if let Some(s) = &mut self.card {
+            s.sanitize();
+        }
+        if let Some(s) = &mut self.container {
+            s.sanitize();
+        }
+    }
+}
+
+impl Rows {
+    fn sanitize(&mut self) {
+        clamp_pair(&mut self.padding, 0.0, 24.0);
+        clamp_opt(&mut self.row_gap, 0.0, 24.0);
+        if let Some(s) = &mut self.surface {
+            s.sanitize();
+        }
+    }
+}
+
+impl IndexBadge {
+    fn sanitize(&mut self) {
+        clamp_opt(&mut self.radius, 0.0, 64.0);
+        if let Some(b) = &mut self.border {
+            b.sanitize();
+        }
+    }
+}
+
+impl Controls {
+    fn sanitize(&mut self) {
+        clamp_opt(&mut self.bg_alpha, 0.0, 1.0);
+        if let Some(b) = &mut self.index_badge {
+            b.sanitize();
+        }
+    }
+}
+
+/// Убрать пустые объекты рекурсивно; `true` — объект стал пустым.
+fn prune_empty_objects(v: &mut serde_json::Value) -> bool {
+    if let serde_json::Value::Object(m) = v {
+        let keys: Vec<String> = m.keys().cloned().collect();
+        for k in keys {
+            let empty = match m.get_mut(&k) {
+                Some(x) => prune_empty_objects(x),
+                None => false,
+            };
+            if empty {
+                m.remove(&k);
+            }
+        }
+        return m.is_empty();
+    }
+    false
+}
+
+/// Убрать `None`, если после рекурсивной чистки в нём не осталось полей.
+fn prune_opt<T>(v: &mut Option<T>)
+where
+    T: Serialize + serde::de::DeserializeOwned,
+{
+    let Some(x) = v else { return };
+    let Ok(mut val) = serde_json::to_value(&*x) else {
+        return;
+    };
+    if prune_empty_objects(&mut val) {
+        *v = None;
+    } else if let Ok(n) = serde_json::from_value(val) {
+        *x = n;
+    }
+}
+
+impl DesktopThemeV2 {
+    /// Привести вложенные значения к допустимым и убрать пустые объекты.
+    pub fn sanitize(&mut self) {
+        if let Some(x) = &mut self.typography {
+            x.sanitize();
+        }
+        if let Some(x) = &mut self.window_background {
+            x.sanitize();
+        }
+        if let Some(x) = &mut self.topbar {
+            x.sanitize();
+        }
+        if let Some(x) = &mut self.surfaces {
+            x.sanitize();
+        }
+        if let Some(x) = &mut self.rows {
+            x.sanitize();
+        }
+        if let Some(x) = &mut self.controls {
+            x.sanitize();
+        }
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        prune_opt(&mut self.typography);
+        prune_opt(&mut self.window_background);
+        prune_opt(&mut self.topbar);
+        prune_opt(&mut self.surfaces);
+        prune_opt(&mut self.rows);
+        prune_opt(&mut self.dividers);
+        prune_opt(&mut self.controls);
+        prune_opt(&mut self.assets);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|v| v.as_object().map(|m| m.is_empty()))
+            .unwrap_or(true)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Theme {
@@ -232,6 +796,9 @@ pub struct Theme {
     /// Material 3: seed и роли схемы (для Android — ColorScheme); у тем не на M3 — нет
     #[serde(skip_serializing_if = "Option::is_none")]
     pub m3: Option<M3>,
+    /// Оформление рабочего стола v2 (только в файле; старые поля выше не меняются)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_v2: Option<DesktopThemeV2>,
 }
 
 impl Default for Theme {
@@ -296,6 +863,12 @@ impl Theme {
             self.name = tr("без названия", "untitled").into();
         }
         self.layout.sanitize();
+        if let Some(v2) = &mut self.desktop_v2 {
+            v2.sanitize();
+            if v2.is_empty() {
+                self.desktop_v2 = None;
+            }
+        }
     }
 }
 
@@ -335,6 +908,7 @@ pub fn dark() -> Theme {
         warn: Rgb::hex(0xe8b44c),
         warn_bg: Rgb::hex(0x1d180c),
         m3: None,
+        desktop_v2: None,
         layout: Layout::default(),
     }
 }
@@ -375,6 +949,7 @@ pub fn light() -> Theme {
         warn: Rgb::hex(0xa86d12),
         warn_bg: Rgb::hex(0xfbf0da),
         m3: None,
+        desktop_v2: None,
         layout: Layout::default(),
     }
 }
@@ -415,6 +990,7 @@ pub fn sunset() -> Theme {
         warn: Rgb::hex(0xffc861),
         warn_bg: Rgb::hex(0x2e2020),
         m3: None,
+        desktop_v2: None,
         layout: Layout::default(),
     }
 }
@@ -455,6 +1031,7 @@ pub fn terminal() -> Theme {
         warn: Rgb::hex(0xffd75f),
         warn_bg: Rgb::hex(0x1c1a08),
         m3: None,
+        desktop_v2: None,
         layout: Layout::default(),
     }
 }
@@ -495,6 +1072,7 @@ pub fn neon() -> Theme {
         warn: Rgb::hex(0xffd23d),
         warn_bg: Rgb::hex(0x231a14),
         m3: None,
+        desktop_v2: None,
         layout: Layout {
             nav: "top".into(),
             header: "name".into(),
@@ -546,6 +1124,7 @@ pub fn cloud() -> Theme {
         warn: Rgb::hex(0x9a6a00),
         warn_bg: Rgb::hex(0xfbf1d9),
         m3: None,
+        desktop_v2: None,
         layout: Layout {
             nav: "bottom".into(),
             nav_labels: false,
@@ -596,6 +1175,7 @@ pub fn paper() -> Theme {
         warn: Rgb::hex(0x8a5a00),
         warn_bg: Rgb::hex(0xf5e7c4),
         m3: None,
+        desktop_v2: None,
         layout: Layout {
             nav_width: 190.0,
             header: "name".into(),
@@ -669,6 +1249,7 @@ pub fn from_m3(name: &str, m: &M3) -> Theme {
             dark,
             scheme: Some(s),
         }),
+        desktop_v2: None,
     }
 }
 
@@ -770,8 +1351,8 @@ pub fn dir() -> PathBuf {
     data_dir().join("themes")
 }
 
-/// Прочитать тему из файла.
-pub fn read_from(path: &Path) -> Result<Theme, String> {
+/// Прочитать тему из файла (имя, если не задано, ещё не подставлено).
+fn read_theme(path: &Path) -> Result<(Theme, bool), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| {
             crate::tr_format!(
@@ -814,7 +1395,13 @@ pub fn read_from(path: &Path) -> Result<Theme, String> {
         }
         _ => v,
     };
-    let mut t: Theme = serde_json::from_value(v).map_err(bad)?;
+    let t: Theme = serde_json::from_value(v).map_err(bad)?;
+    Ok((t, named))
+}
+
+/// Прочитать тему из файла; без названия в файле берётся имя файла.
+pub fn read_from(path: &Path) -> Result<Theme, String> {
+    let (mut t, named) = read_theme(path)?;
     if !named {
         t.name = path
             .file_stem()
@@ -930,16 +1517,468 @@ pub fn free_stem_in(dir: &Path, name: &str) -> String {
     stem
 }
 
-/// Тема по ключу из настроек; нет такой — тёмная.
-pub fn load(key: &str) -> Theme {
+pub const PACK_PREFIX: &str = "pack:";
+
+/// Откуда взята тема.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThemeSource {
+    /// Встроенная тема (`key` как в настройках: "", "light", "material"…).
+    Builtin { key: String },
+    /// Файл `<stem>.json` в папке тем.
+    File { stem: String },
+    /// Пакет — папка с `theme.json` и ресурсами в `assets/`.
+    Package { dirname: String },
+}
+
+/// Тема вместе с источником.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedTheme {
+    pub source: ThemeSource,
+    pub theme: Theme,
+}
+
+fn source_key(s: &ThemeSource) -> String {
+    match s {
+        ThemeSource::Builtin { key } => format!("builtin:{key}"),
+        ThemeSource::File { stem } => format!("{FILE_PREFIX}{stem}"),
+        ThemeSource::Package { dirname } => format!("{PACK_PREFIX}{dirname}"),
+    }
+}
+
+fn is_device_name(part: &str) -> bool {
+    let base = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim()
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (base.len() == 4
+        && (base.starts_with("COM") || base.starts_with("LPT"))
+        && matches!(base.as_bytes()[3], b'1'..=b'9'))
+}
+
+fn check_name(part: &str) -> Result<(), String> {
+    if part.is_empty() {
+        return Err(tr("пустая часть пути", "empty path part").into());
+    }
+    if part == "." || part == ".." {
+        return Err(tr_format!(
+            "«{}» нельзя: переход по папкам запрещён",
+            "«{}» is not allowed: moving between folders is forbidden",
+            part
+        ));
+    }
+    if part.ends_with('.') || part.ends_with(' ') {
+        return Err(tr_format!(
+            "«{}»: точка или пробел в конце недопустимы",
+            "«{}»: a trailing dot or space is not allowed",
+            part
+        ));
+    }
+    if part.chars().any(|c| c.is_control()) {
+        return Err(tr_format!(
+            "«{}»: управляющие символы недопустимы",
+            "«{}»: control characters are not allowed",
+            part
+        ));
+    }
+    if is_device_name(part) {
+        return Err(tr_format!(
+            "«{}»: зарезервированное имя Windows",
+            "«{}»: reserved Windows name",
+            part
+        ));
+    }
+    Ok(())
+}
+
+/// Проверить путь ресурса до какой-либо нормализации: относительный, через «/».
+fn safe_relative(p: &str) -> Result<(), String> {
+    if p.is_empty() {
+        return Err(tr("пустой путь", "empty path").into());
+    }
+    if p.contains('\\') {
+        return Err(tr(
+            "обратный слэш недопустим: пишите путь через «/»",
+            "backslash is not allowed: use «/»",
+        )
+        .into());
+    }
+    if p.contains(':') {
+        return Err(tr(
+            "двоеточие недопустимо в пути ресурса",
+            "colon is not allowed in an asset path",
+        )
+        .into());
+    }
+    if p.starts_with('/') {
+        return Err(tr("абсолютный путь недопустим", "absolute path is not allowed").into());
+    }
+    for part in p.split('/') {
+        check_name(part)?;
+    }
+    Ok(())
+}
+
+/// Проверить имя источника (`stem` или папки пакета): один элемент пути.
+fn safe_name(part: &str) -> Result<(), String> {
+    if part.contains(['/', '\\', ':']) {
+        return Err(tr_format!(
+            "имя «{}» недопустимо: нужен один элемент пути",
+            "«{}» is not allowed here: expected a single path element",
+            part
+        ));
+    }
+    check_name(part)
+}
+
+fn package_root(dir: &Path, dirname: &str) -> Result<PathBuf, String> {
+    safe_name(dirname)?;
+    let root = dir.join(dirname);
+    let dir_c = std::fs::canonicalize(dir).map_err(|e| {
+        tr_format!(
+            "не открыть папку тем {}: {}",
+            "couldn't open themes folder {}: {}",
+            dir.display(),
+            e
+        )
+    })?;
+    let root_c = std::fs::canonicalize(&root).map_err(|e| {
+        tr_format!(
+            "не открыть пакет {}: {}",
+            "couldn't open package {}: {}",
+            root.display(),
+            e
+        )
+    })?;
+    if !root_c.starts_with(&dir_c) {
+        return Err(tr_format!(
+            "пакет «{}» указывает за пределы папки тем",
+            "package «{}» points outside the themes folder",
+            dirname
+        ));
+    }
+    Ok(root_c)
+}
+
+/// Файл темы для источника: `<stem>.json` или `пакет/theme.json`.
+pub fn manifest_in(dir: &Path, source: &ThemeSource) -> Result<PathBuf, String> {
+    match source {
+        ThemeSource::Builtin { .. } => {
+            Err(tr("у встроенной темы нет файла", "a built-in theme has no file").into())
+        }
+        ThemeSource::File { stem } => {
+            safe_name(stem)?;
+            Ok(dir.join(format!("{stem}.json")))
+        }
+        ThemeSource::Package { dirname } => {
+            let root = package_root(dir, dirname)?;
+            let m = root.join("theme.json");
+            let mc = std::fs::canonicalize(&m).map_err(|e| {
+                tr_format!(
+                    "не найти описание пакета {}: {}",
+                    "couldn't find package manifest {}: {}",
+                    m.display(),
+                    e
+                )
+            })?;
+            if !mc.starts_with(&root) {
+                return Err(tr_format!(
+                    "описание «{}» указывает за пределы пакета",
+                    "manifest «{}» points outside the package",
+                    m.display()
+                ));
+            }
+            if !mc.is_file() {
+                return Err(tr_format!(
+                    "«{}» — не файл",
+                    "«{}» is not a file",
+                    m.display()
+                ));
+            }
+            Ok(mc)
+        }
+    }
+}
+
+/// Проверить ресурс пакета и вернуть его настоящий путь.
+fn resolve_asset(dir: &Path, dirname: &str, p: &str) -> Result<PathBuf, String> {
+    safe_relative(p)?;
+    let root = package_root(dir, dirname)?;
+    let assets = root.join("assets");
+    let assets_c = std::fs::canonicalize(&assets).map_err(|e| {
+        tr_format!(
+            "не открыть папку ресурсов {}: {}",
+            "couldn't open assets folder {}: {}",
+            assets.display(),
+            e
+        )
+    })?;
+    if !assets_c.starts_with(&root) {
+        return Err(tr_format!(
+            "папка ресурсов «{}» указывает за пределы пакета",
+            "assets folder «{}» points outside the package",
+            assets.display()
+        ));
+    }
+    let target = assets.join(p);
+    let target_c = std::fs::canonicalize(&target).map_err(|e| {
+        tr_format!(
+            "не найти ресурс {}: {}",
+            "couldn't find asset {}: {}",
+            p, e
+        )
+    })?;
+    if !target_c.starts_with(&assets_c) {
+        return Err(tr_format!(
+            "ресурс «{}» указывает за пределы папки assets",
+            "asset «{}» points outside the assets folder",
+            p
+        ));
+    }
+    if !target_c.is_file() {
+        return Err(tr_format!(
+            "ресурс «{}» — не файл",
+            "asset «{}» is not a file",
+            p
+        ));
+    }
+    Ok(target_c)
+}
+
+/// Прочитать ресурс темы из пакета (путь — относительно `assets/`).
+pub fn read_asset_in(
+    dir: &Path,
+    source: &ThemeSource,
+    path: &AssetPath,
+) -> Result<Vec<u8>, String> {
+    let dirname = match source {
+        ThemeSource::Package { dirname } => dirname,
+        _ => {
+            return Err(tr(
+                "ресурсы темы доступны только из пакета (папки с theme.json)",
+                "theme assets are only available from a package (a folder with theme.json)",
+            )
+            .into())
+        }
+    };
+    let target = resolve_asset(dir, dirname, path.as_str())?;
+    std::fs::read(&target).map_err(|e| {
+        tr_format!(
+            "не прочитать ресурс {}: {}",
+            "couldn't read asset {}: {}",
+            path.as_str(),
+            e
+        )
+    })
+}
+
+/// Ссылки на ресурсы v2 с ожидаемыми расширениями (в контексте применения).
+fn push_ref<'a>(
+    out: &mut Vec<(&'a AssetPath, &'static [&'static str])>,
+    p: Option<&'a AssetPath>,
+    e: &'static [&'static str],
+) {
+    if let Some(p) = p {
+        if !p.is_empty() {
+            out.push((p, e));
+        }
+    }
+}
+
+fn asset_refs(v2: &DesktopThemeV2) -> Vec<(&AssetPath, &'static [&'static str])> {
+    const FONT: &[&str] = &["ttf", "otf"];
+    const IMAGE: &[&str] = &["png", "jpg", "jpeg"];
+    const SPRITE: &[&str] = &["png"];
+    let mut out = Vec::new();
+    if let Some(t) = &v2.typography {
+        push_ref(&mut out, t.font_regular.as_ref(), FONT);
+        push_ref(&mut out, t.font_bold.as_ref(), FONT);
+    }
+    if let Some(w) = &v2.window_background {
+        if let Some(i) = &w.image {
+            push_ref(&mut out, i.path.as_ref(), IMAGE);
+        }
+    }
+    if let Some(s) = &v2.surfaces {
+        for sf in [s.card.as_ref(), s.container.as_ref()].into_iter().flatten() {
+            if let Some(n) = &sf.frame_9slice {
+                push_ref(&mut out, n.path.as_ref(), SPRITE);
+            }
+        }
+    }
+    if let Some(r) = &v2.rows {
+        if let Some(sf) = &r.surface {
+            if let Some(n) = &sf.frame_9slice {
+                push_ref(&mut out, n.path.as_ref(), SPRITE);
+            }
+        }
+    }
+    if let Some(a) = &v2.assets {
+        for p in [
+            a.app_logo_override.as_ref(),
+            a.header_mascot.as_ref(),
+            a.corner_ornament.as_ref(),
+            a.divider_center_icon.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_ref(&mut out, Some(p), SPRITE);
+        }
+    }
+    out
+}
+
+/// Проверить ссылки v2: вне пакета их быть не может, в пакете — нужное расширение и файл.
+fn check_v2_assets(dir: &Path, source: &ThemeSource, theme: &Theme) -> Result<(), String> {
+    let Some(v2) = &theme.desktop_v2 else {
+        return Ok(());
+    };
+    let refs = asset_refs(v2);
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let ThemeSource::Package { dirname } = source else {
+        return Err(tr(
+            "ресурсы темы (assets) можно указывать только в пакете — папке с theme.json",
+            "theme assets can only be referenced from a package — a folder with theme.json",
+        )
+        .into());
+    };
+    for (p, exts) in refs {
+        let ext = Path::new(p.as_str())
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !exts.contains(&ext.as_str()) {
+            return Err(tr_format!(
+                "«{}»: ожидался файл {}",
+                "«{}»: expected a {} file",
+                p.as_str(),
+                exts.join("/")
+            ));
+        }
+        resolve_asset(dir, dirname, p.as_str())?;
+    }
+    Ok(())
+}
+
+/// Загрузить тему по ключу: встроенная, `file:<stem>` или `pack:<папка>`.
+pub fn load_in(dir: &Path, key: &str) -> Result<LoadedTheme, String> {
     if let Some(stem) = key.strip_prefix(FILE_PREFIX) {
-        return read_from(&dir().join(format!("{stem}.json"))).unwrap_or_else(|_| dark());
+        safe_name(stem)?;
+        let path = dir.join(format!("{stem}.json"));
+        let theme = read_from(&path)?;
+        let source = ThemeSource::File {
+            stem: stem.to_string(),
+        };
+        check_v2_assets(dir, &source, &theme)?;
+        return Ok(LoadedTheme { source, theme });
+    }
+    if let Some(dirname) = key.strip_prefix(PACK_PREFIX) {
+        safe_name(dirname)?;
+        let source = ThemeSource::Package {
+            dirname: dirname.to_string(),
+        };
+        let manifest = manifest_in(dir, &source)?;
+        let (mut theme, named) = read_theme(&manifest)?;
+        if !named {
+            theme.name = dirname.to_string();
+        }
+        theme.sanitize();
+        check_v2_assets(dir, &source, &theme)?;
+        return Ok(LoadedTheme { source, theme });
     }
     builtins()
         .into_iter()
         .find(|(k, _)| *k == key)
-        .map(|(_, t)| t)
-        .unwrap_or_else(dark)
+        .map(|(_, theme)| LoadedTheme {
+            source: ThemeSource::Builtin {
+                key: key.to_string(),
+            },
+            theme,
+        })
+        .ok_or_else(|| {
+            tr_format!(
+                "тема «{}» не найдена",
+                "theme «{}» not found",
+                key
+            )
+        })
+}
+
+/// Темы из папки: файлы `<stem>.json` и пакеты с `theme.json`, с ошибками чтения.
+pub fn catalog_in(dir: &Path) -> (Vec<LoadedTheme>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                // папка без описания — не пакет, просто пропускаем
+                if !p.join("theme.json").exists() {
+                    continue;
+                }
+                match load_in(dir, &format!("{PACK_PREFIX}{name}")) {
+                    Ok(l) => out.push(l),
+                    Err(err) => errors.push(err),
+                }
+            } else if p
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("json"))
+                == Some(true)
+            {
+                let stem = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match load_in(dir, &format!("{FILE_PREFIX}{stem}")) {
+                    Ok(l) => out.push(l),
+                    Err(err) => errors.push(err),
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| source_key(&a.source).cmp(&source_key(&b.source)));
+    errors.sort();
+    (out, errors)
+}
+
+/// Где лежит картинка старого `layout.background_image`:
+/// для файла темы — в папке тем, для пакета — в папке пакета.
+pub fn legacy_image_path(dir: &Path, source: &ThemeSource, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\', ':']) || name.starts_with('.') {
+        return None;
+    }
+    match source {
+        ThemeSource::Builtin { .. } => None,
+        ThemeSource::File { .. } => Some(dir.join(name)),
+        ThemeSource::Package { dirname } => {
+            safe_name(dirname).ok()?;
+            Some(dir.join(dirname).join(name))
+        }
+    }
+}
+
+/// Тема по ключу из настроек; нет такой — тёмная.
+pub fn load(key: &str) -> Theme {
+    if !key.starts_with(FILE_PREFIX) && !key.starts_with(PACK_PREFIX) {
+        return builtins()
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, t)| t)
+            .unwrap_or_else(dark);
+    }
+    load_in(&dir(), key)
+        .map(|l| l.theme)
+        .unwrap_or_else(|_| dark())
 }
 
 #[cfg(test)]
@@ -1086,5 +2125,553 @@ mod tests {
         let s: crate::settings::Settings = serde_json::from_str(r#"{"playlist": false}"#).unwrap();
         assert_eq!(s.theme, "");
         assert_eq!(load(&s.theme), dark());
+    }
+
+    // ---------- v2 ----------
+
+    fn v2_tmp(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "vgd-theme-v2-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn fnv1a(s: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in s.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Отпечатки сняты с вывода ДО добавления v2 (имя темы заменено на `<name>`:
+    /// оно зависит от языка интерфейса, остальное — нет).
+    const BUILTIN_FINGERPRINTS: &[(&str, u64)] = &[
+        ("", 0x52a29cab0461be67),
+        ("light", 0xb270248b56c3e48d),
+        ("sunset", 0x2515ba65531abc68),
+        ("terminal", 0x9df98d77657160c5),
+        ("neon", 0x39fd990f8a5874ec),
+        ("cloud", 0x99a311b3828ede9d),
+        ("paper", 0xd91ad83de80913ed),
+        ("material", 0xeee551a2ed934e7e),
+        ("material-light", 0x8873adbf46907908),
+    ];
+
+    #[test]
+    fn theme_v2_builtins_byte_identical() {
+        let all = builtins();
+        assert_eq!(all.len(), BUILTIN_FINGERPRINTS.len());
+        for ((k, t), (ek, eh)) in all.into_iter().zip(BUILTIN_FINGERPRINTS) {
+            assert_eq!(k, *ek);
+            assert_eq!(t.desktop_v2, None, "у встроенной {k:?} не должно быть v2");
+            let mut v = serde_json::to_value(&t).unwrap();
+            v["name"] = serde_json::Value::String("<name>".into());
+            let s = serde_json::to_string_pretty(&v).unwrap();
+            assert_eq!(fnv1a(&s), *eh, "встроенная тема {k:?} изменилась");
+        }
+    }
+
+    #[test]
+    fn theme_v2_optional_sections_omitted() {
+        // v2 нет — в JSON её нет
+        let v = serde_json::to_value(dark()).unwrap();
+        assert!(v.get("desktop_v2").is_none());
+        // пустые вложенные объекты убираются рекурсивно
+        let mut t = dark();
+        t.desktop_v2 = Some(DesktopThemeV2 {
+            typography: Some(Typography {
+                pixel_snap: Some(false),
+                text_case: Some(TextCase::Lowercase),
+                ..Typography::default()
+            }),
+            surfaces: Some(Surfaces {
+                card: Some(Surface::default()),
+                container: None,
+            }),
+            controls: Some(Controls {
+                bg_alpha: Some(0.0),
+                ..Controls::default()
+            }),
+            ..DesktopThemeV2::default()
+        });
+        t.sanitize();
+        let v2 = t.desktop_v2.expect("явные false/0/enum сохраняются");
+        let ty = v2.typography.expect("false и enum не пустые");
+        assert_eq!(ty.pixel_snap, Some(false));
+        assert_eq!(ty.text_case, Some(TextCase::Lowercase));
+        assert!(v2.surfaces.is_none());
+        assert_eq!(v2.controls.unwrap().bg_alpha, Some(0.0));
+    }
+
+    #[test]
+    fn theme_v2_partial_does_not_materialize_defaults() {
+        let v2: DesktopThemeV2 = serde_json::from_str(
+            r#"{"typography":{"pixel_snap":true},"assets":{"texture_filter":"nearest"}}"#,
+        )
+        .unwrap();
+        assert!(v2.window_background.is_none());
+        assert!(v2.topbar.is_none());
+        assert_eq!(v2.typography.unwrap().pixel_snap, Some(true));
+        assert_eq!(
+            v2.assets.unwrap().texture_filter,
+            Some(TextureFilter::Nearest)
+        );
+    }
+
+    #[test]
+    fn theme_v2_enums_are_snake_case() {
+        let j = |x: String| x;
+        assert_eq!(j(serde_json::to_string(&TextCase::Sentence).unwrap()), "\"sentence\"");
+        assert_eq!(
+            j(serde_json::to_string(&SwitchStyle::M3Pill).unwrap()),
+            "\"m3_pill\""
+        );
+        assert_eq!(
+            j(serde_json::to_string(&SwitchStyle::IosSmooth).unwrap()),
+            "\"ios_smooth\""
+        );
+        assert_eq!(
+            j(serde_json::to_string(&CornerStyle::PixelStepped).unwrap()),
+            "\"pixel_stepped\""
+        );
+        assert_eq!(
+            j(serde_json::to_string(&DividerStyle::None).unwrap()),
+            "\"none\""
+        );
+        assert_eq!(
+            j(serde_json::to_string(&TextureFilter::Nearest).unwrap()),
+            "\"nearest\""
+        );
+        assert_eq!(
+            j(serde_json::to_string(&ImageMode::Cover).unwrap()),
+            "\"cover\""
+        );
+    }
+
+    #[test]
+    fn theme_v2_rgba_hex() {
+        assert_eq!(Rgba::parse("#112233"), Some(Rgba([0x11, 0x22, 0x33, 0xff])));
+        assert_eq!(
+            Rgba::parse("#11223344"),
+            Some(Rgba([0x11, 0x22, 0x33, 0x44]))
+        );
+        assert_eq!(Rgba::parse("#12345"), None);
+        assert_eq!(Rgba::parse("#zzzzzz"), None);
+        assert_eq!(Rgba([1, 2, 3, 4]).to_hex(), "#01020304");
+        let r: Rgba = serde_json::from_str("\"#aabbcc\"").unwrap();
+        assert_eq!(r, Rgba([0xaa, 0xbb, 0xcc, 0xff]));
+        assert_eq!(serde_json::to_string(&r).unwrap(), "\"#aabbccff\"");
+    }
+
+    #[test]
+    fn theme_v2_clamps_values() {
+        let mut v2: DesktopThemeV2 = serde_json::from_str(
+            r##"{
+                "typography": {"font_scale": 9.0},
+                "surfaces": {"card": {
+                    "radius": 999.0,
+                    "shadow": {"offset": [100.0, -100.0], "blur": 999.0, "spread": -5.0},
+                    "frame_9slice": {"path": "a.png", "insets": [1, 2, 3, 4], "scale": 99.0}
+                }},
+                "rows": {"padding": [99.0, -1.0], "row_gap": 99.0},
+                "controls": {"bg_alpha": 5.0, "index_badge": {"radius": 999.0, "border": {"width": 99.0}}},
+                "window_background": {"image": {"path": "bg.png", "opacity": 9.0}}
+            }"##,
+        )
+        .unwrap();
+        v2.sanitize();
+        let ty = v2.typography.unwrap();
+        assert_eq!(ty.font_scale, Some(1.4));
+        let card = v2.surfaces.unwrap().card.unwrap();
+        assert_eq!(card.radius, Some(64.0));
+        let sh = card.shadow.unwrap();
+        assert_eq!(sh.offset, Some([64.0, -64.0]));
+        assert_eq!(sh.blur, Some(64.0));
+        assert_eq!(sh.spread, Some(0.0));
+        assert_eq!(card.frame_9slice.unwrap().scale, Some(8.0));
+        let rows = v2.rows.unwrap();
+        assert_eq!(rows.padding, Some([24.0, 0.0]));
+        assert_eq!(rows.row_gap, Some(24.0));
+        let c = v2.controls.unwrap();
+        assert_eq!(c.bg_alpha, Some(1.0));
+        let badge = c.index_badge.unwrap();
+        assert_eq!(badge.radius, Some(64.0));
+        assert_eq!(badge.border.unwrap().width, Some(8.0));
+        assert_eq!(
+            v2.window_background.unwrap().image.unwrap().opacity,
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn theme_v2_background_and_nine_slice_rules() {
+        let mut wb: WindowBackground = serde_json::from_str(
+            r##"{"solid":"#111111","gradient":{"colors":["#000000"]},"image":{"path":"x.png"}}"##,
+        )
+        .unwrap();
+        wb.sanitize();
+        assert!(wb.gradient.is_none(), "градиенту нужно 2–3 цвета");
+        assert!(wb.image.is_some());
+        assert!(wb.solid.is_none(), "одна альтернатива фона");
+
+        let mut wb: WindowBackground = serde_json::from_str(
+            r##"{"gradient":{"colors":["#000000","#111111","#222222","#333333"]}}"##,
+        )
+        .unwrap();
+        wb.sanitize();
+        assert_eq!(wb.gradient.unwrap().colors.unwrap().len(), 3);
+
+        let mut wb: WindowBackground =
+            serde_json::from_str(r##"{"image":{"mode":"tile","opacity":0.5}}"##).unwrap();
+        wb.sanitize();
+        assert!(wb.image.is_none(), "картинке нужен путь");
+
+        let mut sf = Surface {
+            frame_9slice: Some(NineSlice {
+                path: Some(AssetPath::new("f.png")),
+                insets: None,
+                scale: None,
+            }),
+            ..Surface::default()
+        };
+        sf.sanitize();
+        assert!(sf.frame_9slice.is_none(), "нужны путь и отступы TRBL");
+    }
+
+    #[test]
+    fn theme_v2_m3_and_partial_roundtrip() {
+        let dir = v2_tmp("m3");
+        let path = dir.join("m.json");
+        std::fs::write(
+            &path,
+            r##"{"m3":{"seed":"#00639b","dark":false},"desktop_v2":{"topbar":{"bg":"#123456"},"dividers":{"divider_style":"dashed"}}}"##,
+        )
+        .unwrap();
+        let t = read_from(&path).unwrap();
+        let v2 = t.desktop_v2.as_ref().unwrap();
+        assert_eq!(v2.topbar.as_ref().unwrap().bg, Some(Rgb::hex(0x123456)));
+        assert_eq!(
+            v2.dividers.as_ref().unwrap().divider_style,
+            Some(DividerStyle::Dashed)
+        );
+        assert!(v2.surfaces.is_none());
+        assert_eq!(t.layout.buttons, "tonal");
+        assert!(t.m3.is_some());
+        write_to(&path, &t).unwrap();
+        assert_eq!(read_from(&path).unwrap(), t);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_v2_catalog_files_packages_and_errors() {
+        let dir = v2_tmp("catalog");
+        std::fs::write(dir.join("a.json"), r#"{"name":"A"}"#).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(dir.join("b").join("theme.json"), r#"{}"#).unwrap();
+        // коллизия имени: файл x.json и пакет x
+        std::fs::write(dir.join("x.json"), r#"{"name":"file x"}"#).unwrap();
+        std::fs::create_dir_all(dir.join("x")).unwrap();
+        std::fs::write(dir.join("x").join("theme.json"), r#"{"name":"pack x"}"#).unwrap();
+        // битые соседи не мешают остальным, ошибки сортируются
+        std::fs::write(dir.join("bad.json"), "{").unwrap();
+        std::fs::write(dir.join("zz.json"), "[").unwrap();
+        // папка без theme.json — не пакет
+        std::fs::create_dir_all(dir.join("notapackage")).unwrap();
+        let (list, errs) = catalog_in(&dir);
+        let srcs: Vec<_> = list.iter().map(|l| l.source.clone()).collect();
+        assert_eq!(
+            srcs,
+            vec![
+                ThemeSource::File {
+                    stem: "a".into()
+                },
+                ThemeSource::File {
+                    stem: "x".into()
+                },
+                ThemeSource::Package {
+                    dirname: "b".into()
+                },
+                ThemeSource::Package {
+                    dirname: "x".into()
+                },
+            ]
+        );
+        assert_eq!(
+            load_in(&dir, "pack:b").unwrap().theme.name,
+            "b",
+            "пакет без названия берёт имя папки"
+        );
+        assert_eq!(errs.len(), 2);
+        assert!(errs.windows(2).all(|w| w[0] <= w[1]), "ошибки должны быть отсортированы");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_pkg(root: &std::path::Path, name: &str, json: &str, files: &[&str]) {
+        let pkg = root.join(name);
+        std::fs::create_dir_all(pkg.join("assets")).unwrap();
+        std::fs::write(pkg.join("theme.json"), json).unwrap();
+        for f in files {
+            let p = pkg.join(f);
+            if let Some(par) = p.parent() {
+                std::fs::create_dir_all(par).unwrap();
+            }
+            std::fs::write(p, b"x").unwrap();
+        }
+    }
+
+    #[test]
+    fn theme_v2_valid_assets_and_legacy_anchor() {
+        let dir = v2_tmp("assets");
+        write_pkg(
+            &dir,
+            "skin",
+            r##"{
+                "name": "skin",
+                "desktop_v2": {
+                    "typography": {"font_regular": "fonts/ui.ttf"},
+                    "window_background": {"image": {"path": "bg.jpg"}},
+                    "assets": {"app_logo_override": "sprites/logo.png"},
+                    "surfaces": {"card": {"frame_9slice": {"path": "sprites/frame.png", "insets": [1,2,3,4]}}}
+                }
+            }"##,
+            &[
+                "assets/fonts/ui.ttf",
+                "assets/bg.jpg",
+                "assets/sprites/logo.png",
+                "assets/sprites/frame.png",
+            ],
+        );
+        let l = load_in(&dir, "pack:skin").unwrap();
+        assert_eq!(
+            l.source,
+            ThemeSource::Package {
+                dirname: "skin".into()
+            }
+        );
+        let bytes = read_asset_in(
+            &dir,
+            &l.source,
+            &AssetPath::new("sprites/logo.png"),
+        )
+        .unwrap();
+        assert_eq!(bytes, b"x");
+        // старая картинка: файл темы — в папке тем, пакет — в папке пакета
+        assert_eq!(
+            legacy_image_path(&dir, &l.source, "old.png"),
+            Some(dir.join("skin").join("old.png"))
+        );
+        assert_eq!(
+            legacy_image_path(
+                &dir,
+                &ThemeSource::File {
+                    stem: "f".into()
+                },
+                "old.png"
+            ),
+            Some(dir.join("old.png"))
+        );
+        assert_eq!(
+            legacy_image_path(
+                &dir,
+                &ThemeSource::Builtin {
+                    key: "light".into()
+                },
+                "old.png"
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_v2_asset_errors_and_outside_package() {
+        let dir = v2_tmp("asset-errors");
+        // в файловой теме v2-ресурсы запрещены
+        std::fs::write(
+            dir.join("f.json"),
+            r#"{"desktop_v2":{"assets":{"header_mascot":"a.png"}}}"#,
+        )
+        .unwrap();
+        assert!(load_in(&dir, "file:f").is_err());
+        assert!(read_asset_in(
+            &dir,
+            &ThemeSource::File {
+                stem: "f".into()
+            },
+            &AssetPath::new("a.png")
+        )
+        .is_err());
+        assert!(load_in(
+            &std::env::temp_dir().join("definitely-not-here"),
+            "light"
+        )
+        .is_ok(), "встроенная тема не трогает диск");
+
+        let pkg = dir.join("p");
+        std::fs::create_dir_all(pkg.join("assets")).unwrap();
+        std::fs::write(pkg.join("assets/font.png"), b"x").unwrap();
+        std::fs::write(pkg.join("assets/bg.ttf"), b"x").unwrap();
+        // шрифту нужен ttf/otf
+        std::fs::write(
+            pkg.join("theme.json"),
+            r##"{"name":"p","desktop_v2":{"typography":{"font_regular":"font.png"}}}"##,
+        )
+        .unwrap();
+        assert!(load_in(&dir, "pack:p").is_err());
+        // фону нужен png/jpg/jpeg
+        std::fs::write(
+            pkg.join("theme.json"),
+            r##"{"name":"p","desktop_v2":{"window_background":{"image":{"path":"bg.ttf"}}}}"##,
+        )
+        .unwrap();
+        assert!(load_in(&dir, "pack:p").is_err());
+        // нет файла
+        std::fs::write(
+            pkg.join("theme.json"),
+            r##"{"name":"p","desktop_v2":{"assets":{"header_mascot":"missing.png"}}}"##,
+        )
+        .unwrap();
+        assert!(load_in(&dir, "pack:p").is_err());
+        assert!(read_asset_in(
+            &dir,
+            &ThemeSource::Package {
+                dirname: "p".into()
+            },
+            &AssetPath::new("missing.png")
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_v2_path_traversal_rejected() {
+        let dir = v2_tmp("traversal");
+        write_pkg(
+            &dir,
+            "p",
+            r#"{"name":"p"}"#,
+            &["assets/ok.png"],
+        );
+        let src = ThemeSource::Package {
+            dirname: "p".into(),
+        };
+        for bad in [
+            "",
+            "../x.png",
+            "a/../../x.png",
+            "/abs.png",
+            "//server/share/x.png",
+            "C:/x.png",
+            "C:x.png",
+            "a\\b.png",
+            "a:b.png",
+            "CON.png",
+            "con.png",
+            "aux.png",
+            "x./y.png",
+            "x /y.png",
+            "./x.png",
+            "a//b.png",
+            "a/",
+        ] {
+            assert!(
+                read_asset_in(&dir, &src, &AssetPath::new(bad)).is_err(),
+                "должен быть отклонён: {bad:?}"
+            );
+        }
+        assert!(read_asset_in(&dir, &src, &AssetPath::new("ok.png")).is_ok());
+        // тот же путь в theme.json тоже отклоняется при загрузке
+        std::fs::write(
+            dir.join("p").join("theme.json"),
+            r##"{"name":"p","desktop_v2":{"assets":{"header_mascot":"../secret.png"}}}"##,
+        )
+        .unwrap();
+        assert!(load_in(&dir, "pack:p").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &std::path::Path, target: &std::path::Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn theme_v2_escaping_junctions_rejected() {
+        // junction создаётся без прав администратора (в отличие от symlink)
+        let dir = v2_tmp("junction");
+        let pkg = dir.join("p");
+        std::fs::create_dir_all(pkg.join("assets")).unwrap();
+        std::fs::write(pkg.join("theme.json"), r#"{"name":"p"}"#).unwrap();
+        std::fs::write(pkg.join("assets").join("ok.png"), b"ok").unwrap();
+        let out = dir.join("outside");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("secret.png"), b"secret").unwrap();
+        std::fs::write(out.join("theme.json"), r#"{"name":"evil"}"#).unwrap();
+        let src = ThemeSource::Package {
+            dirname: "p".into(),
+        };
+
+        // промежуточная ссылка: assets/link -> outside
+        let link = pkg.join("assets").join("link");
+        assert!(junction(&link, &out), "не создалась junction");
+        assert!(read_asset_in(&dir, &src, &AssetPath::new("link/secret.png")).is_err());
+        std::fs::remove_dir(&link).unwrap();
+
+        // лист: assets/leaf.png -> outside (junction — каталог)
+        let leaf = pkg.join("assets").join("leaf.png");
+        assert!(junction(&leaf, &out), "не создалась junction");
+        assert!(read_asset_in(&dir, &src, &AssetPath::new("leaf.png")).is_err());
+        std::fs::remove_dir(&leaf).unwrap();
+
+        // манифест: p/theme.json -> outside
+        std::fs::rename(pkg.join("theme.json"), dir.join("real.json")).unwrap();
+        assert!(junction(&pkg.join("theme.json"), &out), "не создалась junction");
+        assert!(manifest_in(&dir, &src).is_err());
+        assert!(load_in(&dir, "pack:p").is_err());
+        std::fs::remove_dir(pkg.join("theme.json")).unwrap();
+        std::fs::rename(dir.join("real.json"), pkg.join("theme.json")).unwrap();
+
+        // сама папка assets -> outside
+        std::fs::rename(pkg.join("assets"), dir.join("assets-real")).unwrap();
+        assert!(junction(&pkg.join("assets"), &out), "не создалась junction");
+        assert!(read_asset_in(&dir, &src, &AssetPath::new("secret.png")).is_err());
+        std::fs::remove_dir(pkg.join("assets")).unwrap();
+        std::fs::rename(dir.join("assets-real"), pkg.join("assets")).unwrap();
+
+        // корень пакета -> папка вне папки тем
+        let far = std::env::temp_dir().join(format!(
+            "vgd-theme-v2-far-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&far);
+        std::fs::create_dir_all(&far).unwrap();
+        std::fs::write(far.join("theme.json"), r#"{"name":"far"}"#).unwrap();
+        let p2 = dir.join("p2");
+        assert!(junction(&p2, &far), "не создалась junction");
+        assert!(manifest_in(
+            &dir,
+            &ThemeSource::Package {
+                dirname: "p2".into()
+            }
+        )
+        .is_err());
+        std::fs::remove_dir(&p2).unwrap();
+        let _ = std::fs::remove_dir_all(&far);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

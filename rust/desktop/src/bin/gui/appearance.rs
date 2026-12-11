@@ -46,7 +46,7 @@ impl App {
         self.s.theme = key.to_string();
         self.themes.confirm_delete = false;
         self.themes.mtime = None;
-        apply_theme(ctx, &self.theme);
+        apply_theme(ctx, &self.s.theme, &self.theme);
     }
 
     fn custom_stem(&self) -> Option<String> {
@@ -99,7 +99,7 @@ impl App {
                 self.theme = t;
                 self.themes.name_for.clear();
                 self.themes.msg = tr("файл темы изменён — применено", "theme file changed — applied").into();
-                apply_theme(ctx, &self.theme);
+                apply_theme(ctx, &self.s.theme, &self.theme);
             }
             Err(e) => self.themes.msg = e,
         }
@@ -513,7 +513,7 @@ impl App {
         if changed {
             self.theme.sanitize();
             self.themes.dirty = true;
-            apply_theme(&ctx, &self.theme);
+            apply_theme(&ctx, &self.s.theme, &self.theme);
         }
     }
 

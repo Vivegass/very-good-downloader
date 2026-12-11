@@ -590,6 +590,32 @@ impl Switch {
     }
 }
 
+pub(crate) fn themed_toggle(ui: &mut egui::Ui, value: &mut bool, style: vgd::theme::SwitchStyle) -> bool {
+    let m3 = matches!(style, vgd::theme::SwitchStyle::M3Pill | vgd::theme::SwitchStyle::IosSmooth);
+    let size = if m3 { Vec2::new(44.0, 26.0) } else { Vec2::new(36.0, 20.0) };
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let t = ui.ctx().animate_bool(response.id, *value);
+    let p = pal();
+    let opacity = ui.opacity();
+    let painter = ui.painter();
+    let radius = if matches!(style, vgd::theme::SwitchStyle::Square) { 2.0 } else { size.y * 0.5 };
+    painter.rect_filled(rect, radius, p.toggle_off.lerp_to_gamma(p.accent, t).gamma_multiply(opacity));
+    if matches!(style, vgd::theme::SwitchStyle::PixelCapsule | vgd::theme::SwitchStyle::Square) {
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, p.outline.gamma_multiply(opacity)), StrokeKind::Inside);
+    } else if t < 1.0 {
+        painter.rect_stroke(rect, radius, Stroke::new(2.0, p.knob_off.gamma_multiply((1.0 - t) * opacity)), StrokeKind::Inside);
+    }
+    let x = egui::lerp(rect.left() + size.y * 0.5..=rect.right() - size.y * 0.5, t);
+    let thumb_radius = if m3 { egui::lerp(6.0..=9.0, t) } else { 7.0 };
+    let center = egui::pos2(x, rect.center().y);
+    if m3 {
+        painter.circle_filled(center + egui::vec2(0.0, 1.0), thumb_radius + 1.0, Color32::BLACK.gamma_multiply(0.22 * opacity));
+    }
+    painter.circle_filled(center, thumb_radius, p.knob_off.lerp_to_gamma(p.knob_on, t).gamma_multiply(opacity));
+    if response.clicked() { *value = !*value; true } else { false }
+}
+
 // ---------- шапка страницы ----------
 
 pub(crate) struct PageHeader<'a> {
@@ -612,7 +638,8 @@ impl<'a> PageHeader<'a> {
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_min_height(height);
-                ui.add(egui::Label::new(text(self.title, TextRole::PageTitle)).truncate());
+                 let title = localized_display(self.title);
+                 ui.add(egui::Label::new(text(&title, TextRole::PageTitle)).truncate());
                 ui.with_layout(Layout::right_to_left(Align::Center), actions);
             },
         );
@@ -942,12 +969,15 @@ fn segmented_renderer<T: PartialEq + Clone>(
 ) -> bool {
     let mut changed = false;
     let font = FontId::monospace(font_size);
+    let display_options: Vec<(T, String)> = options.iter()
+        .map(|(value, label)| (value.clone(), localized_display(label)))
+        .collect();
     let seg_pad_x = if legacy_metrics {
         12.0 * pal().lay.padding
     } else {
         pad(10.0)
     };
-    let item_widths: Vec<f32> = options
+    let item_widths: Vec<f32> = display_options
         .iter()
         .map(|(_, label)| {
             let width = text_size(ui, label, &font).x + 2.0 * seg_pad_x;
@@ -971,7 +1001,7 @@ fn segmented_renderer<T: PartialEq + Clone>(
             ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
             ui.horizontal(|ui| {
                 // Подсказка привязана к пункту, а не к позиции на экране: RTL меняет порядок отображения.
-                let mut items: Vec<(&(T, String), f32, Option<&str>)> = options
+                let mut items: Vec<(&(T, String), f32, Option<&str>)> = display_options
                     .iter()
                     .enumerate()
                     .zip(item_widths.iter().copied())
@@ -1172,6 +1202,10 @@ fn card_frame(inner_margin: Margin) -> egui::Frame {
 }
 
 pub(crate) fn legacy_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    if let Some(surface) = desktop_v2().and_then(|v| v.surfaces.and_then(|s| s.card)) {
+        themed_card(ui, surface, margin(12.0, 6.0), add);
+        return;
+    }
     card_frame(margin(12.0, 6.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
@@ -1185,6 +1219,9 @@ impl SettingCard {
         ui: &mut egui::Ui,
         add: impl FnOnce(&mut egui::Ui),
     ) -> egui::InnerResponse<()> {
+        if let Some(surface) = desktop_v2().and_then(|v| v.surfaces.and_then(|s| s.container)) {
+            return themed_card(ui, surface, margin(SPACE_LG, SPACE_MD), add);
+        }
         card_frame(margin(SPACE_LG, SPACE_MD)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
@@ -1198,12 +1235,123 @@ impl SettingCard {
     pub(crate) fn divider_with_opacity(ui: &mut egui::Ui, opacity: f32) {
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().rect_filled(
-            rect,
-            0,
-            pal().divider.gamma_multiply(opacity.clamp(0.0, 1.0)),
-        );
+        let themed = desktop_v2().and_then(|v| v.dividers.and_then(|d| d.divider_style));
+        if themed == Some(vgd::theme::DividerStyle::None) { return; }
+        let alpha = opacity.clamp(0.0, 1.0);
+        let color = pal().divider.gamma_multiply(alpha);
+        if themed == Some(vgd::theme::DividerStyle::Ornament) {
+            let sprite = with_theme_resources(|r| r.texture("divider_center_icon").cloned());
+            if let Some(texture) = sprite {
+                let center_w = rect.height().max(dens(16.0));
+                let left = egui::Rect::from_min_max(rect.min, egui::pos2(rect.center().x - center_w * 0.6, rect.bottom()));
+                let right = egui::Rect::from_min_max(egui::pos2(rect.center().x + center_w * 0.6, rect.top()), rect.max);
+                ui.painter().rect_filled(left, 0, color);
+                ui.painter().rect_filled(right, 0, color);
+                let icon = egui::Rect::from_center_size(rect.center(), Vec2::splat(center_w));
+                ui.painter().image(texture.id(), icon, egui::Rect::EVERYTHING, Color32::WHITE.gamma_multiply(alpha));
+                return;
+            }
+        }
+        if themed == Some(vgd::theme::DividerStyle::Dashed) {
+            let mut x = rect.left();
+            while x < rect.right() {
+                let end = (x + dens(5.0)).min(rect.right());
+                ui.painter().line_segment([egui::pos2(x, rect.center().y), egui::pos2(end, rect.center().y)], Stroke::new(1.0, color));
+                x += dens(9.0);
+            }
+        } else {
+            ui.painter().rect_filled(rect, 0, color);
+        }
     }
+}
+
+fn themed_card(
+    ui: &mut egui::Ui,
+    surface: vgd::theme::Surface,
+    inner_margin: Margin,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::InnerResponse<()> {
+    let width = ui.available_width();
+    let radius = surface.radius.unwrap_or(rad(12) as f32).max(0.0);
+    egui::Frame::NONE
+        .inner_margin(inner_margin)
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            let fill = pal().surface;
+            if let Some(slice) = surface.frame_9slice.as_ref() {
+                with_theme_resources(|resources| {
+                    if let Some(texture) = resources.texture("frame_9slice") {
+                        if let Some(shadow) = surface.shadow.as_ref() {
+                            theme_assets::paint_shadow(ui.painter(), rect, shadow, radius);
+                        }
+                        theme_assets::paint_nine_slice(
+                            ui.painter(),
+                            rect,
+                            texture,
+                            slice.insets.unwrap_or([0; 4]),
+                            slice.scale.unwrap_or(1.0),
+                            false,
+                        );
+                    } else {
+                        theme_assets::paint_surface(ui.painter(), rect, fill, &surface, radius);
+                    }
+                });
+            } else {
+                theme_assets::paint_surface(ui.painter(), rect, fill, &surface, radius);
+            }
+            ui.set_width(width);
+            add(ui);
+        })
+}
+
+pub(crate) fn paint_topbar(ui: &egui::Ui, rect: egui::Rect) {
+    let Some(topbar) = desktop_v2().and_then(|v| v.topbar) else { return };
+    let painter = ui.painter();
+    if let Some(shadow) = topbar.shadow.as_ref() {
+        theme_assets::paint_shadow(painter, rect, shadow, 0.0);
+    }
+    if let Some(bg) = topbar.bg {
+        painter.rect_filled(rect, 0, rgb(bg));
+    }
+    if let Some(border) = topbar.bottom_border {
+        let rgba = border.color.unwrap_or(vgd::theme::Rgba([pal().divider.r(), pal().divider.g(), pal().divider.b(), 255]));
+        let color = Color32::from_rgba_unmultiplied(rgba.0[0], rgba.0[1], rgba.0[2], rgba.0[3]);
+        let y = rect.bottom() - border.width.unwrap_or(1.0).max(0.0);
+        painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(border.width.unwrap_or(1.0), color));
+    }
+}
+
+pub(crate) fn paint_header_mascot(ui: &mut egui::Ui, size: Vec2) -> egui::Response {
+    if with_theme_resources(|r| r.texture("header_mascot").is_none()) {
+        let (_, response) = ui.allocate_exact_size(Vec2::ZERO, Sense::hover());
+        return response;
+    }
+    let (slot, response) = ui.allocate_exact_size(size, Sense::hover());
+    with_theme_resources(|resources| {
+        if let Some(texture) = resources.texture("header_mascot") {
+            let [w, h] = texture.size();
+            if w > 0 && h > 0 {
+                let fit = (slot.width() / w as f32).min(slot.height() / h as f32);
+                let rect = egui::Rect::from_center_size(slot.center(), Vec2::new(w as f32 * fit, h as f32 * fit));
+                ui.painter().image(texture.id(), rect, egui::Rect::EVERYTHING, Color32::WHITE);
+            }
+        }
+    });
+    response
+}
+
+pub(crate) fn paint_corner_ornament(ui: &mut egui::Ui, size: Vec2) -> egui::Response {
+    if with_theme_resources(|r| r.texture("corner_ornament").is_none()) {
+        let (_, response) = ui.allocate_exact_size(Vec2::ZERO, Sense::hover());
+        return response;
+    }
+    let (slot, response) = ui.allocate_exact_size(size, Sense::hover());
+    with_theme_resources(|resources| {
+        if let Some(texture) = resources.texture("corner_ornament") {
+            ui.painter().image(texture.id(), slot, egui::Rect::EVERYTHING, Color32::WHITE);
+        }
+    });
+    response
 }
 
 pub(crate) struct SettingRow<'a> {
@@ -1244,12 +1392,14 @@ impl<'a> SettingRow<'a> {
         control: impl FnOnce(&mut egui::Ui),
     ) -> egui::InnerResponse<()> {
         let spacing = Spacing::current();
+        let row_theme = desktop_v2().and_then(|v| v.rows);
         let title_font = font(TextRole::Body);
         let caption_font = font(TextRole::Caption);
         let width = ui.available_width();
         let left_w = (width * 0.5 - spacing.lg).max(80.0);
+        let title_text = localized_display(self.title);
         let title_galley = ui
-            .fonts_mut(|fonts| fonts.layout_no_wrap(self.title.to_owned(), title_font, pal().text));
+            .fonts_mut(|fonts| fonts.layout_no_wrap(title_text, title_font, pal().text));
         let title_h = title_galley.rect.height();
         let caption_galley = self.caption.map(|value| {
             ui.fonts_mut(|fonts| fonts.layout(value.to_owned(), caption_font, pal().muted, left_w))
@@ -1265,6 +1415,41 @@ impl<'a> SettingRow<'a> {
         };
         let row_h = Heights::current().row.max(left_content_h + dens(16.0));
         let (row_rect, response) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+        if let Some(rows) = row_theme.as_ref() {
+            let card = rows.row_style == Some(vgd::theme::RowStyle::Card);
+            if card || rows.row_bg.is_some() {
+                let fill = rows.row_bg.map(rgb).unwrap_or(pal().surface);
+                let fill = if response.hovered() {
+                    rows.row_hover_bg.map(rgb).unwrap_or(pal().surface_hi)
+                } else { fill };
+                let radius = rows.surface.as_ref().and_then(|s| s.radius).unwrap_or(rad(8) as f32);
+                if let Some(surface) = rows.surface.as_ref() {
+                    if let Some(slice) = surface.frame_9slice.as_ref() {
+                        with_theme_resources(|resources| {
+                            if let Some(texture) = resources.texture("frame_9slice") {
+                                if let Some(shadow) = surface.shadow.as_ref() {
+                                    theme_assets::paint_shadow(ui.painter(), row_rect, shadow, radius);
+                                }
+                                theme_assets::paint_nine_slice(
+                                    ui.painter(),
+                                    row_rect,
+                                    texture,
+                                    slice.insets.unwrap_or([0; 4]),
+                                    slice.scale.unwrap_or(1.0),
+                                    false,
+                                );
+                            } else {
+                                theme_assets::paint_surface(ui.painter(), row_rect, fill, surface, radius);
+                            }
+                        });
+                    } else {
+                        theme_assets::paint_surface(ui.painter(), row_rect, fill, surface, radius);
+                    }
+                } else {
+                    ui.painter().rect_filled(row_rect, radius, fill);
+                }
+            }
+        }
 
         let right_rect = row_rect;
         let mut right_ui = ui.new_child(
@@ -1276,11 +1461,12 @@ impl<'a> SettingRow<'a> {
         control(&mut right_ui);
         let right_used_w = right_ui.min_rect().width().min(width);
 
+        let pad_x = row_theme.as_ref().and_then(|r| r.padding).map(|p| pad(p[0])).unwrap_or(0.0);
         let left_top_y = (row_rect.center().y - left_content_h * 0.5).round();
         let avail_left_w = (row_rect.width() - right_used_w - spacing.lg).max(80.0);
         let left_rect = egui::Rect::from_min_size(
-            egui::pos2(row_rect.left(), left_top_y),
-            Vec2::new(avail_left_w, left_content_h),
+            egui::pos2(row_rect.left() + pad_x, left_top_y),
+            Vec2::new((avail_left_w - pad_x * 2.0).max(0.0), left_content_h),
         );
         let title_center_y = (left_rect.top() + title_h * 0.5).round();
         let title_w = title_galley.rect.width();
@@ -1387,8 +1573,9 @@ impl<'a> StatusBadge<'a> {
     }
 
     pub(crate) fn show(self, ui: &mut egui::Ui) -> egui::Response {
+        let label = localized_display(self.label);
         let font = font(TextRole::Caption);
-        let metrics = text_size(ui, self.label, &font);
+        let metrics = text_size(ui, &label, &font);
         let width = metrics.x + 2.0 * pad(8.0);
         let height = metrics.y + 2.0 * dens(3.0);
         let sense = if self.interactive {
@@ -1400,7 +1587,7 @@ impl<'a> StatusBadge<'a> {
         let p = pal();
         let reference_dark =
             !p.lay.light && p.bg == Color32::BLACK && p.sidebar == Color32::from_rgb(11, 11, 11);
-        let (fill, color) = match self.kind {
+        let (mut fill, mut color) = match self.kind {
             StatusKind::Ok if reference_dark => (
                 Color32::from_rgb(16, 24, 18),
                 Color32::from_rgb(116, 214, 128),
@@ -1414,16 +1601,26 @@ impl<'a> StatusBadge<'a> {
             ),
             StatusKind::Neutral => (p.pill, p.muted),
         };
+        let v2 = desktop_v2();
+        if let Some(controls) = v2.as_ref().and_then(|v| v.controls.as_ref()) {
+            let pal_override = controls.status_palette.as_ref();
+            let chip = match self.kind {
+                StatusKind::Ok => pal_override.and_then(|p| p.ready.as_ref()),
+                StatusKind::Neutral => pal_override.and_then(|p| p.neutral.as_ref()),
+                StatusKind::Warn => pal_override.and_then(|p| p.warning.as_ref()),
+                StatusKind::Error => pal_override.and_then(|p| p.error.as_ref()),
+            };
+            if let Some(chip) = chip {
+                if let Some(bg) = chip.bg { fill = rgb(bg); }
+                if let Some(fg) = chip.fg { color = rgb(fg); }
+            }
+            if let Some(alpha) = controls.bg_alpha { fill = fill.gamma_multiply(alpha.clamp(0.0, 1.0)); }
+        }
         let op = ui.opacity();
-        ui.painter()
-            .rect_filled(rect, rad(6), fill.gamma_multiply(op));
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            self.label,
-            font,
-            color.gamma_multiply(op),
-        );
+        if v2.as_ref().and_then(|v| v.controls.as_ref()).and_then(|c| c.status_style) != Some(vgd::theme::StatusStyle::Text) {
+            ui.painter().rect_filled(rect, rad(6), fill.gamma_multiply(op));
+        }
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, color.gamma_multiply(op));
         if self.interactive {
             resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         } else {
@@ -1714,6 +1911,27 @@ fn round_rect_to_physical_pixels(rect: egui::Rect, pixels_per_point: f32) -> egu
 }
 
 pub(crate) fn paint_app_logo(ui: &mut egui::Ui, size: f32) {
+    let app_logo_override_requested = desktop_v2()
+        .and_then(|v| v.assets.and_then(|a| a.app_logo_override))
+        .is_some();
+    if app_logo_override_requested {
+        let override_texture = with_theme_resources(|r| r.texture("app_logo_override").cloned());
+        if let Some(texture) = override_texture {
+            let (slot, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+            let [w, h] = texture.size();
+            if w > 0 && h > 0 {
+                let aspect = w as f32 / h as f32;
+                let fitted = if aspect >= 1.0 {
+                    Vec2::new(size, size / aspect)
+                } else {
+                    Vec2::new(size * aspect, size)
+                };
+                let rect = egui::Rect::from_center_size(slot.center(), fitted);
+                ui.painter().image(texture.id(), rect, egui::Rect::EVERYTHING, Color32::WHITE);
+            }
+            return;
+        }
+    }
     let p = pal();
     let px = ((size * ui.ctx().pixels_per_point()).round() as usize).max(16);
     let key = LogoKey {
@@ -1855,10 +2073,11 @@ impl<'a> NavPillItem<'a> {
         } else if self.dot {
             ui.painter().circle_filled(marker, dens(3.5), p.accent);
         }
+        let label = localized_display(self.label);
         ui.painter().text(
             egui::pos2(item_rect.center().x, item_rect.bottom() - dens(9.0)),
             Align2::CENTER_CENTER,
-            self.label,
+            label,
             font(TextRole::Caption),
             color,
         );
@@ -1875,7 +2094,10 @@ struct ReorderDrag {
 }
 
 pub(crate) fn reorderable_list_height(len: usize) -> f32 {
-    len as f32 * dens(44.0) + len.saturating_sub(1) as f32 * dens(1.0)
+    let rows = desktop_v2().and_then(|v| v.rows);
+    let height = dens(44.0) + rows.as_ref().and_then(|r| r.padding).map(|p| dens(p[1] * 2.0)).unwrap_or(0.0);
+    let gap = rows.as_ref().and_then(|r| r.row_gap).map(dens).unwrap_or_else(|| if rows.as_ref().is_some_and(|r| r.row_style == Some(vgd::theme::RowStyle::Card)) { dens(4.0) } else { dens(1.0) });
+    len as f32 * height + len.saturating_sub(1) as f32 * gap
 }
 
 pub(crate) struct ReorderableList<'a, T> {
@@ -1907,8 +2129,9 @@ impl<'a, T> ReorderableList<'a, T> {
     ) -> Option<(usize, usize)> {
         let drag_id = self.id.with("drag");
         let mut drag = ui.data(|d| d.get_temp::<Option<ReorderDrag>>(drag_id).flatten());
-        let row_height = dens(44.0);
-        let row_gap = dens(1.0);
+        let row_theme = desktop_v2().and_then(|v| v.rows);
+        let row_height = dens(44.0) + row_theme.as_ref().and_then(|r| r.padding).map(|p| dens(p[1] * 2.0)).unwrap_or(0.0);
+        let row_gap = row_theme.as_ref().and_then(|r| r.row_gap).map(dens).unwrap_or_else(|| if row_theme.as_ref().is_some_and(|r| r.row_style == Some(vgd::theme::RowStyle::Card)) { dens(4.0) } else { dens(1.0) });
         let visual_inset = dens(6.0);
         let full_h = reorderable_list_height(self.items.len());
         let (list_rect, _) =
@@ -1937,6 +2160,7 @@ impl<'a, T> ReorderableList<'a, T> {
             .collect();
         for index in 1..rects.len() {
             let y = rects[index].top();
+            if row_theme.as_ref().is_none_or(|r| r.row_style != Some(vgd::theme::RowStyle::Card)) {
             ui.painter().line_segment(
                 [
                     egui::pos2(list_rect.left() + pad(16.0), y),
@@ -1944,6 +2168,7 @@ impl<'a, T> ReorderableList<'a, T> {
                 ],
                 Stroke::new(1.0, p.divider.gamma_multiply(op)),
             );
+            }
         }
 
         let lifted = drag.map(|state| state.from);
@@ -2009,6 +2234,13 @@ impl<'a, T> ReorderableList<'a, T> {
             } else {
                 Color32::TRANSPARENT
             };
+            let row_fill = if row_theme.as_ref().is_some_and(|r| r.row_style == Some(vgd::theme::RowStyle::Card)) {
+                if response.hovered() {
+                    row_theme.as_ref().and_then(|r| r.row_hover_bg).map(rgb).unwrap_or(p.surface_hi)
+                } else {
+                    row_theme.as_ref().and_then(|r| r.row_bg).map(rgb).unwrap_or(p.surface)
+                }
+            } else { row_fill };
             let mut frame = egui::Frame::new()
                 .fill(row_fill.gamma_multiply(op))
                 .corner_radius(rad(if active { 9 } else { 8 }))
@@ -2040,12 +2272,22 @@ impl<'a, T> ReorderableList<'a, T> {
                                 Vec2::new(dens(20.0), row_height),
                                 Sense::hover(),
                             );
+                            let badge = desktop_v2().and_then(|v| v.controls.and_then(|c| c.index_badge));
+                            if let Some(badge) = badge.as_ref() {
+                                let badge_rect = egui::Rect::from_center_size(number_rect.left_center() + egui::vec2(dens(9.0), 0.0), Vec2::splat(dens(18.0)));
+                                let radius = badge.radius.unwrap_or(999.0).min(255.0);
+                                ui.painter().rect_filled(badge_rect, radius, badge.bg.map(rgb).unwrap_or(p.accent));
+                                if let Some(border) = badge.border.as_ref() {
+                                    let stroke = Stroke::new(border.width.unwrap_or(1.0), border.color.map(|c| Color32::from_rgba_unmultiplied(c.0[0],c.0[1],c.0[2],c.0[3])).unwrap_or(p.outline));
+                                    ui.painter().rect_stroke(badge_rect, radius, stroke, StrokeKind::Inside);
+                                }
+                            }
                             ui.painter().text(
                                 number_rect.left_center(),
                                 Align2::LEFT_CENTER,
                                 (index + 1).to_string(),
                                 FontId::monospace(12.5),
-                                (if can_drag(index) { p.muted } else { p.faint })
+                                badge.as_ref().and_then(|b| b.fg).map(rgb).unwrap_or(if can_drag(index) { p.muted } else { p.faint })
                                     .gamma_multiply(op),
                             );
                             current_exclusions = content(ui, &self.items[index]);
@@ -2091,5 +2333,366 @@ impl<'a, T> ReorderableList<'a, T> {
         }
         ui.data_mut(|d| d.insert_temp(drag_id, drag));
         moved
+    }
+}
+
+#[cfg(test)]
+mod theme_v2_widget_tests {
+    use super::*;
+
+    fn setup_v2(v2: Option<vgd::theme::DesktopThemeV2>) {
+        let mut theme = vgd::theme::dark();
+        theme.desktop_v2 = v2;
+        PAL.with(|p| p.set(Pal::of(&theme)));
+        ACTIVE_DESKTOP_V2.with(|v| *v.borrow_mut() = theme.desktop_v2);
+    }
+
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, mut draw: impl FnMut(&mut egui::Ui)) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(560.0, 180.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| draw(ui));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn theme_v2_render_widgets_card_row_switch_clicks_once() {
+        setup_v2(Some(vgd::theme::DesktopThemeV2 {
+            surfaces: Some(vgd::theme::Surfaces {
+                container: Some(vgd::theme::Surface { corner_style: Some(vgd::theme::CornerStyle::PixelStepped), ..Default::default() }),
+                ..Default::default()
+            }),
+            rows: Some(vgd::theme::Rows { row_style: Some(vgd::theme::RowStyle::Card), ..Default::default() }),
+            controls: Some(vgd::theme::Controls { switch_style: Some(vgd::theme::SwitchStyle::IosSmooth), ..Default::default() }),
+            ..Default::default()
+        }));
+        let ctx = egui::Context::default();
+        let mut enabled = false;
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        frame(&ctx, vec![], |ui| {
+            let row = SettingRow::new("mixed-case title").show(ui, |ui| { Switch::show(ui, &mut enabled); });
+            rect.set(row.response.rect);
+        });
+        let click = egui::pos2(rect.get().right() - 22.0, rect.get().center().y);
+        frame(&ctx, vec![egui::Event::PointerMoved(click), egui::Event::PointerButton { pos: click, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }], |ui| {
+            SettingRow::new("mixed-case title").show(ui, |ui| { Switch::show(ui, &mut enabled); });
+        });
+        frame(&ctx, vec![egui::Event::PointerButton { pos: click, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], |ui| {
+            SettingRow::new("mixed-case title").show(ui, |ui| { Switch::show(ui, &mut enabled); });
+        });
+        assert!(enabled, "a child switch in a card row must receive the click");
+    }
+
+    #[test]
+    fn theme_v2_render_widgets_unrelated_override_keeps_stock_toggle_path() {
+        let ctx_a = egui::Context::default();
+        let ctx_b = egui::Context::default();
+        let run = |ctx: &egui::Context| {
+            let mut value = false;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                Switch::show(ui, &mut value);
+            });
+            let shapes = output.shapes.iter().map(|p| format!("{:?}", p.shape)).collect::<Vec<_>>();
+            output.textures_delta.clear();
+            shapes
+        };
+        setup_v2(None);
+        let legacy = run(&ctx_a);
+        setup_v2(Some(vgd::theme::DesktopThemeV2 {
+            typography: Some(vgd::theme::Typography { text_case: Some(vgd::theme::TextCase::Sentence), ..Default::default() }),
+            ..Default::default()
+        }));
+        let partial = run(&ctx_b);
+        assert_eq!(legacy, partial, "typography-only v2 must not opt stock toggle into another painter");
+    }
+
+    #[test]
+    fn theme_v2_render_widgets_reorder_drag_and_control_exclusion() {
+        setup_v2(None);
+        let control_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let render = |ctx: &egui::Context, items: &mut Vec<&'static str>, events: Vec<egui::Event>, with_control: bool| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(560.0, 180.0))),
+                events,
+                ..Default::default()
+            };
+            input.time = Some(0.1);
+            let mut output = ctx.run_ui(input, |ui| {
+                ReorderableList::new(egui::Id::new(("widget-reorder", with_control)), items).show(ui, |ui, item| {
+                    ui.label(*item);
+                    if with_control {
+                        let response = ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.button("control"));
+                        control_rect.set(response.inner.rect);
+                        vec![response.inner.rect]
+                    } else { Vec::new() }
+                });
+            });
+            output.textures_delta.clear();
+        };
+        let events = |pos, pressed| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+        ];
+        let ctx = egui::Context::default();
+        let mut items = vec!["first", "second"];
+        render(&ctx, &mut items, vec![], false);
+        let from = egui::pos2(100.0, 22.0);
+        render(&ctx, &mut items, events(from, true), false);
+        render(&ctx, &mut items, vec![egui::Event::PointerMoved(egui::pos2(100.0, 70.0))], false);
+        render(&ctx, &mut items, events(egui::pos2(100.0, 70.0), false), false);
+        assert_eq!(items, ["second", "first"], "dragging the row body must reorder the intended item");
+
+        let ctx = egui::Context::default();
+        let mut items = vec!["first", "second"];
+        render(&ctx, &mut items, vec![], true);
+        let from_control = control_rect.get().center();
+        render(&ctx, &mut items, events(from_control, true), true);
+        render(&ctx, &mut items, vec![egui::Event::PointerMoved(egui::pos2(500.0, 70.0))], true);
+        render(&ctx, &mut items, events(egui::pos2(500.0, 70.0), false), true);
+        assert_eq!(items, ["first", "second"], "drag starting on a child control must be excluded");
+    }
+
+    #[test]
+    fn theme_v2_render_widgets_localized_case_precedes_draw_but_values_stay_verbatim() {
+        let render = |case| {
+            setup_v2(Some(vgd::theme::DesktopThemeV2 {
+                typography: Some(vgd::theme::Typography { text_case: Some(case), ..Default::default() }),
+                ..Default::default()
+            }));
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                SettingRow::new("прИвет WORLD").show(ui, |ui| { ui.label("MiXeD https://EXAMPLE.test/Path"); });
+            });
+            let shapes = format!("{:?}", output.shapes);
+            output.textures_delta.clear();
+            shapes
+        };
+        let sentence = render(vgd::theme::TextCase::Sentence);
+        assert!(sentence.contains("ПрИвет WORLD"), "sentence casing is applied to the localized row title before galley creation");
+        assert!(sentence.contains("MiXeD https://EXAMPLE.test/Path"), "user-provided mixed case and URL remain verbatim");
+        let preserve = render(vgd::theme::TextCase::Preserve);
+        assert!(preserve.contains("прИвет WORLD"), "preserve mode retains the source label");
+    }
+
+    #[test]
+    fn theme_v2_render_widgets_builtin_reference_dark_and_sdf_logo() {
+        setup_v2(None);
+        let p = pal();
+        assert!(!p.lay.light, "builtin dark must not use light rendering");
+        assert_eq!(p.bg, Color32::BLACK);
+        assert_eq!(p.sidebar, Color32::from_rgb(11, 11, 11));
+
+        let reference_fill = Color32::from_rgb(16, 24, 18);
+        let reference_fg = Color32::from_rgb(116, 214, 128);
+        assert_ne!(reference_fill, p.ok_bg, "reference-dark fill must not collapse to generic fallback");
+        assert_eq!(reference_fg, p.ok);
+        crate::theme_assets::test_reset_texture_reads();
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            StatusBadge::ok("original reference dark").show(ui);
+            paint_app_logo(ui, 24.0);
+        });
+
+        let badge_rect = output.shapes.iter().find_map(|painted| match &painted.shape {
+            egui::Shape::Rect(rect) if rect.fill == reference_fill => Some(rect.rect),
+            _ => None,
+        });
+        assert!(badge_rect.is_some(), "original reference_dark StatusBadge fill must be painted; shapes={:#?}", output.shapes);
+
+        let badge_text = output.shapes.iter().find_map(|painted| match &painted.shape {
+            egui::Shape::Text(text) if text.fallback_color == reference_fg => Some(text.galley.text().to_owned()),
+            _ => None,
+        });
+        assert_eq!(badge_text.as_deref(), Some("original reference dark"), "original reference_dark StatusBadge foreground must be painted");
+
+        let logo_mesh = output.shapes.iter().find_map(|painted| match &painted.shape {
+            egui::Shape::Mesh(mesh) => {
+                let texture_name = ctx.tex_manager().read().meta(mesh.texture_id).map(|meta| meta.name.clone());
+                if texture_name.as_deref().is_some_and(|name| name.starts_with("app-logo-v3-")) {
+                    Some(mesh.as_ref())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }).expect("original SDF logo texture mesh must be painted");
+
+        let logo_texture_name = ctx.tex_manager().read().meta(logo_mesh.texture_id).expect("SDF logo texture meta").name.clone();
+        assert!(logo_texture_name.starts_with("app-logo-v3-"), "original SDF logo texture, got {logo_texture_name}");
+        assert!(!logo_texture_name.starts_with("theme:app_logo_override"), "logo override must not replace builtin SDF");
+        assert_eq!(logo_mesh.vertices.len(), 4);
+        assert_eq!(logo_mesh.indices, vec![0, 1, 2, 2, 1, 3]);
+        assert_eq!(logo_mesh.vertices[0].uv, egui::pos2(0.0, 0.0));
+        assert_eq!(logo_mesh.vertices[1].uv, egui::pos2(1.0, 0.0));
+        assert_eq!(logo_mesh.vertices[2].uv, egui::pos2(0.0, 1.0));
+        assert_eq!(logo_mesh.vertices[3].uv, egui::pos2(1.0, 1.0));
+        assert_eq!(crate::theme_assets::test_texture_reads("app_logo_override"), 0, "builtin logo must not read app_logo_override");
+
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn theme_v2_render_widgets_row_nineslice_and_click() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("vgd-setting-row-nineslice-{}-{unique}", std::process::id()));
+        let dirname = "row_nineslice";
+        let package_dir = root.join(dirname);
+        let assets_dir = package_dir.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
+        let frame_path = assets_dir.join("frame.png");
+        image::save_buffer(&frame_path, &[255_u8; 12 * 10 * 4], 12, 10, image::ColorType::Rgba8).unwrap();
+        assert!(frame_path.is_file());
+
+        let insets = [2_u32, 4, 3, 1]; // [top, right, bottom, left], source is 12x10.
+        let v2 = vgd::theme::DesktopThemeV2 {
+            rows: Some(vgd::theme::Rows {
+                row_style: Some(vgd::theme::RowStyle::Card),
+                surface: Some(vgd::theme::Surface {
+                    frame_9slice: Some(vgd::theme::NineSlice {
+                        path: Some(vgd::theme::AssetPath::new("frame.png")),
+                        insets: Some(insets),
+                        scale: Some(1.0),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut package_theme = vgd::theme::dark();
+        package_theme.desktop_v2 = Some(v2);
+        std::fs::write(package_dir.join("theme.json"), serde_json::to_vec_pretty(&package_theme).unwrap()).unwrap();
+
+        let loaded = vgd::theme::load_in(&root, &format!("{}{dirname}", vgd::theme::PACK_PREFIX)).unwrap();
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let applied = crate::THEME_RESOURCES.with(|resources| {
+            resources.borrow_mut().apply(&ctx, &loaded, &root, 0)
+        });
+        applied.unwrap();
+
+        PAL.with(|p| p.set(Pal::of(&loaded.theme)));
+        ACTIVE_DESKTOP_V2.with(|v| *v.borrow_mut() = loaded.theme.desktop_v2.clone());
+
+        let switch_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let row_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let render = |events: Vec<egui::Event>, enabled: &mut bool, toggles: &mut usize| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(560.0, 180.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let response = SettingRow::new("nested switch").show(ui, |ui| {
+                    if Switch::show(ui, enabled) {
+                        *toggles += 1;
+                    }
+                    switch_rect.set(ui.min_rect());
+                });
+                row_rect.set(response.response.rect);
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        let mut enabled = false;
+        let mut toggles = 0_usize;
+        let output = render(vec![], &mut enabled, &mut toggles);
+        let row = row_rect.get();
+        assert!(row.is_positive(), "SettingRow rect must be available");
+
+        let frame_texture_id = with_theme_resources(|resources| {
+            resources.texture("frame_9slice").expect("valid temp package frame_9slice resource").id()
+        });
+        let frame_meshes: Vec<&egui::Mesh> = output.shapes.iter().filter_map(|painted| match &painted.shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id == frame_texture_id => Some(mesh.as_ref()),
+            _ => None,
+        }).collect();
+        assert_eq!(frame_meshes.len(), 1, "SettingRow itself must paint exactly one nine-slice mesh; shapes={:#?}", output.shapes);
+        let mesh = frame_meshes[0];
+        assert_eq!(mesh.vertices.len(), 36, "nine-slice must emit four vertices per cell");
+        let mut expected_indices = Vec::new();
+        for cell in 0..9_u32 {
+            let i = cell * 4;
+            expected_indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
+        }
+        assert_eq!(mesh.indices, expected_indices, "nine-slice must emit six triangles per cell");
+
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for vertex in &mesh.vertices {
+            min_x = min_x.min(vertex.pos.x);
+            min_y = min_y.min(vertex.pos.y);
+            max_x = max_x.max(vertex.pos.x);
+            max_y = max_y.max(vertex.pos.y);
+        }
+        let mesh_rect = egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y));
+        let epsilon = 1e-4;
+        for (actual, expected, name) in [
+            (mesh_rect.left(), row.left(), "left"),
+            (mesh_rect.top(), row.top(), "top"),
+            (mesh_rect.right(), row.right(), "right"),
+            (mesh_rect.bottom(), row.bottom(), "bottom"),
+        ] {
+            assert!((actual - expected).abs() < epsilon, "nine-slice {name}: actual={actual} expected={expected}");
+        }
+
+        let source_size = [12.0_f32, 10.0_f32];
+        let [top, right, bottom, left] = insets.map(|value| value as f32);
+        let us = [0.0, left / source_size[0], 1.0 - right / source_size[0], 1.0];
+        let vs = [0.0, top / source_size[1], 1.0 - bottom / source_size[1], 1.0];
+        let vertex = |y: usize, x: usize, j: usize| mesh.vertices[(y * 3 + x) * 4 + j];
+        for y in 0..3 {
+            for x in 0..3 {
+                let p0 = vertex(y, x, 0);
+                let p1 = vertex(y, x, 1);
+                let p2 = vertex(y, x, 2);
+                let p3 = vertex(y, x, 3);
+                let expected_uv = [
+                    egui::pos2(us[x], vs[y]),
+                    egui::pos2(us[x + 1], vs[y]),
+                    egui::pos2(us[x + 1], vs[y + 1]),
+                    egui::pos2(us[x], vs[y + 1]),
+                ];
+                let actual_uv = [p0.uv, p1.uv, p2.uv, p3.uv];
+                for j in 0..4 {
+                    assert!((actual_uv[j].x - expected_uv[j].x).abs() < epsilon, "cell=({x},{y}) uv={j} x");
+                    assert!((actual_uv[j].y - expected_uv[j].y).abs() < epsilon, "cell=({x},{y}) uv={j} y");
+                }
+            }
+        }
+
+        assert!(switch_rect.get().is_positive(), "nested switch rect must be captured; row={row:?}");
+        let click = switch_rect.get().center();
+        assert!(row.contains(click), "nested switch center must remain inside SettingRow");
+        let _press = render(
+            vec![
+                egui::Event::PointerMoved(click),
+                egui::Event::PointerButton { pos: click, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            &mut enabled,
+            &mut toggles,
+        );
+        let _release = render(
+            vec![
+                egui::Event::PointerMoved(click),
+                egui::Event::PointerButton { pos: click, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+            &mut enabled,
+            &mut toggles,
+        );
+        assert_eq!(toggles, 1, "nested switch must receive exactly one click for real press/release");
+        assert!(enabled, "nested switch value must toggle on");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
