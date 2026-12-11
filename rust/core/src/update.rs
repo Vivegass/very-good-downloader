@@ -903,6 +903,56 @@ mod tests {
     }
 
     #[test]
+    fn ignores_theme_pack_zips_when_selecting_release_asset() {
+        let version = "2.2.0";
+        let current = v("2.1.0");
+        let asset = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "size": 1,
+                "browser_download_url": format!("https://x/{name}"),
+                "digest": format!("sha256:{H1}"),
+            })
+        };
+        let release = |assets: Vec<Value>| {
+            serde_json::json!([{
+                "tag_name": format!("v{version}"),
+                "draft": false,
+                "prerelease": false,
+                "assets": assets,
+            }])
+        };
+        let theme_zips = || {
+            vec![
+                asset("theme-deltarune-friend.zip"),
+                asset("theme-deltarune-castle-funk.zip"),
+            ]
+        };
+        let platforms = [
+            Platform::WindowsPortable,
+            Platform::WindowsSetup,
+            Platform::Android,
+        ];
+
+        for platform in platforms {
+            let expected = platform.asset_name(version);
+            let mut assets = theme_zips();
+            assets.push(asset(&expected));
+            let found = pick(&parse_releases(&release(assets), platform), &current, false)
+                .expect("release");
+            assert_eq!(found.asset_name, expected, "{platform:?}");
+        }
+
+        let themes_only = release(theme_zips());
+        for platform in platforms {
+            assert!(
+                pick(&parse_releases(&themes_only, platform), &current, false).is_none(),
+                "{platform:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sha256_sources() {
         assert_eq!(
             from_digest(&format!("sha256:{H2}")).unwrap(),

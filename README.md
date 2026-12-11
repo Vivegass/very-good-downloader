@@ -6,7 +6,7 @@ A Lossless / Hi-Res music and video downloader for **Windows** and **Android** p
 
 Paste a link or type a title — the app finds the best available copy, verifies its actual quality, and saves it with full tags, cover art, and lyrics.
 
-[**⬇ Download Latest Release**](https://github.com/Vivegass/very-good-downloader/releases) · [What's new in 2.0.0](docs/RELEASE_2.0.0.md)
+[**⬇ Download Latest Release**](https://github.com/Vivegass/very-good-downloader/releases) · [What's new in 2.2.0](CHANGELOG.md#220---2026-12-11)
 ---
 
 ### Screenshots
@@ -94,3 +94,11 @@ Adds a native download button directly to YouTube, Spotify, VK, TikTok, SoundClo
 - **Windows:** download the `.exe` installer or `portable.zip` from the Releases page (`yt-dlp` and `ffmpeg` are bundled).
 - **Android:** install the `.apk` (Android 8+). Supports background downloads, a Quick Settings tile for clipboard downloads, and Material You / One UI / HyperOS / iOS themes.
 - **Build from source:** full instructions for Windows (`rust\build.ps1`), Rust (`cargo test --workspace`), and Android (`gradlew.bat assembleDebug`) are in [ARCHITECTURE.md](ARCHITECTURE.md) and [android/README.md](android/README.md).
+
+---
+
+## Themes (Windows)
+
+**Theme Engine v2** supports optional packs: `theme-deltarune-friend.zip` (Dark World [FRIEND]) and `theme-deltarune-castle-funk.zip` (Castle Funk).
+
+To install, extract the archive and keep the neighboring `assets/` folder, then choose the pack's `theme.json` in the app via **settings → appearance & updates → appearance → custom themes → import…**. The ZIP itself is not accepted directly.
