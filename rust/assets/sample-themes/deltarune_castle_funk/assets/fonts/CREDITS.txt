@@ -1,0 +1,3 @@
+Determination: original font by theFIZZYnator; Cyrillic glyphs by Dartjuk;
+fixed and adapted by Yurijmi.
+https://github.com/StackTheFennec/Determination/tree/f064e5afc1163b8d17c6bdedf6cebe280df892c1

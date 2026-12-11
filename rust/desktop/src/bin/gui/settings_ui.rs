@@ -107,6 +107,22 @@ fn section(ui: &mut egui::Ui, tab: SettingsTab, title: &str) {
     ui.add_space(ui_kit::Spacing::current().xs);
 }
 
+fn setting_group(
+    ui: &mut egui::Ui,
+    tab: SettingsTab,
+    id: &str,
+    title: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    if let Some(frame) = ui_kit::SectionFrame::load(id) {
+        set_group(tab, title);
+        frame.show(ui, title, add);
+    } else {
+        section(ui, tab, title);
+        ui_kit::SettingCard::show(ui, add);
+    }
+}
+
 /// Секция с действием справа в той же строке: заголовок и кнопка — на одной
 /// горизонтальной линии фиксированной высоты `dens(26)` (24..28 px по контракту).
 /// Никакого `with_layout` на всю оставшуюся высоту: egui отдал бы ребёнку
@@ -476,8 +492,7 @@ impl App {
     }
 
     fn ui_settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        section(ui, SettingsTab::General, tr("сохранение", "saving"));
-        ui_kit::SettingCard::show(ui, |ui| {
+        setting_group(ui, SettingsTab::General, "saving", tr("сохранение", "saving"), |ui| {
             let out_dir = self.s.out_dir.clone();
             indexed_caption_row(
                 ui,
@@ -545,8 +560,7 @@ impl App {
             );
         });
 
-        section(ui, SettingsTab::General, tr("пресеты", "presets"));
-        ui_kit::SettingCard::show(ui, |ui| {
+        setting_group(ui, SettingsTab::General, "presets", tr("пресеты", "presets"), |ui| {
             let mut remove = None;
             let mut update = None;
             for (index, preset) in self.s.presets.iter().enumerate() {
@@ -609,8 +623,7 @@ impl App {
             );
         });
 
-        section(ui, SettingsTab::General, tr("окно и система", "window and system"));
-        ui_kit::SettingCard::show(ui, |ui| {
+        setting_group(ui, SettingsTab::General, "system", tr("окно и система", "window and system"), |ui| {
             indexed_row(
                 ui,
                 tr("предлагать скачать скопированную ссылку", "offer to download copied links"),
@@ -659,8 +672,7 @@ impl App {
 
     fn ui_settings_video(&mut self, ui: &mut egui::Ui) {
         let force = SET_FORCE_OPEN.with(|force| force.get());
-        section(ui, SettingsTab::Video, tr("качество и монтаж", "quality and editing"));
-        ui_kit::SettingCard::show(ui, |ui| {
+        setting_group(ui, SettingsTab::Video, "video_quality", tr("качество и монтаж", "quality and editing"), |ui| {
             indexed_row(
                 ui,
                 tr("качество", "quality"),
@@ -788,8 +800,7 @@ impl App {
 
     fn ui_settings_music(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let force = SET_FORCE_OPEN.with(|force| force.get());
-        section(ui, SettingsTab::Music, tr("формат и файлы", "format and files"));
-        ui_kit::SettingCard::show(ui, |ui| {
+        setting_group(ui, SettingsTab::Music, "music_files", tr("формат и файлы", "format and files"), |ui| {
             indexed_row(
                 ui,
                 tr("формат", "format"),
@@ -897,25 +908,29 @@ impl App {
     }
 
     fn ui_source_priority(&mut self, ui: &mut egui::Ui) {
-        section(ui, SettingsTab::Music, tr("приоритет источников звука", "audio source priority"));
+        let title = tr("приоритет источников звука", "audio source priority");
+        let order_caption = tr("ищет звук строго по вашему порядку, перебивая даже родной сервис", "searches in your order, even ahead of the original service");
+        let frame = ui_kit::SectionFrame::load("source_priority");
+        let perched = frame.is_some() || ui_kit::has_perched_mascot();
         let mut go_account = None;
-        ui_kit::SettingCard::show(ui, |ui| {
-            indexed_caption_row(
-                ui,
-                tr("свой список приоритетов", "custom source order"),
-                tr("строго следовать составу и порядку списка; без автоматического подъёма аккаунтов и p2p", "use only the sources listed in this order; don't automatically bump accounts or P2P to the top"),
-                tr("ищет звук строго по вашему порядку, перебивая даже родной сервис", "searches in your order, even ahead of the original service"),
-                |ui| {
-                    let mut custom = self.s.custom_source_priority;
-                    if ui_kit::Switch::show(ui, &mut custom) && custom {
-                        self.s.music_order = vgd::accounts::user_order(&self.s)
-                            .iter()
-                            .map(|key| key.to_string())
-                            .collect();
-                    }
-                    self.s.custom_source_priority = custom;
-                },
-            );
+        let mut content = |ui: &mut egui::Ui| {
+            let label = tr("свой список приоритетов", "custom source order");
+            let tip = tr("строго следовать составу и порядку списка; без автоматического подъёма аккаунтов и p2p", "use only the sources listed in this order; don't automatically bump accounts or P2P to the top");
+            let toggle = |ui: &mut egui::Ui| {
+                let mut custom = self.s.custom_source_priority;
+                if ui_kit::Switch::show(ui, &mut custom) && custom {
+                    self.s.music_order = vgd::accounts::user_order(&self.s)
+                        .iter()
+                        .map(|key| key.to_string())
+                        .collect();
+                }
+                self.s.custom_source_priority = custom;
+            };
+            if perched {
+                indexed_row(ui, label, tip, None, toggle);
+            } else {
+                indexed_caption_row(ui, label, tip, order_caption, toggle);
+            }
             let custom = self.s.custom_source_priority;
             let included = vgd::accounts::custom_order(&self.s);
             let mut order: Vec<String> = vgd::accounts::user_order(&self.s)
@@ -1061,7 +1076,19 @@ impl App {
             } else if order != original {
                 self.s.music_order = order;
             }
-        });
+        };
+        if perched {
+            set_group(SettingsTab::Music, title);
+            let heading = theme_assets::apply_text_case(title, Some(theme::TextCase::Sentence));
+            if let Some(frame) = frame {
+                frame.show_featured(ui, &heading, order_caption, &mut content);
+            } else {
+                ui_kit::SettingCard::show_perched(ui, &heading, order_caption, &mut content);
+            }
+        } else {
+            section(ui, SettingsTab::Music, title);
+            ui_kit::SettingCard::show(ui, &mut content);
+        }
         if let Some(source) = go_account {
             self.open_account_source(&source);
         }
@@ -1084,17 +1111,28 @@ impl App {
         let extension = ipc::extension_version().is_some() || !self.s.ext_version.is_empty();
         // Шапка «вход в сервисы» и кнопка шпаргалки — одной строкой высотой 26 px:
         // раньше `with_layout` растягивался на всю оставшуюся высоту вкладки.
-        section_action(
-            ui,
-            SettingsTab::Accounts,
-            tr("вход в сервисы", "sign-in"),
-            |ui| {
-                if music_guide::accounts_button(ui) {
-                    music_guide::request_open();
-                }
-            },
-        );
-        ui_kit::SettingCard::show(ui, |ui| {
+        let title = tr("вход в сервисы", "sign-in");
+        let frame = ui_kit::SectionFrame::load("accounts");
+        let framed = frame.is_some();
+        let help_button = |ui: &mut egui::Ui| {
+            if music_guide::accounts_button(ui) {
+                music_guide::request_open();
+            }
+        };
+        if framed {
+            set_group(SettingsTab::Accounts, title);
+        } else {
+            section_action(ui, SettingsTab::Accounts, title, help_button);
+        }
+        let content = |ui: &mut egui::Ui| {
+            if framed {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), dens(26.0)),
+                    Layout::right_to_left(Align::Center),
+                    help_button,
+                );
+                ui_kit::SettingCard::divider(ui);
+            }
             let logged = vgd::vk_web::logged_in();
             indexed_row(
                 ui,
@@ -1345,7 +1383,12 @@ impl App {
                     }
                 },
             );
-        });
+        };
+        if let Some(frame) = frame {
+            frame.show(ui, title, content);
+        } else {
+            ui_kit::SettingCard::show(ui, content);
+        }
         self.ui_lan(ui);
         self.ui_list_accounts(ui, extension);
         // модальное окно шпаргалки, открытое кнопкой вкладки (или раньше):
@@ -1360,9 +1403,8 @@ impl App {
 
     /// Мост с телефоном (W5): включение LAN listener, QR пары и токен.
     fn ui_lan(&mut self, ui: &mut egui::Ui) {
-        section(ui, SettingsTab::Accounts, tr("мост с телефоном", "phone bridge"));
         let paired = !self.s.lan_paired_token.trim().is_empty();
-        ui_kit::SettingCard::show(ui, |ui| {
+        setting_group(ui, SettingsTab::Accounts, "phone_bridge", tr("мост с телефоном", "phone bridge"), |ui| {
             indexed_row(
                 ui,
                 tr("приём с телефона", "receive from phone"),
@@ -1908,16 +1950,31 @@ impl App {
     }
 
     fn ui_integrations(&mut self, ui: &mut egui::Ui) {
-        section(ui, SettingsTab::Appearance, tr("интеграции", "integrations"));
+        let title = tr("интеграции", "integrations");
+        if let Some(frame) = ui_kit::SectionFrame::load("integrations") {
+            set_group(SettingsTab::Appearance, title);
+            frame.show(ui, title, |ui| self.ui_integration_controls(ui, true));
+        } else {
+            section(ui, SettingsTab::Appearance, title);
+            self.ui_integration_controls(ui, false);
+        }
+    }
+
+    fn ui_integration_controls(&mut self, ui: &mut egui::Ui, framed: bool) {
         self.ui_extension_wizard(ui);
         // Ровно две строки: расширение браузера и приложение spotify. Аддон spicetify
         // (`vgd.js`) — та же интеграция: его статус объединён со состоянием кнопок
         // (см. `ui_spotify_row`), отдельной строки у него больше нет.
-        ui_kit::SettingCard::show(ui, |ui| {
+        let mut content = |ui: &mut egui::Ui| {
             self.ui_extension_row(ui);
             ui_kit::SettingCard::divider(ui);
             self.ui_spotify_row(ui);
-        });
+        };
+        if framed {
+            content(ui);
+        } else {
+            ui_kit::SettingCard::show(ui, content);
+        }
         self.ui_extension_steps(ui);
     }
 
@@ -2200,20 +2257,23 @@ impl App {
     }
 
     fn ui_list_accounts(&mut self, ui: &mut egui::Ui, extension: bool) {
-        section(
-            ui,
-            SettingsTab::Accounts,
-            tr("витрины только со списками треков", "tracklist-only services"),
-        );
+        let title = tr("витрины только со списками треков", "tracklist-only services");
+        let frame = ui_kit::SectionFrame::load("tracklist_services");
+        let framed = frame.is_some();
+        if framed {
+            set_group(SettingsTab::Accounts, title);
+        } else {
+            section(ui, SettingsTab::Accounts, title);
+        }
         let force = SET_FORCE_OPEN.with(|force| force.get());
         let mut open = force || self.settings_ui.lists_open;
-        ui_kit::Disclosure::show(
+        let mut disclosure = |ui: &mut egui::Ui| ui_kit::Disclosure::show(
             ui,
             egui::Id::unique("settings-list-accounts"),
             tr("показать список сервисов", "show services"),
             &mut open,
             |ui| {
-                ui_kit::SettingCard::show(ui, |ui| {
+                let rows = |ui: &mut egui::Ui| {
                     for (index, account) in vgd::accounts::ACCOUNTS
                         .iter()
                         .filter(|account| !account.audio)
@@ -2246,17 +2306,26 @@ impl App {
                             },
                         );
                     }
-                });
+                };
+                if framed {
+                    rows(ui);
+                } else {
+                    ui_kit::SettingCard::show(ui, rows);
+                }
             },
         );
+        if let Some(frame) = frame {
+            frame.show(ui, title, |ui| { disclosure(ui); });
+        } else {
+            disclosure(ui);
+        }
         if !force {
             self.settings_ui.lists_open = open;
         }
     }
 
     fn ui_settings_appearance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        section(ui, SettingsTab::Appearance, tr("язык", "language"));
-        ui_kit::SettingCard::show(ui, |ui| {
+        setting_group(ui, SettingsTab::Appearance, "language", tr("язык", "language"), |ui| {
             indexed_row(
                 ui,
                 tr("язык", "language"),
@@ -2282,8 +2351,7 @@ impl App {
                 },
             );
         });
-        section(ui, SettingsTab::Appearance, tr("масштаб интерфейса", "interface scale"));
-        ui_kit::SettingCard::show(ui, |ui| {
+        setting_group(ui, SettingsTab::Appearance, "interface_scale", tr("масштаб интерфейса", "interface scale"), |ui| {
             indexed_row(
                 ui,
                 tr("масштаб", "scale"),
@@ -2312,11 +2380,16 @@ impl App {
                 },
             );
         });
-        section(ui, SettingsTab::Appearance, tr("оформление", "appearance"));
-        self.ui_appearance(ui);
+        let title = tr("оформление", "appearance");
+        let frame = ui_kit::SectionFrame::load("appearance");
+        if frame.is_some() {
+            set_group(SettingsTab::Appearance, title);
+        } else {
+            section(ui, SettingsTab::Appearance, title);
+        }
+        self.ui_appearance(ui, title, frame);
         self.ui_integrations(ui);
-        section(ui, SettingsTab::Appearance, tr("обновления", "updates"));
-        ui_kit::SettingCard::show(ui, |ui| {
+        setting_group(ui, SettingsTab::Appearance, "updates", tr("обновления", "updates"), |ui| {
             let version = format!("yt-dlp {}", self.ytdlp);
             indexed_row(
                 ui,

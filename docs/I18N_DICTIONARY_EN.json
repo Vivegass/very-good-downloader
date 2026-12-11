@@ -1,4 +1,44 @@
 {
+  "theme.section.audio_file": {
+    "ru": "аудиофайл",
+    "en": "audio file",
+    "where": "vgd-gui.rs"
+  },
+  "theme.section.music_output": {
+    "ru": "качество и папка",
+    "en": "quality and folder",
+    "where": "vgd-gui.rs"
+  },
+  "theme.section.video_capture": {
+    "ru": "фрагмент и звук",
+    "en": "clip and audio",
+    "where": "vgd-gui.rs"
+  },
+  "theme.section.video_output": {
+    "ru": "качество и сохранение",
+    "en": "quality and saving",
+    "where": "vgd-gui.rs"
+  },
+  "theme.section.download_folders": {
+    "ru": "папки загрузок",
+    "en": "download folders",
+    "where": "vgd-gui.rs"
+  },
+  "theme.section.subscriptions": {
+    "ru": "каналы и плейлисты",
+    "en": "channels and playlists",
+    "where": "vgd-gui.rs"
+  },
+  "theme.section.subscription_checks": {
+    "ru": "проверка подписок",
+    "en": "subscription checks",
+    "where": "vgd-gui.rs"
+  },
+  "theme.section.download_activity": {
+    "ru": "события загрузки",
+    "en": "download activity",
+    "where": "vgd-gui.rs"
+  },
   "main.nav.settings": {
     "ru": "настройки",
     "en": "settings",

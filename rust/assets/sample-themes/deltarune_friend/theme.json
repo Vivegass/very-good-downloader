@@ -1,0 +1,157 @@
+{
+  "name": "Dark World [FRIEND]",
+  "radius": 0,
+  "font": "mono",
+  "icons": "symbols",
+  "bg": "#020308",
+  "sidebar": "#04050C",
+  "sidebar_line": "#263472",
+  "surface": "#04050C",
+  "surface_hi": "#101735",
+  "pill": "#0E152D",
+  "border": "#263472",
+  "divider": "#263472",
+  "outline": "#263472",
+  "window": "#04050C",
+  "field": "#04050C",
+  "selection": "#263472",
+  "text": "#FFFFFF",
+  "text_hover": "#FFFFFF",
+  "muted": "#AAAEC8",
+  "faint": "#7E8CA8",
+  "accent": "#FFFFFF",
+  "accent_hover": "#E2E7FF",
+  "on_accent": "#04050C",
+  "toggle_off": "#2B304C",
+  "knob_off": "#858BA8",
+  "knob_on": "#060710",
+  "track": "#162252",
+  "ok": "#3CE662",
+  "ok_bg": "#04050C",
+  "err": "#FF6F9C",
+  "warn": "#FFE600",
+  "warn_bg": "#04050C",
+  "layout": {
+    "nav": "top",
+    "header": "logo",
+    "column": 930,
+    "cards": "fill",
+    "shadow": "none",
+    "buttons": "rect",
+    "button_radius": 0,
+    "field_radius": 0,
+    "bold_headings": true,
+    "caps": "lower",
+    "density": 1.08
+  },
+  "desktop_v2": {
+    "typography": {
+      "font_regular": "fonts/Determination-Regular.otf",
+      "font_scale": 1.14,
+      "pixel_snap": true,
+      "text_case": "preserve"
+    },
+    "window_background": {
+      "solid": "#020308"
+    },
+    "topbar": {
+      "bg": "#04050C",
+      "bottom_border": {
+        "width": 2,
+        "color": "#263472"
+      }
+    },
+    "surfaces": {
+      "container": {
+        "corner_style": "pixel_stepped",
+        "frame_9slice": {
+          "path": "frames/dark-world.png",
+          "insets": [
+            8,
+            8,
+            8,
+            8
+          ],
+          "scale": 1.5
+        }
+      }
+    },
+    "rows": {
+      "row_style": "divided",
+      "row_gap": 1,
+      "padding": [
+        0,
+        5
+      ]
+    },
+    "dividers": {
+      "divider_style": "ornament"
+    },
+    "controls": {
+      "status_style": "text",
+      "switch_style": "pixel_capsule",
+      "status_palette": {
+        "ready": {
+          "fg": "#3CE662"
+        },
+        "neutral": {
+          "fg": "#7E8CA8"
+        }
+      },
+      "index_badge": {
+        "bg": "#162252",
+        "fg": "#FFFFFF",
+        "radius": 2,
+        "size": 37,
+        "border": {
+          "width": 0,
+          "color": "#162252"
+        }
+      }
+    },
+    "assets": {
+      "texture_filter": "nearest",
+      "app_logo_override": "art/save-point.png",
+      "header_mascot": "art/portraits/kris.png",
+      "mascot_anchor": "perched_top_left",
+      "corner_ornament": "art/delta-rune.png",
+      "divider_center_icon": "art/heart.png",
+      "home_corner_sprite": {
+        "path": "art/image-friend.png",
+        "anchor": "bottom_right",
+        "scale": 2.0
+      },
+      "section_mascots": {
+        "video_capture_options": "art/portraits/tenna.png",
+        "video_output_options": "art/portraits/berdly.png",
+        "music_file_options": "art/portraits/sweet.png",
+        "music_output_options": "art/portraits/susie.png",
+        "download_folders": "art/portraits/lancer.png",
+        "queue": "art/portraits/tasque.png",
+        "saving": "art/portraits/savepoint.png",
+        "presets": "art/portraits/swatch.png",
+        "system": "art/portraits/hathy.png",
+        "video_quality": "art/portraits/jigsawry.png",
+        "music_files": "art/portraits/kk.png",
+        "source_priority": "art/portraits/kris_legacy.png",
+        "accounts": "art/portraits/queen.png",
+        "phone_bridge": "art/portraits/werewire.png",
+        "tracklist_services": "art/portraits/seam.png",
+        "language": "art/portraits/rouxls.png",
+        "interface_scale": "art/portraits/noelle.png",
+        "appearance": "art/portraits/bratty.png",
+        "integrations": "art/portraits/spamton.png",
+        "updates": "art/portraits/sans.png",
+        "subscriptions": "art/portraits/asgore.png",
+        "subscription_checks": "art/portraits/king.png",
+        "log": "art/portraits/undyne.png"
+      },
+      "nav_icons": {
+        "download": "art/nav/download.png",
+        "settings": "art/nav/settings.png",
+        "subs": "art/nav/subs.png",
+        "log": "art/nav/log.png"
+      }
+    }
+  }
+}

@@ -5,6 +5,7 @@
 //! В файле можно указать не все поля: недостающие берутся из тёмной темы.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::appinfo::data_dir;
@@ -520,6 +521,8 @@ pub struct Chip {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct IndexBadge {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bg: Option<Rgb>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fg: Option<Rgb>,
@@ -538,9 +541,43 @@ pub struct Assets {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_mascot: Option<AssetPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mascot_anchor: Option<MascotAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner_ornament: Option<AssetPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub divider_center_icon: Option<AssetPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_corner_sprite: Option<HomeCornerSprite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_mascots: Option<BTreeMap<String, AssetPath>>,
+    /// Optional image overrides for the top navigation icons.
+    /// Keys: "download", "settings", "subs", "log".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_icons: Option<BTreeMap<String, AssetPath>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MascotAnchor {
+    Inline,
+    PerchedTopLeft,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeCornerAnchor {
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HomeCornerSprite {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<AssetPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<HomeCornerAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
 }
 
 impl Typography {
@@ -660,6 +697,7 @@ impl Rows {
 
 impl IndexBadge {
     fn sanitize(&mut self) {
+        clamp_opt(&mut self.size, 12.0, 48.0);
         clamp_opt(&mut self.radius, 0.0, 64.0);
         if let Some(b) = &mut self.border {
             b.sanitize();
@@ -730,6 +768,30 @@ impl DesktopThemeV2 {
         }
         if let Some(x) = &mut self.controls {
             x.sanitize();
+        }
+        if let Some(assets) = &mut self.assets {
+            if let Some(mascots) = &mut assets.section_mascots {
+                mascots.retain(|_, path| !path.is_empty());
+                if mascots.is_empty() {
+                    assets.section_mascots = None;
+                }
+            }
+            if let Some(icons) = &mut assets.nav_icons {
+                icons.retain(|key, path| {
+                    matches!(key.as_str(), "download" | "settings" | "subs" | "log")
+                        && !path.is_empty()
+                });
+                if icons.is_empty() {
+                    assets.nav_icons = None;
+                }
+            }
+            if let Some(sprite) = &mut assets.home_corner_sprite {
+                if sprite.path.as_ref().is_some_and(|path| !path.is_empty()) {
+                    clamp_opt(&mut sprite.scale, 0.25, 4.0);
+                } else {
+                    assets.home_corner_sprite = None;
+                }
+            }
         }
         self.prune();
     }
@@ -1829,6 +1891,21 @@ fn asset_refs(v2: &DesktopThemeV2) -> Vec<(&AssetPath, &'static [&'static str])>
         {
             push_ref(&mut out, Some(p), SPRITE);
         }
+        push_ref(
+            &mut out,
+            a.home_corner_sprite.as_ref().and_then(|sprite| sprite.path.as_ref()),
+            SPRITE,
+        );
+        if let Some(mascots) = &a.section_mascots {
+            for path in mascots.values() {
+                push_ref(&mut out, Some(path), SPRITE);
+            }
+        }
+        if let Some(icons) = &a.nav_icons {
+            for path in icons.values() {
+                push_ref(&mut out, Some(path), SPRITE);
+            }
+        }
     }
     out
 }
@@ -2435,7 +2512,8 @@ mod tests {
                 "desktop_v2": {
                     "typography": {"font_regular": "fonts/ui.ttf"},
                     "window_background": {"image": {"path": "bg.jpg"}},
-                    "assets": {"app_logo_override": "sprites/logo.png"},
+                    "assets": {"app_logo_override": "sprites/logo.png",
+                               "nav_icons": {"download": "sprites/nav.png", "bogus": "sprites/nav.png"}},
                     "surfaces": {"card": {"frame_9slice": {"path": "sprites/frame.png", "insets": [1,2,3,4]}}}
                 }
             }"##,
@@ -2444,9 +2522,17 @@ mod tests {
                 "assets/bg.jpg",
                 "assets/sprites/logo.png",
                 "assets/sprites/frame.png",
+                "assets/sprites/nav.png",
             ],
         );
         let l = load_in(&dir, "pack:skin").unwrap();
+        let v2 = l.theme.desktop_v2.as_ref().unwrap();
+        let nav = v2.assets.as_ref().unwrap().nav_icons.as_ref().unwrap();
+        assert!(nav.contains_key("download"));
+        assert!(!nav.contains_key("bogus"), "unknown keys are dropped by sanitize");
+        assert!(asset_refs(v2)
+            .iter()
+            .any(|(path, kinds)| path.as_str() == "sprites/nav.png" && *kinds == &["png"]));
         assert_eq!(
             l.source,
             ThemeSource::Package {

@@ -492,6 +492,16 @@ enum Page {
     Log,
 }
 
+/// Stable key for optional themed navigation icons.
+fn nav_icon_key(page: Page) -> &'static str {
+    match page {
+        Page::Download => "download",
+        Page::Settings => "settings",
+        Page::Subs => "subs",
+        Page::Log => "log",
+    }
+}
+
 enum Event {
     /// от рабочих нитей очереди (vgd::queue)
     Queue(QEvent),
@@ -2077,8 +2087,10 @@ impl App {
         if lay.header == 2 {
             return;
         }
-        if let Some(logo) = &self.logo {
-            ui.add(egui::Image::new(logo).fit_to_exact_size(Vec2::splat(size)));
+        if !ui_kit::paint_theme_logo(ui, size) {
+            if let Some(logo) = &self.logo {
+                ui.add(egui::Image::new(logo).fit_to_exact_size(Vec2::splat(size)));
+            }
         }
         if lay.header == 1 {
             let t = RichText::new(if two_lines {
@@ -2118,7 +2130,7 @@ downloader"
             ui.add_space(gap);
             ui.spacing_mut().item_spacing.x = 4.0;
             for ((page, icon, label, badge), w) in pages.into_iter().zip(widths) {
-                if nav_row(ui, icon, label, self.page == page, badge, w, lay.nav_labels).clicked() {
+                if nav_row(ui, icon, nav_icon_key(page), label, self.page == page, badge, w, lay.nav_labels).clicked() {
                     self.page = page;
                 }
             }
@@ -2143,6 +2155,7 @@ downloader"
             }
             for (page, icon, label, badge) in self.nav_pages() {
                 let response = ui_kit::NavPillItem::new(icon, label, self.page == page)
+                    .nav_key(nav_icon_key(page))
                     .badge(badge)
                     .dot(page == Page::Settings && update_available)
                     .show(ui);
@@ -2165,6 +2178,7 @@ downloader"
     // ---------- скачать ----------
 
     fn ui_download(&mut self, ui: &mut egui::Ui) {
+        ui_kit::paint_home_corner_sprite(ui);
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().id_salt("download").auto_shrink([false, false]).show(ui, |ui| {
             centered(ui, |ui| {
@@ -2541,7 +2555,7 @@ downloader"
                         // В музыке — свои карточки: пресет и черновик пер-загрузки.
                         self.ui_music_opts(ui);
                     } else {
-                    card(ui, |ui| {
+                    grouped_card(ui, "video_capture_options", tr("фрагмент и звук", "clip and audio"), |ui| {
                         row(ui, tr("фрагмент", "clip"), tr("скачать только часть видео: время «с» и «до» — 1:30, 01:02:03 или секунды. пустое поле — с начала / до конца. края режутся точно по кадру.", "download a clip: enter start and end times like 1:30, 01:02:03, or seconds. leave either blank to use the start or end of the video. cuts are frame-accurate."), |ui| {
                             ui_kit::CompactInput::new(
                                 egui::Id::unique("next-opt-to"),
@@ -2605,7 +2619,7 @@ downloader"
                         .filter(|d| !d.eq_ignore_ascii_case(&current) && Path::new(d.as_str()).is_dir())
                         .cloned()
                         .collect();
-                    ui_kit::SettingCard::show(ui, |ui| {
+                    let folders = |ui: &mut egui::Ui| {
                         for d in std::iter::once(&current).chain(recent.iter()) {
                             let is_current = *d == current;
                             ui.allocate_ui_with_layout(
@@ -2648,7 +2662,12 @@ downloader"
                                 }
                             },
                         );
-                    });
+                    };
+                    if let Some(frame) = ui_kit::SectionFrame::load("download_folders") {
+                        frame.show(ui, tr("папки загрузок", "download folders"), folders);
+                    } else {
+                        ui_kit::SettingCard::show(ui, folders);
+                    }
                     if let Some(d) = pick {
                         self.set_out_dir(d);
                         self.show_folders = false;
@@ -2659,44 +2678,26 @@ downloader"
                     }
                 }
 
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("очередь", "queue")).size(14.0).color(pal().text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.q.jobs.iter().any(|j| !matches!(j.state, State::Queued | State::Running))
-                            && link(ui, tr("убрать готовые", "clear done")).clicked()
-                        {
-                            self.clear_done();
+                let title = tr("очередь", "queue");
+                if let Some(frame) = ui_kit::SectionFrame::load("queue") {
+                    frame.show(ui, title, |ui| {
+                        if self.has_clearable_jobs() {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), ui_kit::Heights::current().small),
+                                Layout::right_to_left(Align::Center),
+                                |ui| self.queue_clear_action(ui),
+                            );
                         }
+                        self.ui_queue_items(ui, true);
                     });
-                });
-                ui.add_space(4.0);
-                if self.q.jobs.is_empty() {
-                    egui::Frame::new().stroke(Stroke::new(1.0, pal().outline)).corner_radius(rad(12)).inner_margin(margin(14.0, 14.0)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(tr("пусто — вставь ссылку выше или нажми «скачать» в браузере", "empty — paste a link above or click «download» in your browser")).size(12.0).color(pal().faint));
+                } else {
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).size(14.0).color(pal().text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.queue_clear_action(ui));
                     });
-                }
-                let mut actions = Vec::new();
-                let n = self.q.jobs.len();
-                let mut opts_changed = false;
-                for i in 0..n {
-                    job_card(ui, &self.q.jobs[i], i == 0, i + 1 == n, &mut actions);
-                    let j = &mut self.q.jobs[i];
-                    if self.edit_job == Some(j.id) && matches!(j.state, State::Queued | State::Paused) {
-                        ui.add_space(2.0);
-                        let music = vgd::music::is_music_url(&j.url);
-                        if opts_editor(ui, &self.s, &mut j.opts, music, false) {
-                            opts_changed = true;
-                        }
-                    }
-                    ui.add_space(6.0);
-                }
-                if opts_changed {
-                    self.sync_queue();
-                }
-                for a in actions {
-                    self.apply(a);
+                    ui.add_space(4.0);
+                    self.ui_queue_items(ui, false);
                 }
                 if !self.status.is_empty() {
                     ui.add_space(4.0);
@@ -2705,6 +2706,55 @@ downloader"
                 ui.add_space(16.0);
             });
         });
+    }
+
+    fn has_clearable_jobs(&self) -> bool {
+        self.q.jobs.iter().any(|job| !matches!(job.state, State::Queued | State::Running))
+    }
+
+    fn queue_clear_action(&mut self, ui: &mut egui::Ui) {
+        if self.has_clearable_jobs() && link(ui, tr("убрать готовые", "clear done")).clicked() {
+            self.clear_done();
+        }
+    }
+
+    fn ui_queue_items(&mut self, ui: &mut egui::Ui, framed: bool) {
+        if self.q.jobs.is_empty() {
+            let message = |ui: &mut egui::Ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(tr("пусто — вставь ссылку выше или нажми «скачать» в браузере", "empty — paste a link above or click «download» in your browser")).size(12.0).color(pal().faint));
+            };
+            if framed {
+                message(ui);
+            } else {
+                egui::Frame::new()
+                    .stroke(Stroke::new(1.0, pal().outline))
+                    .corner_radius(rad(12))
+                    .inner_margin(margin(14.0, 14.0))
+                    .show(ui, message);
+            }
+        }
+        let mut actions = Vec::new();
+        let n = self.q.jobs.len();
+        let mut opts_changed = false;
+        for i in 0..n {
+            job_card(ui, &self.q.jobs[i], i == 0, i + 1 == n, &mut actions);
+            let j = &mut self.q.jobs[i];
+            if self.edit_job == Some(j.id) && matches!(j.state, State::Queued | State::Paused) {
+                ui.add_space(2.0);
+                let music = vgd::music::is_music_url(&j.url);
+                if opts_editor(ui, &self.s, &mut j.opts, music, false) {
+                    opts_changed = true;
+                }
+            }
+            ui.add_space(6.0);
+        }
+        if opts_changed {
+            self.sync_queue();
+        }
+        for action in actions {
+            self.apply(action);
+        }
     }
 
     fn music_summary(&self) -> String {
@@ -2731,7 +2781,7 @@ downloader"
         let mut pick_music = false;
 
         // Карточка 1: формат файла, тексты песен, микс → треки.
-        card(ui, |ui| {
+        grouped_card(ui, "music_file_options", tr("аудиофайл", "audio file"), |ui| {
             row(ui, tr("формат файла", "file format"), tr("формат готового файла. «авто» — нативный поток источника без перекодирования; flac — честный lossless; mp3 320 и opus — если нужен маленький файл. набор зависит от пресета.", "\"auto\" keeps the source format without re-encoding. choose FLAC for lossless audio, or MP3 320 or opus for smaller files. available formats depend on your preset."), |ui| {
                 let opts: Vec<(MusicFileFormat, String)> = match preset {
                     MusicPreset::HiRes => vec![
@@ -2770,7 +2820,7 @@ downloader"
         // Карточка 2: если нет flac, проверка, структура папки, папка.
         let music_dir = draft.music_root(&self.s).display().to_string();
         let dir_label = short_dir(&music_dir);
-        card(ui, |ui| {
+        grouped_card(ui, "music_output_options", tr("качество и папка", "quality and folder"), |ui| {
             match preset {
                 MusicPreset::Medium => {
                     // В «средний» потери не ищутся: строка честно неактивна.
@@ -2936,50 +2986,57 @@ downloader"
                     .wrap(),
                 );
                 ui.add_space(dens(14.0));
-                if self.s.subscriptions.is_empty() {
-                    ui.label(RichText::new(tr("пока нет подписок", "no subscriptions")).size(12.0).color(pal().faint));
-                }
-                let mut remove = None;
-                let mut check = None;
-                for (i, sub) in self.s.subscriptions.iter_mut().enumerate() {
-                    egui::Frame::new().fill(pal().surface).corner_radius(rad(12)).inner_margin(Margin { left: 14, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let title = if sub.name.is_empty() { sub.url.clone() } else { sub.name.clone() };
-                            let w = ui.available_width() - 70.0;
-                            ui.allocate_ui(Vec2::new(w.max(60.0), 20.0), |ui| {
-                                ui.add(egui::Label::new(RichText::new(title).size(13.5).color(pal().text)).truncate()).on_hover_text(&sub.url);
+                let mut subscriptions = |ui: &mut egui::Ui| {
+                    if self.s.subscriptions.is_empty() {
+                        ui.label(RichText::new(tr("пока нет подписок", "no subscriptions")).size(12.0).color(pal().faint));
+                    }
+                    let mut remove = None;
+                    let mut check = None;
+                    for (i, sub) in self.s.subscriptions.iter_mut().enumerate() {
+                        egui::Frame::new().fill(pal().surface).corner_radius(rad(12)).inner_margin(Margin { left: 14, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let title = if sub.name.is_empty() { sub.url.clone() } else { sub.name.clone() };
+                                let w = ui.available_width() - 70.0;
+                                ui.allocate_ui(Vec2::new(w.max(60.0), 20.0), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(title).size(13.5).color(pal().text)).truncate()).on_hover_text(&sub.url);
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_button(ui, I_CLOSE, tr("удалить подписку", "unsubscribe")).clicked() {
+                                        remove = Some(i);
+                                    }
+                                    if icon_button(ui, I_RETRY, tr("проверить сейчас", "check now")).clicked() {
+                                        check = Some(i);
+                                    }
+                                });
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(ui, I_CLOSE, tr("удалить подписку", "unsubscribe")).clicked() {
-                                    remove = Some(i);
-                                }
-                                if icon_button(ui, I_RETRY, tr("проверить сейчас", "check now")).clicked() {
-                                    check = Some(i);
-                                }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(ago(sub.last_check)).size(11.5).color(pal().faint));
+                                ui.add_space(10.0);
+                                toggle(ui, &mut sub.audio_only);
+                                ui.label(RichText::new(tr("только звук", "audio only")).size(11.5).color(pal().muted));
+                                ui.add_space(10.0);
+                                ui.label(RichText::new(tr("не старше", "max age")).size(11.5).color(pal().muted));
+                                let opts: Vec<(u32, String)> = [0u32, 7, 30, 90].iter().map(|d| (*d, if *d == 0 { tr("всё", "any").into() } else { tr_format!("{d} дн", "{d} days", d = d) })).collect();
+                                segmented(ui, &mut sub.max_age_days, &opts);
                             });
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(ago(sub.last_check)).size(11.5).color(pal().faint));
-                            ui.add_space(10.0);
-                            toggle(ui, &mut sub.audio_only);
-                            ui.label(RichText::new(tr("только звук", "audio only")).size(11.5).color(pal().muted));
-                            ui.add_space(10.0);
-                            ui.label(RichText::new(tr("не старше", "max age")).size(11.5).color(pal().muted));
-                            let opts: Vec<(u32, String)> = [0u32, 7, 30, 90].iter().map(|d| (*d, if *d == 0 { tr("всё", "any").into() } else { tr_format!("{d} дн", "{d} days", d = d) })).collect();
-                            segmented(ui, &mut sub.max_age_days, &opts);
-                        });
-                    });
-                    ui.add_space(6.0);
-                }
-                if let Some(i) = remove {
-                    self.s.subscriptions.remove(i);
-                }
-                if let Some(i) = check {
-                    self.check_subs(Some(i));
+                        ui.add_space(6.0);
+                    }
+                    if let Some(i) = remove {
+                        self.s.subscriptions.remove(i);
+                    }
+                    if let Some(i) = check {
+                        self.check_subs(Some(i));
+                    }
+                };
+                if let Some(frame) = ui_kit::SectionFrame::load("subscriptions") {
+                    frame.show(ui, tr("каналы и плейлисты", "channels and playlists"), subscriptions);
+                } else {
+                    subscriptions(ui);
                 }
                 ui.add_space(12.0);
-                card(ui, |ui| {
+                grouped_card(ui, "subscription_checks", tr("проверка подписок", "subscription checks"), |ui| {
                     row(ui, tr("проверять при запуске программы", "check on startup"), "", |ui| {
                         toggle(ui, &mut self.s.subs_on_start);
                     });
@@ -3193,209 +3250,218 @@ downloader"
                 self.log_cache_key = None;
             }
 
-            if self.log.is_empty() {
-                let height = dens(52.0);
-                let (outer_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-                let mut outer_ui = ui.new_child(egui::UiBuilder::new().max_rect(outer_rect));
-                egui::Frame::new()
-                    .fill(pal().surface)
-                    .corner_radius(rad(12))
-                    .inner_margin(Margin::symmetric(16, 0))
-                    .show(&mut outer_ui, |ui| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), height),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.label(ui_kit::caption(
-                                    tr("пока пусто — здесь появятся события и ошибки загрузки", "nothing yet — download activity and errors will show up here"),
-                                    ui_kit::CaptionTone::Muted,
-                                ));
-                            },
-                        );
-                    });
-                return;
-            }
-
-            let header_h = dens(36.0);
-            let divider_h = dens(1.0);
-            let max_content_h =
-                (ui.available_height() - spacing.xl - header_h - divider_h).max(dens(80.0));
-            let row_h = ui.fonts_mut(|fonts| fonts.row_height(&FontId::monospace(12.0)));
-            let content_h = if found == 0 {
-                dens(80.0)
-            } else {
-                (found as f32 * (row_h + ui.spacing().item_spacing.y) + dens(28.0))
-                    .clamp(dens(80.0), max_content_h)
-            };
-            let total_h = header_h + divider_h + content_h;
-            let (outer_rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), total_h), Sense::hover());
-            let mut outer_ui = ui.new_child(egui::UiBuilder::new().max_rect(outer_rect));
-            egui::Frame::new()
-                .fill(pal().surface)
-                .stroke(Stroke::new(1.0, pal().divider))
-                .corner_radius(rad(12))
-                .inner_margin(Margin::ZERO)
-                .show(&mut outer_ui, |ui| {
+            let frame = ui_kit::SectionFrame::load("log");
+            let framed = frame.is_some();
+            let mut contents = |ui: &mut egui::Ui| {
+                if self.log.is_empty() {
+                    let height = dens(52.0);
+                    let (outer_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+                    let mut outer_ui = ui.new_child(egui::UiBuilder::new().max_rect(outer_rect));
                     egui::Frame::new()
-                        .inner_margin(Margin::symmetric(14, 0))
-                        .show(ui, |ui| {
+                        .fill(pal().surface)
+                        .corner_radius(rad(12))
+                        .inner_margin(Margin::symmetric(16, 0))
+                        .show(&mut outer_ui, |ui| {
                             ui.allocate_ui_with_layout(
-                                Vec2::new(ui.available_width(), header_h),
+                                Vec2::new(ui.available_width(), height),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
-                                    let count = if query.is_empty() {
-                                        tr_format!("строк: {}", "lines: {}", found)
-                                    } else {
-                                        tr_format!("найдено: {}", "found: {}", found)
-                                    };
-                                    ui.label(
-                                        ui_kit::caption(count, ui_kit::CaptionTone::Muted).color(
-                                            if found > 0 { pal().muted } else { pal().warn },
-                                        ),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = spacing.sm;
-                                        if small_pill(ui, tr("очистить", "clear")).clicked() {
-                                            self.log.clear();
-                                            self.log_cache_text.clear();
-                                            self.log_cache_job =
-                                                Arc::new(egui::text::LayoutJob::default());
-                                            self.log_cache_key = None;
-                                            self.log_stick = true;
-                                            egui::text_edit::TextEditState::default()
-                                                .store(ui.ctx(), log_id);
-                                        }
-                                        // С выделением копируется выделенное, без — весь видимый журнал.
-                                        if small_pill(ui, tr("копировать", "copy")).clicked() {
-                                            let selected = egui::text_edit::TextEditState::load(
-                                                ui.ctx(),
-                                                log_id,
-                                            )
-                                            .and_then(|st| st.cursor.char_range())
-                                            .and_then(|r| selected_text(&self.log_cache_text, &r));
-                                            match selected {
-                                                Some(t) => {
-                                                    ui.ctx().copy_text(t);
-                                                    self.status = tr("скопировано выделенное", "selection copied").into();
-                                                }
-                                                None => {
-                                                    let lines: Vec<&str> = self
-                                                        .log
-                                                        .iter()
-                                                        .filter(|l| {
-                                                            query.is_empty()
-                                                                || l.to_lowercase().contains(&query)
-                                                        })
-                                                        .map(String::as_str)
-                                                        .collect();
-                                                    ui.ctx().copy_text(lines.join("\n"));
-                                                    self.status = tr("скопировано", "copied").into();
-                                                }
-                                            }
-                                        }
-                                    });
+                                    ui.label(ui_kit::caption(
+                                        tr("пока пусто — здесь появятся события и ошибки загрузки", "nothing yet — download activity and errors will show up here"),
+                                        ui_kit::CaptionTone::Muted,
+                                    ));
                                 },
                             );
                         });
-                    ui_kit::SettingCard::divider(ui);
-                    let (content_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), content_h),
-                        Sense::hover(),
-                    );
-                    let mut content_ui =
-                        ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
-                    egui::Frame::new()
-                        .inner_margin(14)
-                        .show(&mut content_ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            if found == 0 {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("log")
-                                    .auto_shrink([false, false])
-                                    .stick_to_bottom(true)
-                                    .show(ui, |ui| {
-                                        ui.label(ui_kit::caption(
-                                            tr("ничего не найдено", "no matches"),
-                                            ui_kit::CaptionTone::Muted,
-                                        ));
-                                    });
-                            } else {
-                                // Кэш текста и раскраски: пересборка только при новых строках,
-                                // смене запроса или ширины области.
-                                let width = ui.available_width();
-                                let key = (self.log.len(), query.clone(), width.to_bits());
-                                if self.log_cache_key.as_ref() != Some(&key) {
-                                    let lines: Vec<&str> = self
-                                        .log
-                                        .iter()
-                                        .filter(|l| {
-                                            query.is_empty() || l.to_lowercase().contains(&query)
-                                        })
-                                        .map(String::as_str)
-                                        .collect();
-                                    let job = build_cache(&lines, &query);
-                                    self.log_cache_text = job.text.clone();
-                                    self.log_cache_job = Arc::new(job);
-                                    self.log_cache_key = Some(key);
-                                }
-                                // Автоскролл вниз — только пока пользователь не выделил текст,
-                                // не зажал ЛКМ и сам не отмотал журнал вверх от дна.
-                                let pointer_down = ui.input(|i| i.pointer.primary_down());
-                                let has_selection =
-                                    egui::text_edit::TextEditState::load(ui.ctx(), log_id)
-                                        .and_then(|st| st.cursor.char_range())
-                                        .is_some_and(|r| r.primary.index != r.secondary.index);
-                                let stick = self.log_stick && !pointer_down && !has_selection;
-                                let text_slice: &str = &self.log_cache_text;
-                                let job = self.log_cache_job.clone();
-                                let out = egui::ScrollArea::vertical()
-                                    .id_salt("log")
-                                    .auto_shrink([false, false])
-                                    .stick_to_bottom(stick)
-                                    .show(ui, |ui| {
-                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                            ui.set_min_size(ui.available_size());
-                                            ui.set_width(ui.available_width());
-                                            let mut slice: &str = text_slice;
-                                            let mut layouter = |ui: &egui::Ui,
-                                                                _buf: &dyn egui::TextBuffer,
-                                                                wrap_width: f32| {
-                                                let mut j = (*job).clone();
-                                                j.wrap.max_width = wrap_width;
-                                                ui.fonts_mut(|f| f.layout_job(j))
-                                            };
-                                            ui.add(
-                                                egui::TextEdit::multiline(&mut slice)
-                                                    .id(log_id)
-                                                    .interactive(true)
-                                                    .frame(egui::Frame::NONE)
-                                                    .margin(Margin::ZERO)
-                                                    .desired_width(ui.available_width())
-                                                    .desired_rows(1)
-                                                    .layouter(&mut layouter),
-                                            );
+                    return;
+                }
+
+                let header_h = dens(36.0);
+                let divider_h = dens(1.0);
+                let max_content_h =
+                    (ui.available_height() - spacing.xl - header_h - divider_h).max(dens(80.0));
+                let row_h = ui.fonts_mut(|fonts| fonts.row_height(&FontId::monospace(12.0)));
+                let content_h = if found == 0 {
+                    dens(80.0)
+                } else {
+                    (found as f32 * (row_h + ui.spacing().item_spacing.y) + dens(28.0))
+                        .clamp(dens(80.0), max_content_h)
+                };
+                let total_h = header_h + divider_h + content_h;
+                let (outer_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), total_h), Sense::hover());
+                let mut outer_ui = ui.new_child(egui::UiBuilder::new().max_rect(outer_rect));
+                egui::Frame::new()
+                    .fill(pal().surface)
+                    .stroke(if framed { Stroke::NONE } else { Stroke::new(1.0, pal().divider) })
+                    .corner_radius(rad(12))
+                    .inner_margin(Margin::ZERO)
+                    .show(&mut outer_ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(Margin::symmetric(14, 0))
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(ui.available_width(), header_h),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        let count = if query.is_empty() {
+                                            tr_format!("строк: {}", "lines: {}", found)
+                                        } else {
+                                            tr_format!("найдено: {}", "found: {}", found)
+                                        };
+                                        ui.label(
+                                            ui_kit::caption(count, ui_kit::CaptionTone::Muted).color(
+                                                if found > 0 { pal().muted } else { pal().warn },
+                                            ),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.spacing_mut().item_spacing.x = spacing.sm;
+                                            if small_pill(ui, tr("очистить", "clear")).clicked() {
+                                                self.log.clear();
+                                                self.log_cache_text.clear();
+                                                self.log_cache_job =
+                                                    Arc::new(egui::text::LayoutJob::default());
+                                                self.log_cache_key = None;
+                                                self.log_stick = true;
+                                                egui::text_edit::TextEditState::default()
+                                                    .store(ui.ctx(), log_id);
+                                            }
+                                            // С выделением копируется выделенное, без — весь видимый журнал.
+                                            if small_pill(ui, tr("копировать", "copy")).clicked() {
+                                                let selected = egui::text_edit::TextEditState::load(
+                                                    ui.ctx(),
+                                                    log_id,
+                                                )
+                                                .and_then(|st| st.cursor.char_range())
+                                                .and_then(|r| selected_text(&self.log_cache_text, &r));
+                                                match selected {
+                                                    Some(t) => {
+                                                        ui.ctx().copy_text(t);
+                                                        self.status = tr("скопировано выделенное", "selection copied").into();
+                                                    }
+                                                    None => {
+                                                        let lines: Vec<&str> = self
+                                                            .log
+                                                            .iter()
+                                                            .filter(|l| {
+                                                                query.is_empty()
+                                                                    || l.to_lowercase().contains(&query)
+                                                            })
+                                                            .map(String::as_str)
+                                                            .collect();
+                                                        ui.ctx().copy_text(lines.join("\n"));
+                                                        self.status = tr("скопировано", "copied").into();
+                                                    }
+                                                }
+                                            }
                                         });
-                                    });
-                                // Состояние «у дна» на следующий кадр: новые фоновые строки
-                                // не должны сдёргивать экран, пока идёт выделение/чтение вверх.
-                                let st = &out.state;
-                                let viewport_h = out.inner_rect.height();
-                                let at_bottom = out.content_size.y <= viewport_h
-                                    || ((out.content_size.y - viewport_h).max(0.0)
-                                        - st.clamped_offset().y)
-                                        .abs()
-                                        < 2.0;
-                                let sel_after =
-                                    egui::text_edit::TextEditState::load(ui.ctx(), log_id)
-                                        .and_then(|s| s.cursor.char_range())
-                                        .is_some_and(|r| r.primary.index != r.secondary.index);
-                                let down_after = ui.input(|i| i.pointer.primary_down());
-                                self.log_stick = at_bottom && !sel_after && !down_after;
-                            }
-                        });
-                });
+                                    },
+                                );
+                            });
+                        ui_kit::SettingCard::divider(ui);
+                        let (content_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), content_h),
+                            Sense::hover(),
+                        );
+                        let mut content_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+                        egui::Frame::new()
+                            .inner_margin(14)
+                            .show(&mut content_ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                if found == 0 {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("log")
+                                        .auto_shrink([false, false])
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.label(ui_kit::caption(
+                                                tr("ничего не найдено", "no matches"),
+                                                ui_kit::CaptionTone::Muted,
+                                            ));
+                                        });
+                                } else {
+                                    // Кэш текста и раскраски: пересборка только при новых строках,
+                                    // смене запроса или ширины области.
+                                    let width = ui.available_width();
+                                    let key = (self.log.len(), query.clone(), width.to_bits());
+                                    if self.log_cache_key.as_ref() != Some(&key) {
+                                        let lines: Vec<&str> = self
+                                            .log
+                                            .iter()
+                                            .filter(|l| {
+                                                query.is_empty() || l.to_lowercase().contains(&query)
+                                            })
+                                            .map(String::as_str)
+                                            .collect();
+                                        let job = build_cache(&lines, &query);
+                                        self.log_cache_text = job.text.clone();
+                                        self.log_cache_job = Arc::new(job);
+                                        self.log_cache_key = Some(key);
+                                    }
+                                    // Автоскролл вниз — только пока пользователь не выделил текст,
+                                    // не зажал ЛКМ и сам не отмотал журнал вверх от дна.
+                                    let pointer_down = ui.input(|i| i.pointer.primary_down());
+                                    let has_selection =
+                                        egui::text_edit::TextEditState::load(ui.ctx(), log_id)
+                                            .and_then(|st| st.cursor.char_range())
+                                            .is_some_and(|r| r.primary.index != r.secondary.index);
+                                    let stick = self.log_stick && !pointer_down && !has_selection;
+                                    let text_slice: &str = &self.log_cache_text;
+                                    let job = self.log_cache_job.clone();
+                                    let out = egui::ScrollArea::vertical()
+                                        .id_salt("log")
+                                        .auto_shrink([false, false])
+                                        .stick_to_bottom(stick)
+                                        .show(ui, |ui| {
+                                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                                ui.set_min_size(ui.available_size());
+                                                ui.set_width(ui.available_width());
+                                                let mut slice: &str = text_slice;
+                                                let mut layouter = |ui: &egui::Ui,
+                                                                    _buf: &dyn egui::TextBuffer,
+                                                                    wrap_width: f32| {
+                                                    let mut j = (*job).clone();
+                                                    j.wrap.max_width = wrap_width;
+                                                    ui.fonts_mut(|f| f.layout_job(j))
+                                                };
+                                                ui.add(
+                                                    egui::TextEdit::multiline(&mut slice)
+                                                        .id(log_id)
+                                                        .interactive(true)
+                                                        .frame(egui::Frame::NONE)
+                                                        .margin(Margin::ZERO)
+                                                        .desired_width(ui.available_width())
+                                                        .desired_rows(1)
+                                                        .layouter(&mut layouter),
+                                                );
+                                            });
+                                        });
+                                    // Состояние «у дна» на следующий кадр: новые фоновые строки
+                                    // не должны сдёргивать экран, пока идёт выделение/чтение вверх.
+                                    let st = &out.state;
+                                    let viewport_h = out.inner_rect.height();
+                                    let at_bottom = out.content_size.y <= viewport_h
+                                        || ((out.content_size.y - viewport_h).max(0.0)
+                                            - st.clamped_offset().y)
+                                            .abs()
+                                            < 2.0;
+                                    let sel_after =
+                                        egui::text_edit::TextEditState::load(ui.ctx(), log_id)
+                                            .and_then(|s| s.cursor.char_range())
+                                            .is_some_and(|r| r.primary.index != r.secondary.index);
+                                    let down_after = ui.input(|i| i.pointer.primary_down());
+                                    self.log_stick = at_bottom && !sel_after && !down_after;
+                                }
+                            });
+                    });
+            };
+            if let Some(frame) = frame {
+                frame.show(ui, tr("события загрузки", "download activity"), contents);
+            } else {
+                contents(ui);
+            }
         });
     }
 
@@ -4141,6 +4207,14 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui_kit::legacy_card(ui, add);
 }
 
+fn grouped_card(ui: &mut egui::Ui, id: &str, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    if let Some(frame) = ui_kit::SectionFrame::load(id) {
+        frame.show(ui, title, add);
+    } else {
+        card(ui, add);
+    }
+}
+
 fn divider(ui: &mut egui::Ui) {
     ui_kit::SettingCard::divider(ui);
 }
@@ -4356,6 +4430,7 @@ fn nav_row_width(ui: &egui::Ui, label: &str, labels: bool, font: &FontId) -> f32
 fn nav_row(
     ui: &mut egui::Ui,
     icon: char,
+    nav_key: &str,
     label: &str,
     selected: bool,
     badge: Option<usize>,
@@ -4381,14 +4456,17 @@ fn nav_row(
         pal().muted
     };
     let ifont = FontId::new(16.0, icons());
+    let icon_center = if labels {
+        egui::pos2(rect.left() + 20.0, rect.center().y + 1.0)
+    } else {
+        rect.center() + Vec2::new(0.0, 1.0)
+    };
+    let icon_rect = egui::Rect::from_center_size(icon_center, Vec2::splat(dens(18.0)));
+    let painted = ui_kit::paint_nav_icon(ui, nav_key, icon_rect, fg);
     if labels {
-        p.text(
-            egui::pos2(rect.left() + 20.0, rect.center().y + 1.0),
-            Align2::CENTER_CENTER,
-            glyph(icon),
-            ifont,
-            fg,
-        );
+        if !painted {
+            p.text(icon_center, Align2::CENTER_CENTER, glyph(icon), ifont, fg);
+        }
         p.text(
             egui::pos2(rect.left() + 36.0, rect.center().y),
             Align2::LEFT_CENTER,
@@ -4396,14 +4474,8 @@ fn nav_row(
             FontId::monospace(12.0),
             fg,
         );
-    } else {
-        p.text(
-            rect.center() + Vec2::new(0.0, 1.0),
-            Align2::CENTER_CENTER,
-            glyph(icon),
-            ifont,
-            fg,
-        );
+    } else if !painted {
+        p.text(icon_center, Align2::CENTER_CENTER, glyph(icon), ifont, fg);
     }
     if let Some(n) = badge {
         let c = if labels {
@@ -4473,7 +4545,7 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
         ..Default::default()
     });
     let cur = s.for_job(o);
-    card(ui, |ui| {
+    let rows = |ui: &mut egui::Ui| {
         if !s.presets.is_empty() {
             row(ui, tr("пресет", "preset"), tr("набор настроек, сохранённый в «настройки → пресеты». «обычные» — текущие настройки программы.", "a settings set saved in «settings → presets». «general» — the app's current settings."), |ui| {
                 let mut opts = vec![(String::new(), tr("обычные", "general").to_string())];
@@ -4624,7 +4696,12 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
             );
             ui.add_space(4.0);
         }
-    });
+    };
+    if next {
+        grouped_card(ui, "video_output_options", tr("качество и сохранение", "quality and saving"), rows);
+    } else {
+        card(ui, rows);
+    }
     changed
 }
 
@@ -5098,12 +5175,6 @@ fn setup_fonts(ctx: &egui::Context, t: &Theme, custom_regular: Option<&[u8]>, cu
     let mono = files
         .iter()
         .find_map(|f| std::fs::read(dir.join(f)).ok().map(|b| (*f, b)));
-    if let Some(bytes) = custom_regular {
-        fonts.font_data.insert("theme_regular".into(), data(bytes.to_vec(), scale));
-        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts.families.entry(fam).or_default().insert(0, "theme_regular".into());
-        }
-    }
     if let Some((_, bytes)) = &mono {
         fonts
             .font_data
@@ -5114,6 +5185,12 @@ fn setup_fonts(ctx: &egui::Context, t: &Theme, custom_regular: Option<&[u8]>, cu
                 .entry(fam)
                 .or_default()
                 .insert(0, "mono".into());
+        }
+    }
+    if let Some(bytes) = custom_regular {
+        fonts.font_data.insert("theme_regular".into(), data(bytes.to_vec(), scale));
+        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().insert(0, "theme_regular".into());
         }
     }
     // Отдельный полужирный вариант: заголовки, названия источников и цифры бейджей.
@@ -5503,6 +5580,24 @@ mod theme_v2_screen_tests {
         out
     }
 
+    fn assert_sprite_uv(output: &egui::FullOutput, slot: &str) {
+        let id = with_theme_resources(|r| r.texture(slot).expect(slot).id());
+        let mesh = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == id => Some(mesh),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{slot} sprite was not painted"));
+        let uv: Vec<_> = mesh.vertices.iter().map(|vertex| vertex.uv).collect();
+        assert_eq!(
+            uv,
+            [egui::Pos2::ZERO, egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0), egui::pos2(1.0, 1.0)],
+            "{slot} must sample the full texture"
+        );
+    }
+
     fn font_definition(ctx: &egui::Context, name: &str) -> Option<Vec<u8>> {
         ctx.fonts(|fonts| {
             fonts
@@ -5511,6 +5606,113 @@ mod theme_v2_screen_tests {
                 .get(name)
                 .map(|font| font.bytes().to_vec())
         })
+    }
+
+    #[test]
+    fn theme_v2_friend_package_perches_on_measured_frame_and_limits_home_sprite() {
+        let _root = profile_root();
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/sample-themes");
+        let loaded = theme::load_in(&sample, "pack:deltarune_friend").unwrap();
+        let ctx = egui::Context::default();
+        THEME_RESOURCES.with(|resources| resources.borrow_mut().apply(&ctx, &loaded, &sample, 1)).unwrap();
+        PAL.with(|p| p.set(Pal::of(&loaded.theme)));
+        ACTIVE_DESKTOP_V2.with(|active| *active.borrow_mut() = loaded.theme.desktop_v2.clone());
+
+        assert!(ui_kit::nav_icon_texture("download").is_some(), "nav icon must load");
+        assert!(ui_kit::nav_icon_texture("log").is_some(), "nav icon must load");
+        assert!(ui_kit::nav_icon_texture("missing").is_none());
+
+        let mesh_bounds = |output: &egui::FullOutput, slot: &str| {
+            let id = with_theme_resources(|r| r.texture(slot).expect(slot).id());
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == id => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+        };
+        let render_card = |size| {
+            run_frame(&ctx, size, Vec::new(), 0.0, |ctx| {
+                root_frame(ctx, size, |ui| {
+                    ui_kit::SettingCard::show_perched(ui, "title", "subtitle", |ui| {
+                        ui.label("source");
+                    });
+                });
+            })
+        };
+        let wide = screen(900.0, 800.0);
+        let card = render_card(wide);
+        let frame = mesh_bounds(&card, "frame_9slice").unwrap();
+        let kris = mesh_bounds(&card, "header_mascot").unwrap();
+        assert!(frame.height() < 100.0, "frame must fit measured content");
+        assert!((kris.bottom() - frame.top() - 3.0).abs() <= 1.0);
+        assert!(mesh_bounds(&card, "corner_ornament").unwrap().bottom() < frame.top());
+        assert!(mesh_bounds(&card, "divider_center_icon").unwrap().top() >= frame.bottom());
+        let narrow = render_card(screen(560.0, 800.0));
+        assert!(mesh_bounds(&narrow, "header_mascot").is_none());
+        assert!(mesh_bounds(&narrow, "corner_ornament").is_none());
+
+        let mut app = test_app(&ctx, loaded.theme, loaded.source);
+        let home = run_frame(&ctx, wide, Vec::new(), 1.0, |ctx| {
+            root_frame(ctx, wide, |ui| app.ui_download(ui));
+        });
+        let friend = mesh_bounds(&home, "home_corner_sprite").unwrap();
+        assert!(friend.center().x > wide.center().x && friend.center().y > wide.center().y);
+        let settings = run_frame(&ctx, wide, Vec::new(), 2.0, |ctx| {
+            root_frame(ctx, wide, |ui| app.ui_settings(ui));
+        });
+        assert!(mesh_bounds(&settings, "home_corner_sprite").is_none());
+    }
+
+    #[test]
+    fn theme_v2_section_frames_opt_in_and_keep_the_download_layout_in_bounds() {
+        let _root = profile_root();
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/sample-themes");
+        let loaded = theme::load_in(&sample, "pack:deltarune_friend").unwrap();
+        let ctx = egui::Context::default();
+        THEME_RESOURCES.with(|resources| resources.borrow_mut().apply(&ctx, &loaded, &sample, 1)).unwrap();
+        PAL.with(|p| p.set(Pal::of(&loaded.theme)));
+        ACTIVE_DESKTOP_V2.with(|active| *active.borrow_mut() = loaded.theme.desktop_v2.clone());
+
+        let cast = loaded.theme.desktop_v2.as_ref().unwrap()
+            .assets.as_ref().unwrap().section_mascots.as_ref().unwrap();
+        assert_eq!(cast.len(), 23);
+        for id in cast.keys() {
+            assert!(ui_kit::SectionFrame::load(id).is_some(), "{id} did not load");
+        }
+        assert!(ui_kit::SectionFrame::load("unconfigured").is_none());
+
+        let frame_id = with_theme_resources(|r| r.texture("section_frame").unwrap().id());
+        let file_mascot_id = with_theme_resources(|r| {
+            r.texture(&format!("section:{}", cast["music_file_options"].as_str())).unwrap().id()
+        });
+        let mut app = test_app(&ctx, loaded.theme, loaded.source);
+        app.s.main_mode = MainMode::Music;
+        app.show_opts = true;
+        for (width, show_mascot) in [(560.0, false), (1000.0, true)] {
+            let size = screen(width, 1200.0);
+            let output = run_frame(&ctx, size, Vec::new(), width as f64, |ctx| {
+                root_frame(ctx, size, |ui| app.ui_download(ui));
+            });
+            let mut frames = 0;
+            let mut mascot_visible = false;
+            for clipped in output.shapes {
+                if let egui::Shape::Mesh(mesh) = clipped.shape {
+                    if mesh.texture_id == frame_id {
+                        frames += 1;
+                        let bounds = mesh.calc_bounds();
+                        assert!(bounds.left() >= 0.0 && bounds.right() <= width, "{bounds:?}");
+                    }
+                    mascot_visible |= mesh.texture_id == file_mascot_id;
+                }
+            }
+            assert_eq!(frames, 3, "two music option groups and the queue");
+            assert_eq!(mascot_visible, show_mascot);
+        }
+        for key in ["", "pack:deltarune_castle_funk"] {
+            let loaded = theme::load_in(&sample, key).unwrap();
+            THEME_RESOURCES.with(|r| r.borrow_mut().apply(&ctx, &loaded, &sample, 2)).unwrap();
+            ACTIVE_DESKTOP_V2.with(|active| *active.borrow_mut() = loaded.theme.desktop_v2.clone());
+            assert!(ui_kit::SectionFrame::load("queue").is_none(), "{key} must keep its layout");
+        }
     }
 
     fn test_app(ctx: &egui::Context, theme: Theme, source: theme::ThemeSource) -> App {
@@ -5593,9 +5795,14 @@ mod theme_v2_screen_tests {
         theme.name = name.into();
         theme.desktop_v2 = Some(theme::DesktopThemeV2 {
             assets: Some(theme::Assets {
+                app_logo_override: Some(theme::AssetPath::new("mascot.png")),
                 header_mascot: Some(theme::AssetPath::new("mascot.png")),
                 corner_ornament: Some(theme::AssetPath::new("ornament.png")),
+                divider_center_icon: Some(theme::AssetPath::new("ornament.png")),
                 ..Default::default()
+            }),
+            dividers: Some(theme::Dividers {
+                divider_style: Some(theme::DividerStyle::Ornament),
             }),
             typography: with_font.then(|| theme::Typography {
                 font_regular: Some(theme::AssetPath::new("font.ttf")),
@@ -5640,6 +5847,11 @@ mod theme_v2_screen_tests {
         assert_eq!(first_texture.1, [4, 3]);
         assert_eq!(with_theme_resources(|r| r.fonts().0.map(|b| b.to_vec())), Some(font_a.clone()));
         assert_eq!(font_definition(&ctx, "theme_regular"), Some(font_a.clone()));
+        ctx.fonts(|fonts| {
+            for family in [FontFamily::Proportional, FontFamily::Monospace, bold()] {
+                assert_eq!(fonts.definitions().families[&family][0], "theme_regular");
+            }
+        });
 
         std::fs::write(package.join("assets/mascot.png"), png(7, 2, [0, 0, 255, 255])).unwrap();
         std::thread::sleep(Duration::from_millis(1100));
@@ -5708,7 +5920,7 @@ mod theme_v2_screen_tests {
         let narrow_screen = screen(560.0, 800.0);
         theme_assets::test_reset_texture_reads();
         let mut origin = egui::Pos2::ZERO;
-        run_frame(&ctx, narrow_screen, Vec::new(), 1.0, |ctx| {
+        let download = run_frame(&ctx, narrow_screen, Vec::new(), 1.0, |ctx| {
             root_frame(ctx, narrow_screen, |ui| {
                 origin = ui.min_rect().min;
                 app.ui_download(ui);
@@ -5719,14 +5931,17 @@ mod theme_v2_screen_tests {
         assert!((omnibox.top() - origin.y - 96.0).abs() < 0.5, "omnibox axis must stay at y=96, got {} from origin {}", omnibox.top() - origin.y, origin);
         assert!(narrow_screen.contains_rect(omnibox));
         assert!(theme_assets::test_texture_reads("header_mascot") > 0, "page header mascot must be wired");
+        assert_sprite_uv(&download, "header_mascot");
 
         theme_assets::test_reset_texture_reads();
         ui_kit::test_take_help_tips();
-        run_frame(&ctx, narrow_screen, Vec::new(), 1.1, |ctx| {
+        let settings = run_frame(&ctx, narrow_screen, Vec::new(), 1.1, |ctx| {
             root_frame(ctx, narrow_screen, |ui| app.ui_settings(ui));
         });
         assert!(theme_assets::test_texture_reads("header_mascot") > 0, "section header mascot must be wired");
         assert!(theme_assets::test_texture_reads("corner_ornament") > 0, "settings card ornament must be wired at 560");
+        assert_sprite_uv(&settings, "corner_ornament");
+        assert_sprite_uv(&settings, "divider_center_icon");
         let tips = ui_kit::test_take_help_tips();
         assert!(!tips.is_empty());
         for (rect, _) in &tips {
@@ -5749,6 +5964,11 @@ mod theme_v2_screen_tests {
         });
         assert_eq!(theme_assets::test_texture_reads("header_mascot"), 0, "mascot must give way on narrow screens");
         assert_eq!(theme_assets::test_texture_reads("corner_ornament"), 0, "ornament must give way on narrow screens");
+
+        let navbar = run_frame(&ctx, narrow_screen, Vec::new(), 1.25, |ctx| {
+            root_frame(ctx, narrow_screen, |ui| app.ui_navbar(ui));
+        });
+        assert_sprite_uv(&navbar, "app_logo_override");
 
         // Реальный многошаговый ввод мышью: наведение, нажатие, отпускание, уход.
         ui_kit::test_take_help_tips();

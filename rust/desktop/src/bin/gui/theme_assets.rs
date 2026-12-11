@@ -51,10 +51,12 @@ pub(crate) struct ThemeResources {
 }
 
 impl ThemeResources {
+    #[cfg(test)]
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
 
+    #[cfg(test)]
     pub(crate) fn source(&self) -> Option<&ThemeSource> {
         self.source.as_ref()
     }
@@ -97,6 +99,35 @@ impl ThemeResources {
             }
         }
         let mut paths: Vec<(&str, &AssetPath)> = Vec::new();
+        let mut section_assets: Vec<_> = v2.assets.as_ref()
+            .and_then(|assets| assets.section_mascots.as_ref())
+            .into_iter().flat_map(|mascots| mascots.values())
+            .collect();
+        section_assets.sort_unstable_by_key(|path| path.as_str());
+        section_assets.dedup_by_key(|path| path.as_str());
+        let section_paths: Vec<_> = section_assets.into_iter()
+            .map(|path| (format!("section:{}", path.as_str()), path))
+            .collect();
+        if !section_paths.is_empty() {
+            paths.extend(section_paths.iter().map(|(slot, path)| (slot.as_str(), *path)));
+            if let Some(path) = v2.surfaces.as_ref()
+                .and_then(|s| s.container.as_ref())
+                .and_then(|surface| surface.frame_9slice.as_ref())
+                .and_then(|slice| slice.path.as_ref())
+            {
+                paths.push(("section_frame", path));
+            }
+        }
+        let mut nav_assets: Vec<_> = v2.assets.as_ref()
+            .and_then(|assets| assets.nav_icons.as_ref())
+            .into_iter().flat_map(|icons| icons.values())
+            .collect();
+        nav_assets.sort_unstable_by_key(|path| path.as_str());
+        nav_assets.dedup_by_key(|path| path.as_str());
+        let nav_paths: Vec<_> = nav_assets.into_iter()
+            .map(|path| (format!("nav:{}", path.as_str()), path))
+            .collect();
+        paths.extend(nav_paths.iter().map(|(slot, path)| (slot.as_str(), *path)));
         if let Some(bg) = v2.window_background.as_ref().and_then(|b| b.image.as_ref()) {
             if let Some(path) = bg.path.as_ref() {
                 paths.push(("window_background", path));
@@ -108,6 +139,7 @@ impl ThemeResources {
                 ("header_mascot", assets.header_mascot.as_ref()),
                 ("corner_ornament", assets.corner_ornament.as_ref()),
                 ("divider_center_icon", assets.divider_center_icon.as_ref()),
+                ("home_corner_sprite", assets.home_corner_sprite.as_ref().and_then(|sprite| sprite.path.as_ref())),
             ] {
                 if let Some(path) = path {
                     paths.push((name, path));
@@ -132,7 +164,12 @@ impl ThemeResources {
         for (name, path) in paths {
             let bytes = theme::read_asset_in(root, &loaded.source, path)?;
             let (image, dimensions) = decode_image(&bytes)?;
-            if name == "frame_9slice" {
+            if name == "section_frame" {
+                let slice = v2.surfaces.as_ref().and_then(|s| s.container.as_ref())
+                    .and_then(|surface| surface.frame_9slice.as_ref())
+                    .ok_or_else(|| "invalid section frame selection".to_string())?;
+                check_slice_dimensions(slice, dimensions)?;
+            } else if name == "frame_9slice" {
                 let slice = v2
                     .surfaces
                     .iter()
@@ -141,11 +178,7 @@ impl ThemeResources {
                     .filter_map(|s| s.frame_9slice.as_ref())
                     .find(|s| s.path.as_ref() == Some(path))
                     .ok_or_else(|| "invalid nine-slice selection".to_string())?;
-                let [top, right, bottom, left] = slice.insets.unwrap_or([0; 4]);
-                if u64::from(left) + u64::from(right) > u64::from(dimensions[0])
-                    || u64::from(top) + u64::from(bottom) > u64::from(dimensions[1]) {
-                    return Err("nine-slice insets exceed image dimensions".into());
-                }
+                check_slice_dimensions(slice, dimensions)?;
             }
             let revision = hash_bytes(&bytes) ^ content_revision;
             let key = AssetKey {
@@ -202,6 +235,16 @@ impl ThemeResources {
     pub(crate) fn fonts(&self) -> (Option<&[u8]>, Option<&[u8]>) {
         (self.font_regular.as_deref(), self.font_bold.as_deref())
     }
+}
+
+fn check_slice_dimensions(slice: &theme::NineSlice, [width, height]: [u32; 2]) -> Result<(), String> {
+    let [top, right, bottom, left] = slice.insets.unwrap_or_default();
+    if u64::from(left) + u64::from(right) > u64::from(width)
+        || u64::from(top) + u64::from(bottom) > u64::from(height)
+    {
+        return Err("nine-slice insets exceed image dimensions".into());
+    }
+    Ok(())
 }
 
 /// Snap a themed position to the physical-pixel grid. Stock themes should not call this.
@@ -268,9 +311,21 @@ pub(crate) fn paint_nine_slice(
     scale: f32,
     enabled_snap: bool,
 ) {
+    let shape = nine_slice_shape(painter.ctx(), rect, texture, insets, scale, enabled_snap);
+    painter.add(shape);
+}
+
+pub(crate) fn nine_slice_shape(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    texture: &egui::TextureHandle,
+    insets: [u32; 4],
+    scale: f32,
+    enabled_snap: bool,
+) -> egui::Shape {
     let [top, right, bottom, left] = insets;
     let [sw, sh] = texture.size();
-    if sw == 0 || sh == 0 || !rect.is_positive() { return; }
+    if sw == 0 || sh == 0 || !rect.is_positive() { return egui::Shape::Noop; }
     let (mut l, mut r, mut t, mut b) = (left as f32 * scale, right as f32 * scale, top as f32 * scale, bottom as f32 * scale);
     let shrink_x = (rect.width() / (l + r).max(f32::EPSILON)).min(1.0);
     let shrink_y = (rect.height() / (t + b).max(f32::EPSILON)).min(1.0);
@@ -286,7 +341,7 @@ pub(crate) fn paint_nine_slice(
             let mut p = [egui::pos2(xs[x],ys[y]),egui::pos2(xs[x+1],ys[y]),egui::pos2(xs[x+1],ys[y+1]),egui::pos2(xs[x],ys[y+1])];
             if enabled_snap {
                 for point in &mut p {
-                    let scale = painter.ctx().pixels_per_point().max(f32::EPSILON);
+                    let scale = ctx.pixels_per_point().max(f32::EPSILON);
                     point.x = (point.x*scale).round()/scale;
                     point.y = (point.y*scale).round()/scale;
                 }
@@ -296,7 +351,7 @@ pub(crate) fn paint_nine_slice(
             mesh.add_triangle(i,i+1,i+2); mesh.add_triangle(i,i+2,i+3);
         }
     }
-    painter.add(egui::Shape::mesh(mesh));
+    egui::Shape::mesh(mesh)
 }
 
 /// Unicode casing for localized display labels only; never apply to stored values.

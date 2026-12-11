@@ -1,0 +1,131 @@
+{
+  "name": "deltarune — архив castle funk",
+  "radius": 0,
+  "font": "mono",
+  "icons": "symbols",
+  "bg": "#10111e",
+  "sidebar": "#151626",
+  "sidebar_line": "#35344f",
+  "surface": "#191a2d",
+  "surface_hi": "#272741",
+  "pill": "#272741",
+  "border": "#605c84",
+  "divider": "#35344f",
+  "outline": "#605c84",
+  "window": "#151626",
+  "field": "#10111e",
+  "selection": "#605c84",
+  "text": "#f4edff",
+  "text_hover": "#ffffff",
+  "muted": "#bab5d2",
+  "faint": "#9c97bb",
+  "accent": "#f1ca83",
+  "accent_hover": "#ffe4ac",
+  "on_accent": "#10111e",
+  "toggle_off": "#35344f",
+  "knob_off": "#9390c4",
+  "knob_on": "#10111e",
+  "track": "#35344f",
+  "ok": "#a6d9c2",
+  "ok_bg": "#272741",
+  "err": "#eba6b8",
+  "warn": "#f1ca83",
+  "warn_bg": "#272741",
+  "layout": {
+    "nav": "top",
+    "header": "logo",
+    "column": 720,
+    "cards": "fill",
+    "shadow": "none",
+    "buttons": "rect",
+    "button_radius": 0,
+    "field_radius": 0,
+    "bold_headings": true,
+    "caps": "lower"
+  },
+  "desktop_v2": {
+    "typography": {
+      "font_regular": "fonts/Determination-Regular.otf",
+      "font_scale": 1.08,
+      "pixel_snap": true,
+      "text_case": "lowercase"
+    },
+    "window_background": {
+      "image": {
+        "path": "art/dubplate.png",
+        "mode": "cover"
+      }
+    },
+    "topbar": {
+      "bg": "#151626",
+      "bottom_border": {
+        "width": 1,
+        "color": "#605c84"
+      }
+    },
+    "surfaces": {
+      "container": {
+        "corner_style": "pixel_stepped",
+        "frame_9slice": {
+          "path": "frames/sleeve.png",
+          "insets": [
+            7,
+            7,
+            7,
+            7
+          ],
+          "scale": 2.0
+        }
+      }
+    },
+    "rows": {
+      "row_style": "divided",
+      "row_gap": 1,
+      "padding": [
+        0,
+        2
+      ]
+    },
+    "dividers": {
+      "divider_style": "ornament"
+    },
+    "controls": {
+      "switch_style": "square",
+      "status_style": "text",
+      "status_palette": {
+        "ready": {
+          "fg": "#a6d9c2",
+          "bg": "#191a2d"
+        },
+        "neutral": {
+          "fg": "#9c97bb",
+          "bg": "#191a2d"
+        },
+        "warning": {
+          "fg": "#f1ca83",
+          "bg": "#191a2d"
+        },
+        "error": {
+          "fg": "#eba6b8",
+          "bg": "#191a2d"
+        }
+      },
+      "index_badge": {
+        "bg": "#272741",
+        "fg": "#bab5d2",
+        "radius": 0,
+        "border": {
+          "width": 1,
+          "color": "#35344f"
+        }
+      }
+    },
+    "assets": {
+      "texture_filter": "nearest",
+      "app_logo_override": "art/save-cue.png",
+      "header_mascot": "art/sweet.png",
+      "corner_ornament": "art/cd-bagel.png",
+      "divider_center_icon": "art/quiet-beat.png"
+    }
+  }
+}

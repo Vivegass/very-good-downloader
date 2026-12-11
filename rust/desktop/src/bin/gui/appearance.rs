@@ -52,7 +52,11 @@ fn fingerprint(root: &std::path::Path, loaded: &LoadedTheme) -> Result<u64, Stri
         if let Some(w) = &v2.window_background { refs.extend(w.image.iter().filter_map(|i| i.path.as_ref())); }
         if let Some(s) = &v2.surfaces { refs.extend([s.card.as_ref(), s.container.as_ref()].into_iter().flatten().filter_map(|x| x.frame_9slice.as_ref()).filter_map(|x| x.path.as_ref())); }
         if let Some(r) = &v2.rows { refs.extend(r.surface.iter().filter_map(|x| x.frame_9slice.as_ref()).filter_map(|x| x.path.as_ref())); }
-        if let Some(a) = &v2.assets { refs.extend([a.app_logo_override.as_ref(), a.header_mascot.as_ref(), a.corner_ornament.as_ref(), a.divider_center_icon.as_ref()].into_iter().flatten()); }
+        if let Some(a) = &v2.assets {
+            refs.extend([a.app_logo_override.as_ref(), a.header_mascot.as_ref(), a.corner_ornament.as_ref(), a.divider_center_icon.as_ref()].into_iter().flatten());
+            refs.extend(a.home_corner_sprite.iter().filter_map(|sprite| sprite.path.as_ref()));
+            refs.extend(a.section_mascots.iter().flat_map(|mascots| mascots.values()));
+        }
         for asset in refs { theme::read_asset_in(root, &loaded.source, asset)?.hash(&mut hasher); }
     }
     Ok(hasher.finish())
@@ -466,7 +470,17 @@ impl App {
         }
     }
 
-    pub(crate) fn ui_appearance(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn ui_appearance(
+        &mut self, ui: &mut egui::Ui, title: &str, frame: Option<ui_kit::SectionFrame>,
+    ) {
+        if let Some(frame) = frame {
+            frame.show(ui, title, |ui| self.ui_appearance_controls(ui, true));
+        } else {
+            self.ui_appearance_controls(ui, false);
+        }
+    }
+
+    fn ui_appearance_controls(&mut self, ui: &mut egui::Ui, framed: bool) {
         let ctx = ui.ctx().clone();
         if self.themes.dirty && !ctx.input(|i| i.pointer.any_down()) {
             self.flush_theme();
@@ -482,7 +496,7 @@ impl App {
             self.themes.name_edit = self.theme.name.clone();
         }
 
-        card(ui, |ui| {
+        let mut selector = |ui: &mut egui::Ui| {
             row(ui, tr("тема", "theme"), tr("встроенные темы не меняются. своя тема — файл в папке тем: им можно поделиться (кнопка «экспорт») или взять чужой («импорт»).", "built-in themes can't be edited. a custom theme — a file in the themes folder: share yours (click «export») or add someone else's (click «import»)."), |ui| {
                 let mut pick: Option<LoadedTheme> = None;
                 let r = egui::ComboBox::from_id_salt("theme_pick")
@@ -551,7 +565,12 @@ impl App {
                     }
                 }
             });
-        });
+        };
+        if framed {
+            selector(ui);
+        } else {
+            card(ui, selector);
+        }
 
         for e in &self.themes.errors {
             ui.add_space(4.0);

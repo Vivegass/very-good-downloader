@@ -608,7 +608,11 @@ impl Switch {
 
 pub(crate) fn themed_toggle(ui: &mut egui::Ui, value: &mut bool, style: vgd::theme::SwitchStyle) -> bool {
     let m3 = matches!(style, vgd::theme::SwitchStyle::M3Pill | vgd::theme::SwitchStyle::IosSmooth);
-    let size = if m3 { Vec2::new(44.0, 26.0) } else { Vec2::new(36.0, 20.0) };
+    let size = match style {
+        vgd::theme::SwitchStyle::PixelCapsule => Vec2::new(44.0, 22.0),
+        vgd::theme::SwitchStyle::Square => Vec2::new(36.0, 20.0),
+        _ => Vec2::new(44.0, 26.0),
+    };
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let t = ui.ctx().animate_bool(response.id, *value);
@@ -616,20 +620,42 @@ pub(crate) fn themed_toggle(ui: &mut egui::Ui, value: &mut bool, style: vgd::the
     let opacity = ui.opacity();
     let painter = ui.painter();
     let radius = if matches!(style, vgd::theme::SwitchStyle::Square) { 2.0 } else { size.y * 0.5 };
-    painter.rect_filled(rect, radius, p.toggle_off.lerp_to_gamma(p.accent, t).gamma_multiply(opacity));
-    if matches!(style, vgd::theme::SwitchStyle::PixelCapsule | vgd::theme::SwitchStyle::Square) {
-        painter.rect_stroke(rect, radius, Stroke::new(1.0, p.outline.gamma_multiply(opacity)), StrokeKind::Inside);
-    } else if t < 1.0 {
-        painter.rect_stroke(rect, radius, Stroke::new(2.0, p.knob_off.gamma_multiply((1.0 - t) * opacity)), StrokeKind::Inside);
-    }
+    let track = p.toggle_off.lerp_to_gamma(p.accent, t).gamma_multiply(opacity);
+    let thumb = p.knob_off.lerp_to_gamma(p.knob_on, t).gamma_multiply(opacity);
     let x = egui::lerp(rect.left() + size.y * 0.5..=rect.right() - size.y * 0.5, t);
-    let thumb_radius = if m3 { egui::lerp(6.0..=9.0, t) } else { 7.0 };
     let center = egui::pos2(x, rect.center().y);
-    if m3 {
-        painter.circle_filled(center + egui::vec2(0.0, 1.0), thumb_radius + 1.0, Color32::BLACK.gamma_multiply(0.22 * opacity));
+    if style == vgd::theme::SwitchStyle::PixelCapsule {
+        paint_pixel_capsule(painter, rect, track);
+        paint_pixel_capsule(painter, egui::Rect::from_center_size(center, Vec2::splat(16.0)), thumb);
+    } else {
+        painter.rect_filled(rect, radius, track);
+        if style == vgd::theme::SwitchStyle::Square {
+            painter.rect_stroke(rect, radius, Stroke::new(1.0, p.outline.gamma_multiply(opacity)), StrokeKind::Inside);
+        } else if t < 1.0 {
+            painter.rect_stroke(rect, radius, Stroke::new(2.0, p.knob_off.gamma_multiply((1.0 - t) * opacity)), StrokeKind::Inside);
+        }
+        let thumb_radius = if m3 { egui::lerp(6.0..=9.0, t) } else { 7.0 };
+        if m3 {
+            painter.circle_filled(center + egui::vec2(0.0, 1.0), thumb_radius + 1.0, Color32::BLACK.gamma_multiply(0.22 * opacity));
+        }
+        painter.circle_filled(center, thumb_radius, thumb);
     }
-    painter.circle_filled(center, thumb_radius, p.knob_off.lerp_to_gamma(p.knob_on, t).gamma_multiply(opacity));
     if response.clicked() { *value = !*value; true } else { false }
+}
+
+fn paint_pixel_capsule(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let step = (rect.height() / 8.0).round();
+    let ys = [rect.top(), rect.top() + step, rect.top() + 2.0 * step,
+        rect.bottom() - 2.0 * step, rect.bottom() - step, rect.bottom()];
+    let mut mesh = egui::Mesh::default();
+    for (band, inset) in ys.windows(2).zip([2.0 * step, step, 0.0, step, 2.0 * step]) {
+        let band = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + inset, band[0]),
+            egui::pos2(rect.right() - inset, band[1]),
+        );
+        mesh.add_colored_rect(theme_assets::snap_rect(painter.ctx(), band, true), color);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 // ---------- шапка страницы ----------
@@ -1258,13 +1284,60 @@ pub(crate) fn legacy_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 pub(crate) struct SettingCard;
 
+/// An opt-in section frame. The stable group key is independent of its translated title.
+pub(crate) struct SectionFrame {
+    slice: vgd::theme::NineSlice,
+    frame: egui::TextureHandle,
+    mascot: egui::TextureHandle,
+}
+
+impl SectionFrame {
+    pub(crate) fn load(group: &str) -> Option<Self> {
+        ACTIVE_DESKTOP_V2.with(|active| {
+            let active = active.borrow();
+            let v2 = active.as_ref()?;
+            let mascot = v2.assets.as_ref()?.section_mascots.as_ref()?.get(group)?;
+            let slice = v2.surfaces.as_ref()?.container.as_ref()?.frame_9slice.as_ref()?;
+            with_theme_resources(|resources| {
+                Some(Self {
+                    slice: slice.clone(),
+                    frame: resources.texture("section_frame")?.clone(),
+                    mascot: resources.texture(&format!("section:{}", mascot.as_str()))?.clone(),
+                })
+            })
+        })
+    }
+
+    pub(crate) fn show(self, ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+        SettingCard::show_decorated(ui, title, None, Some(self), add);
+    }
+
+    pub(crate) fn show_featured(
+        self, ui: &mut egui::Ui, title: &str, caption: &str, add: impl FnOnce(&mut egui::Ui),
+    ) {
+        SettingCard::show_decorated(ui, title, Some(caption), Some(self), add);
+    }
+}
+
+pub(crate) fn has_perched_mascot() -> bool {
+    ACTIVE_DESKTOP_V2.with(|active| {
+        active.borrow().as_ref()
+            .and_then(|v2| v2.assets.as_ref())
+            .and_then(|assets| assets.mascot_anchor)
+            == Some(vgd::theme::MascotAnchor::PerchedTopLeft)
+    })
+}
+
 impl SettingCard {
     pub(crate) fn show(
         ui: &mut egui::Ui,
         add: impl FnOnce(&mut egui::Ui),
     ) -> egui::InnerResponse<()> {
         let response =
-            if let Some(surface) = desktop_v2().and_then(|v| v.surfaces.and_then(|s| s.container)) {
+            if let Some(surface) = desktop_v2()
+                .filter(|_| !has_perched_mascot())
+                .and_then(|v| v.surfaces.and_then(|s| s.container))
+            {
                 themed_card(ui, surface, margin(SPACE_LG, SPACE_MD), add)
             } else {
                 card_frame(margin(SPACE_LG, SPACE_MD)).show(ui, |ui| {
@@ -1272,8 +1345,124 @@ impl SettingCard {
                     add(ui);
                 })
             };
-        paint_card_corner(ui, response.response.rect);
+        if !has_perched_mascot() {
+            paint_card_corner(ui, response.response.rect);
+        }
         response
+    }
+
+    pub(crate) fn show_perched(
+        ui: &mut egui::Ui,
+        title: &str,
+        caption: &str,
+        add: impl FnOnce(&mut egui::Ui),
+    ) {
+        Self::show_decorated(ui, title, Some(caption), None, add);
+    }
+
+    fn show_decorated(
+        ui: &mut egui::Ui,
+        title: &str,
+        caption: Option<&str>,
+        group: Option<SectionFrame>,
+        add: impl FnOnce(&mut egui::Ui),
+    ) {
+        let width = ui.available_width();
+        let can_perch = ui.ctx().content_rect().width() * ui.ctx().pixels_per_point() > 560.0
+            && width >= dens(480.0);
+        let featured = caption.is_some();
+        let sprite_size = if featured { dens(76.0) } else { dens(46.0) };
+        let side_space = if can_perch { sprite_size + dens(18.0) } else { dens(12.0) };
+        let header_height = match (featured, can_perch) {
+            (true, true) => dens(85.0),
+            (true, false) => dens(56.0),
+            (false, true) => dens(49.0),
+            (false, false) => dens(29.0),
+        };
+        ui.add_space(pad(SPACE_MD));
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, header_height),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add_space(side_space);
+                ui.vertical(|ui| {
+                    ui.set_max_width((width - 2.0 * side_space - pad(SPACE_SM)).max(1.0));
+                    ui.add(egui::Label::new(text(title, TextRole::PageTitle)).wrap());
+                    if let Some(caption) = caption {
+                        ui.add(egui::Label::new(text(caption, TextRole::Caption)).wrap());
+                    }
+                });
+            },
+        );
+
+        // The measured frame goes underneath the content and the two sprites above it.
+        let frame_shape = ui.painter().add(egui::Shape::Noop);
+        let rect = egui::Frame::new().inner_margin(margin(14.0, 8.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        }).response.rect;
+        let v2 = desktop_v2();
+        let legacy_slice = v2.as_ref().and_then(|v| v.surfaces.as_ref())
+            .and_then(|s| s.container.as_ref()).and_then(|s| s.frame_9slice.as_ref());
+        with_theme_resources(|resources| {
+            let frame = if let Some(group) = &group {
+                Some((&group.slice, &group.frame))
+            } else {
+                legacy_slice.zip(resources.texture("frame_9slice"))
+            };
+            if let Some((slice, texture)) = frame {
+                let shape = theme_assets::nine_slice_shape(
+                    ui.ctx(), rect, texture, slice.insets.unwrap_or_default(),
+                    slice.scale.unwrap_or(1.0), THEME_PIXEL_SNAP.with(|snap| snap.get()),
+                );
+                ui.painter().set(frame_shape, shape);
+            }
+            if can_perch {
+                let mascot = if let Some(group) = &group {
+                    Some(&group.mascot)
+                } else {
+                    resources.texture("header_mascot")
+                };
+                if let Some(texture) = mascot {
+                    let [w, h] = texture.size();
+                    let fit = sprite_size / w.max(h) as f32;
+                    let size = Vec2::new(w as f32 * fit, h as f32 * fit);
+                    let origin = rect.left_top() + Vec2::new(dens(8.0), -size.y + 3.0);
+                    paint_theme_sprite(ui, texture, egui::Rect::from_min_size(origin, size), Color32::WHITE);
+                }
+                if let Some(texture) = resources.texture("corner_ornament") {
+                    let size = if featured { Vec2::new(dens(46.0), dens(28.0)) } else { Vec2::new(dens(34.0), dens(21.0)) };
+                    let lift = if featured { dens(25.0) } else { dens(10.0) };
+                    let origin = rect.right_top() - Vec2::new(size.x + dens(15.0), size.y + lift);
+                    paint_theme_sprite(ui, texture, egui::Rect::from_min_size(origin, size), Color32::WHITE);
+                }
+            }
+        });
+        if featured && v2.and_then(|v| v.dividers).and_then(|d| d.divider_style)
+            == Some(vgd::theme::DividerStyle::Ornament)
+        {
+            let (footer, _) = ui.allocate_exact_size(Vec2::new(width, dens(37.0)), Sense::hover());
+            with_theme_resources(|resources| {
+                if let Some(heart) = resources.texture("divider_center_icon") {
+                    let [w, h] = heart.size();
+                    let icon = egui::Rect::from_center_size(
+                        footer.center(), dens(2.0) * Vec2::new(w as f32, h as f32),
+                    );
+                    let y = icon.center().y;
+                    let ends = [
+                        [egui::pos2(footer.left() + pad(40.0), y), icon.left_center() - Vec2::new(pad(9.0), 0.0)],
+                        [icon.right_center() + Vec2::new(pad(9.0), 0.0), egui::pos2(footer.right() - pad(40.0), y)],
+                    ];
+                    for [left, right] in ends {
+                        let rule = egui::Rect::from_min_max(left, right + Vec2::new(0.0, 2.0));
+                        if rule.is_positive() {
+                            ui.painter().rect_filled(theme_assets::snap_rect(ui.ctx(), rule, true), 0, pal().text);
+                        }
+                    }
+                    paint_theme_sprite(ui, heart, icon, Color32::WHITE);
+                }
+            });
+        }
     }
 
     pub(crate) fn divider(ui: &mut egui::Ui) {
@@ -1287,7 +1476,7 @@ impl SettingCard {
         if themed == Some(vgd::theme::DividerStyle::None) { return; }
         let alpha = opacity.clamp(0.0, 1.0);
         let color = pal().divider.gamma_multiply(alpha);
-        if themed == Some(vgd::theme::DividerStyle::Ornament) {
+         if themed == Some(vgd::theme::DividerStyle::Ornament) && !has_perched_mascot() {
             let sprite = with_theme_resources(|r| r.texture("divider_center_icon").cloned());
             if let Some(texture) = sprite {
                 let center_w = rect.height().max(dens(16.0));
@@ -1296,7 +1485,7 @@ impl SettingCard {
                 ui.painter().rect_filled(left, 0, color);
                 ui.painter().rect_filled(right, 0, color);
                 let icon = egui::Rect::from_center_size(rect.center(), Vec2::splat(center_w));
-                ui.painter().image(texture.id(), icon, egui::Rect::EVERYTHING, Color32::WHITE.gamma_multiply(alpha));
+                 paint_theme_sprite(ui, &texture, icon, Color32::WHITE.gamma_multiply(alpha));
                 return;
             }
         }
@@ -1338,7 +1527,7 @@ fn themed_card(
                             texture,
                             slice.insets.unwrap_or([0; 4]),
                             slice.scale.unwrap_or(1.0),
-                            false,
+                            THEME_PIXEL_SNAP.with(|snap| snap.get()),
                         );
                     } else {
                         theme_assets::paint_surface(ui.painter(), rect, fill, &surface, radius);
@@ -1369,8 +1558,41 @@ pub(crate) fn paint_topbar(ui: &egui::Ui, rect: egui::Rect) {
     }
 }
 
+fn paint_theme_sprite(ui: &egui::Ui, texture: &egui::TextureHandle, rect: egui::Rect, tint: Color32) {
+    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    let rect = theme_assets::snap_rect(ui.ctx(), rect, THEME_PIXEL_SNAP.with(|snap| snap.get()));
+    ui.painter().image(texture.id(), rect, uv, tint);
+}
+
+/// Texture of an optional themed navigation icon.
+/// Keys are "download", "settings", "subs" and "log".
+pub(crate) fn nav_icon_texture(key: &str) -> Option<egui::TextureHandle> {
+    ACTIVE_DESKTOP_V2.with(|active| {
+        let active = active.borrow();
+        let path = active.as_ref()?.assets.as_ref()?.nav_icons.as_ref()?.get(key)?;
+        with_theme_resources(|resources| {
+            resources.texture(&format!("nav:{}", path.as_str())).cloned()
+        })
+    })
+}
+
+/// Paints a themed navigation icon inside `rect`; false when the theme has none.
+pub(crate) fn paint_nav_icon(ui: &egui::Ui, key: &str, rect: egui::Rect, tint: Color32) -> bool {
+    let Some(texture) = nav_icon_texture(key) else {
+        return false;
+    };
+    let [w, h] = texture.size();
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let fit = rect.width().min(rect.height()) / w.max(h) as f32;
+    let rect = egui::Rect::from_center_size(rect.center(), Vec2::new(w as f32 * fit, h as f32 * fit));
+    paint_theme_sprite(ui, &texture, rect, tint);
+    true
+}
+
 pub(crate) fn paint_header_mascot(ui: &mut egui::Ui, size: Vec2) -> egui::Response {
-    if with_theme_resources(|r| r.texture("header_mascot").is_none()) {
+    if has_perched_mascot() || with_theme_resources(|r| r.texture("header_mascot").is_none()) {
         let (_, response) = ui.allocate_exact_size(Vec2::ZERO, Sense::hover());
         return response;
     }
@@ -1381,11 +1603,35 @@ pub(crate) fn paint_header_mascot(ui: &mut egui::Ui, size: Vec2) -> egui::Respon
             if w > 0 && h > 0 {
                 let fit = (slot.width() / w as f32).min(slot.height() / h as f32);
                 let rect = egui::Rect::from_center_size(slot.center(), Vec2::new(w as f32 * fit, h as f32 * fit));
-                ui.painter().image(texture.id(), rect, egui::Rect::EVERYTHING, Color32::WHITE);
+                paint_theme_sprite(ui, texture, rect, Color32::WHITE);
             }
         }
     });
     response
+}
+
+pub(crate) fn paint_home_corner_sprite(ui: &egui::Ui) {
+    let Some(sprite) = desktop_v2().and_then(|v| v.assets).and_then(|a| a.home_corner_sprite) else {
+        return;
+    };
+    with_theme_resources(|resources| {
+        let Some(texture) = resources.texture("home_corner_sprite") else { return };
+        let [w, h] = texture.size();
+        let bounds = ui.max_rect().shrink(dens(20.0));
+        let scale = dens(sprite.scale.unwrap_or(1.0))
+            .min(bounds.width() * 0.22 / w as f32)
+            .min(bounds.height() * 0.22 / h as f32);
+        if scale <= 0.0 {
+            return;
+        }
+        let size = Vec2::new(w as f32, h as f32) * scale;
+        let x = match sprite.anchor.unwrap_or(vgd::theme::HomeCornerAnchor::BottomRight) {
+            vgd::theme::HomeCornerAnchor::BottomLeft => bounds.left(),
+            vgd::theme::HomeCornerAnchor::BottomRight => bounds.right() - size.x,
+        };
+        let rect = egui::Rect::from_min_size(egui::pos2(x, bounds.bottom() - size.y), size);
+        paint_theme_sprite(ui, texture, rect, Color32::WHITE);
+    });
 }
 
 pub(crate) fn paint_corner_ornament(ui: &mut egui::Ui, size: Vec2) -> egui::Response {
@@ -1396,7 +1642,7 @@ pub(crate) fn paint_corner_ornament(ui: &mut egui::Ui, size: Vec2) -> egui::Resp
     let (slot, response) = ui.allocate_exact_size(size, Sense::hover());
     with_theme_resources(|resources| {
         if let Some(texture) = resources.texture("corner_ornament") {
-            ui.painter().image(texture.id(), slot, egui::Rect::EVERYTHING, Color32::WHITE);
+            paint_theme_sprite(ui, texture, slot, Color32::WHITE);
         }
     });
     response
@@ -1484,7 +1730,7 @@ impl<'a> SettingRow<'a> {
                                     texture,
                                     slice.insets.unwrap_or([0; 4]),
                                     slice.scale.unwrap_or(1.0),
-                                    false,
+                                    THEME_PIXEL_SNAP.with(|snap| snap.get()),
                                 );
                             } else {
                                 theme_assets::paint_surface(ui.painter(), row_rect, fill, surface, radius);
@@ -1960,27 +2206,31 @@ fn round_rect_to_physical_pixels(rect: egui::Rect, pixels_per_point: f32) -> egu
     )
 }
 
+pub(crate) fn paint_theme_logo(ui: &mut egui::Ui, size: f32) -> bool {
+    let requested = ACTIVE_DESKTOP_V2.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .and_then(|theme| theme.assets.as_ref())
+            .is_some_and(|assets| assets.app_logo_override.is_some())
+    });
+    if !requested {
+        return false;
+    }
+    let Some(texture) = with_theme_resources(|r| r.texture("app_logo_override").cloned()) else {
+        return false;
+    };
+    let (slot, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let [w, h] = texture.size();
+    let fit = size / w.max(h) as f32;
+    let rect = egui::Rect::from_center_size(slot.center(), Vec2::new(w as f32 * fit, h as f32 * fit));
+    paint_theme_sprite(ui, &texture, rect, Color32::WHITE);
+    true
+}
+
 pub(crate) fn paint_app_logo(ui: &mut egui::Ui, size: f32) {
-    let app_logo_override_requested = desktop_v2()
-        .and_then(|v| v.assets.and_then(|a| a.app_logo_override))
-        .is_some();
-    if app_logo_override_requested {
-        let override_texture = with_theme_resources(|r| r.texture("app_logo_override").cloned());
-        if let Some(texture) = override_texture {
-            let (slot, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-            let [w, h] = texture.size();
-            if w > 0 && h > 0 {
-                let aspect = w as f32 / h as f32;
-                let fitted = if aspect >= 1.0 {
-                    Vec2::new(size, size / aspect)
-                } else {
-                    Vec2::new(size * aspect, size)
-                };
-                let rect = egui::Rect::from_center_size(slot.center(), fitted);
-                ui.painter().image(texture.id(), rect, egui::Rect::EVERYTHING, Color32::WHITE);
-            }
-            return;
-        }
+    if paint_theme_logo(ui, size) {
+        return;
     }
     let p = pal();
     let px = ((size * ui.ctx().pixels_per_point()).round() as usize).max(16);
@@ -2036,6 +2286,7 @@ pub(crate) fn nav_safe_width(ui: &egui::Ui, base_nav_width: f32, labels: &[&str]
 
 pub(crate) struct NavPillItem<'a> {
     icon: char,
+    nav_key: &'a str,
     label: &'a str,
     selected: bool,
     badge: Option<usize>,
@@ -2046,11 +2297,18 @@ impl<'a> NavPillItem<'a> {
     pub(crate) fn new(icon: char, label: &'a str, selected: bool) -> Self {
         Self {
             icon,
+            nav_key: "",
             label,
             selected,
             badge: None,
             dot: false,
         }
+    }
+
+    /// Optional themed image for this item ("download", "settings", "subs", "log").
+    pub(crate) fn nav_key(mut self, key: &'a str) -> Self {
+        self.nav_key = key;
+        self
     }
 
     pub(crate) fn badge(mut self, badge: Option<usize>) -> Self {
@@ -2090,10 +2348,11 @@ impl<'a> NavPillItem<'a> {
         } else {
             p.muted
         };
-        if self.icon == I_DOWNLOAD {
+        let icon_rect = egui::Rect::from_center_size(pill_rect.center(), Vec2::splat(dens(24.0)));
+        if paint_nav_icon(ui, self.nav_key, icon_rect, color) {
+            // Тема дала пиксельную иконку для этого пункта.
+        } else if self.icon == I_DOWNLOAD {
             // Трей скачивания — вектор, значок шрифта на этой позиции хуже читается.
-            let icon_rect =
-                egui::Rect::from_center_size(pill_rect.center(), Vec2::splat(dens(24.0)));
             paint_download_tray(
                 ui,
                 icon_rect,
@@ -2216,7 +2475,7 @@ impl<'a, T> ReorderableList<'a, T> {
                     egui::pos2(list_rect.left() + pad(16.0), y),
                     egui::pos2(list_rect.right() - pad(16.0), y),
                 ],
-                Stroke::new(1.0, p.divider.gamma_multiply(op)),
+                Stroke::new(if has_perched_mascot() { 2.0 } else { 1.0 }, p.divider.gamma_multiply(op)),
             );
             }
         }
@@ -2318,13 +2577,18 @@ impl<'a, T> ReorderableList<'a, T> {
                         ui.set_min_height(row_height);
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = dens(10.0);
+                            let badge = desktop_v2().and_then(|v| v.controls.and_then(|c| c.index_badge));
+                            let badge_size = badge.as_ref().and_then(|badge| badge.size);
+                            let badge_width = badge_size.map(|size| dens(size).min(row_height - dens(4.0)));
                             let (number_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(dens(20.0), row_height),
+                                Vec2::new(badge_width.unwrap_or(dens(20.0)), row_height),
                                 Sense::hover(),
                             );
-                            let badge = desktop_v2().and_then(|v| v.controls.and_then(|c| c.index_badge));
                             if let Some(badge) = badge.as_ref() {
-                                let badge_rect = egui::Rect::from_center_size(number_rect.left_center() + egui::vec2(dens(9.0), 0.0), Vec2::splat(dens(18.0)));
+                                let width = badge_width.unwrap_or(dens(18.0));
+                                let badge_rect = egui::Rect::from_center_size(
+                                    number_rect.left_center() + Vec2::new(width / 2.0, 0.0), Vec2::splat(width),
+                                );
                                 let radius = badge.radius.unwrap_or(999.0).min(255.0);
                                 ui.painter().rect_filled(badge_rect, radius, badge.bg.map(rgb).unwrap_or(p.accent));
                                 if let Some(border) = badge.border.as_ref() {
@@ -2333,10 +2597,10 @@ impl<'a, T> ReorderableList<'a, T> {
                                 }
                             }
                             ui.painter().text(
-                                number_rect.left_center(),
-                                Align2::LEFT_CENTER,
+                                if badge_size.is_some() { number_rect.center() } else { number_rect.left_center() },
+                                if badge_size.is_some() { Align2::CENTER_CENTER } else { Align2::LEFT_CENTER },
                                 (index + 1).to_string(),
-                                FontId::monospace(12.5),
+                                FontId::monospace(badge_size.map_or(12.5, |size| size * 0.54)),
                                 badge.as_ref().and_then(|b| b.fg).map(rgb).unwrap_or(if can_drag(index) { p.muted } else { p.faint })
                                     .gamma_multiply(op),
                             );

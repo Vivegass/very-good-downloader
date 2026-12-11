@@ -241,15 +241,70 @@
   <tr><td><code>controls.index_badge.bg</code></td><td>#rrggbb</td><td><code>accent</code></td><td>фон номера в очереди</td></tr>
   <tr><td><code>controls.index_badge.fg</code></td><td>#rrggbb</td><td><code>muted</code> / <code>faint</code></td><td>цвет номера</td></tr>
   <tr><td><code>controls.index_badge.radius</code></td><td>0 … 64</td><td>таблетка</td><td>скругление значка</td></tr>
+  <tr><td><code>controls.index_badge.size</code></td><td>12 … 48</td><td>обычный номер</td><td>сторона квадрата с центрированной цифрой, в точках</td></tr>
   <tr><td><code>controls.index_badge.border.width</code></td><td>0 … 8</td><td>1</td><td>толщина рамки</td></tr>
   <tr><td><code>controls.index_badge.border.color</code></td><td>#rrggbbaa</td><td><code>outline</code></td><td>цвет рамки</td></tr>
   <tr><td><code>assets.texture_filter</code></td><td>linear / nearest</td><td>linear</td><td>сглаживание всех спрайтов; nearest — для пиксель-арта</td></tr>
   <tr><td><code>assets.app_logo_override</code></td><td>путь к .png</td><td>нет</td><td>своя эмблема вместо значка</td></tr>
   <tr><td><code>assets.header_mascot</code></td><td>путь к .png</td><td>нет</td><td>картинка у заголовка страницы/раздела</td></tr>
+  <tr><td><code>assets.mascot_anchor</code></td><td>inline / perched_top_left</td><td>inline</td><td>помещает маскота на верхний край карточки приоритета источников, а угловой орнамент — над её правым краем. В этом режиме рамка контейнера и разделитель-орнамент оформляют эту карточку</td></tr>
   <tr><td><code>assets.corner_ornament</code></td><td>путь к .png</td><td>нет</td><td>угол карточки настроек</td></tr>
   <tr><td><code>assets.divider_center_icon</code></td><td>путь к .png</td><td>нет</td><td>значок в центре разделителя-орнамента</td></tr>
+  <tr><td><code>assets.home_corner_sprite</code></td><td>{ "path": путь к .png, "anchor": "bottom_left" / "bottom_right", "scale": 0.25 … 4 }</td><td>нет</td><td>декоративный спрайт за содержимым страницы «скачать». Якорь по умолчанию — bottom_right, масштаб — 1.0</td></tr>
+  <tr><td><code>assets.section_mascots</code></td><td>{ "id группы": путь к .png }</td><td>нет</td><td>маскот для каждой группы: включает рамку группы вокруг блока и сажает персонажа на её верхний край (см. «Группы интерфейса и маскоты»)</td></tr>
+  <tr><td><code>assets.nav_icons</code></td><td>{ "download" / "settings" / "subs" / "log": путь к .png }</td><td>нет</td><td>свои картинки вместо значков навигации; лишние ключи отбрасываются (см. «Значки навигации»)</td></tr>
 </table>
 <p>Варианты фона взаимоисключающие: картинка важнее градиента, градиент важнее цвета. Все размеры — в точках, DPI учитывается сам; <code>pixel_snap</code> округляет до физических пикселей. У <code>frame_9slice</code> один общий слот: если задать разные картинки для card, container и rows, применится последняя прочитанная.</p>
+
+<h3 id="groups">Группы интерфейса и маскоты</h3>
+<p>Крупные блоки окна собраны в «группы» с постоянными id. Если в <code>assets.section_mascots</code> для группы указана картинка, вокруг блока рисуется рамка контейнера (<code>surfaces.container.frame_9slice</code>), персонаж садится на её верхний край, а разделитель-орнамент (<code>dividers.divider_style: "ornament"</code> вместе с <code>divider_center_icon</code>) завершает группу снизу. Всё это необязательно: без записи группа выглядит как раньше.</p>
+<pre><code>"assets": {
+  "mascot_anchor": "perched_top_left",
+  "section_mascots": {
+    "queue": "art/portraits/tasque.png",
+    "saving": "art/portraits/savepoint.png",
+    "log": "art/portraits/undyne.png"
+  }
+}</code></pre>
+<p>Картинка вписывается целиком с сохранением пропорций. На узком окне (меньше 560 точек) персонаж прячется, чтобы не мешать заголовку и тексту; рамка и заголовок остаются. Незнакомый id просто нигде не появится. Один PNG можно использовать в разных группах, но интереснее дать каждой группе своего персонажа.</p>
+<table>
+  <tr><th>id группы</th><th>где видно</th></tr>
+  <tr><td><code>video_capture_options</code></td><td>«Скачать», видео: ссылка и параметры загрузки</td></tr>
+  <tr><td><code>video_output_options</code></td><td>«Скачать», видео: формат и качество файла</td></tr>
+  <tr><td><code>music_file_options</code></td><td>«Скачать», музыка: файл и формат</td></tr>
+  <tr><td><code>music_output_options</code></td><td>«Скачать», музыка: обработка звука</td></tr>
+  <tr><td><code>download_folders</code></td><td>«Скачать»: папка сохранения</td></tr>
+  <tr><td><code>queue</code></td><td>«Скачать»: очередь загрузок</td></tr>
+  <tr><td><code>saving</code></td><td>Настройки → Общие → Сохранение</td></tr>
+  <tr><td><code>presets</code></td><td>Настройки → Общие → Пресеты</td></tr>
+  <tr><td><code>system</code></td><td>Настройки → Общие → Окно и система</td></tr>
+  <tr><td><code>video_quality</code></td><td>Настройки → Видео → Качество и монтаж</td></tr>
+  <tr><td><code>music_files</code></td><td>Настройки → Музыка → Формат и файлы</td></tr>
+  <tr><td><code>source_priority</code></td><td>Настройки → Музыка → Приоритет источников</td></tr>
+  <tr><td><code>accounts</code></td><td>Настройки → Аккаунты и доступ → Вход в сервисы</td></tr>
+  <tr><td><code>phone_bridge</code></td><td>Настройки → Аккаунты и доступ → Связь с телефоном</td></tr>
+  <tr><td><code>tracklist_services</code></td><td>Настройки → Музыка → Сервисы треклиста</td></tr>
+  <tr><td><code>language</code></td><td>Настройки → Вид и обновления → Язык</td></tr>
+  <tr><td><code>interface_scale</code></td><td>Настройки → Вид и обновления → Масштаб интерфейса</td></tr>
+  <tr><td><code>appearance</code></td><td>Настройки → Вид и обновления → Тема оформления</td></tr>
+  <tr><td><code>integrations</code></td><td>Настройки → Вид и обновления → Интеграции</td></tr>
+  <tr><td><code>updates</code></td><td>Настройки → Вид и обновления → Обновления</td></tr>
+  <tr><td><code>subscriptions</code></td><td>Настройки → Подписки</td></tr>
+  <tr><td><code>subscription_checks</code></td><td>Настройки → Подписки → Проверки</td></tr>
+  <tr><td><code>log</code></td><td>Журнал</td></tr>
+</table>
+
+<h3 id="navicons">Значки навигации</h3>
+<p>Четыре пункта навигации можно заменить своими картинками. Ключи: <code>download</code>, <code>settings</code>, <code>subs</code>, <code>log</code>. Картинка вписывается в квадрат 18 точек и красится цветом пункта (ярче для выбранного, приглушённо для остальных), поэтому лучше подходят одноцветные пиксельные значки с прозрачным фоном.</p>
+<pre><code>"assets": {
+  "nav_icons": {
+    "download": "art/nav/download.png",
+    "settings": "art/nav/settings.png",
+    "subs": "art/nav/subs.png",
+    "log": "art/nav/log.png"
+  }
+}</code></pre>
+<p>Ключи вне списка отбрасываются. Если картинки нет, рисуется обычный значок из набора <code>icons</code>.</p>
 
 <h3>Пример 1: светлый «портал» (обычный файл)</h3>
 <p>Скопируйте в <code>themes/светлый-портал.json</code>. Ресурсы не нужны.</p>
@@ -367,6 +422,93 @@
   }
 }</code></pre>
 <p>В <code>assets/</code> кладутся только ваши файлы: <code>.ttf/.otf</code> для шрифтов и <code>.png</code> для спрайтов. Для 9-slice PNG <code>insets</code> ([top, right, bottom, left]) не должны превышать размеры картинки.</p>
+
+<h3>Пример 3: «Dark World [FRIEND]» (пакет)</h3>
+<p>Так сделана тема FRIEND: пиксельный шрифт, белая ступенчатая рамка, у каждой группы свой персонаж и свои значки навигации. Ниже сокращённая выдержка из её <code>theme.json</code>:</p>
+<pre><code>{
+  "name": "Dark World [FRIEND]",
+  "radius": 0,
+  "bg": "#020308",
+  "surface": "#04050C",
+  "text": "#FFFFFF",
+  "accent": "#FFFFFF",
+  "on_accent": "#04050C",
+  "desktop_v2": {
+    "typography": {
+      "font_regular": "fonts/Determination-Regular.otf",
+      "font_scale": 1.14,
+      "pixel_snap": true,
+      "text_case": "preserve"
+    },
+    "window_background": { "solid": "#020308" },
+    "topbar": { "bg": "#04050C", "bottom_border": { "width": 2, "color": "#263472" } },
+    "surfaces": {
+      "container": {
+        "corner_style": "pixel_stepped",
+        "frame_9slice": { "path": "frames/dark-world.png", "insets": [8, 8, 8, 8], "scale": 1.5 }
+      }
+    },
+    "rows": { "row_style": "divided", "row_gap": 1, "padding": [0, 5] },
+    "dividers": { "divider_style": "ornament" },
+    "controls": {
+      "status_style": "text",
+      "switch_style": "pixel_capsule",
+      "status_palette": {
+        "ready": { "fg": "#3CE662" },
+        "neutral": { "fg": "#7E8CA8" }
+      },
+      "index_badge": {
+        "bg": "#162252", "fg": "#FFFFFF", "radius": 2, "size": 37,
+        "border": { "width": 0, "color": "#162252" }
+      }
+    },
+    "assets": {
+      "texture_filter": "nearest",
+      "app_logo_override": "art/save-point.png",
+      "header_mascot": "art/portraits/kris.png",
+      "mascot_anchor": "perched_top_left",
+      "corner_ornament": "art/delta-rune.png",
+      "divider_center_icon": "art/heart.png",
+      "home_corner_sprite": {
+        "path": "art/image-friend.png",
+        "anchor": "bottom_right",
+        "scale": 2.0
+      },
+      "nav_icons": {
+        "download": "art/nav/download.png",
+        "settings": "art/nav/settings.png",
+        "subs": "art/nav/subs.png",
+        "log": "art/nav/log.png"
+      },
+      "section_mascots": {
+        "video_capture_options": "art/portraits/tenna.png",
+        "video_output_options": "art/portraits/berdly.png",
+        "music_file_options": "art/portraits/sweet.png",
+        "music_output_options": "art/portraits/susie.png",
+        "download_folders": "art/portraits/lancer.png",
+        "queue": "art/portraits/tasque.png",
+        "saving": "art/portraits/savepoint.png",
+        "presets": "art/portraits/swatch.png",
+        "system": "art/portraits/hathy.png",
+        "video_quality": "art/portraits/jigsawry.png",
+        "music_files": "art/portraits/kk.png",
+        "source_priority": "art/portraits/kris_legacy.png",
+        "accounts": "art/portraits/queen.png",
+        "phone_bridge": "art/portraits/werewire.png",
+        "tracklist_services": "art/portraits/seam.png",
+        "language": "art/portraits/rouxls.png",
+        "interface_scale": "art/portraits/noelle.png",
+        "appearance": "art/portraits/bratty.png",
+        "integrations": "art/portraits/spamton.png",
+        "updates": "art/portraits/sans.png",
+        "subscriptions": "art/portraits/asgore.png",
+        "subscription_checks": "art/portraits/king.png",
+        "log": "art/portraits/undyne.png"
+      }
+    }
+  }
+}</code></pre>
+<p>Портреты и значки нарисованы пиксель-артом с жёсткой альфой (только 0 и 255), поэтому <code>nearest</code> не размывает края. У рамки поля по 8 пикселей — меньше её размера 24×24. Если персонаж на рамке не нужен, достаточно убрать <code>section_mascots</code>; если не нужны свои значки — <code>nav_icons</code>.</p>
 
 <h2 id="recipes">6. Рецепты: от нуля до неузнаваемой темы</h2>
 
