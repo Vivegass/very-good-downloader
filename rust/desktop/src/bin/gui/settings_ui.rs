@@ -3,6 +3,17 @@
 use super::*;
 use vgd::i18n::{tr, UiLang};
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SEARCH_FOUND: std::cell::RefCell<Vec<(String, String, String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_take_search_found() -> Vec<(String, String, String, String)> {
+    TEST_SEARCH_FOUND.with(|found| std::mem::take(&mut *found.borrow_mut()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     General,
@@ -86,7 +97,13 @@ fn set_group(tab: SettingsTab, section: &str) {
 fn section(ui: &mut egui::Ui, tab: SettingsTab, title: &str) {
     set_group(tab, title);
     ui.add_space(ui_kit::Spacing::current().md);
-    ui.label(ui_kit::text(title, ui_kit::TextRole::SectionHeader));
+    ui.horizontal(|ui| {
+        // На узком окне декор уступает заголовку, не сдвигая элементы управления.
+        if ui.available_width() >= dens(360.0) {
+            ui_kit::paint_header_mascot(ui, egui::Vec2::splat(dens(20.0)));
+        }
+        ui.label(ui_kit::text(title, ui_kit::TextRole::SectionHeader));
+    });
     ui.add_space(ui_kit::Spacing::current().xs);
 }
 
@@ -304,6 +321,15 @@ impl App {
                 .filter(|(group, label, _, _)| seen.insert((group.clone(), label.clone())))
                 .collect::<Vec<_>>()
         };
+        #[cfg(test)]
+        TEST_SEARCH_FOUND.with(|hits| {
+            *hits.borrow_mut() = found
+                .iter()
+                .map(|(group, label, tip, keywords)| {
+                    (group.clone(), label.clone(), tip.clone(), keywords.clone())
+                })
+                .collect();
+        });
 
         egui::ScrollArea::vertical()
             .id_salt("settings")

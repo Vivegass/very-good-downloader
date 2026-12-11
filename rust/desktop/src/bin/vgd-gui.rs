@@ -820,8 +820,9 @@ impl App {
                 s.theme.clear();
             }
         }
-        let theme = theme::load(&s.theme);
-        apply_theme(&cc.egui_ctx, &s.theme, &theme);
+        let loaded = theme::load_in(&theme::dir(), &s.theme).unwrap_or_else(|_| theme::load_in(&theme::dir(), "").expect("built-in dark theme"));
+        let theme = loaded.theme.clone();
+        let _ = apply_loaded_theme(&cc.egui_ctx, &loaded);
         // инструкция по темам — в папку тем (только если её нет или она старее)
         std::thread::spawn(|| {
             let _ = theme::guide::ensure(&theme::dir());
@@ -956,7 +957,7 @@ impl App {
             topics_edit: None,
             show_folders: false,
             theme,
-            themes: Default::default(),
+            themes: appearance::ThemeUi::for_source(loaded.source),
             tickets: Vec::new(),
             autostart: vgd::appinfo::autostart(),
             offscreen: background,
@@ -4985,8 +4986,6 @@ fn localized_display(text: &str) -> String {
 
 /// Применить тему: цвета, скругление, раскладку; шрифты и картинка фона — только если они сменились.
 fn apply_theme(ctx: &egui::Context, key: &str, t: &Theme) {
-    PAL.with(|p| p.set(Pal::of(t)));
-    ACTIVE_DESKTOP_V2.with(|v| *v.borrow_mut() = t.desktop_v2.clone());
     let source = if let Some(stem) = key.strip_prefix(theme::FILE_PREFIX) {
         theme::ThemeSource::File { stem: stem.to_owned() }
     } else if let Some(dirname) = key.strip_prefix(theme::PACK_PREFIX) {
@@ -4995,10 +4994,17 @@ fn apply_theme(ctx: &egui::Context, key: &str, t: &Theme) {
         theme::ThemeSource::Builtin { key: key.to_owned() }
     };
     let loaded = theme::LoadedTheme { source, theme: t.clone() };
-    let prepared = THEME_RESOURCES.with(|r| {
+    let _ = apply_loaded_theme(ctx, &loaded);
+}
+
+fn apply_loaded_theme(ctx: &egui::Context, loaded: &theme::LoadedTheme) -> Result<(), String> {
+    let t = &loaded.theme;
+    THEME_RESOURCES.with(|r| {
         r.borrow_mut().apply(ctx, &loaded, &theme::dir(), 0)
-    });
-    if let Ok(_) = prepared {
+    })?;
+    PAL.with(|p| p.set(Pal::of(t)));
+    ACTIVE_DESKTOP_V2.with(|v| *v.borrow_mut() = t.desktop_v2.clone());
+    {
         let (regular, bold) = THEME_RESOURCES.with(|r| {
             let r = r.borrow();
             let (a, b) = r.fonts();
@@ -5011,9 +5017,14 @@ fn apply_theme(ctx: &egui::Context, key: &str, t: &Theme) {
         if typography.and_then(|x| x.pixel_snap).is_some() {
             ctx.tessellation_options_mut(|options| options.round_text_to_pixels = snap);
         }
+        let theme_key = match &loaded.source {
+            theme::ThemeSource::Builtin { key } => format!("builtin:{key}"),
+            theme::ThemeSource::File { stem } => format!("file:{stem}"),
+            theme::ThemeSource::Package { dirname } => format!("pack:{dirname}"),
+        };
         let key = format!(
             "{}|{}|{}|{}|{}|{}|{}",
-            key, t.font, t.icons, scale, t.layout.bold_headings,
+            theme_key, t.font, t.icons, scale, t.layout.bold_headings,
             font_bytes_key(regular.as_deref()), font_bytes_key(bold.as_deref())
         );
     if FONT_KEY.with(|k| *k.borrow() != key) {
@@ -5024,8 +5035,9 @@ fn apply_theme(ctx: &egui::Context, key: &str, t: &Theme) {
     let img = t.layout.background_image.clone();
     if BG_IMG.with(|b| b.borrow().0 != img) {
         let tex = (!img.is_empty())
-            .then(|| std::fs::read(theme::dir().join(&img)).ok())
+            .then(|| theme::legacy_image_path(&theme::dir(), &loaded.source, &img))
             .flatten()
+            .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| eframe::icon_data::from_png_bytes(&bytes).ok())
             .map(|ic| {
                 let ci = egui::ColorImage::from_rgba_unmultiplied(
@@ -5037,6 +5049,7 @@ fn apply_theme(ctx: &egui::Context, key: &str, t: &Theme) {
         BG_IMG.with(|b| *b.borrow_mut() = (img, tex));
     }
     setup_style(ctx, t.is_light());
+    Ok(())
 }
 
 fn bold() -> FontFamily {
@@ -5375,5 +5388,491 @@ impl IfEmptyStr for str {
         } else {
             self.to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod theme_v2_screen_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn unique() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    }
+
+    fn profile_root() -> PathBuf {
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| {
+            // `appinfo` инициализируется один раз на процесс. Старый render-тест
+            // шрифтов проверяет, что инициализация досталась именно ему, поэтому
+            // при полном прогоне сначала даём ему занять слот, а сами используем
+            // его изолированную папку. При фильтрованном прогоне инициализируемся сами.
+            let live = std::env::var_os("APPDATA")
+                .map(|base| PathBuf::from(base).join("VeryGoodDownloader"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while live
+                .as_ref()
+                .is_some_and(|path| &vgd::appinfo::data_dir() == path)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let root = std::env::temp_dir().join(format!(
+                "vgd-theme-screen-integration-{}-{}",
+                std::process::id(),
+                unique()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let _ = vgd::appinfo::init(vgd::appinfo::Paths {
+                data_dir: Some(root.clone()),
+                ..Default::default()
+            });
+            vgd::appinfo::data_dir()
+        })
+        .clone()
+    }
+
+    fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    fn screen(width: f32, height: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, height))
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        events: Vec<egui::Event>,
+        time: f64,
+        mut add: impl FnMut(&egui::Context),
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut output = ctx.run_pass(input, &mut add);
+        output.textures_delta.clear();
+        output
+    }
+
+    fn run_empty(ctx: &egui::Context) {
+        let mut output = run_frame(ctx, screen(560.0, 800.0), Vec::new(), 0.0, |_| {});
+        output.textures_delta.clear();
+    }
+
+    fn root_frame(ctx: &egui::Context, screen: egui::Rect, mut add: impl FnMut(&mut egui::Ui)) {
+        let mut root = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("theme-v2-screen-root"),
+            egui::UiBuilder::new().max_rect(screen),
+        );
+        egui::CentralPanel::default_margins()
+            .frame(egui::Frame::new().fill(pal().bg))
+            .show(&mut root, |ui| add(ui));
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn output_text(output: &egui::FullOutput) -> Vec<String> {
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn font_definition(ctx: &egui::Context, name: &str) -> Option<Vec<u8>> {
+        ctx.fonts(|fonts| {
+            fonts
+                .definitions()
+                .font_data
+                .get(name)
+                .map(|font| font.bytes().to_vec())
+        })
+    }
+
+    fn test_app(ctx: &egui::Context, theme: Theme, source: theme::ThemeSource) -> App {
+        let s = Settings::default();
+        let music_draft = MusicDraft::from_settings(&s);
+        let sink: vgd::queue::Sink = Arc::new(|_| {});
+        let (tx, rx) = channel();
+        let (_ttx, tray_rx) = channel();
+        let (_mtx, menu_rx) = channel();
+        let open = tray_icon::menu::MenuItem::new("open", true, None);
+        let quit = tray_icon::menu::MenuItem::new("quit", true, None);
+        App {
+            page: Page::Download,
+            q: Queue::new(s.clone(), sink),
+            s,
+            urls: String::new(),
+            tx,
+            rx,
+            edit_job: None,
+            preset_new: String::new(),
+            ya_code: None,
+            cat: CatState::default(),
+            disco: None,
+            disco_seq: 0,
+            start_disco: None,
+            covers: std::collections::HashMap::new(),
+            acc_wait: None,
+            log: Vec::new(),
+            log_find: String::new(),
+            log_find_focus: false,
+            log_cache_text: String::new(),
+            log_cache_key: None,
+            log_cache_job: Arc::new(egui::text::LayoutJob::default()),
+            log_stick: true,
+            status: String::new(),
+            sort_plan: None,
+            sort_root: PathBuf::new(),
+            confirm_exit: false,
+            exiting: false,
+            side_task: false,
+            retag_in_flight: false,
+            ytdlp: String::new(),
+            logo: None,
+            ctx: ctx.clone(),
+            next_opts: JobOpts::default(),
+            show_opts: false,
+            guide_open: false,
+            guide_banner_hidden: true,
+            music_draft,
+            set_search: String::new(),
+            settings_ui: settings_ui::SettingsUi::new(false),
+            clip_last: String::new(),
+            clip_offer: None,
+            clip_at: 0.0,
+            sub_new: String::new(),
+            subs_started: true,
+            _tray: None,
+            tray_rx,
+            menu_rx,
+            tray_open: open.id().clone(),
+            tray_quit: quit.id().clone(),
+            hidden: false,
+            pending_zoom: None,
+            ext_steps: None,
+            ext_wizard: false,
+            topics_edit: None,
+            show_folders: false,
+            theme,
+            themes: appearance::ThemeUi::for_source(source),
+            tickets: Vec::new(),
+            autostart: false,
+            offscreen: false,
+            hide_frames: 0,
+            upd: update_ui::UpdateUi::default(),
+        }
+    }
+
+    fn package_manifest(name: &str, with_font: bool) -> Theme {
+        let mut theme = theme::dark();
+        theme.name = name.into();
+        theme.desktop_v2 = Some(theme::DesktopThemeV2 {
+            assets: Some(theme::Assets {
+                header_mascot: Some(theme::AssetPath::new("mascot.png")),
+                corner_ornament: Some(theme::AssetPath::new("ornament.png")),
+                ..Default::default()
+            }),
+            typography: with_font.then(|| theme::Typography {
+                font_regular: Some(theme::AssetPath::new("font.ttf")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        theme
+    }
+
+    #[test]
+    fn theme_v2_screen_hot_reload_png_and_ttf_keeps_last_good_on_bad_json() {
+        let _root = profile_root();
+        let ctx = egui::Context::default();
+        run_empty(&ctx);
+        let dirname = format!("reload-{}", unique());
+        let package = theme::dir().join(&dirname);
+        std::fs::create_dir_all(package.join("assets")).unwrap();
+        let source = theme::ThemeSource::Package { dirname: dirname.clone() };
+        let key = format!("{}{dirname}", theme::PACK_PREFIX);
+
+        let defaults = egui::FontDefinitions::default();
+        let font_a = defaults.font_data.get("Ubuntu-Light").expect("bundled font").bytes().to_vec();
+        let font_b = defaults.font_data.get("Hack").expect("bundled font").bytes().to_vec();
+        assert_ne!(font_a, font_b);
+
+        std::fs::write(package.join("theme.json"), serde_json::to_vec(&package_manifest("first", true)).unwrap()).unwrap();
+        std::fs::write(package.join("assets/mascot.png"), png(4, 3, [255, 0, 0, 255])).unwrap();
+        std::fs::write(package.join("assets/ornament.png"), png(3, 3, [9, 9, 9, 255])).unwrap();
+        std::fs::write(package.join("assets/font.ttf"), &font_a).unwrap();
+
+        let loaded = theme::load_in(&theme::dir(), &key).unwrap();
+        let mut app = test_app(&ctx, loaded.theme.clone(), loaded.source.clone());
+        app.s.theme = key.clone();
+        app.watch_theme_file(&ctx);
+        run_empty(&ctx);
+        run_empty(&ctx);
+
+        assert_eq!(app.theme.name, "first");
+        assert_eq!(with_theme_resources(|r| r.source().cloned()), Some(source.clone()));
+        let first_texture = with_theme_resources(|r| r.texture("header_mascot").map(|t| (t.id(), t.size()))).expect("mascot texture");
+        assert_eq!(first_texture.1, [4, 3]);
+        assert_eq!(with_theme_resources(|r| r.fonts().0.map(|b| b.to_vec())), Some(font_a.clone()));
+        assert_eq!(font_definition(&ctx, "theme_regular"), Some(font_a.clone()));
+
+        std::fs::write(package.join("assets/mascot.png"), png(7, 2, [0, 0, 255, 255])).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        app.watch_theme_file(&ctx);
+        run_empty(&ctx);
+        run_empty(&ctx);
+
+        assert_eq!(app.theme.name, "first");
+        let second_texture = with_theme_resources(|r| r.texture("header_mascot").map(|t| (t.id(), t.size()))).expect("mascot texture");
+        assert_ne!(second_texture.0, first_texture.0, "same path with new PNG bytes must load a new texture");
+        assert_eq!(second_texture.1, [7, 2]);
+        assert_eq!(with_theme_resources(|r| r.fonts().0.map(|b| b.to_vec())), Some(font_a.clone()), "PNG reload must not disturb the font");
+
+        std::fs::write(package.join("assets/font.ttf"), &font_b).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        app.watch_theme_file(&ctx);
+        run_empty(&ctx);
+        run_empty(&ctx);
+
+        assert_eq!(app.theme.name, "first");
+        assert_eq!(with_theme_resources(|r| r.texture("header_mascot").map(|t| t.size())), Some([7, 2]), "TTF reload must not disturb the texture");
+        assert_eq!(with_theme_resources(|r| r.fonts().0.map(|b| b.to_vec())), Some(font_b.clone()));
+        assert_eq!(font_definition(&ctx, "theme_regular"), Some(font_b.clone()), "font definitions must follow the replaced TTF");
+
+        std::fs::write(package.join("theme.json"), b"{ this is not json").unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        app.watch_theme_file(&ctx);
+        run_empty(&ctx);
+
+        assert_eq!(app.theme.name, "first", "broken manifest must keep the last good theme");
+        assert_eq!(with_theme_resources(|r| r.source().cloned()), Some(source.clone()));
+        let kept_texture = with_theme_resources(|r| r.texture("header_mascot").map(|t| (t.id(), t.size()))).expect("mascot texture");
+        assert_eq!(kept_texture, second_texture, "broken manifest must keep the last good resources");
+        assert_eq!(with_theme_resources(|r| r.fonts().0.map(|b| b.to_vec())), Some(font_b.clone()));
+
+        std::fs::write(package.join("theme.json"), serde_json::to_vec(&package_manifest("recovered", true)).unwrap()).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        app.watch_theme_file(&ctx);
+        run_empty(&ctx);
+        run_empty(&ctx);
+
+        assert_eq!(app.theme.name, "recovered", "corrected manifest must recover without reselection");
+        assert_eq!(with_theme_resources(|r| r.source().cloned()), Some(source));
+        assert_eq!(with_theme_resources(|r| r.texture("header_mascot").map(|t| t.size())), Some([7, 2]));
+        assert_eq!(font_definition(&ctx, "theme_regular"), Some(font_b));
+    }
+
+    #[test]
+    fn theme_v2_screen_560px_layout_and_search_under_sentence_preserve() {
+        let _root = profile_root();
+        let ctx = egui::Context::default();
+        run_empty(&ctx);
+        let dirname = format!("layout-{}", unique());
+        let package = theme::dir().join(&dirname);
+        std::fs::create_dir_all(package.join("assets")).unwrap();
+        std::fs::write(package.join("assets/mascot.png"), png(6, 6, [10, 20, 30, 255])).unwrap();
+        std::fs::write(package.join("assets/ornament.png"), png(5, 5, [40, 50, 60, 255])).unwrap();
+        std::fs::write(package.join("theme.json"), serde_json::to_vec(&package_manifest("layout", false)).unwrap()).unwrap();
+        let key = format!("{}{dirname}", theme::PACK_PREFIX);
+        let loaded = theme::load_in(&theme::dir(), &key).unwrap();
+        apply_loaded_theme(&ctx, &loaded).unwrap();
+
+        let mut app = test_app(&ctx, loaded.theme.clone(), loaded.source.clone());
+        app.s.theme = key;
+
+        let narrow_screen = screen(560.0, 800.0);
+        theme_assets::test_reset_texture_reads();
+        let mut origin = egui::Pos2::ZERO;
+        run_frame(&ctx, narrow_screen, Vec::new(), 1.0, |ctx| {
+            root_frame(ctx, narrow_screen, |ui| {
+                origin = ui.min_rect().min;
+                app.ui_download(ui);
+            });
+        });
+        let omnibox = ui_kit::test_take_omnibox_rects().into_iter().next().expect("main omnibox");
+        assert!((omnibox.height() - ui_kit::Heights::current().hero).abs() < 0.01);
+        assert!((omnibox.top() - origin.y - 96.0).abs() < 0.5, "omnibox axis must stay at y=96, got {} from origin {}", omnibox.top() - origin.y, origin);
+        assert!(narrow_screen.contains_rect(omnibox));
+        assert!(theme_assets::test_texture_reads("header_mascot") > 0, "page header mascot must be wired");
+
+        theme_assets::test_reset_texture_reads();
+        ui_kit::test_take_help_tips();
+        run_frame(&ctx, narrow_screen, Vec::new(), 1.1, |ctx| {
+            root_frame(ctx, narrow_screen, |ui| app.ui_settings(ui));
+        });
+        assert!(theme_assets::test_texture_reads("header_mascot") > 0, "section header mascot must be wired");
+        assert!(theme_assets::test_texture_reads("corner_ornament") > 0, "settings card ornament must be wired at 560");
+        let tips = ui_kit::test_take_help_tips();
+        assert!(!tips.is_empty());
+        for (rect, _) in &tips {
+            assert!(
+                rect.left() >= narrow_screen.left() && rect.right() <= narrow_screen.right(),
+                "help tip {rect:?} must stay horizontally inside {narrow_screen:?}"
+            );
+            if rect.top() < narrow_screen.bottom() && rect.bottom() > narrow_screen.top() {
+                assert!(
+                    rect.top() >= narrow_screen.top(),
+                    "visible help tip {rect:?} must start inside the viewport"
+                );
+            }
+        }
+
+        let narrow = screen(380.0, 800.0);
+        theme_assets::test_reset_texture_reads();
+        run_frame(&ctx, narrow, Vec::new(), 1.2, |ctx| {
+            root_frame(ctx, narrow, |ui| app.ui_settings(ui));
+        });
+        assert_eq!(theme_assets::test_texture_reads("header_mascot"), 0, "mascot must give way on narrow screens");
+        assert_eq!(theme_assets::test_texture_reads("corner_ornament"), 0, "ornament must give way on narrow screens");
+
+        // Реальный многошаговый ввод мышью: наведение, нажатие, отпускание, уход.
+        ui_kit::test_take_help_tips();
+        run_frame(&ctx, narrow_screen, Vec::new(), 1.3, |ctx| {
+            root_frame(ctx, narrow_screen, |ui| app.ui_settings(ui));
+        });
+        let tips = ui_kit::test_take_help_tips();
+        let (tip_rect, tip_text) = tips
+            .into_iter()
+            .find(|(rect, _)| narrow_screen.contains_rect(*rect))
+            .expect("visible help tip");
+        let center = tip_rect.center();
+        let mut time = 1.4;
+        let mut frame = |events: Vec<egui::Event>, app: &mut App| {
+            time += 0.1;
+            run_frame(&ctx, narrow_screen, events, time, |ctx| {
+                root_frame(ctx, narrow_screen, |ui| app.ui_settings(ui));
+            })
+        };
+        frame(vec![egui::Event::PointerMoved(center)], &mut app);
+        // egui разрешает попадание под курсор на следующем кадре.
+        let hover = frame(Vec::new(), &mut app);
+        assert!(output_text(&hover).iter().any(|text| text == &tip_text), "hover must open the real help popup");
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut app,
+        );
+        let away = screen(560.0, 800.0).left_top() + egui::vec2(8.0, 8.0);
+        let moved = frame(vec![egui::Event::PointerMoved(away)], &mut app);
+        assert!(output_text(&moved).iter().any(|text| text == &tip_text), "clicked help must stay open after the pointer leaves");
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: away,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: away,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut app,
+        );
+        let closed = frame(Vec::new(), &mut app);
+        assert!(!output_text(&closed).iter().any(|text| text == &tip_text), "outside click must close the help popup");
+
+        // Поиск: RU/EN исходные слова при sentence и preserve.
+        let cases = [
+            (theme::TextCase::Sentence, vgd::i18n::UiLang::Ru, "папка", "папка загрузок"),
+            (theme::TextCase::Sentence, vgd::i18n::UiLang::En, "folder", "download folder"),
+            (theme::TextCase::Preserve, vgd::i18n::UiLang::Ru, "папка", "папка загрузок"),
+            (theme::TextCase::Preserve, vgd::i18n::UiLang::En, "folder", "download folder"),
+            (theme::TextCase::Sentence, vgd::i18n::UiLang::Ru, "covers", "дозаполнить обложки и теги в папке"),
+            (theme::TextCase::Sentence, vgd::i18n::UiLang::En, "обложки", "backfill missing covers & tags in folder"),
+            (theme::TextCase::Preserve, vgd::i18n::UiLang::Ru, "covers", "дозаполнить обложки и теги в папке"),
+            (theme::TextCase::Preserve, vgd::i18n::UiLang::En, "обложки", "backfill missing covers & tags in folder"),
+        ];
+        for (case, lang, query, expected) in cases {
+            vgd::i18n::set(lang);
+            let mut themed = loaded.theme.clone();
+            themed.desktop_v2.as_mut().unwrap().typography = Some(theme::Typography {
+                text_case: Some(case),
+                ..Default::default()
+            });
+            apply_loaded_theme(
+                &ctx,
+                &theme::LoadedTheme { source: loaded.source.clone(), theme: themed.clone() },
+            )
+            .unwrap();
+            app.theme = themed;
+            app.set_search = query.to_owned();
+            settings_ui::test_take_search_found();
+            run_frame(&ctx, narrow_screen, Vec::new(), time + 0.1, |ctx| {
+                root_frame(ctx, narrow_screen, |ui| app.ui_settings(ui));
+            });
+            time += 0.1;
+            let hits = settings_ui::test_take_search_found();
+            assert!(
+                hits.iter().any(|(_, label, _, _)| label == expected),
+                "query {query:?} ({case:?}, {lang:?}) must find {expected:?}, got {hits:?}"
+            );
+        }
+
+        app.set_search.clear();
+        vgd::i18n::set(vgd::i18n::UiLang::Ru);
+        let mut sentence = loaded.theme.clone();
+        sentence.desktop_v2.as_mut().unwrap().typography = Some(theme::Typography {
+            text_case: Some(theme::TextCase::Sentence),
+            ..Default::default()
+        });
+        apply_loaded_theme(&ctx, &theme::LoadedTheme { source: loaded.source.clone(), theme: sentence }).unwrap();
+        let sentence_frame = run_frame(&ctx, narrow_screen, Vec::new(), time + 0.1, |ctx| {
+            root_frame(ctx, narrow_screen, |ui| app.ui_settings(ui));
+        });
+        assert!(output_text(&sentence_frame).iter().any(|text| text == "Папка загрузок"));
+        let mut preserve = loaded.theme.clone();
+        preserve.desktop_v2.as_mut().unwrap().typography = Some(theme::Typography {
+            text_case: Some(theme::TextCase::Preserve),
+            ..Default::default()
+        });
+        apply_loaded_theme(&ctx, &theme::LoadedTheme { source: loaded.source.clone(), theme: preserve }).unwrap();
+        let preserve_frame = run_frame(&ctx, narrow_screen, Vec::new(), time + 0.2, |ctx| {
+            root_frame(ctx, narrow_screen, |ui| app.ui_settings(ui));
+        });
+        assert!(output_text(&preserve_frame).iter().any(|text| text == "папка загрузок"));
+        vgd::i18n::set(vgd::i18n::UiLang::System);
     }
 }

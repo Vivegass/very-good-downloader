@@ -11873,5 +11873,60 @@
     "ru": "медиатек, сохранить",
     "en": "медиатек, сохранить",
     "where": "vgd.js"
+  },
+  "settings.theme.status.exists": {
+    "ru": "уже существует: {}",
+    "en": "already exists: {}",
+    "where": "appearance.rs"
+  },
+  "settings.theme.status.copy_into_self": {
+    "ru": "нельзя копировать пакет внутрь самого себя",
+    "en": "can't copy a package into itself",
+    "where": "appearance.rs"
+  },
+  "settings.theme.status.link_unsupported": {
+    "ru": "ссылки в пакете темы не поддерживаются: {}",
+    "en": "links inside a theme package are not supported: {}",
+    "where": "appearance.rs"
+  },
+  "settings.theme.status.package_not_dir": {
+    "ru": "пакет «{}» — не обычная папка",
+    "en": "package «{}» is not a regular folder",
+    "where": "appearance.rs"
+  },
+  "settings.theme.status.assets_invalid": {
+    "ru": "папка ресурсов «{}» недопустима",
+    "en": "assets folder «{}» is not allowed",
+    "where": "appearance.rs"
+  },
+  "settings.theme.status.publish_error": {
+    "ru": "не опубликовать {}: {e}",
+    "en": "couldn't publish {}: {e}",
+    "where": "appearance.rs"
+  },
+  "settings.theme.status.copy_error": {
+    "ru": "не скопировать {}: {e}",
+    "en": "couldn't copy {}: {e}",
+    "where": "appearance.rs"
+  },
+  "settings.theme.status.unsupported_file": {
+    "ru": "неподдерживаемый файл: {}",
+    "en": "unsupported file: {}",
+    "where": "appearance.rs"
+  },
+  "settings.theme.status.invalid_destination": {
+    "ru": "неверный путь назначения",
+    "en": "invalid destination path",
+    "where": "appearance.rs"
+  },
+  "settings.theme.status.builtin_delete": {
+    "ru": "встроенную тему нельзя удалить",
+    "en": "a built-in theme can't be deleted",
+    "where": "appearance.rs"
+  },
+  "settings.theme.status.stage_error": {
+    "ru": "не создать временную папку {}: {e}",
+    "en": "couldn't create temporary folder {}: {e}",
+    "where": "appearance.rs"
   }
 }
