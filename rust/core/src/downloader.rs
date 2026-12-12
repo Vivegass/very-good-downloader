@@ -5,11 +5,11 @@
 //! 2. Тема и папка канала считаются здесь и вписываются в сведения (`sort_topic`, `sort_channel`).
 //! 3. `yt-dlp --load-info-json` — скачивание по шаблону `%(sort_topic)s/%(sort_channel)s/…`.
 //! 4. Пересчёт fps, субтитры отдельным проходом, копия для монтажа (ffmpeg).
-//! 5. Запись в `.ytdl_archive.txt` — только после всей обработки (иначе при повторе видео перекачается).
+//! 5. Запись в `vgd.db` — только после всей обработки (иначе при повторе видео перекачается);
+//!    старый `.ytdl_archive.txt` только однократно импортируется.
 
 use serde_json::Value;
-use std::cell::RefCell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -231,6 +231,13 @@ struct Entry {
     extractor: String,
 }
 
+/// One video-archive handle per job; no database lock is held between calls.
+struct VideoArchiveCtx<'a> {
+    db: &'a crate::db::Db,
+    dir_key: Vec<u8>,
+    failed: Cell<bool>,
+}
+
 struct Listing {
     title: String,
     id: String,
@@ -326,12 +333,23 @@ impl Downloader {
     fn archive_allows(
         &self,
         e: &Entry,
-        archive: &HashSet<String>,
-        dead: &mut Vec<String>,
+        archive: Option<&VideoArchiveCtx<'_>>,
+        dead: &mut Vec<i64>,
         sub_run: bool,
     ) -> bool {
         let key = archive_key(e);
-        if !archive_has(archive, &key) {
+        let Some(archive) = archive else {
+            return true; // архив недоступен — не блокируем обычную загрузку
+        };
+        let entries = match crate::db::video_archive_entries(archive.db, &archive.dir_key, &key) {
+            Ok(entries) => entries,
+            Err(error) => {
+                archive.failed.set(true);
+                self.log_archive_db_error(error);
+                return true; // без достоверной истории не пропускаем видео
+            }
+        };
+        if entries.is_empty() {
             return true; // не скачано раньше — качаем
         }
         if self.opts.force_redownload {
@@ -340,37 +358,36 @@ impl Downloader {
         if sub_run {
             return false; // подписка: скачанное раньше не перекачиваем
         }
-        let out = self.out();
         let want_audio = self.opts.audio_only;
         // Целевое разрешение: у звука высоты нет (0), у видео — как просили (0 = без ограничения).
-        let want_height: u64 = if want_audio {
+        let want_height: i64 = if want_audio {
             0
         } else {
-            u64::from(self.s.max_height)
+            i64::from(self.s.max_height)
         };
         let mut live = false;
-        for line in archive.iter().filter(|l| split_archive_line(l).0 == key) {
-            match split_archive_line(line).1 {
-                // Старая строка без уточнений — как раньше: блокирует.
-                None => live = true,
-                Some((file, height)) => {
-                    let p = out.join(&file);
-                    if !p.is_file() {
-                        dead.push(line.clone());
-                        continue; // файла больше нет — запись мёртвая
-                    }
-                    // Другой режим (видео на диске, просят звук; или наоборот): файл
-                    // оставляем в архиве — он пригодится для другого режима.
-                    if is_audio_ext(&file) != want_audio {
-                        continue;
-                    }
-                    // Другое целевое разрешение: тот же файл не подходит.
-                    if !want_audio && height != want_height {
-                        continue;
-                    }
-                    live = true;
-                }
+        for entry in entries {
+            if entry.mode == crate::db::VIDEO_ARCHIVE_MODE_LEGACY {
+                // Старая запись без уточнений — как раньше: блокирует.
+                live = true;
+                continue;
             }
+            let p = crate::db::scope_file_path(&archive.dir_key, &entry.file_path);
+            if !p.as_ref().is_some_and(|p| p.is_file()) {
+                dead.push(entry.row_id);
+                continue; // файла больше нет — запись мёртвая
+            }
+            // Другой режим (видео на диске, просят звук; или наоборот): файл
+            // оставляем в архиве — он пригодится для другого режима.
+            let is_audio = entry.mode == crate::db::VIDEO_ARCHIVE_MODE_AUDIO;
+            if is_audio != want_audio {
+                continue;
+            }
+            // Другое целевое разрешение: тот же файл не подходит.
+            if !want_audio && entry.target_height != want_height {
+                continue;
+            }
+            live = true;
         }
         if !live && !dead.is_empty() {
             self.log(tr_format!("«{}» значился в архиве, но файла на диске больше нет — скачаю заново.", "«{}» was in the archive, but the file is gone — downloading it again.",
@@ -378,6 +395,130 @@ impl Downloader {
             ));
         }
         !live
+    }
+
+    fn log_archive_db_error(&self, error: impl std::fmt::Display) {
+        self.log(tr_format!(
+            "Ошибка архива SQLite: {}",
+            "video archive SQLite error: {}",
+            error
+        ));
+    }
+
+    fn open_video_archive(&self, out_dir: &Path) -> Option<VideoArchiveCtx<'static>> {
+        let db = match crate::db::Db::global() {
+            Ok(db) => db,
+            Err(error) => {
+                self.log_archive_db_error(error);
+                return None;
+            }
+        };
+        let dir_key = match crate::db::dir_key(out_dir) {
+            Ok(dir_key) => dir_key,
+            Err(error) => {
+                self.log_archive_db_error(error);
+                return None;
+            }
+        };
+        let ctx = VideoArchiveCtx {
+            db,
+            dir_key,
+            failed: Cell::new(false),
+        };
+        let legacy_path = out_dir.join(ARCHIVE_NAME);
+        if let Err(error) =
+            crate::db::video_archive_migrate_legacy(ctx.db, &ctx.dir_key, &legacy_path)
+        {
+            ctx.failed.set(true);
+            self.log_archive_db_error(error);
+        }
+        Some(ctx)
+    }
+
+    fn append_archive(
+        &self,
+        archive: Option<&VideoArchiveCtx<'_>>,
+        key: &str,
+        file_path: &[u8],
+        mode: &str,
+        target_height: i64,
+    ) -> bool {
+        if self.opts.is_variant() {
+            return true; // фрагмент, отдельный звук и split_tracks архив не трогают
+        }
+        let Some(archive) = archive else {
+            return false;
+        };
+        match crate::db::video_archive_insert(
+            archive.db,
+            &archive.dir_key,
+            key,
+            file_path,
+            mode,
+            target_height,
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                archive.failed.set(true);
+                self.log_archive_db_error(error);
+                false
+            }
+        }
+    }
+
+    fn append_archive_legacy(&self, archive: Option<&VideoArchiveCtx<'_>>, key: &str) -> bool {
+        self.append_archive(
+            archive,
+            key,
+            &[],
+            crate::db::VIDEO_ARCHIVE_MODE_LEGACY,
+            0,
+        )
+    }
+
+    fn append_completed_video_archive(
+        &self,
+        archive: Option<&VideoArchiveCtx<'_>>,
+        key: &str,
+        results_mark: usize,
+    ) -> bool {
+        if self.opts.is_variant() {
+            return true;
+        }
+        let file = if self.results.len() > results_mark {
+            self.results
+                .last()
+                .and_then(|p| Path::new(p).strip_prefix(self.out()).ok())
+                .map(|p| crate::db::encode_os(p.as_os_str()))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if file.is_empty() {
+            // Итоговый путь неясен (ошибка доработки) — старая однословная запись.
+            self.append_archive_legacy(archive, key)
+        } else {
+            self.append_archive(
+                archive,
+                key,
+                &file,
+                crate::db::VIDEO_ARCHIVE_MODE_VIDEO,
+                i64::from(self.s.max_height),
+            )
+        }
+    }
+
+    fn rewrite_archive_without(&self, archive: Option<&VideoArchiveCtx<'_>>, dead: &[i64]) {
+        if dead.is_empty() || self.opts.is_variant() {
+            return;
+        }
+        let Some(archive) = archive else {
+            return;
+        };
+        if let Err(error) = crate::db::video_archive_remove(archive.db, dead) {
+            archive.failed.set(true);
+            self.log_archive_db_error(error);
+        }
     }
 
     // ---------- музыка: разрешение per-task настроек (CONTRACT.md, раздел 1) ----------
@@ -517,12 +658,13 @@ impl Downloader {
             return self.run_music(url);
         }
 
+        let out_dir = self.out();
+        let archive = self.open_video_archive(&out_dir);
         let listing = self.list(url)?;
         let n = listing.entries.len();
         // Подписочный прогон (`seed_only`, «vgd sync», GUI-подписки): старое не перекачиваем.
         let sub_run = self.subscription_run();
-        let mut archive = read_archive(&self.out());
-        let mut dead: Vec<String> = Vec::new();
+        let mut dead: Vec<i64> = Vec::new();
         let todo: Vec<(usize, Entry)> = listing
             .entries
             .iter()
@@ -531,21 +673,44 @@ impl Downloader {
             // Фрагмент или «только звук» — это другой файл: качаем, даже если видео уже скачано.
             // Запись архива не блокирует, если файла с диска нет (сама запись тогда чистится)
             // или целевой режим/разрешение другие — это другой файл.
-            .filter(|(_, e)| self.archive_allows(e, &archive, &mut dead, sub_run))
+            .filter(|(_, e)| self.archive_allows(e, archive.as_ref(), &mut dead, sub_run))
             .collect();
         // Мёртвые записи (файлы удалены) — вычищаем из архива, чтобы они не копились.
         if !dead.is_empty() {
-            rewrite_archive_without(&self.out(), &dead);
+            self.rewrite_archive_without(archive.as_ref(), &dead);
         }
         // Первая проверка подписки: запоминаем всё, что уже есть, — дальше качаются только новые.
         if self.opts.seed_only {
+            let mut seed_write_failed = false;
             for (_, e) in &todo {
-                append_archive(&self.out(), &archive_key(e));
+                if !self.opts.is_variant()
+                    && !self.append_archive_legacy(archive.as_ref(), &archive_key(e))
+                {
+                    seed_write_failed = true;
+                }
             }
-            let msg = tr_format!("Подписка «{}»: запомнил {} видео — дальше буду качать только новые.", "subscription «{}»: recorded {} videos — only new videos will download.",
-                listing.title,
-                todo.len()
-            );
+            let seed_requires_write = !todo.is_empty() && !self.opts.is_variant();
+            let archive_failed = archive
+                .as_ref()
+                .map_or(true, |archive| archive.failed.get());
+            if seed_requires_write && (seed_write_failed || archive_failed) {
+                return fail(tr(
+                    "Не удалось сохранить историю видео в архив SQLite.",
+                    "couldn't save video history to the SQLite archive.",
+                ));
+            }
+            let msg = if self.opts.is_variant() {
+                tr_format!(
+                    "Подписка «{}»: первая проверка завершена.",
+                    "subscription «{}»: first check complete.",
+                    listing.title
+                )
+            } else {
+                tr_format!("Подписка «{}»: запомнил {} видео — дальше буду качать только новые.", "subscription «{}»: recorded {} videos — only new videos will download.",
+                    listing.title,
+                    todo.len()
+                )
+            };
             self.log(msg.clone());
             self.p = Progress {
                 stage: "done".into(),
@@ -577,10 +742,16 @@ impl Downloader {
             } else {
                 listing.single_info.clone()
             };
-            match self.video_with_pauses(&listing, *i, n, e, single, &mut last_download) {
-                Ok(()) => {
-                    archive.insert(archive_key(e));
-                }
+            match self.video_with_pauses(
+                &listing,
+                *i,
+                n,
+                e,
+                single,
+                archive.as_ref(),
+                &mut last_download,
+            ) {
+                Ok(()) => {}
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => {
                     if m.contains("HTTP Error 403") {
@@ -607,7 +778,15 @@ impl Downloader {
             self.sleep(Duration::from_secs(30))?;
             for (i, e) in &retry_403 {
                 self.check_cancel()?;
-                match self.video_with_pauses(&listing, *i, n, e, None, &mut last_download) {
+                match self.video_with_pauses(
+                    &listing,
+                    *i,
+                    n,
+                    e,
+                    None,
+                    archive.as_ref(),
+                    &mut last_download,
+                ) {
                     Ok(()) => {}
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) => {
@@ -670,6 +849,7 @@ impl Downloader {
         n: usize,
         e: &Entry,
         single: Option<Value>,
+        archive: Option<&VideoArchiveCtx<'_>>,
         last: &mut Option<Instant>,
     ) -> R<()> {
         let mut net_retries = 0;
@@ -687,7 +867,7 @@ impl Downloader {
             } else {
                 String::new()
             };
-            let r = self.video(listing, i, n, e, single.clone());
+            let r = self.video(listing, i, n, e, single.clone(), archive);
             *last = Some(Instant::now());
             match r {
                 Err(DlError::Failed(m)) if is_proxy_error(&m) && self.proxy_down() => {
@@ -880,7 +1060,9 @@ impl Downloader {
         n: usize,
         e: &Entry,
         single: Option<Value>,
+        archive: Option<&VideoArchiveCtx<'_>>,
     ) -> R<()> {
+        let results_mark = self.results.len();
         self.p.stage = "info".into();
         self.p.percent = 0.0;
         self.p.speed.clear();
@@ -905,7 +1087,7 @@ impl Downloader {
                     self.log(tr_format!("Пропускаю (старше {} дн.): {title}", "skipping (older than {} d.): {title}",
                         self.opts.max_age_days
                     ));
-                    append_archive(&self.out(), &archive_key_info(&info, e));
+                    let _ = self.append_archive_legacy(archive, &archive_key_info(&info, e));
                     return Ok(());
                 }
             }
@@ -990,25 +1172,9 @@ impl Downloader {
         }
         let _ = std::fs::remove_file(&json_path);
         if !self.opts.is_variant() {
-            // Запись с уточнением «файл | высота»: при повторе можно проверить, что файл
-            // ещё на диске и режим/разрешение совпали (см. `archive_allows`).
-            let file = self
-                .results
-                .last()
-                .and_then(|p| Path::new(p).strip_prefix(self.out()).ok())
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            // При повторе можно проверить, что файл ещё на диске и режим/разрешение совпали.
             let key = archive_key_info(&info, e);
-            if file.is_empty() {
-                // Итоговый путь неясен (ошибка доработки) — старая однословная запись.
-                append_archive(&self.out(), &key);
-            } else {
-                // Высота — фактический потолок загрузки: источник, ограниченный max_height.
-                let h_src = str_of(&info, &["height"]).parse::<u64>().unwrap_or(0);
-                let max_h = u64::from(self.s.max_height);
-                let height = if max_h > 0 { h_src.min(max_h) } else { h_src };
-                append_archive(&self.out(), &format!("{key} | {file} | {height}"));
-            }
+            let _ = self.append_completed_video_archive(archive, &key, results_mark);
         }
         Ok(())
     }
@@ -1968,68 +2134,7 @@ fn archive_key_info(info: &Value, e: &Entry) -> String {
     )
 }
 
-fn read_archive(out: &Path) -> HashSet<String> {
-    std::fs::read_to_string(out.join(ARCHIVE_NAME))
-        .map(|t| {
-            t.lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn append_archive(out: &Path, key: &str) {
-    crate::appinfo::append_hidden(&out.join(ARCHIVE_NAME), key);
-}
-
-/// Есть ли в архиве строки этого видео (ключ «extractor id» — до уточнения).
-fn archive_has(archive: &HashSet<String>, key: &str) -> bool {
-    archive.iter().any(|l| split_archive_line(l).0 == key)
-}
-
-/// Разбор строки архива: ключ («extractor id») и уточнение «файл | высота».
-/// Старые однословные строки («extractor id») — уточнения нет, блокируют как раньше.
-fn split_archive_line(line: &str) -> (String, Option<(String, u64)>) {
-    match line.split_once(" | ") {
-        Some((key, rest)) => {
-            let (file, height) = match rest.rsplit_once(" | ") {
-                Some((f, h)) => (f.trim().to_string(), h.trim().parse::<u64>().unwrap_or(0)),
-                None => (rest.trim().to_string(), 0),
-            };
-            (key.trim().to_string(), Some((file, height)))
-        }
-        None => (line.trim().to_string(), None),
-    }
-}
-
-/// Звук ли это по расширению имени файла из архива (видео — всё остальное).
-fn is_audio_ext(file: &str) -> bool {
-    let ext = Path::new(file)
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    ["mp3", "m4a", "opus", "flac", "wav", "ogg", "aac"].contains(&ext.as_str())
-}
-
-/// Вычистить из архива перечисленные строки (мёртвые записи: файлы удалены с диска)
-/// перезаписью файла целиком; скрытый атрибут уже стоит, ошибки молча игнорируются.
-fn rewrite_archive_without(out: &Path, dead: &[String]) {
-    let Ok(text) = std::fs::read_to_string(out.join(ARCHIVE_NAME)) else {
-        return;
-    };
-    let kept: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !dead.iter().any(|d| d == l))
-        .collect();
-    let contents = if kept.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", kept.join("\n"))
-    };
-    let _ = std::fs::write(out.join(ARCHIVE_NAME), contents);
-}
+// SQLite video-archive access is provided by `crate::db`; legacy `.txt` is only read for import.
 
 pub const SOURCE_LOG: &str = "_откуда скачано.txt";
 
@@ -2513,6 +2618,7 @@ fn update_ytdlp_in_place(log: &dyn Fn(String)) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Db;
     use std::sync::Arc;
 
     #[test]
@@ -2603,79 +2709,358 @@ mod tests {
         archive_key(&entry()) // «pinterest abc123»
     }
 
+    fn test_archive<'a>(db: &'a Db, dir: &Path) -> VideoArchiveCtx<'a> {
+        VideoArchiveCtx {
+            db,
+            dir_key: crate::db::dir_key(dir).unwrap(),
+            failed: Cell::new(false),
+        }
+    }
+
+    fn insert_archive(
+        db: &Db,
+        dir_key: &[u8],
+        video_key: &str,
+        file_path: &[u8],
+        mode: &str,
+        target_height: i64,
+    ) {
+        crate::db::video_archive_insert(db, dir_key, video_key, file_path, mode, target_height)
+            .unwrap();
+    }
+
     /// Pinterest-сценарий: ID в архиве, файл с диска удалён → разрешает скачивание,
     /// мёртвый ID вычищается из архива.
     #[test]
-    fn deleted_file_invalidates_archive_entry() {
+    fn video_archive_sqlite_deleted_file_invalidates_archive_entry() {
         let t = T::new("dead");
-        let line = format!("{} | Видео.mp4 | 1080", key());
-        std::fs::write(t.dir.join(ARCHIVE_NAME), format!("{line}\n")).unwrap();
-        let archive = read_archive(&t.dir);
+        let db = crate::db::Db::open_in(&t.dir.join("_test_db")).unwrap();
+        let archive = test_archive(&db, &t.dir);
+        let video_key = key();
+        let file_path = crate::db::encode_os(std::ffi::OsStr::new("Видео.mp4"));
+        insert_archive(
+            &db,
+            &archive.dir_key,
+            &video_key,
+            &file_path,
+            crate::db::VIDEO_ARCHIVE_MODE_VIDEO,
+            1080,
+        );
+        let inserted = crate::db::video_archive_entries(&db, &archive.dir_key, &video_key).unwrap();
+        assert_eq!(inserted.len(), 1);
+        let inserted_row_id = inserted[0].row_id;
+
         let mut dead = Vec::new();
-        assert!(t.dl.archive_allows(&entry(), &archive, &mut dead, false));
-        assert_eq!(dead, vec![line.clone()]);
-        rewrite_archive_without(&t.dir, &dead);
-        assert!(!read_archive(&t.dir).contains(&line));
+        assert!(t.dl.archive_allows(
+            &entry(),
+            Some(&archive),
+            &mut dead,
+            false
+        ));
+        assert_eq!(dead, vec![inserted_row_id]);
+        t.dl.rewrite_archive_without(Some(&archive), &dead);
+        let remaining = crate::db::video_archive_entries(&db, &archive.dir_key, &video_key).unwrap();
+        assert!(!remaining.iter().any(|row| row.row_id == inserted_row_id));
     }
 
     /// Файл на диске и режим/разрешение совпали → блокирует; другой режим,
     /// другое разрешение и «скачивать заново» → не блокирует.
     #[test]
-    fn live_entry_blocks_only_for_the_same_target() {
+    fn video_archive_sqlite_live_entry_blocks_only_for_the_same_target() {
         let mut t = T::new("live");
+        let db = crate::db::Db::open_in(&t.dir.join("_test_db")).unwrap();
+        let archive = test_archive(&db, &t.dir);
         std::fs::write(t.dir.join("Видео.mp4"), b"video").unwrap();
-        let line = format!("{} | Видео.mp4 | 1080", key());
-        let archive: HashSet<String> = [line].into_iter().collect();
+        let video_key = key();
+        let file_path = crate::db::encode_os(std::ffi::OsStr::new("Видео.mp4"));
+        insert_archive(
+            &db,
+            &archive.dir_key,
+            &video_key,
+            &file_path,
+            crate::db::VIDEO_ARCHIVE_MODE_VIDEO,
+            1080,
+        );
         let mut dead = Vec::new();
 
         // Тот же файл, тот же режим и потолок разрешения — блокирует.
         t.dl.s.max_height = 1080;
-        assert!(!t.dl.archive_allows(&entry(), &archive, &mut dead, false));
+        assert!(!t.dl.archive_allows(
+            &entry(),
+            Some(&archive),
+            &mut dead,
+            false
+        ));
         assert!(dead.is_empty());
 
         // Просят «только звук» — качаем рядом, запись не блокирует.
         t.dl.opts.audio_only = true;
-        assert!(t.dl.archive_allows(&entry(), &archive, &mut dead, false));
+        assert!(t.dl.archive_allows(
+            &entry(),
+            Some(&archive),
+            &mut dead,
+            false
+        ));
         t.dl.opts.audio_only = false;
 
         // Другое целевое разрешение — качаем.
         t.dl.s.max_height = 720;
-        assert!(t.dl.archive_allows(&entry(), &archive, &mut dead, false));
+        assert!(t.dl.archive_allows(
+            &entry(),
+            Some(&archive),
+            &mut dead,
+            false
+        ));
         t.dl.s.max_height = 0;
 
         // «скачивать заново» — история игнорируется, мёртвых записей нет.
         t.dl.opts.force_redownload = true;
-        assert!(t.dl.archive_allows(&entry(), &archive, &mut dead, false));
+        assert!(t.dl.archive_allows(
+            &entry(),
+            Some(&archive),
+            &mut dead,
+            false
+        ));
         assert!(dead.is_empty());
 
-        // Старая однословная строка архива — как раньше: блокирует.
+        // Старая запись без пути — как раньше: блокирует.
         t.dl.opts.force_redownload = false;
-        let old: HashSet<String> = [key()].into_iter().collect();
-        assert!(!t.dl.archive_allows(&entry(), &old, &mut dead, false));
+        insert_archive(
+            &db,
+            &archive.dir_key,
+            &video_key,
+            &[],
+            crate::db::VIDEO_ARCHIVE_MODE_LEGACY,
+            0,
+        );
+        assert!(!t.dl.archive_allows(
+            &entry(),
+            Some(&archive),
+            &mut dead,
+            false
+        ));
     }
 
     /// Подписочный прогон (ссылка совпадает с подпиской): старое не перекачиваем,
     /// архив не инвалидируется даже при отсутствующем файле.
     #[test]
-    fn subscription_run_keeps_archive_intact() {
+    fn video_archive_sqlite_subscription_run_keeps_archive_intact() {
         let t = T::new("sub")
             .asked("https://www.youtube.com/@chan")
             .subscribed("https://www.youtube.com/@chan");
-        let line = format!("{} | Видео.mp4 | 1080", key());
-        std::fs::write(t.dir.join(ARCHIVE_NAME), format!("{line}\n")).unwrap();
-        let archive = read_archive(&t.dir);
-        let mut dead = Vec::new();
-        assert!(!t.dl.archive_allows(&entry(), &archive, &mut dead, true));
-        assert!(dead.is_empty());
-        assert_eq!(
-            std::fs::read_to_string(t.dir.join(ARCHIVE_NAME)).unwrap(),
-            format!("{line}\n")
+        let db = crate::db::Db::open_in(&t.dir.join("_test_db")).unwrap();
+        let archive = test_archive(&db, &t.dir);
+        let video_key = key();
+        let file_path = crate::db::encode_os(std::ffi::OsStr::new("Видео.mp4"));
+        insert_archive(
+            &db,
+            &archive.dir_key,
+            &video_key,
+            &file_path,
+            crate::db::VIDEO_ARCHIVE_MODE_VIDEO,
+            1080,
         );
+        let before = crate::db::video_archive_entries(&db, &archive.dir_key, &video_key).unwrap();
+        let mut dead = Vec::new();
+        assert!(!t.dl.archive_allows(
+            &entry(),
+            Some(&archive),
+            &mut dead,
+            true
+        ));
+        assert!(dead.is_empty());
+        let after = crate::db::video_archive_entries(&db, &archive.dir_key, &video_key).unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn video_archive_sqlite_legacy_migration() {
+        use std::ffi::OsStr;
+
+        let t = T::new("migration");
+        let out = t.dir.join("Папка 📁");
+        let out2 = t.dir.join("Другая Папка 📁");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&out2).unwrap();
+        let legacy = "\
+youtube shared
+youtube shared | Плейлист/Видео.mp4 | 720
+youtube shared | Плейлист/Видео.mp4 | 1080
+youtube shared | БезВысоты.mp4
+youtube shared | Трек.opus | 999
+pinterest shared | Пикча.mp4 | 0
+pinterest shared | Пикча.mp4 | 1
+pinterest huge | Большое.mp4 | 9223372036854775807
+pinterest huge_only | Большое.mp4 | 9223372036854775808
+pinterest huge_only | Большое.mp4 | 18446744073709551615
+pinterest invalid | Большое.mp4 | 18446744073709551616
+pinterest invalid | Большое.mp4 | 99999999999999999999999999
+
+   \t
+";
+        let legacy_path = out.join(ARCHIVE_NAME);
+        let legacy2_path = out2.join(ARCHIVE_NAME);
+        std::fs::write(&legacy_path, legacy).unwrap();
+        std::fs::write(&legacy2_path, legacy).unwrap();
+        let original = std::fs::read(&legacy_path).unwrap();
+        let db_path = t.dir.join("_migration_db");
+        let scope = crate::db::dir_key(&out).unwrap();
+        let scope2 = crate::db::dir_key(&out2).unwrap();
+        assert_ne!(scope, scope2);
+        let video_key = "youtube shared";
+
+        let db = Db::open_in(&db_path).unwrap();
+        crate::db::video_archive_migrate_legacy(&db, &scope, &legacy_path).unwrap();
+        let first = crate::db::video_archive_entries(&db, &scope, video_key).unwrap();
+        assert!(first.len() >= 5, "{first:#?}");
+        assert!(first
+            .iter()
+            .any(|row| row.mode == crate::db::VIDEO_ARCHIVE_MODE_LEGACY
+                && row.file_path.is_empty()
+                && row.target_height == 0));
+        assert!(first.iter().any(|row| {
+            row.file_path == crate::db::encode_os(OsStr::new("Плейлист/Видео.mp4"))
+                && row.target_height == 720
+        }));
+        assert!(first.iter().any(|row| {
+            row.file_path == crate::db::encode_os(OsStr::new("Плейлист/Видео.mp4"))
+                && row.target_height == 1080
+        }));
+        assert!(first.iter().any(|row| {
+            row.file_path == crate::db::encode_os(OsStr::new("БезВысоты.mp4"))
+                && row.target_height == 0
+        }));
+        assert!(first.iter().any(|row| {
+            row.file_path == crate::db::encode_os(OsStr::new("Трек.opus"))
+                && row.mode == crate::db::VIDEO_ARCHIVE_MODE_AUDIO
+                && row.target_height == 999
+        }));
+        let huge = crate::db::video_archive_entries(&db, &scope, "pinterest huge").unwrap();
+        assert!(!huge.is_empty());
+        assert_eq!(
+            huge.iter().map(|row| row.target_height).max(),
+            Some(i64::MAX)
+        );
+        let huge_only = crate::db::video_archive_entries(&db, &scope, "pinterest huge_only").unwrap();
+        assert_eq!(huge_only.len(), 1);
+        assert_eq!(huge_only[0].target_height, i64::MAX);
+        let invalid = crate::db::video_archive_entries(&db, &scope, "pinterest invalid").unwrap();
+        assert_eq!(invalid.len(), 1);
+        assert_eq!(invalid[0].target_height, 0); // invalid u64 keeps legacy unwrap_or(0)
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), original);
+        let count = first.len();
+
+        crate::db::video_archive_migrate_legacy(&db, &scope, &legacy_path).unwrap();
+        assert_eq!(
+            crate::db::video_archive_entries(&db, &scope, video_key)
+                .unwrap()
+                .len(),
+            count
+        );
+        // The same legacy content in another directory has an independent scope.
+        crate::db::video_archive_migrate_legacy(&db, &scope2, &legacy2_path).unwrap();
+        assert_eq!(
+            crate::db::video_archive_entries(&db, &scope2, video_key)
+                .unwrap()
+                .len(),
+            count
+        );
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), original);
+        drop(db);
+
+        let db = Db::open_in(&db_path).unwrap();
+        crate::db::video_archive_migrate_legacy(&db, &scope, &legacy_path).unwrap();
+        assert_eq!(
+            crate::db::video_archive_entries(&db, &scope, video_key)
+                .unwrap()
+                .len(),
+            count
+        );
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), original);
+    }
+
+    #[test]
+    fn video_archive_sqlite_records_requested_height_current_result_and_skips_variants() {
+        let t = T::new("ordinary");
+        let db = Db::open_in(&t.dir.join("_ordinary_db")).unwrap();
+        let archive = test_archive(&db, &t.dir);
+        let mut dl = Downloader::new(
+            t.dl.s.clone(),
+            Arc::new(|_: &Progress| {}),
+            Arc::new(|_: String| {}),
+        );
+        let previous = t.dir.join("Предыдущий.mp4");
+        let current = t.dir.join("Видео.mp4");
+        dl.results = vec![previous.to_string_lossy().into_owned()];
+        let results_mark = dl.results.len();
+        dl.results.push(current.to_string_lossy().into_owned());
+        let current_file = crate::db::encode_os(std::ffi::OsStr::new("Видео.mp4"));
+        let previous_file = crate::db::encode_os(std::ffi::OsStr::new("Предыдущий.mp4"));
+
+        dl.s.max_height = 0;
+        assert!(dl.append_completed_video_archive(Some(&archive), "youtube zero", results_mark));
+        let zero = crate::db::video_archive_entries(&db, &archive.dir_key, "youtube zero").unwrap();
+        assert_eq!(zero.len(), 1);
+        assert_eq!(zero[0].target_height, 0);
+        assert_eq!(zero[0].file_path, current_file);
+        assert!(!zero.iter().any(|row| row.file_path == previous_file));
+
+        dl.s.max_height = 1440;
+        assert!(dl.append_completed_video_archive(Some(&archive), "youtube full", results_mark));
+        let full = crate::db::video_archive_entries(&db, &archive.dir_key, "youtube full").unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].mode, crate::db::VIDEO_ARCHIVE_MODE_VIDEO);
+        assert_eq!(full[0].target_height, 1440);
+
+        // No newly pushed current result: retain the old no-path fallback, not a previous video.
+        assert!(dl.append_completed_video_archive(
+            Some(&archive),
+            "youtube unknown",
+            dl.results.len(),
+        ));
+        let unknown =
+            crate::db::video_archive_entries(&db, &archive.dir_key, "youtube unknown").unwrap();
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown[0].file_path.is_empty());
+        assert_eq!(unknown[0].mode, crate::db::VIDEO_ARCHIVE_MODE_LEGACY);
+
+        // Every write is skipped for sections, separate audio and split_tracks,
+        // including the shared seed/max-age legacy append.
+        for (name, opts) in [
+            ("section", JobOpts {
+                from: "1".into(),
+                ..JobOpts::default()
+            }),
+            ("audio", JobOpts {
+                audio_only: true,
+                ..JobOpts::default()
+            }),
+            ("split", JobOpts {
+                split_tracks: true,
+                ..JobOpts::default()
+            }),
+        ] {
+            let mut variant_dl = Downloader::new(
+                dl.s.clone(),
+                Arc::new(|_: &Progress| {}),
+                Arc::new(|_: String| {}),
+            );
+            variant_dl.opts = opts;
+            let key = format!("youtube {name}");
+            assert!(variant_dl.opts.is_variant());
+            assert!(variant_dl.append_completed_video_archive(Some(&archive), &key, 0));
+            assert!(variant_dl.append_archive_legacy(Some(&archive), &key));
+            assert!(crate::db::video_archive_entries(&db, &archive.dir_key, &key)
+                .unwrap()
+                .is_empty());
+        }
     }
 
     /// Новая запись архива разбирается обратно: ключ, файл и высота на месте.
     #[test]
     fn archive_line_roundtrip() {
+        use crate::db::{is_audio_ext, split_archive_line};
+
         let l = "youtube dQw4 | Плейлист/Видео.mp4 | 720";
         assert_eq!(split_archive_line(l).0, "youtube dQw4");
         assert_eq!(

@@ -6,6 +6,7 @@ pub mod appinfo;
 pub mod bandcamp_dl;
 pub mod bench;
 pub mod catalog;
+pub mod db;
 pub mod deezer_dl;
 pub mod downloader;
 pub mod fingerprint;

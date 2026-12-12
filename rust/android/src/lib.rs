@@ -11,7 +11,8 @@
 //! - версия и обновление yt-dlp.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use vgd_core::appinfo::{self, Paths, Tool};
@@ -531,6 +532,9 @@ pub trait QueueListener: Send + Sync {
 pub struct Core {
     runner: Runner,
     listener: Arc<dyn QueueListener>,
+    /// false после неудачного/отсутствующего восстановления: фоновые no-op
+    /// события не должны инициализировать снимок пустой очередью.
+    queue_loaded: AtomicBool,
 }
 
 fn jobs_of(q: &vgd_core::queue::Queue) -> Vec<JobInfo> {
@@ -562,7 +566,9 @@ impl Core {
                         }
                         l.on_finished(JobInfo::from(j));
                     }
-                    save_queue(q);
+                    if let Err(error) = save_queue(q) {
+                        l.on_log(error);
+                    }
                     l.on_jobs(jobs_of(q));
                 }
                 // Нить шлёт Idle последним действием и ещё не завершилась — смотрим только на карточки.
@@ -570,29 +576,26 @@ impl Core {
             }),
         );
         // Очередь прошлого запуска (процесс могли закрыть посреди загрузки) — на паузе, «продолжить всё» докачает.
-        let restored = runner.with(|q| {
-            let saved = load_queue();
-            for s in &saved {
-                let id = q.add(
-                    s.url.clone(),
-                    s.opts.clone(),
-                    s.sub_url.clone(),
-                    Some(s.title.clone()).filter(|t| !t.is_empty()),
-                );
-                if let Some(j) = q.jobs.iter_mut().find(|j| j.id == id) {
-                    j.thumb = s.thumb.clone();
-                }
-                q.pause(id);
-            }
-            saved.len()
+        let (restored, loaded, load_error) = runner.with(|q| match load_queue() {
+            QueueLoad::Loaded(saved) => (restore_saved(q, &saved), true, None),
+            QueueLoad::Uninitialized => (0, false, None),
+            QueueLoad::Failed(message) => (0, false, Some(message)),
         });
+        if let Some(message) = load_error {
+            listener.on_log(message);
+        }
         if restored > 0 {
             listener.on_log(format!(
                 "Очередь прошлого запуска: {restored} — на паузе, «продолжить всё» докачает."
             ));
         }
-        let core = Arc::new(Core { runner, listener });
-        core.notify();
+        let core = Arc::new(Core {
+            runner,
+            listener,
+            queue_loaded: AtomicBool::new(loaded),
+        });
+        // Восстановление ничего не меняет в сохранённом снимке: только показать карточки.
+        core.listener.on_jobs(core.runner.with(|q| jobs_of(q)));
         // у восстановленных карточек без названия — название и превью сразу
         let bare: Vec<u64> = core.runner.with(|q| {
             q.jobs
@@ -623,8 +626,10 @@ impl Core {
     /// Возвращает, сколько подписок поставлено в очередь.
     pub fn check_subscriptions(&self, only_url: Option<String>) -> u32 {
         let subs = Settings::load().subscriptions;
+        let mut save_error = None;
         let n = self.runner.with(|q| {
             let mut n = 0;
+            let mut added = Vec::new();
             for sub in &subs {
                 if only_url.as_ref().is_some_and(|u| u != &sub.url) {
                     continue;
@@ -643,17 +648,32 @@ impl Core {
                     ..Default::default()
                 };
                 let title = Some(sub.name.clone()).filter(|n| !n.is_empty());
-                q.add(sub.url.clone(), opts, Some(sub.url.clone()), title);
+                added.push(q.add(sub.url.clone(), opts, Some(sub.url.clone()), title));
                 n += 1;
             }
             if n > 0 {
-                // Сначала сохранить активный URL: фоновая orphan-очистка движка читает этот файл.
-                save_queue(q);
-                q.start();
+                // Сначала сохранить активный URL: фоновая orphan-очистка движка читает снимок.
+                match save_queue(q) {
+                    Ok(()) => {
+                        self.queue_loaded.store(true, Ordering::SeqCst);
+                        q.start();
+                    }
+                    // Не оставляем новые карточки в Queued без запуска.
+                    Err(error) => {
+                        for id in added {
+                            q.pause(id);
+                        }
+                        save_error = Some(error);
+                    }
+                }
             }
             n
         });
-        self.notify();
+        let jobs = self.runner.with(|q| jobs_of(q));
+        if let Some(error) = save_error {
+            self.listener.on_log(error);
+        }
+        self.listener.on_jobs(jobs);
         n
     }
 
@@ -672,8 +692,27 @@ impl Core {
     }
 
     pub fn resume(&self, id: u64) {
-        self.runner.with(|q| q.resume(id));
-        self.notify();
+        let mut save_error = None;
+        self.runner.with(|q| {
+            // Пустая очередь после неудачного восстановления: no-op не должен
+            // инициализировать снимок. Нечего запускать и нечего сохранять.
+            if q.jobs.is_empty() && !self.queue_loaded.load(Ordering::SeqCst) {
+                return;
+            }
+            match save_queue(q) {
+                Ok(()) => {
+                    self.queue_loaded.store(true, Ordering::SeqCst);
+                    q.resume(id);
+                }
+                // Снимок не записан: не запускаем, карточка остаётся на паузе для повтора.
+                Err(error) => save_error = Some(error),
+            }
+        });
+        let jobs = self.runner.with(|q| jobs_of(q));
+        if let Some(error) = save_error {
+            self.listener.on_log(error);
+        }
+        self.listener.on_jobs(jobs);
     }
 
     /// Всё на паузу (служба получила `onTimeout` — лимит фоновой работы Android 15).
@@ -684,6 +723,7 @@ impl Core {
 
     /// Продолжить всё, что на паузе.
     pub fn resume_all(&self) {
+        let mut save_error = None;
         self.runner.with(|q| {
             let ids: Vec<u64> = q
                 .jobs
@@ -691,11 +731,25 @@ impl Core {
                 .filter(|j| j.state == State::Paused)
                 .map(|j| j.id)
                 .collect();
-            for id in ids {
-                q.resume(id);
+            if ids.is_empty() {
+                return;
+            }
+            match save_queue(q) {
+                Ok(()) => {
+                    self.queue_loaded.store(true, Ordering::SeqCst);
+                    for id in ids {
+                        q.resume(id);
+                    }
+                }
+                // Ничего не запускаем до успешного снимка: карточки остаются на паузе.
+                Err(error) => save_error = Some(error),
             }
         });
-        self.notify();
+        let jobs = self.runner.with(|q| jobs_of(q));
+        if let Some(error) = save_error {
+            self.listener.on_log(error);
+        }
+        self.listener.on_jobs(jobs);
     }
 
     /// true — отменяется идущая загрузка (закончится через `on_finished`).
@@ -755,14 +809,28 @@ impl Core {
 impl Core {
     /// Общий путь постановки в очередь и запуска (для `add`, `add_with`, `add_with_opts`).
     fn add_opts(self: Arc<Self>, url: String, opts: JobOpts) -> u64 {
+        let mut save_error = None;
         let id = self.runner.with(|q| {
             let id = q.add(url.trim().to_string(), opts, None, None);
-            // Сначала сохранить активный URL: фоновая orphan-очистка движка читает этот файл.
-            save_queue(q);
-            q.start();
+            // Сначала сохранить активный URL: фоновая orphan-очистка движка читает снимок.
+            match save_queue(q) {
+                Ok(()) => {
+                    self.queue_loaded.store(true, Ordering::SeqCst);
+                    q.start();
+                }
+                // Не оставляем карточку в Queued без запуска.
+                Err(error) => {
+                    q.pause(id);
+                    save_error = Some(error);
+                }
+            }
             id
         });
-        self.notify();
+        let jobs = self.runner.with(|q| jobs_of(q));
+        if let Some(error) = save_error {
+            self.listener.on_log(error);
+        }
+        self.listener.on_jobs(jobs);
         self.clone().quick_info(vec![id]);
         id
     }
@@ -806,10 +874,19 @@ impl Core {
 
     /// Изменение не от нити загрузки (пауза, порядок) — тоже сообщить экрану.
     fn notify(&self) {
-        let jobs = self.runner.with(|q| {
-            save_queue(q);
-            jobs_of(q)
+        let (jobs, error) = self.runner.with(|q| {
+            // После неудачного восстановления пустые no-op события не должны
+            // инициализировать/перезаписывать ещё не прочитанный снимок.
+            let error = if self.queue_loaded.load(Ordering::SeqCst) {
+                save_queue(q).err()
+            } else {
+                None
+            };
+            (jobs_of(q), error)
         });
+        if let Some(error) = error {
+            self.listener.on_log(error);
+        }
         self.listener.on_jobs(jobs);
     }
 }
@@ -1011,9 +1088,64 @@ fn queue_file() -> PathBuf {
     appinfo::data_dir().join("android_queue.json")
 }
 
-/// Незаконченные карточки — в файл (Android может закрыть процесс в любой момент).
-fn save_queue(q: &vgd_core::queue::Queue) {
-    let v: Vec<SavedJob> = q
+/// Результат чтения очереди: загружено, файла ещё нет и очередь не инициализирована,
+/// либо чтение/разбор не удались (тогда снимок не перезаписывается).
+enum QueueLoad {
+    Loaded(Vec<SavedJob>),
+    Uninitialized,
+    Failed(String),
+}
+
+fn queue_error(action: &'static str, error: impl std::fmt::Display) -> String {
+    format!("{action}: {error}")
+}
+
+fn queue_load_error(error: impl std::fmt::Display) -> String {
+    queue_error(
+        vgd_core::i18n::tr(
+            "Не удалось прочитать очередь Android",
+            "Could not read the Android queue",
+        ),
+        error,
+    )
+}
+
+fn queue_save_error(error: impl std::fmt::Display) -> String {
+    queue_error(
+        vgd_core::i18n::tr(
+            "Не удалось сохранить очередь Android",
+            "Could not save the Android queue",
+        ),
+        error,
+    )
+}
+
+fn saved_rows(saved: &[SavedJob]) -> Result<Vec<vgd_core::db::AndroidQueueRow>, String> {
+    saved
+        .iter()
+        .map(|job| {
+            let payload_json = serde_json::to_string(job).map_err(|e| {
+                queue_error(
+                    vgd_core::i18n::tr("Ошибка JSON очереди Android", "Android queue JSON error"),
+                    e,
+                )
+            })?;
+            Ok(vgd_core::db::AndroidQueueRow {
+                url: job.url.clone(),
+                payload_json,
+            })
+        })
+        .collect()
+}
+
+/// Незаконченные карточки — в SQLite-снимок (Android может закрыть процесс в любой момент).
+fn save_queue(q: &vgd_core::queue::Queue) -> Result<(), String> {
+    let db = vgd_core::db::Db::global().map_err(queue_save_error)?;
+    save_queue_to(db, q)
+}
+
+fn save_queue_to(db: &vgd_core::db::Db, q: &vgd_core::queue::Queue) -> Result<(), String> {
+    let saved: Vec<SavedJob> = q
         .jobs
         .iter()
         .filter(|j| j.state.is_active())
@@ -1025,16 +1157,95 @@ fn save_queue(q: &vgd_core::queue::Queue) {
             thumb: j.thumb.clone(),
         })
         .collect();
-    if let Ok(t) = serde_json::to_string(&v) {
-        let _ = std::fs::write(queue_file(), t);
+    let rows = saved_rows(&saved)?;
+    vgd_core::db::replace_android_queue(db, &rows).map_err(queue_save_error)
+}
+
+fn load_queue() -> QueueLoad {
+    let db = match vgd_core::db::Db::global() {
+        Ok(db) => db,
+        Err(error) => return QueueLoad::Failed(queue_load_error(error)),
+    };
+    load_queue_from(db, &queue_file())
+}
+
+fn load_queue_from(db: &vgd_core::db::Db, legacy_path: &Path) -> QueueLoad {
+    match load_saved(db, legacy_path) {
+        Ok(Some(saved)) => QueueLoad::Loaded(saved),
+        Ok(None) => QueueLoad::Uninitialized,
+        Err(error) => QueueLoad::Failed(error),
     }
 }
 
-fn load_queue() -> Vec<SavedJob> {
-    std::fs::read_to_string(queue_file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+fn load_saved(
+    db: &vgd_core::db::Db,
+    legacy_path: &Path,
+) -> Result<Option<Vec<SavedJob>>, String> {
+    if db
+        .android_queue_initialized()
+        .map_err(queue_load_error)?
+    {
+        return load_saved_rows(db).map(Some);
+    }
+    let text = match std::fs::read_to_string(legacy_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Между проверкой маркера и чтением файла другая connection могла
+            // записать авторитетный снимок: читаем базу ещё раз.
+            return match vgd_core::db::load_android_queue(db).map_err(queue_load_error)? {
+                Some(rows) => saved_from_rows(rows).map(Some),
+                None => Ok(None),
+            };
+        }
+        Err(error) => return Err(queue_load_error(error)),
+    };
+    let saved: Vec<SavedJob> = serde_json::from_str(&text).map_err(queue_load_error)?;
+    let rows = saved_rows(&saved)?;
+    match vgd_core::db::import_android_queue(db, &rows).map_err(queue_load_error)? {
+        true => Ok(Some(saved)),
+        // Другой поток уже импортировал снимок: читаем авторитетную базу.
+        false => load_saved_rows(db).map(Some),
+    }
+}
+
+fn load_saved_rows(db: &vgd_core::db::Db) -> Result<Vec<SavedJob>, String> {
+    let rows = vgd_core::db::load_android_queue(db)
+        .map_err(queue_load_error)?
+        .ok_or_else(|| {
+            queue_load_error(vgd_core::i18n::tr(
+                "снимок очереди не инициализирован",
+                "queue snapshot is not initialized",
+            ))
+        })?;
+    saved_from_rows(rows)
+}
+
+fn saved_from_rows(rows: Vec<vgd_core::db::AndroidQueueRow>) -> Result<Vec<SavedJob>, String> {
+    rows.into_iter()
+        .map(|row| {
+            let mut saved: SavedJob =
+                serde_json::from_str(&row.payload_json).map_err(queue_load_error)?;
+            // URL-колонка — идентичность карточки (владельцы P2P сверяются по ней).
+            saved.url = row.url;
+            Ok(saved)
+        })
+        .collect()
+}
+
+fn restore_saved(q: &mut vgd_core::queue::Queue, saved: &[SavedJob]) -> usize {
+    for s in saved {
+        let id = q.add(
+            s.url.clone(),
+            s.opts.clone(),
+            s.sub_url.clone(),
+            Some(s.title.clone()).filter(|t| !t.is_empty()),
+        );
+        if let Some(j) = q.jobs.iter_mut().find(|j| j.id == id) {
+            j.thumb = s.thumb.clone();
+        }
+        q.pause(id);
+    }
+    saved.len()
 }
 
 /// Подписка проверена: запомнить, что «старое» учтено, время проверки, название. true — настройки изменились.
@@ -1947,6 +2158,115 @@ mod tests {
         let t = serde_json::to_string(&vec![j.clone()]).unwrap();
         let back: Vec<SavedJob> = serde_json::from_str(&t).unwrap();
         assert_eq!(back, vec![j]);
+    }
+
+    fn queue_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vgd-android-queue-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn queue_sink() -> vgd_core::queue::Sink {
+        Arc::new(|_| {})
+    }
+
+    #[test]
+    fn android_queue_sqlite_legacy_restore_duplicates_and_empty_no_resurrection() {
+        let dir = queue_temp_dir("legacy");
+        let legacy = dir.join("android_queue.json");
+        std::fs::write(
+            &legacy,
+            r#"[
+                {"url":"https://a","title":"A","opts":{"audio_only":true},"sub_url":"https://sub"},
+                {"url":"https://a","title":"A2","opts":{},"sub_url":null,"thumb":"https://thumb"},
+                {"url":"https://b","title":"B","opts":{},"sub_url":null}
+            ]"#,
+        )
+        .unwrap();
+        let db = vgd_core::db::Db::open_in(&dir).unwrap();
+        let loaded = match load_queue_from(&db, &legacy) {
+            QueueLoad::Loaded(saved) => saved,
+            _ => panic!("legacy fixture must import"),
+        };
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].url, "https://a");
+        assert_eq!(loaded[1].url, "https://a");
+        assert_eq!(loaded[0].thumb, "");
+        assert_eq!(loaded[1].thumb, "https://thumb");
+        assert!(db.android_queue_initialized().unwrap());
+
+        let mut q = vgd_core::queue::Queue::new(Settings::default(), queue_sink());
+        assert_eq!(restore_saved(&mut q, &loaded), 3);
+        assert!(q.jobs.iter().all(|j| j.state == State::Paused));
+        assert_eq!(q.jobs[0].sub_url.as_deref(), Some("https://sub"));
+        assert!(q.jobs[0].opts.audio_only);
+        assert_eq!(q.jobs[1].title, "A2");
+        assert_eq!(q.jobs[1].thumb, "https://thumb");
+        assert_eq!(q.jobs.iter().filter(|j| j.url == "https://a").count(), 2);
+
+        save_queue_to(&db, &q).unwrap();
+        drop(db);
+        let db = vgd_core::db::Db::open_in(&dir).unwrap();
+        let reopened = match load_queue_from(&db, &legacy) {
+            QueueLoad::Loaded(saved) => saved,
+            _ => panic!("committed snapshot must load"),
+        };
+        assert_eq!(reopened.len(), 3);
+        assert_eq!(reopened[0].url, "https://a");
+        assert_eq!(reopened[1].url, "https://a");
+        assert_eq!(reopened[2].url, "https://b");
+        assert_eq!(
+            reopened.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            ["A", "A2", "B"]
+        );
+
+        // Явно пустая очередь фиксируется и старый файл больше не воскрешает карточки.
+        let empty = vgd_core::queue::Queue::new(Settings::default(), queue_sink());
+        save_queue_to(&db, &empty).unwrap();
+        drop(db);
+        let db = vgd_core::db::Db::open_in(&dir).unwrap();
+        assert!(matches!(load_queue_from(&db, &legacy), QueueLoad::Loaded(saved) if saved.is_empty()));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn android_queue_sqlite_failed_load_does_not_mark_or_overwrite() {
+        let dir = queue_temp_dir("failed");
+        let legacy = dir.join("android_queue.json");
+        std::fs::write(&legacy, "not json").unwrap();
+        let db = vgd_core::db::Db::open_in(&dir).unwrap();
+        match load_queue_from(&db, &legacy) {
+            QueueLoad::Failed(message) => assert!(!message.is_empty()),
+            _ => panic!("malformed legacy file must fail"),
+        }
+        assert!(!db.android_queue_initialized().unwrap());
+        assert!(matches!(
+            vgd_core::db::load_android_queue(&db),
+            Ok(None)
+        ));
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "not json");
+
+        // Исправленный файл импортируется при следующей попытке.
+        std::fs::write(
+            &legacy,
+            r#"[{"url":"https://retry","title":"R","opts":{},"sub_url":null}]"#,
+        )
+        .unwrap();
+        let retried = match load_queue_from(&db, &legacy) {
+            QueueLoad::Loaded(saved) => saved,
+            _ => panic!("fixed legacy file must import"),
+        };
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].url, "https://retry");
+        assert!(db.android_queue_initialized().unwrap());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

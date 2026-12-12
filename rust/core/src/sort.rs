@@ -479,74 +479,152 @@ pub fn similar_nicks(a: &str, b: &str) -> bool {
     ka.chars().count().min(kb.chars().count()) >= 6 && seq_ratio(&ka, &kb) >= 0.9
 }
 
-/// Хранит соответствие канал → папка в .ytdl_index.json внутри папки загрузок.
+/// Хранит соответствие канал → папка в общей SQLite `channel_aliases`.
 pub struct Sorter {
     root: PathBuf,
-    index: Map<String, Value>,
+    /// Fallback только для уже виденных/записанных aliases; legacy читается лениво.
+    memory_aliases: Vec<(String, String)>,
     topics: Topics,
 }
 
 impl Sorter {
     pub fn new(root: impl AsRef<Path>) -> Self {
-        let root = root.as_ref().to_path_buf();
-        let mut index = std::fs::read_to_string(root.join(INDEX_NAME))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        if !index.get("channels").is_some_and(Value::is_object) {
-            index.insert("channels".into(), Value::Object(Map::new()));
-        }
-        Self {
-            root,
-            index,
+        let mut sorter = Self {
+            root: root.as_ref().to_path_buf(),
+            memory_aliases: Vec::new(),
             topics: load_topics(),
+        };
+        sorter.bootstrap_aliases(crate::db::Db::global().ok());
+        sorter
+    }
+
+    /// Явный Db + Topics (тесты, изоляция); legacy `.ytdl_index.json` — только чтение.
+    #[cfg(test)]
+    pub(crate) fn new_with_db(root: impl AsRef<Path>, db: &crate::db::Db, topics: Topics) -> Self {
+        let mut sorter = Self {
+            root: root.as_ref().to_path_buf(),
+            memory_aliases: Vec::new(),
+            topics,
+        };
+        sorter.bootstrap_aliases(Some(db));
+        sorter
+    }
+
+    fn bootstrap_aliases(&mut self, db: Option<&crate::db::Db>) {
+        let Some(db) = db else { return };
+        if !self.root.is_dir() {
+            return;
+        }
+        if let Ok(key) = crate::db::dir_key(&self.root) {
+            let _ = crate::db::channel_aliases_migrate_legacy(
+                db,
+                &key,
+                &self.root.join(INDEX_NAME),
+            );
         }
     }
 
-    fn save(&self) {
-        let _ = std::fs::create_dir_all(&self.root);
-        if let Ok(t) = serde_json::to_string_pretty(&self.index) {
-            let _ = crate::appinfo::write_hidden(&self.root.join(INDEX_NAME), t.as_bytes());
+    fn memory_aliases_with_legacy(&self) -> Vec<(String, String)> {
+        let mut aliases = crate::db::read_legacy_channel_aliases(&self.root.join(INDEX_NAME))
+            .unwrap_or_default();
+        for (id, folder) in &self.memory_aliases {
+            if !aliases.iter().any(|(known_id, _)| known_id == id) {
+                aliases.push((id.clone(), folder.clone()));
+            }
+        }
+        aliases
+    }
+
+    fn remember_alias(&mut self, id: &str, folder: &str) {
+        if id.is_empty() {
+            return;
+        }
+        if !self.memory_aliases.iter().any(|(known_id, _)| known_id == id) {
+            self.memory_aliases.push((id.to_string(), folder.to_string()));
         }
     }
 
-    fn channels(&mut self) -> &mut Map<String, Value> {
-        self.index
-            .get_mut("channels")
-            .and_then(Value::as_object_mut)
-            .expect("channels")
+    fn memory_channel_folder(&mut self, name: &str, cid: &str, id_present: bool) -> String {
+        let aliases = self.memory_aliases_with_legacy();
+        if id_present {
+            if let Some((_, folder)) = aliases.iter().find(|(id, _)| id == cid) {
+                return folder.clone();
+            }
+        }
+        let mut known: Vec<String> = Vec::new();
+        for (_, folder) in aliases {
+            if !known.contains(&folder) {
+                known.push(folder);
+            }
+        }
+        let candidate = pick_folder(name, known, &self.root);
+        if id_present {
+            self.remember_alias(cid, &candidate);
+        }
+        candidate
     }
 
     pub fn channel_folder(&mut self, info: &Value) -> String {
+        let db = crate::db::Db::global().ok();
+        self.channel_folder_in(info, db)
+    }
+
+    fn channel_folder_in(&mut self, info: &Value, db: Option<&crate::db::Db>) -> String {
         let cid = first_str(info, &["channel_id", "uploader_id"]);
         let mut name = first_str(info, &["channel", "uploader", "creator", "uploader_id"]);
         if name.is_empty() {
             name = "Неизвестный канал".into();
         }
-        if !cid.is_empty() {
-            if let Some(f) = self.channels().get(&cid).and_then(Value::as_str) {
-                return f.to_string();
+        let id_present = !cid.is_empty();
+
+        if id_present && !self.root.is_dir() {
+            // Раньше `save()` создавал root; alias не теряем, если root ещё нет.
+            let _ = std::fs::create_dir_all(&self.root);
+        }
+
+        let key = match db {
+            Some(_) if id_present => crate::db::dir_key(&self.root).ok(),
+            Some(_) if self.root.is_dir() => crate::db::dir_key(&self.root).ok(),
+            _ => None,
+        };
+        let scope = db.and_then(|db| key.map(|key| (db, key)));
+        let Some((db, key)) = scope else {
+            return self.memory_channel_folder(&name, &cid, id_present);
+        };
+
+        let known = if id_present {
+            match crate::db::channel_alias_folder(db, &key, &cid) {
+                Ok(Some(folder)) => return folder,
+                Ok(None) => {}
+                Err(_) => return self.memory_channel_folder(&name, &cid, id_present),
+            }
+            match crate::db::channel_alias_folders(db, &key) {
+                Ok(folders) => folders,
+                Err(_) => return self.memory_channel_folder(&name, &cid, id_present),
+            }
+        } else {
+            match crate::db::channel_alias_folders(db, &key) {
+                Ok(folders) => folders,
+                Err(_) => return self.memory_channel_folder(&name, &cid, id_present),
+            }
+        };
+        let candidate = pick_folder(&name, known, &self.root);
+
+        if !id_present {
+            return candidate;
+        }
+
+        match crate::db::channel_alias_insert_or_get(db, &key, &cid, &candidate) {
+            Ok(folder) => {
+                self.remember_alias(&cid, &folder);
+                folder
+            }
+            Err(_) => {
+                // DB error: рабочий in-memory fallback, без JSON
+                self.remember_alias(&cid, &candidate);
+                candidate
             }
         }
-        let mut known: Vec<String> = Vec::new();
-        for v in self.channels().values().filter_map(Value::as_str) {
-            if !known.iter().any(|k| k == v) {
-                known.push(v.to_string());
-            }
-        }
-        let mut folder = known.into_iter().find(|f| similar_nicks(&name, f));
-        if folder.is_none() {
-            // Папки, созданные раньше вручную или без индекса, тоже учитываем.
-            let existing = existing_channel_dirs(&self.root);
-            folder = existing.into_iter().find(|f| similar_nicks(&name, f));
-        }
-        let folder = folder.unwrap_or_else(|| safe_name(&name, 80));
-        if !cid.is_empty() {
-            self.channels().insert(cid, Value::String(folder.clone()));
-            self.save();
-        }
-        folder
     }
 
     /// (тема, папка канала)
@@ -554,6 +632,16 @@ impl Sorter {
         let topic = safe_name(&detect_topic(info, &self.topics), 80);
         (topic, self.channel_folder(info))
     }
+}
+
+fn pick_folder(name: &str, known: Vec<String>, root: &Path) -> String {
+    let mut matched = known.into_iter().find(|f| similar_nicks(name, f));
+    if matched.is_none() {
+        // Папки, созданные раньше вручную или без индекса, тоже учитываем.
+        let existing = existing_channel_dirs(root);
+        matched = existing.into_iter().find(|f| similar_nicks(name, f));
+    }
+    matched.unwrap_or_else(|| safe_name(name, 80))
 }
 
 fn existing_channel_dirs(root: &Path) -> Vec<String> {
@@ -739,6 +827,162 @@ mod tests {
         assert_eq!(detect_topic(&info, &t), "dropbox.com");
         let info = json!({"title": "cat", "extractor_key": "Youtube"});
         assert_eq!(detect_topic(&info, &t), "Разное");
+    }
+
+    #[test]
+    fn legacy_channel_aliases_import_order_fuzzy_exact_reopen_and_marker() {
+        let base = std::env::temp_dir().join(format!(
+            "vgd-sort-aliases-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("downloads");
+        let db_dir = base.join("db");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let legacy_path = root.join(INDEX_NAME);
+        let legacy = r#"{
+            "channels": {
+                "id-1": "Stealth X Edits",
+                "skipped": 7,
+                "id-2": "Stealth X",
+                "id-3": "Other",
+                "also-skipped": null,
+                "id-4": "Fourth"
+            },
+            "unrelated": true
+        }"#;
+        std::fs::write(&legacy_path, legacy).unwrap();
+        let legacy_before = std::fs::read(&legacy_path).unwrap();
+
+        let db = crate::db::Db::open_in(&db_dir).unwrap();
+        let key = crate::db::dir_key(&root).unwrap();
+        let mut sorter = Sorter::new_with_db(&root, &db, Vec::new());
+
+        let aliases = crate::db::channel_alias_list(&db, &key).unwrap();
+        let ids: Vec<&str> = aliases.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["id-1", "id-2", "id-3", "id-4"]);
+        let folders: Vec<&str> = aliases.iter().map(|(_, f)| f.as_str()).collect();
+        assert_eq!(
+            folders,
+            ["Stealth X Edits", "Stealth X", "Other", "Fourth"]
+        );
+
+        // Fuzzy: первое подходящее в original ordinal, не выдуманный safe_name.
+        assert_eq!(
+            sorter.channel_folder_in(&json!({"channel": "STEALTH X"}), Some(&db)),
+            "Stealth X Edits"
+        );
+        // Exact id: имя канала не важно, закреплённая папка id возвращается.
+        assert_eq!(
+            sorter.channel_folder_in(
+                &json!({
+                    "channel_id": "id-2",
+                    "channel": "Совершенно другое имя"
+                }),
+                Some(&db),
+            ),
+            "Stealth X"
+        );
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_before);
+
+        drop(sorter);
+        let mut reopened = Sorter::new_with_db(&root, &db, Vec::new());
+        let reopened_aliases = crate::db::channel_alias_list(&db, &key).unwrap();
+        assert_eq!(reopened_aliases.len(), 4); // ничего не продублировалось
+        assert_eq!(
+            reopened.channel_folder_in(
+                &json!({"channel_id": "id-1", "channel": "x"}),
+                Some(&db),
+            ),
+            "Stealth X Edits"
+        );
+
+        // Marker checked before legacy I/O; an unchanged legacy file is not re-imported.
+        std::fs::write(&legacy_path, b"\xFF not json anymore").unwrap();
+        crate::db::channel_aliases_migrate_legacy(&db, &key, &legacy_path).unwrap();
+        assert_eq!(
+            crate::db::channel_alias_list(&db, &key).unwrap(),
+            reopened_aliases
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn channel_aliases_concurrent_same_id_and_root_isolation() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let base = std::env::temp_dir().join(format!(
+            "vgd-sort-aliases-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_dir = base.join("db");
+        let root1 = base.join("root1");
+        let root2 = base.join("root2");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&root1).unwrap();
+        std::fs::create_dir_all(&root2).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for (root, name) in [(root1.clone(), "Stealth X"), (root1.clone(), "Stealth X Edits")] {
+            let db_dir = db_dir.clone();
+            let barrier = barrier.clone();
+            threads.push(thread::spawn(move || {
+                let db = crate::db::Db::open_in(&db_dir).unwrap();
+                let mut sorter = Sorter::new_with_db(root, &db, Vec::new());
+                barrier.wait();
+                sorter.channel_folder_in(
+                    &json!({
+                        "channel_id": "shared-id",
+                        "channel": name
+                    }),
+                    Some(&db),
+                )
+            }));
+        }
+        let first = threads.remove(0).join().unwrap();
+        let second = threads.remove(0).join().unwrap();
+        assert_eq!(first, second); // первый insert выигрывает; не два разных folder
+
+        let db = crate::db::Db::open_in(&db_dir).unwrap();
+        let key1 = crate::db::dir_key(&root1).unwrap();
+        let key2 = crate::db::dir_key(&root2).unwrap();
+        let rows1 = crate::db::channel_alias_list(&db, &key1).unwrap();
+        assert_eq!(rows1.len(), 1);
+        assert_eq!(rows1[0].0, "shared-id");
+        assert_eq!(rows1[0].1, first);
+        assert!(crate::db::channel_alias_list(&db, &key2).unwrap().is_empty());
+
+        let mut other_root = Sorter::new_with_db(&root2, &db, Vec::new());
+        let other_folder = other_root.channel_folder_in(
+            &json!({
+                "channel_id": "shared-id",
+                "channel": "Other Channel"
+            }),
+            Some(&db),
+        );
+        assert_eq!(other_folder, "Other Channel");
+        let key2 = crate::db::dir_key(&root2).unwrap();
+        let rows2 = crate::db::channel_alias_list(&db, &key2).unwrap();
+        assert_eq!(rows2, vec![("shared-id".to_string(), other_folder)]);
+        assert_eq!(
+            crate::db::channel_alias_folder(&db, &key1, "shared-id")
+                .unwrap()
+                .as_deref(),
+            Some(first.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

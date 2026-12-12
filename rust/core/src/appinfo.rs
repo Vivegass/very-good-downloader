@@ -83,6 +83,12 @@ pub fn data_dir() -> PathBuf {
     base.join("VeryGoodDownloader")
 }
 
+/// Android database initialization must use the path supplied by the host.
+#[cfg(target_os = "android")]
+pub(crate) fn configured_data_dir() -> Option<PathBuf> {
+    paths().and_then(|p| p.data_dir.clone())
+}
+
 /// Папка, где лежит запущенный .exe.
 pub fn app_dir() -> PathBuf {
     std::env::current_exe()

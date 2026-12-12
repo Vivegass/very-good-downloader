@@ -2,7 +2,6 @@
 //! а если его там нет или он заблокирован — с YouTube Music, SoundCloud или YouTube.
 
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -740,36 +739,25 @@ fn already_have(
 /// Убрать из архива записи текущего списка, для которых на диске не осталось аудиофайла.
 /// Вызывается до запуска рабочих потоков; дальше они только передают результаты главному потоку.
 fn reconcile_archive(
-    path: &Path,
+    db: &crate::db::Db,
+    entries: &[(String, i64)],
     tracks: &[Track],
     have: &std::collections::HashMap<String, Vec<PathBuf>>,
-) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return;
-    };
+) -> crate::db::Result<()> {
     let keys: std::collections::HashMap<&str, String> = tracks
         .iter()
         .map(|t| (t.key.as_str(), track_key(&t.artist, &t.title)))
         .collect();
-    let stale: std::collections::HashSet<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|key| keys.get(key).is_some_and(|tk| !have.contains_key(tk)))
+    let stale: Vec<i64> = entries
+        .iter()
+        .filter(|(key, _)| keys.get(key.as_str()).is_some_and(|tk| !have.contains_key(tk)))
+        .map(|(_, row_id)| *row_id)
         .collect();
-    if stale.is_empty() {
-        return;
-    }
-    let kept: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|key| !stale.contains(key))
-        .collect();
-    let contents = if kept.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", kept.join("\n"))
-    };
-    let _ = std::fs::write(path, contents);
+    crate::db::music_archive_remove(db, &stale)
+}
+
+fn music_archive_error(message: &str) -> String {
+    tr_format!("Архив музыки недоступен: {message}", "music archive unavailable: {message}")
 }
 
 /// Состояние перебора запросов Internet Archive в каскаде: уже проверенные раздачи
@@ -917,9 +905,49 @@ impl Downloader {
                 "couldn't create folder: {e}"
             ))
         })?;
-        // Архив скачанного — свой у каждой папки (плейлиста, исполнителя): один трек может быть
-        // в нескольких плейлистах. Общий архив в «Музыка» — от прошлых версий и подписок.
-        let archive_path = dir.join(ARCHIVE);
+        // SQLite-журнал задачи и одноразовый импорт старого корневого архива.
+        let archive_db = match crate::db::Db::global() {
+            Ok(db) => Some(db),
+            Err(error) => {
+                self.log(tr_format!(
+                    "Архив музыки недоступен: {error}",
+                    "music archive unavailable: {error}"
+                ));
+                None
+            }
+        };
+        let dir_scope = archive_db.and_then(|db| match crate::db::dir_key(&dir) {
+            Ok(scope) => Some((db, scope)),
+            Err(error) => {
+                self.log(tr_format!("Архив музыки недоступен: {error}", "music archive unavailable: {error}"));
+                None
+            }
+        });
+        let root_scope = if dir == root {
+            None
+        } else {
+            archive_db.and_then(|db| match crate::db::dir_key(&root) {
+                Ok(scope) => Some((db, scope)),
+                Err(error) => {
+                    self.log(tr_format!("Архив музыки недоступен: {error}", "music archive unavailable: {error}"));
+                    None
+                }
+            })
+        };
+        if let Some((db, scope)) = &dir_scope {
+            if let Err(error) =
+                crate::db::music_archive_migrate_legacy(db, scope, &dir.join(ARCHIVE))
+            {
+                self.log(music_archive_error(&error.to_string()));
+            }
+        }
+        if dir != root {
+            if let Some((db, scope)) = &root_scope {
+                if let Err(error) = crate::db::music_archive_migrate_legacy(db, scope, &root.join(ARCHIVE)) {
+                    self.log(music_archive_error(&error.to_string()));
+                }
+            }
+        }
         if !list.single {
             self.log(tr_format!(
                 "{} «{}»: {total} трек(ов){}",
@@ -940,16 +968,23 @@ impl Downloader {
 
         // Первая проверка подписки на плейлист: запоминаем всё, что уже есть.
         if self.opts.seed_only {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&archive_path)
-            {
-                for t in &list.tracks {
-                    let _ = writeln!(f, "{}", t.key);
-                }
+            let seeded = match dir_scope.as_ref() {
+                Some((db, scope)) => crate::db::music_archive_insert(
+                    db,
+                    scope,
+                    &list.tracks.iter().map(|t| t.key.clone()).collect::<Vec<_>>(),
+                ),
+                None => return fail(tr(
+                    "Не удалось записать архив подписки: база данных недоступна.",
+                    "couldn't write subscription archive: database unavailable.",
+                )),
+            };
+            if let Err(error) = seeded {
+                return fail(tr_format!(
+                    "Не удалось записать архив подписки: {error}",
+                    "couldn't write subscription archive: {error}"
+                ));
             }
-            crate::appinfo::hide(&archive_path);
             let msg = tr_format!(
                 "Подписка «{}»: запомнил {} трек(ов) — дальше буду качать только новые.",
                 "subscription «{}»: recorded {} track(s) — only new tracks will download.",
@@ -971,10 +1006,39 @@ impl Downloader {
         let width = n.to_string().len().max(2);
         // Уже есть в этой папке (с любого сервиса, по «исполнитель — название» в именах файлов) — пропускаем.
         // Есть в другой папке «Музыка» — копируем оттуда, а не качаем заново.
+        let archive_keys: Vec<String> = list.tracks.iter().map(|t| t.key.clone()).collect();
+        let dir_snapshot = dir_scope.as_ref().and_then(|(db, scope)| {
+            match crate::db::music_archive_keys(db, scope, &archive_keys) {
+                Ok(rows) => Some((*db, rows)),
+                Err(error) => {
+                    self.log(music_archive_error(&error.to_string()));
+                    None
+                }
+            }
+        });
+        let root_snapshot = root_scope.as_ref().and_then(|(db, scope)| {
+            match crate::db::music_archive_keys(db, scope, &archive_keys) {
+                Ok(rows) => Some((*db, rows)),
+                Err(error) => {
+                    self.log(music_archive_error(&error.to_string()));
+                    None
+                }
+            }
+        });
         let have_here = existing_tracks(&dir);
         let have_all = existing_tracks(&root);
-        reconcile_archive(&archive_path, &list.tracks, &have_here);
-        reconcile_archive(&root.join(ARCHIVE), &list.tracks, &have_all);
+        if let Some((db, entries)) = &dir_snapshot {
+            if let Err(error) = reconcile_archive(db, entries, &list.tracks, &have_here) {
+                self.log(music_archive_error(&error.to_string()));
+            }
+        }
+        if let Some((db, entries)) = &root_snapshot {
+            if dir != root {
+                if let Err(error) = reconcile_archive(db, entries, &list.tracks, &have_all) {
+                    self.log(music_archive_error(&error.to_string()));
+                }
+            }
+        }
         let numbers = self.s.music_numbers && !list.single;
         // Фоновые прогоны подписок (ссылка — подписка) старое не перекачивают: удалили
         // файл — не заливаем всё заново. «Скачивать заново» — только у ручных задач.
@@ -1065,7 +1129,11 @@ impl Downloader {
         let mut m3u: Vec<(usize, String)> = Vec::new();
         for (i, p) in &copied {
             let t = &list.tracks[*i];
-            crate::appinfo::append_hidden(&archive_path, &t.key);
+            if let Some((db, scope)) = &dir_scope {
+                if let Err(error) = crate::db::music_archive_insert(db, scope, &[t.key.clone()]) {
+                    self.log(music_archive_error(&error.to_string()));
+                }
+            }
             if let Ok(rel) = p.strip_prefix(&dir) {
                 m3u.push((*i, rel.to_string_lossy().replace('\\', "/")));
             }
@@ -1176,7 +1244,13 @@ impl Downloader {
             match result {
                 Ok(Got { path, from, url }) => {
                     // Пустые базовые теги FLAC дописываются из трека (любой источник).
-                    crate::appinfo::append_hidden(&archive_path, &t.key);
+                    if let Some((db, scope)) = &dir_scope {
+                        if let Err(error) =
+                            crate::db::music_archive_insert(db, scope, &[t.key.clone()])
+                        {
+                            self.log(music_archive_error(&error.to_string()));
+                        }
+                    }
                     if self.s.source_log {
                         super::note_source(&path, &from, &url, &self.asked);
                     }
@@ -3037,7 +3111,6 @@ impl Downloader {
             } => (magnet.clone(), torrent_url.clone()),
             _ => unreachable!("torrent_locator возвращает Torrent"),
         };
-        crate::p2p::register_cache(&self.asked, &locator);
         let btih = crate::p2p::magnet_param(&magnet, "xt")
             .and_then(|v| v.rsplit(':').next().map(str::to_string))
             .unwrap_or_else(|| format!("bt-{}", rand_u64()));
@@ -3064,6 +3137,7 @@ impl Downloader {
             }
         });
         let result = crate::p2p::block_on(async {
+            crate::p2p::register_cache_async_for_downloader(&self.asked, locator.clone(), token.clone()).await?;
             let engine = crate::p2p::engine().await?;
             let files = engine
                 .torrent_files(&magnet, torrent_url.as_deref(), token.clone())
@@ -3105,7 +3179,6 @@ impl Downloader {
                     progress: None,
                     cancel: token.clone(),
                 };
-                crate::p2p::register_cache(&self.asked, &request.locator);
                 match engine.download(request).await {
                     Ok(audio) => done.push(audio),
                     Err(crate::p2p::P2pError::Cancelled) => {
@@ -6962,11 +7035,17 @@ mod tests {
         let archive = dir.0.join(ARCHIVE);
         std::fs::write(&archive, "test:1\nother:2\n").unwrap();
         std::fs::write(dir.0.join("01 - Artist - Title.flac"), b"audio").unwrap();
+        let db = crate::db::Db::open_in(&dir.0.join("_db")).unwrap();
+        let scope = crate::db::dir_key(&dir.0).unwrap();
+        crate::db::music_archive_migrate_legacy(&db, &scope, &archive).unwrap();
 
+        let keys = vec!["test:1".into(), "other:2".into()];
+        let snapshot = crate::db::music_archive_keys(&db, &scope, &keys).unwrap();
         let have = existing_tracks(&dir.0);
-        reconcile_archive(&archive, &[track()], &have);
+        reconcile_archive(&db, &snapshot, &[track()], &have).unwrap();
 
         assert!(have.contains_key(&track_key("Artist", "Title")));
+        assert_eq!(crate::db::music_archive_keys(&db, &scope, &keys).unwrap().len(), 2);
         assert_eq!(
             std::fs::read_to_string(archive).unwrap(),
             "test:1\nother:2\n"
@@ -6978,12 +7057,95 @@ mod tests {
         let dir = TestDir::new("deleted");
         let archive = dir.0.join(ARCHIVE);
         std::fs::write(&archive, "test:1\nother:2\n").unwrap();
+        let db = crate::db::Db::open_in(&dir.0.join("_db")).unwrap();
+        let scope = crate::db::dir_key(&dir.0).unwrap();
+        crate::db::music_archive_migrate_legacy(&db, &scope, &archive).unwrap();
 
+        let keys = vec!["test:1".into(), "other:2".into()];
+        let snapshot = crate::db::music_archive_keys(&db, &scope, &keys).unwrap();
         let have = existing_tracks(&dir.0);
-        reconcile_archive(&archive, &[track()], &have);
+        reconcile_archive(&db, &snapshot, &[track()], &have).unwrap();
 
         assert!(!have.contains_key(&track_key("Artist", "Title")));
-        assert_eq!(std::fs::read_to_string(archive).unwrap(), "other:2\n");
+        assert_eq!(
+            crate::db::music_archive_keys(&db, &scope, &keys).unwrap().iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
+            ["other:2"]
+        );
+        assert_eq!(std::fs::read_to_string(archive).unwrap(), "test:1\nother:2\n");
+    }
+
+    #[test]
+    fn music_archive_sqlite_imports_root_and_playlist_once() {
+        let t = TestDir::new("two_scope");
+        let root = t.0.join("music");
+        let dir = root.join("playlist");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root_legacy = root.join(ARCHIVE);
+        let dir_legacy = dir.join(ARCHIVE);
+        std::fs::write(&root_legacy, " root:1 \n\nshared:2\n").unwrap();
+        std::fs::write(&dir_legacy, "playlist:1\n shared:2 \n").unwrap();
+        let db_path = t.0.join("_db");
+        let db = crate::db::Db::open_in(&db_path).unwrap();
+        let root_key = crate::db::dir_key(&root).unwrap();
+        let dir_key = crate::db::dir_key(&dir).unwrap();
+        crate::db::music_archive_migrate_legacy(&db, &root_key, &root_legacy).unwrap();
+        crate::db::music_archive_migrate_legacy(&db, &dir_key, &dir_legacy).unwrap();
+        let root_rows = crate::db::music_archive_keys(
+            &db,
+            &root_key,
+            &["root:1".into(), "shared:2".into()],
+        )
+        .unwrap();
+        let removed = root_rows.iter().find(|(key, _)| key == "root:1").unwrap().1;
+        crate::db::music_archive_remove(&db, &[removed]).unwrap();
+        drop(db);
+        let db = crate::db::Db::open_in(&db_path).unwrap();
+        crate::db::music_archive_migrate_legacy(&db, &root_key, &root_legacy).unwrap();
+        crate::db::music_archive_migrate_legacy(&db, &dir_key, &dir_legacy).unwrap();
+        let read = |scope: &[u8]| {
+            let mut keys = crate::db::music_archive_keys(
+                &db,
+                scope,
+                &["root:1".into(), "shared:2".into(), "playlist:1".into()],
+            )
+                .unwrap()
+                .into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+            keys.sort();
+            keys
+        };
+        assert_eq!(read(&root_key), ["shared:2"]);
+        assert_eq!(read(&dir_key), ["playlist:1", "shared:2"]);
+        assert_eq!(std::fs::read_to_string(root_legacy).unwrap(), " root:1 \n\nshared:2\n");
+        assert_eq!(std::fs::read_to_string(dir_legacy).unwrap(), "playlist:1\n shared:2 \n");
+    }
+
+    #[test]
+    fn music_archive_sqlite_stays_a_journal_not_a_download_decision() {
+        let dir = TestDir::new("journal");
+        let db = crate::db::Db::open_in(&dir.0.join("_db")).unwrap();
+        let scope = crate::db::dir_key(&dir.0).unwrap();
+        let t = track();
+        crate::db::music_archive_insert(&db, &scope, &[t.key.clone()]).unwrap();
+        let audio = dir.0.join("01 - Artist - Title.mp3");
+        std::fs::write(&audio, b"audio").unwrap();
+        let have = existing_tracks(&dir.0);
+        assert!(already_have(have.get(&track_key("Artist", "Title")), None, false, false));
+        assert!(!already_have(have.get(&track_key("Artist", "Title")), None, false, true));
+        std::fs::remove_file(audio).unwrap();
+        std::fs::write(dir.0.join("01 - Artist - Title.mp3.part"), b"partial").unwrap();
+        std::fs::write(dir.0.join("01 - Artist - Title.mp3"), b"").unwrap();
+        let have = existing_tracks(&dir.0);
+        assert!(!already_have(have.get(&track_key("Artist", "Title")), None, false, false));
+        assert!(already_have(Some(&vec![PathBuf::from("valid.opus")]), Some("flac"), true, false));
+        let snapshot = crate::db::music_archive_keys(&db, &scope, &[t.key.clone()]).unwrap();
+        crate::db::music_archive_insert(&db, &scope, &[t.key.clone()]).unwrap();
+        reconcile_archive(&db, &snapshot, &[t.clone()], &have).unwrap();
+        let live = crate::db::music_archive_keys(&db, &scope, &[t.key.clone()]).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_ne!(live[0].1, snapshot[0].1);
+        std::fs::write(&dir.0.join("01 - Artist - Title.flac"), b"audio").unwrap();
+        let have = existing_tracks(&dir.0);
+        assert!(already_have(have.get(&track_key("Artist", "Title")), Some("flac"), false, false));
     }
 
     #[test]
@@ -7020,11 +7182,16 @@ mod tests {
         std::fs::write(dir.0.join("01 - Artist - Title.lrc"), b"[00:00.00] lyrics").unwrap();
         std::fs::write(dir.0.join("01 - Artist - Title.mp3"), b"").unwrap();
 
+        let db = crate::db::Db::open_in(&dir.0.join("_db")).unwrap();
+        let scope = crate::db::dir_key(&dir.0).unwrap();
+        crate::db::music_archive_migrate_legacy(&db, &scope, &archive).unwrap();
+        let snapshot = crate::db::music_archive_keys(&db, &scope, &["test:1".into()]).unwrap();
         let have = existing_tracks(&dir.0);
-        reconcile_archive(&archive, &[track()], &have);
+        reconcile_archive(&db, &snapshot, &[track()], &have).unwrap();
 
         assert!(have.is_empty());
-        assert_eq!(std::fs::read_to_string(archive).unwrap(), "");
+        assert!(crate::db::music_archive_keys(&db, &scope, &["test:1".into()]).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(archive).unwrap(), "test:1\n");
     }
 
     /// Смена формата: на диске `.opus`, просят `.flac` — «уже есть» не считается,

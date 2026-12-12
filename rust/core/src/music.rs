@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::appinfo::data_dir;
+use crate::db::Db;
 use crate::settings::Settings;
 use crate::i18n::tr;
 use crate::tr_format;
@@ -122,8 +122,12 @@ pub fn is_music_url(url: &str) -> bool {
 /// Небольшая музыка (трек, альбом или список до 20 треков) — её можно качать параллельно
 /// с длинной загрузкой, не дожидаясь очереди.
 pub fn is_small_music(url: &str) -> bool {
-    if let Some(path) = url.strip_prefix("vgdlist:") {
-        return read_list(Path::new(path)).is_ok_and(|l| l.tracks.len() <= 20);
+    is_small_music_at(url, None, unix_seconds())
+}
+
+fn is_small_music_at(url: &str, db: Option<&Db>, now_seconds: i64) -> bool {
+    if url.starts_with("vgdlist:") {
+        return read_list_url_at(url, db, now_seconds).is_ok_and(|l| l.tracks.len() <= 20);
     }
     if !is_music_url(url) {
         return false;
@@ -218,8 +222,8 @@ pub fn resolve(url: &str, s: &Settings, log: &dyn Fn(String)) -> Option<Result<M
     if is_search(url) {
         return Some(Ok(search_track(url, log)));
     }
-    if let Some(path) = url.strip_prefix("vgdlist:") {
-        return Some(read_list(Path::new(path)).map(|mut l| {
+    if url.starts_with("vgdlist:") {
+        return Some(read_list_url(url).map(|mut l| {
             spotify_list_backfill(&mut l.tracks);
             l
         }));
@@ -1842,21 +1846,100 @@ pub fn save_list(
     tracks: &Value,
     diag: Option<&Value>,
 ) -> Option<String> {
-    let dir = data_dir().join("lists");
-    std::fs::create_dir_all(&dir).ok()?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis();
-    let path = dir.join(format!("{stamp}.json"));
+    save_list_in(
+        Db::global().ok()?,
+        name,
+        service,
+        tracks,
+        diag,
+        unix_seconds(),
+    )
+}
+
+/// Общая сериализация `save_list` и SQLite-вставка; `now_seconds` и хранилище
+/// подставляются тестами, чтобы не трогать живые данные.
+fn save_list_in(
+    db: &Db,
+    name: &str,
+    service: &str,
+    tracks: &Value,
+    diag: Option<&Value>,
+    now_seconds: i64,
+) -> Option<String> {
     let body = json!({ "name": name, "service": service, "tracks": tracks, "diag": diag });
-    std::fs::write(&path, body.to_string()).ok()?;
-    Some(format!("vgdlist:{}", path.display()))
+    let id = db.save_track_list(&body.to_string(), now_seconds).ok()?;
+    Some(format!("vgdlist:db:{id}"))
+}
+
+fn unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Источник `vgdlist:`-ссылки: запись в базе (`db:<id>`) или прежний JSON-файл.
+enum ListSource<'a> {
+    Db(&'a str),
+    File(&'a Path),
+}
+
+fn list_source(url: &str) -> Option<ListSource<'_>> {
+    let rest = url.strip_prefix("vgdlist:")?;
+    let Some(id) = rest.strip_prefix("db:") else {
+        return Some(ListSource::File(Path::new(rest)));
+    };
+    // Legacy lists are always `*.json`: a `db:`-prefixed relative/POSIX path
+    // must keep working as a file. A valid new ID never falls back to disk.
+    if valid_list_id(id) || !rest.to_ascii_lowercase().ends_with(".json") {
+        return Some(ListSource::Db(id));
+    }
+    Some(ListSource::File(Path::new(rest)))
+}
+
+fn valid_list_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Прочитать список по `vgdlist:`-ссылке. `db`/`now_seconds` позволяют тестам
+/// подставить хранилище и часы; в рабочем коде используется `Db::global()`.
+fn read_list_url_at(url: &str, db: Option<&Db>, now_seconds: i64) -> Result<MusicList, String> {
+    match list_source(url) {
+        Some(ListSource::Db(id)) => {
+            if !valid_list_id(id) {
+                return Err(tr("список треков повреждён", "track list is corrupted").into());
+            }
+            let loaded = match db {
+                Some(db) => db.load_track_list(id, now_seconds),
+                None => Db::global().and_then(|db| db.load_track_list(id, now_seconds)),
+            };
+            let payload = loaded
+                .map_err(|_| {
+                    tr("список треков недоступен", "track list is unavailable").to_string()
+                })?
+                .ok_or_else(|| tr("список треков не найден", "track list not found").to_string())?;
+            parse_list(&payload)
+        }
+        Some(ListSource::File(path)) => read_list(path),
+        None => Err(tr("список треков повреждён", "track list is corrupted").into()),
+    }
+}
+
+fn read_list_url(url: &str) -> Result<MusicList, String> {
+    read_list_url_at(url, None, unix_seconds())
 }
 
 fn read_list(path: &Path) -> Result<MusicList, String> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
-        .map_err(|_| "список треков повреждён")?;
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse_list(&text)
+}
+
+fn parse_list(text: &str) -> Result<MusicList, String> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|_| tr("список треков повреждён", "track list is corrupted"))?;
     let service = s(&v, "service").if_empty("VK");
     let prefix = service.to_lowercase();
     let tracks: Vec<Track> = v["tracks"]
@@ -2614,7 +2697,11 @@ fn deezer_discography_sel(
 
 /// Название для очереди вместо «vgdlist:C:\…»: «плейлист · VK · 25 треков».
 pub fn list_title(url: &str) -> Option<String> {
-    let l = read_list(Path::new(url.strip_prefix("vgdlist:")?)).ok()?;
+    list_title_at(url, None, unix_seconds())
+}
+
+fn list_title_at(url: &str, db: Option<&Db>, now_seconds: i64) -> Option<String> {
+    let l = read_list_url_at(url, db, now_seconds).ok()?;
     Some(if l.single {
         l.tracks.first()?.display()
     } else {
@@ -4378,6 +4465,193 @@ mod tests {
         assert!(uncensored_upload_ok("Dracula (uncensored)", Some("20260501")));
         assert!(uncensored_upload_ok("Dracula — без цензуры", Some("20260501")));
     }
+
+    #[test]
+    fn vgdlist_sqlite_round_trip_and_dispatcher() {
+        let db = Db::in_memory().unwrap();
+        let now = 1_700_000_000;
+        let tracks = json!([
+            {"id":"1","artist":"A","title":"B"},
+            {"id":"2","artist":"C","title":"D"}
+        ]);
+        let url = save_list_in(&db, "Плейлист", "VK", &tracks, None, now).unwrap();
+        let id = url.strip_prefix("vgdlist:db:").unwrap();
+        assert_eq!(id.len(), 32);
+        assert!(id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        let l = read_list_url_at(&url, Some(&db), now).unwrap();
+        assert_eq!(l.name, "Плейлист");
+        assert_eq!(l.service, "VK");
+        assert_eq!(l.tracks.len(), 2);
+        assert!(is_small_music_at(&url, Some(&db), now));
+
+        // Больше 20 треков — уже не «маленькая» очередь.
+        let many_tracks: Vec<Value> = (0..21)
+            .map(|i| json!({"id":i.to_string(),"title":format!("T{i}")}))
+            .collect();
+        let many = save_list_in(&db, "Много", "VK", &json!(many_tracks), None, now).unwrap();
+        assert!(!is_small_music_at(&many, Some(&db), now));
+
+        // Название одиночного списка берётся из того же диспетчера.
+        let single = json!([{"id":"9","artist":"Исполнитель","title":"Песня"}]);
+        let single_url = save_list_in(&db, "x", "VK", &single, None, now).unwrap();
+        assert_eq!(
+            list_title_at(&single_url, Some(&db), now).as_deref(),
+            Some("Исполнитель — Песня")
+        );
+    }
+
+    #[test]
+    fn vgdlist_sqlite_payload_metadata_and_independent_ids() {
+        let db = Db::in_memory().unwrap();
+        let now = 1_700_000_000;
+        let tracks = json!([
+            {"id":"abc","artist":"Artist","title":"Song","album":"Album","duration":214,
+             "year":2024,"track_number":3,"isrc":"USABC1234567",
+             "preview_url":"https://p.scdn.co/mp3-preview/x",
+             "cover":"https://sun9.userapi.com/c.jpg",
+             "url":"https://example.com/stream"}
+        ]);
+        let diag = json!({"page":"x"});
+        let url1 = save_list_in(&db, "Meta", "Spotify", &tracks, Some(&diag), now).unwrap();
+        let url2 = save_list_in(&db, "Meta", "Spotify", &tracks, Some(&diag), now).unwrap();
+        let id1 = url1.strip_prefix("vgdlist:db:").unwrap();
+        let id2 = url2.strip_prefix("vgdlist:db:").unwrap();
+        assert_ne!(id1, id2);
+        // Общая production-сериализация: exact JSON body, включая diag.
+        let expected = json!({
+            "name":"Meta","service":"Spotify","tracks":tracks,"diag":diag
+        });
+        for id in [id1, id2] {
+            let payload = db.load_track_list(id, now).unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), expected);
+        }
+        let l1 = read_list_url_at(&url1, Some(&db), now).unwrap();
+        let l2 = read_list_url_at(&url2, Some(&db), now).unwrap();
+        assert_eq!(l1.tracks.len(), 1);
+        assert_eq!(l2.tracks[0].key, "spotify:abc");
+        let t = &l1.tracks[0];
+        assert_eq!(t.key, "spotify:abc");
+        assert_eq!(t.album, "Album");
+        assert_eq!(t.duration, Some(214.0));
+        assert_eq!(t.year, Some(2024));
+        assert_eq!(t.track_number, Some(3));
+        assert_eq!(t.isrc.as_deref(), Some("USABC1234567"));
+        assert_eq!(
+            t.preview_url.as_deref(),
+            Some("https://p.scdn.co/mp3-preview/x")
+        );
+        assert_eq!(t.cover.as_deref(), Some("https://sun9.userapi.com/c.jpg"));
+        assert_eq!(t.source.as_deref(), Some("https://example.com/stream"));
+
+        // Пустой title по-прежнему отбрасывается.
+        let empty = json!([{"id":"1","title":""},{"id":"2","title":"ok"}]);
+        let empty_url = save_list_in(&db, "x", "VK", &empty, None, now).unwrap();
+        assert_eq!(
+            read_list_url_at(&empty_url, Some(&db), now)
+                .unwrap()
+                .tracks
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn vgdlist_sqlite_legacy_file_and_ttl_sweep() {
+        // Прежний JSON-файл читается через URL без базы.
+        let path = std::env::temp_dir().join(format!(
+            "vgd-test-legacy-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let body = json!({"name":"old","service":"VK","tracks":[
+            {"id":"1","artist":"A","title":"B"}
+        ]});
+        std::fs::write(&path, body.to_string()).unwrap();
+        let url = format!("vgdlist:{}", path.display());
+        assert_eq!(read_list_url_at(&url, None, 0).unwrap().tracks.len(), 1);
+        assert!(is_small_music_at(&url, None, 0));
+        assert_eq!(list_title_at(&url, None, 0).as_deref(), Some("A — B"));
+        let _ = std::fs::remove_file(&path);
+
+        // `db:`-префикс не отбирает legacy *.json: в базу идёт только валидный 32-hex ID.
+        assert!(matches!(
+            list_source("vgdlist:db:old.json"),
+            Some(ListSource::File(_))
+        ));
+        assert!(matches!(
+            list_source("vgdlist:db:/tmp/old.json"),
+            Some(ListSource::File(_))
+        ));
+        assert!(matches!(
+            list_source(&format!("vgdlist:db:{}", "a".repeat(32))),
+            Some(ListSource::Db(_))
+        ));
+
+        // TTL: истёкшее чистится на чтении и сохранении, кроме точной ссылки из android_queue.
+        let db = Db::in_memory().unwrap();
+        let now = 1_700_000_000;
+        let ttl = crate::db::TRACK_LIST_TTL_SECONDS;
+        let old_id = "a".repeat(32);
+        let pinned_id = "b".repeat(32);
+        let fresh = db.save_track_list("{\"name\":\"fresh\"}", now).unwrap();
+        // Валидный, но отсутствующий ID остаётся в DB-ветке и не читает файл.
+        let missing = format!("vgdlist:db:{}", "d".repeat(32));
+        assert!(matches!(list_source(&missing), Some(ListSource::Db(_))));
+        assert!(read_list_url_at(&missing, Some(&db), now).is_err());
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO track_lists(id,payload_json,created_at) VALUES(?1,?2,?3)",
+                rusqlite::params![old_id, "{\"name\":\"old\"}", now - ttl - 1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO track_lists(id,payload_json,created_at) VALUES(?1,?2,?3)",
+                rusqlite::params![pinned_id, "{\"name\":\"pinned\"}", now - ttl - 1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO android_queue(position,url,payload_json) VALUES(0,?1,'{}')",
+                rusqlite::params![format!("vgdlist:db:{pinned_id}")],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            db.load_track_list(&pinned_id, now).unwrap().as_deref(),
+            Some("{\"name\":\"pinned\"}")
+        );
+        assert_eq!(db.load_track_list(&old_id, now).unwrap(), None);
+        assert!(db.load_track_list(&fresh, now).unwrap().is_some());
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("DELETE FROM android_queue", []).unwrap();
+        }
+        assert_eq!(db.load_track_list(&pinned_id, now).unwrap(), None);
+
+        let stale_id = "c".repeat(32);
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO track_lists(id,payload_json,created_at) VALUES(?1,?2,?3)",
+                rusqlite::params![stale_id, "{}", now - ttl - 1],
+            )
+            .unwrap();
+        }
+        let _ = save_list_in(&db, "fresh2", "VK", &json!([]), None, now).unwrap();
+        // Проверяем именно sweep при save: без повторного load.
+        let stale_count: i64 = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM track_lists WHERE id=?1",
+                [&stale_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_count, 0);
+    }
 }
 
 #[cfg(test)]
@@ -4560,4 +4834,5 @@ mod sites_tests {
             splice("https://splice.com/sounds/packs/splice/kshmr-vol-1/samples")
         );
     }
+
 }

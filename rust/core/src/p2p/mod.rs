@@ -600,16 +600,32 @@ fn start_soulseek_attempt(
     CancellationToken,
     Pin<Box<dyn Future<Output = (usize, Result<AudioStream, P2pError>)> + Send>>,
 ) {
-    cache::register(owner, &locator);
     let token = cancel.child_token();
     let future = {
         let token = token.clone();
+        let cancel = cancel.clone();
+        let owner = owner.to_string();
         Box::pin(async move {
-            let result = engine.stream(&locator, token).await;
+            let result = async {
+                register_cache_async(owner, locator.clone(), cancel.clone()).await?;
+                engine.stream(&locator, token).await
+            }.await;
             (idx, result)
         })
     };
     (token, future)
+}
+
+async fn register_cache_async(owner: String, locator: SourceLocator, cancel: CancellationToken) -> Result<(), P2pError> {
+    let worker_cancel = cancel.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let db = crate::db::Db::global().map_err(|e| P2pError::Other(e.to_string()))?;
+        cache::register_in(db, &crate::appinfo::data_dir().join("p2p"), &owner, &locator, Some(&worker_cancel))
+    });
+    tokio::select! {
+        _ = cancel.cancelled() => Err(P2pError::Cancelled),
+        result = task => result.map_err(|e| P2pError::Other(format!("P2P cache registration failed: {e}")))?,
+    }
 }
 
 /// Для музыкального загрузчика: торрент-трекеры (apibay) — раздачи
@@ -651,7 +667,7 @@ pub async fn stream_tracker_track(
             file_index: 0,
             torrent_url: hit.torrent_url.clone(),
         };
-        cache::register(owner, &candidate_locator);
+        register_cache_async(owner.to_string(), candidate_locator.clone(), cancel.clone()).await?;
         // Метаданные с таймаутом: мёртвая раздача пропускается, очередь не ждёт.
         // Все файлы (не только FLAC): CUE-лист и образы WV/APE в списке нужны.
         let meta = tokio::time::timeout(
@@ -702,7 +718,7 @@ pub async fn stream_tracker_track(
             file_index: index,
             torrent_url: hit.torrent_url.clone(),
         };
-        cache::register(owner, &locator);
+        register_cache_async(owner.to_string(), locator.clone(), cancel.clone()).await?;
         match engine.stream(&locator, cancel.clone()).await {
             Ok(stream) => return Ok(StreamedAudio::new(stream, locator)),
             Err(P2pError::Cancelled) => return Err(P2pError::Cancelled),
@@ -742,7 +758,7 @@ async fn stream_cue_image(
             file_index: cue_index,
             torrent_url: torrent_url.map(str::to_string),
         };
-        cache::register(owner, &cue_locator);
+        register_cache_async(owner.to_string(), cue_locator.clone(), cancel.clone()).await?;
         let bytes = match engine.torrent.small_file_bytes(&cue_locator, cancel).await {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -779,7 +795,7 @@ async fn stream_cue_image(
             file_index: image_index,
             torrent_url: torrent_url.map(str::to_string),
         };
-        cache::register(owner, &locator);
+        register_cache_async(owner.to_string(), locator.clone(), cancel.clone()).await?;
         match engine.stream(&locator, cancel.clone()).await {
             Ok(stream) => {
                 return Ok(StreamedAudio::with_section(
@@ -857,9 +873,8 @@ pub async fn engine() -> Result<Arc<HybridEngine>, P2pError> {
     info!("hybrid P2P engine initialized");
     #[cfg(target_os = "android")]
     {
-        let active = android_queue_urls();
         let engine = created.clone();
-        tokio::spawn(async move { cleanup_orphans(engine, active).await });
+        tokio::spawn(async move { cleanup_orphans(engine).await; });
     }
     Ok(created)
 }
@@ -870,31 +885,62 @@ async fn current_engine() -> Option<Arc<HybridEngine>> {
 
 /// Remove temporary data after a completed track or magnet task.
 pub async fn cleanup_locator(locator: &SourceLocator) {
-    let engine = current_engine().await;
-    remove_physical(locator, engine).await;
-    cache::remove(locator);
+    let locator = locator.clone();
+    let task = tokio::spawn(async move {
+        let engine = current_engine().await;
+        cleanup_unowned(&locator, engine).await
+    });
+    let _ = task.await;
 }
 
-async fn remove_physical(locator: &SourceLocator, engine: Option<Arc<HybridEngine>>) {
-    let path = cache::cache_path(&crate::appinfo::data_dir().join("p2p"), locator);
+async fn cleanup_unowned(locator: &SourceLocator, engine: Option<Arc<HybridEngine>>) {
+    let root = crate::appinfo::data_dir().join("p2p");
+    let key = cache::entry_key(locator);
+    let acquire = tokio::task::spawn_blocking(move || -> Result<_, P2pError> {
+        let db = crate::db::Db::global().map_err(|e| P2pError::Other(e.to_string()))?;
+        let Some((lock, checked)) = cache::lock_unowned_in(db, &root, &key)? else { return Ok(None) };
+        Ok(Some((db, root, key, lock, checked)))
+    }).await;
+    let (db, root, key, lock, checked) = match acquire {
+        Ok(Ok(Some(state))) => state,
+        Ok(Ok(None)) => return,
+        Ok(Err(error)) => { warn!(error = %error, "P2P guarded cache cleanup stopped safely"); return; }
+        Err(error) => { warn!(error = %error, "P2P guarded cache cleanup worker failed"); return; }
+    };
+    if let Err(e) = remove_physical(&root, &checked, engine).await {
+        warn!(error = %e, "P2P cache cleanup failed");
+        drop(lock);
+        return;
+    }
+    let path = cache::cache_path(&root, &checked);
+    match tokio::fs::try_exists(&path).await {
+        Ok(false) => if let Err(error) = cache::forget(db, &key) {
+            warn!(error = %error, "P2P tombstone cleanup failed");
+        },
+        Ok(true) => warn!(path = %path.display(), "P2P cache still exists after cleanup"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => if let Err(error) = cache::forget(db, &key) {
+            warn!(error = %error, "P2P tombstone cleanup failed");
+        },
+        Err(e) => warn!(path = %path.display(), error = %e, "P2P cache verification failed"),
+    }
+    drop(lock);
+}
+
+async fn remove_physical(root: &std::path::Path, locator: &SourceLocator, engine: Option<Arc<HybridEngine>>) -> std::io::Result<()> {
+    let path = cache::cache_path(root, locator);
     match locator {
         SourceLocator::Soulseek { .. } => {
-            if let Err(e) = tokio::fs::remove_file(&path).await {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warn!(path = %path.display(), error = %e, "Soulseek cache cleanup failed");
-                }
-            }
+            match tokio::fs::remove_file(&path).await { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e) }
         }
         SourceLocator::Torrent { magnet, .. } => {
             if let Some(engine) = engine {
                 engine.torrent.cleanup(magnet).await;
-            } else if let Err(e) = tokio::fs::remove_dir_all(&path).await {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warn!(path = %path.display(), error = %e, "offline torrent cache cleanup failed");
-                }
+            } else {
+                match tokio::fs::remove_dir_all(&path).await { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e) }
             }
         }
     }
+    Ok(())
 }
 
 /// Final cancellation/removal of a queue card. Pause deliberately never calls this.
@@ -902,44 +948,94 @@ pub fn cleanup_owner_async(owner: String) {
     if owner.is_empty() {
         return;
     }
+    let root = crate::appinfo::data_dir().join("p2p");
+    let db = match crate::db::Db::global() { Ok(db) => db, Err(e) => { warn!(error = %e, "P2P owner release failed"); return; } };
+    let released = (|| {
+        let _lock = cache::lifecycle_lock_in(&root, None)?;
+        cache::import_legacy_in(db, &root)?;
+        cache::release(db, &owner)
+    })();
+    let released = match released { Ok(rows) => rows, Err(e) => { warn!(error = %e, "P2P owner release failed"); return; } };
     runtime().spawn(async move {
-        let released = cache::release(&owner);
-        for locator in released {
-            cleanup_locator(&locator).await;
+        for entry in released {
+            if let Ok(locator) = cache::checked_locator_for_cleanup(&entry) {
+                cleanup_locator(&locator).await;
+            }
         }
     });
 }
 
 #[cfg(target_os = "android")]
-fn android_queue_urls() -> HashSet<String> {
-    std::fs::read(crate::appinfo::data_dir().join("android_queue.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).ok())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|job| job.get("url")?.as_str().map(str::to_string))
-        .collect()
-}
-
-#[cfg(target_os = "android")]
-async fn cleanup_orphans(engine: Arc<HybridEngine>, active: HashSet<String>) {
-    for locator in cache::release_orphans(&active) {
-        remove_physical(&locator, Some(engine.clone())).await;
-        cache::remove(&locator);
-    }
-    prune_unknown_cache(cache::retained_paths()).await;
-}
-
-#[cfg(target_os = "android")]
-async fn prune_unknown_cache(retained: HashSet<PathBuf>) {
+async fn cleanup_orphans(engine: Arc<HybridEngine>) {
     let root = crate::appinfo::data_dir().join("p2p");
+    let setup = tokio::task::spawn_blocking(move || {
+        let db = crate::db::Db::global().map_err(|e| P2pError::Other(crate::tr_format!(
+            "База кэша P2P недоступна: {}",
+            "P2P cache database unavailable: {}",
+            e
+        )))?;
+        let lock = cache::lifecycle_lock_in(&root, None)?;
+        cache::import_legacy_in(db, &root)?;
+        let Some(released) = crate::db::release_android_p2p_orphans(db)
+            .map_err(|e| P2pError::Other(e.to_string()))?
+        else {
+            // The queue was never imported: do not treat it as an authoritative empty list.
+            return Ok::<_, P2pError>(None);
+        };
+        let released = released
+            .into_iter()
+            .map(|entry| {
+                let locator = cache::checked_locator_for_cleanup(&entry)?;
+                Ok((entry.entry_key, locator))
+            })
+            .collect::<Result<Vec<_>, P2pError>>()?;
+        let retained = cache::retained(db)?.into_iter().map(|entry| {
+            let locator = cache::checked_locator_for_cleanup(&entry)?;
+            Ok(cache::cache_path(&root, &locator))
+        }).collect::<Result<HashSet<_>, P2pError>>()?;
+        Ok(Some((db, root, lock, released, retained)))
+    }).await;
+    let (db, root, lock, released, retained) = match setup {
+        Ok(Ok(Some(state))) => state,
+        Ok(Ok(None)) => return,
+        Ok(Err(error)) => { warn!(error = %error, "P2P startup cleanup stopped safely"); return; }
+        Err(error) => { warn!(error = %error, "P2P startup cleanup worker failed"); return; }
+    };
+    let mut protected = retained;
+    for (key, locator) in released {
+        let path = cache::cache_path(&root, &locator);
+        let removed = remove_physical(&root, &locator, Some(engine.clone())).await;
+        match (removed, tokio::fs::try_exists(&path).await) {
+            (Ok(()), Ok(false)) => {
+                if let Err(error) = cache::forget(db, &key) {
+                    warn!(error = %error, "P2P tombstone cleanup failed");
+                    protected.insert(path);
+                }
+            }
+            (Err(error), _) => {
+                warn!(path = %path.display(), error = %error, "P2P known cache cleanup failed");
+                protected.insert(path);
+            }
+            (_, Ok(true)) => {
+                warn!(path = %path.display(), "P2P known cache still exists after cleanup");
+                protected.insert(path);
+            }
+            (_, Err(error)) => {
+                warn!(path = %path.display(), error = %error, "P2P known cache state uncertain");
+                protected.insert(path);
+            }
+        }
+    }
     for (dir, is_dir) in [
         (root.join("soulseek").join("stream-cache"), false),
         (root.join("torrent"), true),
     ] {
         let mut entries = match tokio::fs::read_dir(&dir).await {
             Ok(entries) => entries,
-            Err(_) => continue,
+            Err(error) => {
+                warn!(path = %dir.display(), error = %error, "P2P unknown cache scan failed");
+                continue;
+            }
         };
         loop {
             let entry = match entries.next_entry().await {
@@ -951,7 +1047,7 @@ async fn prune_unknown_cache(retained: HashSet<PathBuf>) {
                 }
             };
             let path = entry.path();
-            if retained.contains(&path) {
+            if protected.contains(&path) {
                 continue;
             }
             let result = if is_dir {
@@ -966,6 +1062,7 @@ async fn prune_unknown_cache(retained: HashSet<PathBuf>) {
             }
         }
     }
+    drop(lock);
 }
 
 /// Вызов приложения при изменении настроек/выходе. Сам runtime остаётся общим.
@@ -1011,8 +1108,12 @@ pub(crate) fn torrent_cache_key(magnet: &str) -> String {
 }
 
 /// Associate resumable data with a persistent queue URL before transfer starts.
-pub fn register_cache(owner: &str, locator: &SourceLocator) {
-    cache::register(owner, locator);
+pub fn register_cache(owner: &str, locator: &SourceLocator) -> Result<(), P2pError> {
+    cache::register(owner, locator)
+}
+
+pub(crate) async fn register_cache_async_for_downloader(owner: &str, locator: SourceLocator, cancel: CancellationToken) -> Result<(), P2pError> {
+    register_cache_async(owner.to_string(), locator, cancel).await
 }
 
 /// Адрес локального SOCKS5-прокси из настроек: `127.0.0.1:10808`,
