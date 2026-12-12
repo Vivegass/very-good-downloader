@@ -70,6 +70,130 @@ pub(crate) struct SettingsUi {
     extension_jump_pending: bool,
     /// QR пары с телефоном: (URI `vgd://pair?d=…` для QR, когда создан — ctx.time)
     lan_qr: Option<(String, f64)>,
+    telegram: TelegramUi,
+}
+
+#[derive(Default)]
+struct TelegramUi {
+    phone: String,
+    code: String,
+    password: String,
+    api_id: String,
+    channels: String,
+    initialized: bool,
+    credentials_open: bool,
+    phase: TelegramPhase,
+    status: String,
+    account: Option<String>,
+    qr: Option<(String, std::time::Instant)>,
+    next_poll: Option<std::time::Instant>,
+    receiver: Option<std::sync::mpsc::Receiver<TelegramResult>>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum TelegramPhase {
+    #[default]
+    Phone,
+    Code,
+    Password,
+    SignedIn,
+}
+
+enum TelegramResult {
+    CodeSent,
+    Auth(vgd::telegram_dl::TelegramAuthState),
+    Qr(vgd::telegram_dl::TelegramQrChallenge),
+    Poll(vgd::telegram_dl::TelegramQrPoll),
+    Status(vgd::telegram_dl::TelegramAccountStatus),
+    Message(&'static str, &'static str),
+    LoggedOut,
+    Error(vgd::telegram_dl::TelegramError),
+}
+
+impl TelegramUi {
+    fn start(&mut self, ctx: &egui::Context, job: impl FnOnce(&vgd::telegram_dl::TelegramFacade) -> TelegramResult + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.receiver = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = match vgd::telegram_dl::TelegramFacade::new_in(&vgd::accounts::telegram_dir()) {
+                Ok(facade) => job(&facade),
+                Err(error) => TelegramResult::Error(error),
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let result = self.receiver.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = result {
+            self.receiver = None;
+            match result {
+                TelegramResult::CodeSent => { self.phase = TelegramPhase::Code; self.status = tr("код отправлен", "code sent").into(); }
+                TelegramResult::Auth(state) => self.auth(state),
+                TelegramResult::Qr(qr) => self.set_qr(qr),
+                TelegramResult::Poll(poll) => match poll {
+                    vgd::telegram_dl::TelegramQrPoll::Pending { refreshed } => {
+                        if let Some(qr) = refreshed { self.set_qr(qr); }
+                        self.next_poll = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                    }
+                    vgd::telegram_dl::TelegramQrPoll::PasswordRequired => self.auth(vgd::telegram_dl::TelegramAuthState::PasswordRequired),
+                    vgd::telegram_dl::TelegramQrPoll::SignedIn => self.auth(vgd::telegram_dl::TelegramAuthState::SignedIn),
+                },
+                TelegramResult::Status(status) => {
+                    self.account = status.account_name;
+                    self.phase = if status.authorized { TelegramPhase::SignedIn } else { TelegramPhase::Phone };
+                    self.status = if status.authorized { tr("вход выполнен", "signed in") } else { tr("нет входа", "signed out") }.into();
+                }
+                TelegramResult::Message(ru, en) => self.status = tr(ru, en).into(),
+                TelegramResult::LoggedOut => { self.phase = TelegramPhase::Phone; self.account = None; self.status = tr("выход выполнен", "signed out").into(); }
+                TelegramResult::Error(error) => { self.status = error.to_string().to_lowercase(); self.qr = None; self.next_poll = None; }
+            }
+        }
+        if self.receiver.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        } else if let Some(next) = self.next_poll {
+            if std::time::Instant::now() >= next {
+                self.next_poll = None;
+                self.start(ctx, |f| match f.poll_qr() { Ok(v) => TelegramResult::Poll(v), Err(e) => TelegramResult::Error(e) });
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        if self.qr.as_ref().is_some_and(|(_, expiry)| std::time::Instant::now() >= *expiry) {
+            self.qr = None;
+        }
+    }
+
+    fn set_qr(&mut self, qr: vgd::telegram_dl::TelegramQrChallenge) {
+        self.qr = Some((qr.url, std::time::Instant::now() + std::time::Duration::from_secs(qr.expires_in_seconds)));
+        self.next_poll = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    }
+
+    fn auth(&mut self, state: vgd::telegram_dl::TelegramAuthState) {
+        self.qr = None;
+        self.next_poll = None;
+        self.phase = match state {
+            vgd::telegram_dl::TelegramAuthState::Pending => TelegramPhase::Code,
+            vgd::telegram_dl::TelegramAuthState::PasswordRequired => TelegramPhase::Password,
+            vgd::telegram_dl::TelegramAuthState::SignedIn => TelegramPhase::SignedIn,
+        };
+        self.status = if self.phase == TelegramPhase::SignedIn { tr("вход выполнен", "signed in") } else { "" }.into();
+    }
+
+    fn cancel(&mut self, ctx: &egui::Context) {
+        self.receiver = None;
+        self.qr = None;
+        self.next_poll = None;
+        self.code.clear();
+        self.password.clear();
+        self.phase = TelegramPhase::Phone;
+        self.start(ctx, |f| match f.cancel_qr() {
+            Ok(()) => TelegramResult::Message("вход отменён", "sign-in cancelled"),
+            Err(e) => TelegramResult::Error(e),
+        });
+    }
 }
 
 impl SettingsUi {
@@ -263,6 +387,10 @@ fn account_badge(logged: bool, waiting: bool, extension: bool) -> ui_kit::Status
 }
 
 impl App {
+    fn ui_telegram(&mut self, ui: &mut egui::Ui) {
+        telegram_settings(ui, &mut self.s, &mut self.settings_ui.telegram);
+    }
+
     pub(crate) fn open_account_source(&mut self, source: &str) {
         let label = match source {
             "vk" => "vk",
@@ -274,6 +402,7 @@ impl App {
             "netease" => "netease (music_u)",
             // быстрый переход из шпаргалки (music_guide::GoAccounts)
             "khinsider" => "khinsider (cloudflare)",
+            "telegram" => "telegram",
             "trackers" => "torznab url",
             _ => "soulseek",
         };
@@ -1333,6 +1462,8 @@ impl App {
                     },
                 );
             }
+            ui_kit::SettingCard::divider(ui);
+            self.ui_telegram(ui);
             ui_kit::SettingCard::divider(ui);
             self.ui_soulseek_row(ui);
             ui_kit::SettingCard::divider(ui);
@@ -2408,6 +2539,237 @@ impl App {
             );
             self.ui_update_rows(ui);
         });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TELEGRAM_ROWS: std::cell::RefCell<Vec<egui::Rect>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn telegram_row(ui: &mut egui::Ui, label: &str, tip: &str, keywords: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let top = ui.cursor().top();
+    indexed_row_with_keywords(ui, label, tip, keywords, add);
+    #[cfg(test)]
+    TELEGRAM_ROWS.with(|rows| rows.borrow_mut().push(egui::Rect::from_min_max(
+        egui::pos2(ui.min_rect().left(), top),
+        egui::pos2(ui.max_rect().right(), ui.cursor().top()),
+    )));
+    #[cfg(not(test))]
+    let _ = top;
+}
+
+fn telegram_settings(ui: &mut egui::Ui, s: &mut Settings, state: &mut TelegramUi) {
+    let indexing = SET_INDEX.with(|index| index.borrow().is_some());
+    if !state.initialized {
+        state.api_id = s.telegram_api_id.map(|id| id.to_string()).unwrap_or_default();
+        state.channels = s.telegram_custom_channels.join(", ");
+        state.initialized = true;
+    }
+    if !indexing { state.poll(ui.ctx()); }
+    let busy = state.receiver.is_some();
+    telegram_row(ui, "telegram", tr("вход в аккаунт для поиска в каналах и боте", "sign in to search channels and the bot"), "telegram телеграм аккаунт account login вход", |ui| {
+        if small_button(tr("проверить вход", "check sign-in")).enabled(!busy).show(ui).clicked() {
+            state.start(ui.ctx(), |f| match f.status() { Ok(v) => TelegramResult::Status(v), Err(e) => TelegramResult::Error(e) });
+        }
+    });
+    if let Some(name) = &state.account {
+        ui.label(ui_kit::caption(format!("@{}", name.trim_start_matches('@')), ui_kit::CaptionTone::Muted));
+    }
+    if !state.status.is_empty() {
+        ui.label(ui_kit::caption(&state.status, ui_kit::CaptionTone::Muted));
+    }
+    if state.phase == TelegramPhase::SignedIn {
+        ui_kit::SettingCard::divider(ui);
+        telegram_row(ui, tr("аккаунт telegram", "telegram account"), tr("завершить сеанс на этом устройстве", "end the session on this device"), "выход logout sign out", |ui| {
+            if small_button(tr("выйти", "sign out")).enabled(!busy).show(ui).clicked() {
+                state.start(ui.ctx(), |f| match f.logout() { Ok(()) => TelegramResult::LoggedOut, Err(e) => TelegramResult::Error(e) });
+            }
+        });
+    } else {
+        ui_kit::SettingCard::divider(ui);
+        match state.phase {
+            TelegramPhase::Phone => {
+                telegram_row(ui, tr("номер телефона", "phone number"), tr("номер с кодом страны для входа в telegram", "phone number with country code for telegram sign-in"), "телефон phone login", |ui| {
+                    ui.add_sized([dens(130.0), dens(28.0)], egui::TextEdit::singleline(&mut state.phone).password(true));
+                });
+                ui_kit::SettingCard::divider(ui);
+                telegram_row(ui, tr("вход по телефону", "phone sign-in"), tr("отправить код в telegram", "send a code to telegram"), "код code phone телефон", |ui| {
+                    if small_button(tr("получить код", "send code")).enabled(!busy && !state.phone.trim().is_empty()).show(ui).clicked() {
+                        let phone = state.phone.clone();
+                        state.start(ui.ctx(), move |f| match f.request_phone_code(phone) { Ok(()) => TelegramResult::CodeSent, Err(e) => TelegramResult::Error(e) });
+                    }
+                });
+                ui_kit::SettingCard::divider(ui);
+                telegram_row(ui, tr("вход по qr", "qr sign-in"), tr("отсканируйте код в настройках устройств telegram", "scan the code in telegram device settings"), "qr куар вход login", |ui| {
+                    if small_button(tr("показать qr", "show qr")).enabled(!busy && state.qr.is_none()).show(ui).clicked() {
+                        state.start(ui.ctx(), |f| match f.start_qr() { Ok(v) => TelegramResult::Qr(v), Err(e) => TelegramResult::Error(e) });
+                    }
+                });
+                if let Some((url, _)) = &state.qr {
+                    lan_qr_painter(ui, url, dens(160.0).min(ui.available_width()));
+                }
+            }
+            TelegramPhase::Code | TelegramPhase::Password => {
+                let password = state.phase == TelegramPhase::Password;
+                let input = if password { &mut state.password } else { &mut state.code };
+                telegram_row(ui, if password { tr("пароль 2fa", "2fa password") } else { tr("код входа", "sign-in code") }, tr("значение скрыто и не записывается в журнал", "the value is masked and not logged"), "пароль код password code 2fa", |ui| {
+                    ui.add_sized([dens(130.0), dens(28.0)], egui::TextEdit::singleline(input).password(true));
+                });
+                ui_kit::SettingCard::divider(ui);
+                telegram_row(ui, tr("подтверждение входа", "confirm sign-in"), tr("отправить введённый код или пароль", "submit the entered code or password"), "подтвердить confirm login", |ui| {
+                    if small_button(tr("подтвердить", "confirm")).enabled(!busy).show(ui).clicked() {
+                        let value = if password { std::mem::take(&mut state.password) } else { std::mem::take(&mut state.code) };
+                        state.start(ui.ctx(), move |f| {
+                            let result = if password { f.submit_password(value) } else { f.submit_code(value) };
+                            match result { Ok(v) => TelegramResult::Auth(v), Err(e) => TelegramResult::Error(e) }
+                        });
+                    }
+                });
+            }
+            TelegramPhase::SignedIn => {}
+        }
+        ui_kit::SettingCard::divider(ui);
+        telegram_row(ui, tr("отмена входа", "cancel sign-in"), tr("отменить текущий вход и скрыть qr", "cancel the current sign-in and hide the qr"), "отмена cancel qr", |ui| {
+            if small_button(tr("отменить", "cancel")).show(ui).clicked() { state.cancel(ui.ctx()); }
+        });
+    }
+    ui_kit::SettingCard::divider(ui);
+    telegram_row(ui, tr("каналы telegram", "telegram channels"), tr("искать аудио в доступных каналах", "search audio in accessible channels"), "каналы channels archives архивы", |ui| { ui_kit::Switch::show(ui, &mut s.telegram_channels_enabled); });
+    ui_kit::SettingCard::divider(ui);
+    telegram_row(ui, tr("бот telegram", "telegram bot"), tr("разрешить поиск через бота", "allow searching through the bot"), "бот bot deezload", |ui| { ui_kit::Switch::show(ui, &mut s.telegram_bot_enabled); });
+    ui_kit::SettingCard::divider(ui);
+    telegram_row(ui, tr("свои каналы", "custom channels"), tr("имена или ссылки через запятую", "names or links separated by commas"), "каналы channels custom свои", |ui| {
+        if ui.add_sized([dens(150.0), dens(28.0)], egui::TextEdit::singleline(&mut state.channels)).changed() {
+            s.telegram_custom_channels = state.channels.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect();
+        }
+    });
+    ui_kit::SettingCard::divider(ui);
+    telegram_row(ui, tr("архив telegram", "telegram archive"), tr("вступить в архив по приглашению; запасной поиск доступен в tgstat", "join the archive by invitation; reserve search is available on tgstat"), "архив archive join вступить tgstat", |ui| {
+        if small_button(tr("вступить", "join")).enabled(!busy).show(ui).clicked() {
+            state.start(ui.ctx(), |f| match f.join_private_archive() {
+                Ok(vgd::telegram_dl::TelegramArchiveJoin::Joined | vgd::telegram_dl::TelegramArchiveJoin::AlreadyJoined) => TelegramResult::Message("архив доступен", "archive available"),
+                Ok(vgd::telegram_dl::TelegramArchiveJoin::ApprovalPending) => TelegramResult::Message("заявка отправлена", "approval pending"),
+                Ok(vgd::telegram_dl::TelegramArchiveJoin::NotFound) => TelegramResult::Message("архив не найден", "archive not found"),
+                Err(e) => TelegramResult::Error(e),
+            });
+        }
+    });
+    ui_kit::SettingCard::divider(ui);
+    telegram_row(ui, tr("проверить архив", "check archive"), tr("проверить доступ без вступления", "check access without joining"), "архив archive check проверить", |ui| {
+        if small_button(tr("проверить", "check")).enabled(!busy).show(ui).clicked() {
+            state.start(ui.ctx(), |f| match f.check_private_archive() {
+                Ok(true) => TelegramResult::Message("архив доступен", "archive available"),
+                Ok(false) => TelegramResult::Message("архив не найден", "archive not found"),
+                Err(e) => TelegramResult::Error(e),
+            });
+        }
+    });
+    ui_kit::SettingCard::divider(ui);
+    telegram_row(ui, tr("ссылка на архив", "archive link"), tr("открыть основное приглашение в telegram", "open the primary telegram invitation"), "приглашение invite archive архив", |ui| {
+        if small_button(tr("открыть", "open")).show(ui).clicked() { vgd::appinfo::open_url("https://t.me/+znafqvGCHmMyM2Vi"); }
+    });
+    ui_kit::SettingCard::divider(ui);
+    telegram_row(ui, tr("резервный поиск", "reserve search"), tr("открыть поиск каналов tgstat", "open tgstat channel search"), "tgstat резерв reserve", |ui| {
+        if small_button(tr("открыть", "open")).show(ui).clicked() { vgd::appinfo::open_url("https://tgstat.com/search"); }
+    });
+    ui_kit::SettingCard::divider(ui);
+    telegram_row(ui, tr("открыть бота", "open bot"), tr("откройте бота и нажмите start перед настройкой", "open the bot and press start before configuring it"), "бот bot deezload2bot", |ui| {
+        if small_button(tr("открыть", "open")).show(ui).clicked() { vgd::appinfo::open_url("https://t.me/deezload2bot"); }
+    });
+    ui_kit::SettingCard::divider(ui);
+    telegram_row(ui, tr("настроить flac", "configure flac"), tr("запросить формат flac у бота", "request flac format from the bot"), "бот bot flac настройка configure", |ui| {
+        if small_button(tr("настроить", "configure")).enabled(!busy).show(ui).clicked() {
+            state.start(ui.ctx(), |f| match f.configure_bot_flac(false) {
+                Ok(vgd::telegram_dl::TelegramBotFlacSetup::Configured | vgd::telegram_dl::TelegramBotFlacSetup::AlreadyConfigured) => TelegramResult::Message("flac настроен", "flac configured"),
+                Ok(vgd::telegram_dl::TelegramBotFlacSetup::NeedsStart) => TelegramResult::Message("откройте бота и нажмите start", "open the bot and press start"),
+                Ok(vgd::telegram_dl::TelegramBotFlacSetup::UserActionRequired) => TelegramResult::Message("завершите настройку в боте", "finish setup in the bot"),
+                Ok(vgd::telegram_dl::TelegramBotFlacSetup::Unconfirmed) => TelegramResult::Message("настройка не подтверждена", "setup not confirmed"),
+                Err(e) => TelegramResult::Error(e),
+            });
+        }
+    });
+    ui_kit::SettingCard::divider(ui);
+    telegram_row(ui, tr("ключи telegram api", "telegram api credentials"), tr("необязательные личные ключи с my.telegram.org; хранятся локально", "optional personal credentials from my.telegram.org; stored locally"), "ключи api id hash credentials настройки", |ui| {
+        if small_button(if state.credentials_open { tr("скрыть", "hide") } else { tr("показать", "show") }).show(ui).clicked() { state.credentials_open = !state.credentials_open; }
+    });
+    if state.credentials_open || indexing {
+        ui_kit::SettingCard::divider(ui);
+        telegram_row(ui, tr("идентификатор api", "api id"), tr("личный числовой идентификатор приложения", "personal numeric application identifier"), "идентификатор api id credentials ключ", |ui| {
+            if ui.add_sized([dens(150.0), dens(28.0)], egui::TextEdit::singleline(&mut state.api_id).password(true)).changed() {
+                s.telegram_api_id = state.api_id.trim().parse::<i32>().ok().filter(|id| *id > 0);
+            }
+        });
+        ui_kit::SettingCard::divider(ui);
+        telegram_row(ui, tr("ключ api", "api hash"), tr("личный секрет приложения; не передаётся через lan", "personal application secret; not shared over lan"), "ключ api hash credentials секрет", |ui| {
+            ui.add_sized([dens(150.0), dens(28.0)], egui::TextEdit::singleline(&mut s.telegram_api_hash).password(true));
+        });
+    }
+}
+
+#[cfg(test)]
+mod telegram_ui_tests {
+    use super::*;
+
+    fn render(ctx: &egui::Context, state: &mut TelegramUi, settings: &mut Settings, indexing: bool) -> (Vec<egui::Rect>, Vec<(String, String, String, String)>) {
+        TELEGRAM_ROWS.with(|rows| rows.borrow_mut().clear());
+        SET_INDEX.with(|index| *index.borrow_mut() = if indexing { Some(Vec::new()) } else { None });
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 2400.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_pass(input, &mut |ctx: &egui::Context| {
+            let mut root = egui::Ui::new(ctx.clone(), egui::Id::unique("telegram-test"), egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 2400.0))));
+            egui::CentralPanel::default().show(&mut root, |ui| {
+                ui_kit::SettingCard::show(ui, |ui| telegram_settings(ui, settings, state));
+            });
+        });
+        output.textures_delta.clear();
+        let rows = TELEGRAM_ROWS.with(|rows| std::mem::take(&mut *rows.borrow_mut()));
+        let index = SET_INDEX.with(|index| index.borrow_mut().take()).unwrap_or_default();
+        (rows, index)
+    }
+
+    #[test]
+    fn telegram_ui_560_layout_and_bilingual_search() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let mut state = TelegramUi::default();
+        for expanded in [false, true] {
+            state.credentials_open = expanded;
+            let (rows, _) = render(&ctx, &mut state, &mut settings, false);
+            assert!(rows.len() >= if expanded { 15 } else { 13 });
+            for rect in &rows {
+                assert!(rect.left() >= 0.0 && rect.right() <= 560.0, "{rect:?}");
+            }
+            for pair in rows.windows(2) {
+                assert!(pair[0].bottom() <= pair[1].top(), "overlapping rows: {pair:?}");
+            }
+        }
+        for (lang, expected) in [(UiLang::Ru, "ключи telegram api"), (UiLang::En, "telegram api credentials")] {
+            vgd::i18n::set(lang);
+            let (_, rows) = render(&ctx, &mut state, &mut settings, true);
+            let found = rows.iter().find(|(_, label, _, _)| label == expected).expect("credential row");
+            let hay = format!("{} {} {}", found.1, found.2, found.3).to_lowercase();
+            assert!(hay.contains("ключи") && hay.contains("credentials"));
+            assert_eq!(found.1, found.1.to_lowercase());
+            assert!(rows.iter().any(|(_, label, _, _)| label == "telegram"));
+        }
+        vgd::i18n::set(UiLang::Ru);
+    }
+
+    #[test]
+    fn telegram_ui_auth_state_and_qr_expiry() {
+        let mut state = TelegramUi::default();
+        state.code = "secret".into();
+        state.set_qr(vgd::telegram_dl::TelegramQrChallenge { url: "tg://login?token=secret".into(), expires_in_seconds: 0 });
+        state.poll(&egui::Context::default());
+        assert!(state.qr.is_none());
+        state.auth(vgd::telegram_dl::TelegramAuthState::PasswordRequired);
+        assert!(state.phase == TelegramPhase::Password);
+        assert!(state.next_poll.is_none());
+        state.auth(vgd::telegram_dl::TelegramAuthState::SignedIn);
+        assert!(state.phase == TelegramPhase::SignedIn);
     }
 }
 

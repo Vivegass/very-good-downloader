@@ -27,6 +27,8 @@ pub mod query;
 pub mod queue;
 pub mod settings;
 pub mod sort;
+#[cfg(feature = "p2p")]
+pub mod telegram_dl;
 pub mod theme;
 pub mod update;
 pub mod vk;

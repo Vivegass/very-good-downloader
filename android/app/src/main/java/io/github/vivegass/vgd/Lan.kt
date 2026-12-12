@@ -49,6 +49,10 @@ object Lan {
         "ytm_acc",
         "sc_acc",
         "bc_acc",
+        // Telegram: только предпочтения источника. Сессия, api_id/hash и БД не синкаются.
+        "telegram_channels_enabled",
+        "telegram_bot_enabled",
+        "telegram_custom_channels",
     )
 
     /** Файлы в папке данных пк, которые переселяются. */
@@ -274,6 +278,32 @@ object Lan {
     // ---------- применение bundle ----------
 
     /**
+     * Чистое слияние настроек из bundle в текущие: только whitelist [SYNC_SETTINGS].
+     * Отсутствующий в payload ключ сохраняет локальное значение, а всё не из whitelist
+     * (язык, lan-токены, сессия Telegram, api_id/hash…) не трогается.
+     */
+    fun mergeSettings(current: JSONObject, payload: JSONObject): JSONObject {
+        val got = payload.optJSONObject("settings") ?: JSONObject()
+        val merged = JSONObject(current.toString())
+        for (key in SYNC_SETTINGS) if (got.has(key)) merged.put(key, got.get(key))
+        return merged
+    }
+
+    /**
+     * Чистый отбор файлов из bundle: только whitelist [SYNC_FILES] с непустым содержимым.
+     * `telegram.session`, её временные варианты, БД/WAL/SHM и прочее не принимаются.
+     */
+    fun acceptedFiles(payload: JSONObject): Map<String, String> {
+        val f = payload.optJSONObject("files") ?: JSONObject()
+        val out = LinkedHashMap<String, String>()
+        for (name in SYNC_FILES) {
+            val text = f.optString(name)
+            if (text.isNotEmpty()) out[name] = text
+        }
+        return out
+    }
+
+    /**
      * Сохранить расшифрованный bundle на телефон: whitelisted настройки — в settings.json,
      * файлы аккаунтов — в папку данных ядра. Всё атомарно (tmp + переименование), ничего
      * кроме whitelist не трогается. Возвращает, сколько файлов записано.
@@ -284,10 +314,7 @@ object Lan {
         var files = 0
 
         // Файлы аккаунтов: только whitelist, атомарно.
-        val f = payload.optJSONObject("files") ?: JSONObject()
-        for (name in SYNC_FILES) {
-            val text = f.optString(name)
-            if (text.isEmpty()) continue
+        for ((name, text) in acceptedFiles(payload)) {
             val dst = dataDir.resolve(name.replace('/', File.separatorChar))
             atomicWrite(dst, text.toByteArray(Charsets.UTF_8))
             files++
@@ -297,8 +324,7 @@ object Lan {
         val got = payload.optJSONObject("settings") ?: JSONObject()
         if (got.length() > 0) {
             val current = runCatching { JSONObject(io.github.vivegass.vgd.core.settingsJson()) }.getOrElse { JSONObject() }
-            for (key in SYNC_SETTINGS) if (got.has(key)) current.put(key, got.get(key))
-            atomicWrite(settings, current.toString().toByteArray(Charsets.UTF_8))
+            atomicWrite(settings, mergeSettings(current, payload).toString().toByteArray(Charsets.UTF_8))
         }
         // Ядро перечитает настройки при следующей загрузке.
         try {

@@ -17,7 +17,8 @@ object Files {
     private val MIME = mapOf(
         "mkv" to "video/x-matroska", "mp4" to "video/mp4", "webm" to "video/webm", "mov" to "video/quicktime",
         "opus" to "audio/ogg", "ogg" to "audio/ogg", "m4a" to "audio/mp4", "mp3" to "audio/mpeg", "flac" to "audio/flac",
-        "wav" to "audio/wav", "jpg" to "image/jpeg", "png" to "image/png", "webp" to "image/webp", "lrc" to "text/plain",
+        "wav" to "audio/wav", "aiff" to "audio/aiff", "aif" to "audio/aiff", "ape" to "audio/x-ape", "wv" to "audio/x-wavpack",
+        "jpg" to "image/jpeg", "png" to "image/png", "webp" to "image/webp", "lrc" to "text/plain",
         "txt" to "text/plain", "srt" to "text/plain", "vtt" to "text/vtt",
     )
 

@@ -32,6 +32,12 @@ impl From<rusqlite::Error> for DbError {
     }
 }
 
+impl From<serde_json::Error> for DbError {
+    fn from(error: serde_json::Error) -> Self {
+        Self(format!("JSON error: {error}"))
+    }
+}
+
 pub struct Db {
     connection: Mutex<Connection>,
 }
@@ -148,6 +154,101 @@ fn sweep_expired_track_lists(conn: &Connection, now_seconds: i64) -> Result<()> 
         [now_seconds.saturating_sub(TRACK_LIST_TTL_SECONDS)],
     )?;
     Ok(())
+}
+
+// ---------- Metadata cache / source ledger primitives ----------
+//
+// These are deliberately untyped: domain modules own JSON shapes and key
+// namespaces. Every operation locks only for the duration of one parameterized
+// statement. Expired rows are treated as absent on read and are left for the
+// owning module to replace or delete.
+
+/// Cached JSON for `cache_key`, or `None` when missing or expired at `now_seconds`.
+#[cfg(feature = "p2p")]
+pub(crate) fn metadata_cache_get(
+    db: &Db,
+    cache_key: &str,
+    now_seconds: i64,
+) -> Result<Option<String>> {
+    let conn = db.lock()?;
+    conn.query_row(
+        "SELECT json FROM metadata_cache WHERE cache_key=?1 AND expires_at>?2",
+        rusqlite::params![cache_key, now_seconds],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+/// Insert or replace one cached JSON value with an absolute expiry.
+#[cfg(feature = "p2p")]
+pub(crate) fn metadata_cache_put(
+    db: &Db,
+    cache_key: &str,
+    json: &str,
+    expires_at: i64,
+) -> Result<()> {
+    let conn = db.lock()?;
+    conn.execute(
+        "INSERT INTO metadata_cache(cache_key,json,expires_at) VALUES(?1,?2,?3)
+         ON CONFLICT(cache_key) DO UPDATE SET json=excluded.json, expires_at=excluded.expires_at",
+        rusqlite::params![cache_key, json, expires_at],
+    )?;
+    Ok(())
+}
+
+/// Delete one cached value. Returns whether a row was removed.
+#[cfg(feature = "p2p")]
+pub(crate) fn metadata_cache_remove(db: &Db, cache_key: &str) -> Result<bool> {
+    let conn = db.lock()?;
+    Ok(conn.execute("DELETE FROM metadata_cache WHERE cache_key=?1", [cache_key])? > 0)
+}
+
+/// Ledger status for `(track_key, source)`, or `None` when missing or expired.
+#[cfg(feature = "p2p")]
+pub(crate) fn source_ledger_get(
+    db: &Db,
+    track_key: &str,
+    source: &str,
+    now_seconds: i64,
+) -> Result<Option<String>> {
+    let conn = db.lock()?;
+    conn.query_row(
+        "SELECT status FROM source_ledger
+         WHERE track_key=?1 AND source=?2 AND expires_at>?3",
+        rusqlite::params![track_key, source, now_seconds],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+/// Insert or replace one ledger status with an absolute expiry.
+#[cfg(feature = "p2p")]
+pub(crate) fn source_ledger_put(
+    db: &Db,
+    track_key: &str,
+    source: &str,
+    status: &str,
+    expires_at: i64,
+) -> Result<()> {
+    let conn = db.lock()?;
+    conn.execute(
+        "INSERT INTO source_ledger(track_key,source,status,expires_at) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(track_key,source) DO UPDATE SET status=excluded.status, expires_at=excluded.expires_at",
+        rusqlite::params![track_key, source, status, expires_at],
+    )?;
+    Ok(())
+}
+
+/// Delete one ledger entry. Returns whether a row was removed.
+#[cfg(feature = "p2p")]
+pub(crate) fn source_ledger_remove(db: &Db, track_key: &str, source: &str) -> Result<bool> {
+    let conn = db.lock()?;
+    Ok(conn.execute(
+        "DELETE FROM source_ledger WHERE track_key=?1 AND source=?2",
+        rusqlite::params![track_key, source],
+    )? > 0)
 }
 
 fn configure(connection: &Connection, file_backed: bool) -> Result<()> {
@@ -895,7 +996,8 @@ pub(crate) fn is_audio_ext(file: &str) -> bool {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    ["mp3", "m4a", "opus", "flac", "wav", "ogg", "aac"].contains(&ext.as_str())
+    ["mp3", "m4a", "opus", "flac", "wav", "ogg", "aac", "aiff", "aif", "ape", "wv"]
+        .contains(&ext.as_str())
 }
 
 // ---------- P2P cache ----------

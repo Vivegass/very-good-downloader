@@ -258,6 +258,18 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                                 &mut target,
                             );
                             ui_kit::SettingCard::divider(ui);
+                            source_row(
+                                ui,
+                                "telegram",
+                                tr("войдите в telegram, подключите архивы или бота и настройте flac в аккаунтах.", "sign in to telegram, connect archives or the bot, and configure flac in accounts."),
+                                if vgd::accounts::active(s, "telegram") {
+                                    SourceStatus::Ready(tr("активен", "active"))
+                                } else {
+                                    SourceStatus::Action(tr("настроить", "set up"), "telegram")
+                                },
+                                &mut target,
+                            );
+                            ui_kit::SettingCard::divider(ui);
                             let status = match vgd::khinsider_web::state().as_str() {
                                 "ready" => SourceStatus::Ready(tr("✓ активен", "✓ active")),
                                 "expired" => SourceStatus::Action(tr("нужно обновить", "update needed"), "khinsider"),

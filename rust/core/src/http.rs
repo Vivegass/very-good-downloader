@@ -193,6 +193,10 @@ impl Request {
             .save_redirect_history(false)
             .proxy(proxy)
             .build();
+        #[cfg(windows)]
+        if crate::downloader::music_step_remaining().is_some() {
+            return Ok(cancellable_read::agent(config));
+        }
         Ok(config.into())
     }
 
@@ -358,6 +362,105 @@ impl Request {
         };
         std::fs::rename(&part, path).map_err(|e| e.to_string())?;
         Ok(status)
+    }
+}
+
+#[cfg(windows)]
+mod cancellable_read {
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    use ureq::unversioned::resolver::DefaultResolver;
+    use ureq::unversioned::transport::{
+        Buffers, ConnectProxyConnector, ConnectionDetails, Connector, NextTimeout, RustlsConnector,
+        SocksConnector, TcpConnector, Transport,
+    };
+
+    const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+    pub(super) fn agent(config: ureq::config::Config) -> ureq::Agent {
+        ureq::Agent::with_parts(
+            config,
+            SocketConnector::default().chain(RustlsConnector::default()),
+            DefaultResolver::default(),
+        )
+    }
+
+    #[derive(Debug, Default)]
+    struct SocketConnector {
+        socks: SocksConnector,
+        proxy: ConnectProxyConnector,
+        tcp: TcpConnector,
+    }
+
+    impl Connector for SocketConnector {
+        type Out = Box<dyn Transport>;
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails,
+            _: Option<()>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            // Same order as ureq's default connector. Poll the socket below TLS,
+            // so a polling timeout cannot interrupt a TLS write or replay HTTP.
+            if let Some(socket) = self.socks.connect(details, None::<()>)? {
+                return Ok(Some(CancellableRead(socket).boxed()));
+            }
+            if let Some(tunnel) = self.proxy.connect(details, None::<()>)? {
+                // CONNECT opens the proxy socket through this same connector.
+                return Ok(Some(tunnel.boxed()));
+            }
+            Ok(self
+                .tcp
+                .connect(details, None::<()>)?
+                .map(|socket| CancellableRead(socket).boxed()))
+        }
+    }
+
+    #[derive(Debug)]
+    struct CancellableRead<T>(T);
+
+    impl<T: Transport> Transport for CancellableRead<T> {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            self.0.buffers()
+        }
+
+        fn transmit_output(
+            &mut self,
+            amount: usize,
+            timeout: NextTimeout,
+        ) -> Result<(), ureq::Error> {
+            self.0.transmit_output(amount, timeout)
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+            // On Windows socket shutdown can succeed without waking a read that
+            // is already blocked. Check cancellation between short socket waits,
+            // keeping ureq's original per-read and request deadlines.
+            let budget = timeout.for_read();
+            let started = Instant::now();
+            loop {
+                if crate::downloader::music_step_cancelled() {
+                    return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+                }
+                let remaining = budget.after.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(ureq::Error::Timeout(budget.reason));
+                }
+                let wait = remaining.min(CANCEL_POLL_INTERVAL);
+                let result = self.0.await_input(NextTimeout {
+                    after: wait.into(),
+                    ..budget
+                });
+                if wait == remaining || !matches!(result, Err(ureq::Error::Timeout(_))) {
+                    return result;
+                }
+            }
+        }
+
+        fn is_open(&mut self) -> bool {
+            self.0.is_open()
+        }
     }
 }
 

@@ -252,6 +252,21 @@ pub struct Settings {
     /// Токен «Звука» (x-auth-token): источник zvuk активен только при непустом значении.
     #[serde(default)]
     pub zvuk_token: String,
+    /// Telegram: брать музыку из каналов (основной режим источника). Не пресет.
+    #[serde(default = "default_true")]
+    pub telegram_channels_enabled: bool,
+    /// Telegram: дополнительно разрешить поиск через бота. Не пресет.
+    #[serde(default)]
+    pub telegram_bot_enabled: bool,
+    /// Telegram: свои каналы-архивы (пусто — встроенный набор). Не пресет.
+    #[serde(default)]
+    pub telegram_custom_channels: Vec<String>,
+    /// Telegram API id (my.telegram.org); `None` — не задан. Не пресет.
+    #[serde(default)]
+    pub telegram_api_id: Option<i32>,
+    /// Telegram API hash; пусто — не задан. Не пресет.
+    #[serde(default)]
+    pub telegram_api_hash: String,
     /// LAN bridge: слушать на всех интерфейсах, а не только 127.0.0.1 (пара с телефоном по QR)
     #[serde(default)]
     pub lan_bridge_enabled: bool,
@@ -535,6 +550,11 @@ impl Default for Settings {
             dht_fallback_enabled: false,
             netease_music_u: String::new(),
             zvuk_token: String::new(),
+            telegram_channels_enabled: true,
+            telegram_bot_enabled: false,
+            telegram_custom_channels: Vec::new(),
+            telegram_api_id: None,
+            telegram_api_hash: String::new(),
             lan_bridge_enabled: false,
             lan_paired_token: String::new(),
             lan_device_name: String::new(),
@@ -811,9 +831,9 @@ mod tests {
         };
         assert!(s.migrate_music_order());
         assert!(s.custom_source_priority, "строгий режим не выключается");
-        // Новый 16-й источник hitmoz дописан миграцией в конец, порядок свой сохранён.
-        assert_eq!(s.music_order.last().map(String::as_str), Some("hitmoz"));
-        assert_eq!(crate::accounts::SOURCES.len(), 16);
+        // Новый 17-й источник telegram дописан миграцией в конец, порядок свой сохранён.
+        assert_eq!(s.music_order.last().map(String::as_str), Some("telegram"));
+        assert_eq!(crate::accounts::SOURCES.len(), 17);
         assert_eq!(s.music_order[0], "youtube");
         assert_eq!(s.music_order[1], "khinsider");
         assert_eq!(s.music_order[2], "bogus", "неизвестное не удаляется");

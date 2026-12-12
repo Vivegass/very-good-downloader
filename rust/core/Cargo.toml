@@ -15,6 +15,7 @@ p2p = [
     "dep:librqbit", "dep:librqbit-upnp", "dep:soulseek-client", "dep:thiserror", "dep:tokio", "dep:tokio-util",
     "dep:tracing", "dep:tracing-subscriber", "dep:url", "dep:bytes", "dep:tokio-stream", "dep:percent-encoding",
     "dep:encoding_rs",
+    "dep:grammers-client", "dep:grammers-mtsender", "dep:grammers-session", "dep:grammers-tl-types",
 ]
 
 [dependencies]
@@ -53,6 +54,11 @@ percent-encoding = { version = "2", optional = true }
 # Windows-1251 / Shift-JIS CUE-листов; уже в дереве через librqbit — новых
 # скомпилированных крейтов не добавляет.
 encoding_rs = { version = "0.8", optional = true }
+# Telegram MTProto (grammers) для P2P-клиента; подключается только фичей p2p.
+grammers-client = { workspace = true, optional = true }
+grammers-mtsender = { workspace = true, optional = true }
+grammers-session = { workspace = true, optional = true }
+grammers-tl-types = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # только системный прокси Windows (net.rs)

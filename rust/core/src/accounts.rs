@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::appinfo::data_dir;
 use crate::i18n::tr;
-use crate::settings::Settings;
+use crate::settings::{MusicPreset, Settings};
 
 /// Сервис, вход в который — куки браузера: ключ, название, домены кук, имена кук, по которым видно вход.
 pub struct CookieService {
@@ -245,6 +245,8 @@ pub enum MusicSource {
     Bandcamp,
     /// Hitmoz: каталог с прямыми MP3 (зеркала hitmoz.org/…), без входа, только lossy.
     Hitmoz,
+    /// Telegram: каналы-архивы через MTProto (только сборки с фичей `p2p`).
+    Telegram,
 }
 
 impl MusicSource {
@@ -266,6 +268,7 @@ impl MusicSource {
             Self::Zvuk => "zvuk",
             Self::Bandcamp => "bandcamp",
             Self::Hitmoz => "hitmoz",
+            Self::Telegram => "telegram",
         }
     }
 
@@ -289,6 +292,7 @@ impl MusicSource {
             "zvuk" => Self::Zvuk,
             "bandcamp" => Self::Bandcamp,
             "hitmoz" => Self::Hitmoz,
+            "telegram" => Self::Telegram,
             _ => return None,
         })
     }
@@ -305,8 +309,10 @@ impl MusicSource {
 /// `zvuk` — прямой FLAC «Звука», активен только при заданном `zvuk_token`;
 /// `bandcamp` — $0 и купленные релизы Bandcamp (настоящий FLAC), активен всегда:
 /// бесплатные отдают FLAC и без входа, платные без входа отсекаются за секунды;
-/// `hitmoz` — прямые MP3 (зеркала hitmoz.org/…), без входа, только lossy.
-pub const SOURCES: [(&str, &str); 16] = [
+/// `hitmoz` — прямые MP3 (зеркала hitmoz.org/…), без входа, только lossy;
+/// `telegram` — каналы-архивы через MTProto (только сборки с фичей `p2p`,
+/// активен при входе в аккаунт и включённых каналах/боте).
+pub const SOURCES: [(&str, &str); 17] = [
     ("vk", "VK"),
     ("yandex", "Яндекс Музыка"),
     ("ytmusic", "YouTube Music"),
@@ -323,6 +329,7 @@ pub const SOURCES: [(&str, &str); 16] = [
     ("zvuk", "Звук"),
     ("bandcamp", "Bandcamp"),
     ("hitmoz", "Hitmoz (MP3)"),
+    ("telegram", "Telegram"),
 ];
 
 /// Человекочитаемое имя источника на текущем языке: бренды не переводятся,
@@ -346,6 +353,8 @@ pub fn account_name(key: &str) -> &'static str {
         "yandex" => tr("Яндекс Музыка", "Yandex Music"),
         "youtube" => tr("YouTube и YouTube Music", "YouTube and YouTube Music"),
         "zvuk" => tr("Звук", "Zvuk"),
+        // Бренд не переводится; Telegram не входит в COOKIE_SERVICES (не куки браузера).
+        "telegram" => "Telegram",
         _ => ACCOUNTS
             .iter()
             .find(|a| a.key == key)
@@ -412,13 +421,21 @@ pub fn p2p_available() -> bool {
 
 /// Источник работает от аккаунта пользователя (вошёл и галочка включена).
 pub fn active(s: &Settings, kind: &str) -> bool {
-    active_in(s, kind, crate::khinsider_dl::state_ready())
+    // Маркер сессии читаем только для Telegram: остальные источники не зависят от него.
+    let telegram = (kind == "telegram").then(telegram_account).flatten();
+    active_in(s, kind, crate::khinsider_dl::state_ready(), telegram)
 }
 
-/// [`active`] с явным состоянием проверки khinsider cloudflare — чтобы тесты
-/// порядка источников не зависели от живого `khinsider_state.json` в `%APPDATA%`
-/// (на машине разработчика проверка может быть пройдена).
-fn active_in(s: &Settings, kind: &str, khinsider_ready: bool) -> bool {
+/// [`active`] с явным состоянием проверки khinsider cloudflare и Telegram-маркера
+/// входа — чтобы тесты порядка источников не зависели от живого
+/// `khinsider_state.json` / `telegram.session` в `%APPDATA%` (на машине
+/// разработчика проверка может быть пройдена, а аккаунт — существовать).
+fn active_in(
+    s: &Settings,
+    kind: &str,
+    khinsider_ready: bool,
+    telegram: Option<TelegramAccount>,
+) -> bool {
     match kind {
         "vk" => s.vk_search && crate::vk::logged_in(),
         "yandex" => s.yandex_acc && crate::yandex_acc::logged_in(),
@@ -446,8 +463,84 @@ fn active_in(s: &Settings, kind: &str, khinsider_ready: bool) -> bool {
         // Hitmoz — каталог с прямыми MP3: работает без входа (и только в lossy,
         // решает маршрутизация в загрузчике).
         "hitmoz" => true,
+        // Telegram: только сборки с p2p, вход в аккаунт и включённые каналы/бот;
+        // «средний» пресет его не пробует, «hi-res» не считает бота одним активным.
+        "telegram" => telegram_source_ready(s, telegram, p2p_available()),
         _ => false,
     }
+}
+
+/// Авторизованный Telegram-аккаунт сессии: `bot` — аккаунт бота (C02/C05
+/// сохраняет это рядом с `authorized_user_id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TelegramAccount {
+    bot: bool,
+}
+
+/// Telegram участвует в каскаде только когда есть P2P-сборка, локальный маркер
+/// авторизованного аккаунта (C02/C05) и включён хотя бы один способ поиска.
+/// «Средний» пресет быстрый и lossy-only — Telegram там никогда не пробуется.
+/// «Hi-Res» турнир не может опираться на бота одного: без каналов бот-аккаунт
+/// не считается активным.
+fn telegram_source_ready(s: &Settings, account: Option<TelegramAccount>, p2p: bool) -> bool {
+    let Some(account) = account else {
+        return false;
+    };
+    if !p2p {
+        return false;
+    }
+    if !s.telegram_channels_enabled && !s.telegram_bot_enabled {
+        return false;
+    }
+    match s.effective_music_preset() {
+        MusicPreset::Medium => false,
+        MusicPreset::HiRes => s.telegram_channels_enabled || !account.bot,
+        _ => true,
+    }
+}
+
+/// Папка сессии Telegram: `telegram.session` лежит рядом с `vgd.db` в общем
+/// каталоге данных (`data_dir()`). Её же получает
+/// `telegram_dl::transport::TelegramTransport::open` при подключении источника.
+pub fn telegram_dir() -> PathBuf {
+    data_dir()
+}
+
+/// Вход в Telegram есть: читаем маркер сессии C02/C05. Вне сборки с `p2p`
+/// источник всё равно не участвует, поэтому сессию не трогаем.
+#[cfg(feature = "p2p")]
+fn telegram_account() -> Option<TelegramAccount> {
+    telegram_account_in(&telegram_dir())
+}
+
+#[cfg(not(feature = "p2p"))]
+fn telegram_account() -> Option<TelegramAccount> {
+    None
+}
+
+/// Аккаунт сессии: только формат `version == 1` и заполненный
+/// `authorized_user_id` (анонимная сессия с DC-ключами маркера не имеет).
+/// `authorized_bot` сохраняется, чтобы Hi-Res не считал бота одним активным.
+/// Читается из явной папки, поэтому тесты никогда не трогают `%APPDATA%`.
+fn telegram_account_in(dir: &Path) -> Option<TelegramAccount> {
+    #[derive(serde::Deserialize)]
+    struct Marker {
+        version: u32,
+        #[serde(default)]
+        authorized_user_id: Option<i64>,
+        #[serde(default)]
+        authorized_bot: Option<bool>,
+    }
+    let marker: Marker = std::fs::read_to_string(dir.join("telegram.session"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())?;
+    if marker.version != 1 {
+        return None;
+    }
+    marker.authorized_user_id?;
+    Some(TelegramAccount {
+        bot: marker.authorized_bot.unwrap_or(false),
+    })
 }
 
 /// NetEase (GD Studio) работает бесплатно из коробки: MUSIC_U и свои шлюзы
@@ -457,13 +550,14 @@ pub fn netease_ready(s: &Settings) -> bool {
     true
 }
 
-/// Пять базовых источников для шпаргалки на главном экране: ключ и подпись.
-pub const BASE_SOURCES: [(&str, &str); 5] = [
+/// Базовые источники для шпаргалки на главном экране: ключ и подпись.
+pub const BASE_SOURCES: [(&str, &str); 6] = [
     ("vk", "вк"),
     ("yandex", "яндекс музыка"),
     ("soulseek", "soulseek"),
     ("khinsider", "khinsider"),
     ("bandcamp", "bandcamp"),
+    ("telegram", "telegram"),
 ];
 
 /// Один базовый источник в шпаргалке.
@@ -488,12 +582,22 @@ pub struct ReadinessSummary {
 /// Bandcamp считается подключённым только со входом (`bc_acc` + кука `identity`):
 /// бесплатные $0-релизы работают и без него, но купленные — нет.
 pub fn readiness_summary(s: &Settings) -> ReadinessSummary {
+    readiness_summary_in(s, crate::khinsider_dl::state_ready(), telegram_account())
+}
+
+/// [`readiness_summary`] с явными флагами khinsider/Telegram — для тестов без
+/// живых файлов в `%APPDATA%`.
+fn readiness_summary_in(
+    s: &Settings,
+    khinsider_ready: bool,
+    telegram: Option<TelegramAccount>,
+) -> ReadinessSummary {
     let items: Vec<ReadinessItem> = BASE_SOURCES
         .iter()
         .map(|(key, _)| {
             let ready = match *key {
                 "bandcamp" => s.bc_acc && logged_in("bandcamp"),
-                other => active(s, other),
+                other => active_in(s, other, khinsider_ready, telegram),
             };
             ReadinessItem {
                 key,
@@ -540,20 +644,40 @@ pub fn custom_order(s: &Settings) -> Vec<&'static str> {
 /// Где искать звук. В строгом режиме список пользователя не переставляется и не дополняется.
 /// В обычном — сначала активные аккаунты; при lossless P2P поднимается в начало.
 pub fn source_order(s: &Settings) -> Vec<&'static str> {
-    source_order_in(s, crate::khinsider_dl::state_ready())
+    source_order_ready(s, crate::khinsider_dl::state_ready(), telegram_account())
 }
 
-/// [`source_order`] с явным флагом «проверка cloudflare khinsider пройдена» —
-/// для тестов без реального `khinsider_state.json` в `%APPDATA%` (как `for_url_in`
+/// [`source_order`] с явным флагом «проверка cloudflare khinsider пройдена» и
+/// Telegram-маркером, считающимся отсутствующим, — для тестов без реального
+/// `khinsider_state.json` / `telegram.session` в `%APPDATA%` (как `for_url_in`
 /// здесь же и `high_order_steps` в загрузчике).
 pub fn source_order_in(s: &Settings, khinsider_ready: bool) -> Vec<&'static str> {
+    source_order_ready(s, khinsider_ready, None)
+}
+
+/// Общий путь порядка с внедряемыми флагами готовности (без живых файлов).
+fn source_order_ready(
+    s: &Settings,
+    khinsider_ready: bool,
+    telegram: Option<TelegramAccount>,
+) -> Vec<&'static str> {
+    let telegram_ok = telegram_source_ready(s, telegram, p2p_available());
     if s.custom_source_priority {
+        // Строгий список не переставляется: недоступный Telegram просто выпадает,
+        // как неактивные vk/yandex, остальные позиции сохраняются.
         return custom_order(s)
             .into_iter()
-            .filter(|k| !matches!(*k, "vk" | "yandex") || active_in(s, k, khinsider_ready))
+            .filter(|k| match *k {
+                "telegram" => telegram_ok,
+                "vk" | "yandex" => active_in(s, k, khinsider_ready, telegram),
+                _ => true,
+            })
             .collect();
     }
-    let mut order = order_with(&user_order(s), |k| active_in(s, k, khinsider_ready));
+    // Telegram не остаётся «пассивным хвостом»: без входа/флагов он не admitted.
+    let mut base = user_order(s);
+    base.retain(|k| *k != "telegram" || telegram_ok);
+    let mut order = order_with(&base, |k| active_in(s, k, khinsider_ready, telegram));
     // khinsider участвует в авто-каскаде только когда проверка cloudflare пройдена
     // (khinsider_state == ready): активность решает accounts::active.
     if lossless(s) && cfg!(feature = "p2p") {
@@ -680,7 +804,8 @@ mod tests {
                 "netease",
                 "zvuk",
                 "bandcamp",
-                "hitmoz"
+                "hitmoz",
+                "telegram"
             ]
         );
     }
@@ -731,19 +856,34 @@ mod tests {
             MusicSource::parse("hitmoz").map(MusicSource::key),
             Some("hitmoz")
         );
+        // Telegram — 17-й источник, в конце списка после hitmoz (только сборки с p2p).
+        assert_eq!(MusicSource::parse("telegram"), Some(MusicSource::Telegram));
+        assert_eq!(
+            MusicSource::parse("telegram").map(MusicSource::key),
+            Some("telegram")
+        );
         // Разбор не зависит от порядка в SOURCES: явный match по ключу.
         assert_eq!(MusicSource::parse("vk"), Some(MusicSource::Vk));
         assert_eq!(MusicSource::parse("hires"), Some(MusicSource::Hires));
         assert_eq!(MusicSource::parse("bogus"), None);
         assert_eq!(MusicSource::parse(""), None);
         assert_eq!(MusicSource::parse("неизвестный"), None);
-        // Новые ключи — в конце SOURCES, после hires; hitmoz — 16-й и последний.
+        // Новые ключи — в конце SOURCES, после hires; telegram — 17-й и последний.
         let keys: Vec<&str> = SOURCES.iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys.len(), 16);
-        assert_eq!(keys.last(), Some(&"hitmoz"));
+        assert_eq!(keys.len(), 17);
+        assert_eq!(keys.last(), Some(&"telegram"));
         assert_eq!(
-            &keys[keys.len() - 7..],
-            &["hires", "khinsider", "ia", "netease", "zvuk", "bandcamp", "hitmoz"]
+            &keys[keys.len() - 8..],
+            &[
+                "hires",
+                "khinsider",
+                "ia",
+                "netease",
+                "zvuk",
+                "bandcamp",
+                "hitmoz",
+                "telegram"
+            ]
         );
         // Bandcamp активен всегда (и без входа: $0 релизы), hitmoz — тоже;
         // в отличие от zvuk.
@@ -910,6 +1050,203 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(source_order_in(&strict, false), vec!["khinsider", "ia"]);
+    }
+
+    #[test]
+    fn telegram_registry_defaults_and_presets() {
+        let d = Settings::default();
+        assert!(d.telegram_channels_enabled);
+        assert!(!d.telegram_bot_enabled);
+        assert!(d.telegram_custom_channels.is_empty());
+        assert_eq!(d.telegram_api_id, None);
+        assert!(d.telegram_api_hash.is_empty());
+        // Старый settings.json без новых полей читается с безопасными дефолтами.
+        let s: Settings = serde_json::from_str(r#"{"theme":"sunset"}"#).unwrap();
+        assert!(s.telegram_channels_enabled);
+        assert!(!s.telegram_bot_enabled);
+        assert!(s.telegram_custom_channels.is_empty());
+        assert_eq!(s.telegram_api_id, None);
+        assert!(s.telegram_api_hash.is_empty());
+        // Сохранённые значения читаются как есть.
+        let s: Settings = serde_json::from_str(
+            r#"{"telegram_channels_enabled":false,"telegram_bot_enabled":true,"telegram_custom_channels":["a","b"],"telegram_api_id":123,"telegram_api_hash":"h"}"#,
+        )
+        .unwrap();
+        assert!(!s.telegram_channels_enabled);
+        assert!(s.telegram_bot_enabled);
+        assert_eq!(s.telegram_custom_channels, vec!["a", "b"]);
+        assert_eq!(s.telegram_api_id, Some(123));
+        assert_eq!(s.telegram_api_hash, "h");
+        // Не пресет: не попадает в PRESET_KEYS и не перезаписывается пресетом/ссылкой.
+        for key in [
+            "telegram_channels_enabled",
+            "telegram_bot_enabled",
+            "telegram_custom_channels",
+            "telegram_api_id",
+            "telegram_api_hash",
+        ] {
+            assert!(
+                !crate::settings::PRESET_KEYS.contains(&key),
+                "{key} не пресет"
+            );
+        }
+        let mut values = serde_json::Map::new();
+        values.insert("telegram_bot_enabled".into(), serde_json::Value::Bool(true));
+        values.insert("telegram_api_id".into(), serde_json::json!(42));
+        let applied = Settings::default().with_values(&values);
+        assert!(!applied.telegram_bot_enabled);
+        assert_eq!(applied.telegram_api_id, None);
+        assert!(!d.preset_values().contains_key("telegram_bot_enabled"));
+        // Реестр источников: Telegram 17-й, имя аккаунта есть, куки-диспетчер не тронут.
+        assert_eq!(MusicSource::parse("telegram"), Some(MusicSource::Telegram));
+        assert_eq!(
+            MusicSource::parse("telegram").map(MusicSource::key),
+            Some("telegram")
+        );
+        assert_eq!(SOURCES.len(), 17);
+        assert_eq!(SOURCES.last().map(|(k, _)| *k), Some("telegram"));
+        assert_eq!(account_name("telegram"), "Telegram");
+        assert!(!wanted(&d, "telegram"), "Telegram не куки браузера");
+        assert_eq!(COOKIE_SERVICES.len(), 3);
+    }
+
+    #[test]
+    fn telegram_registry_order_and_readiness() {
+        let user = Some(TelegramAccount { bot: false });
+        let bot = Some(TelegramAccount { bot: true });
+        // P2P обязателен: без него Telegram не admitted даже с входом и флагами.
+        assert!(!telegram_source_ready(&Settings::default(), user, false));
+        assert!(telegram_source_ready(&Settings::default(), user, true));
+        // Medium никогда не пробует Telegram, HiRes не считает бота одним активным.
+        let medium = Settings {
+            music_preset: MusicPreset::Medium,
+            ..Settings::default()
+        };
+        assert!(!telegram_source_ready(&medium, user, true));
+        let hires_bot = Settings {
+            music_preset: MusicPreset::HiRes,
+            telegram_channels_enabled: false,
+            telegram_bot_enabled: true,
+            ..Settings::default()
+        };
+        assert!(!telegram_source_ready(&hires_bot, bot, true));
+        let hires_channels = Settings {
+            music_preset: MusicPreset::HiRes,
+            ..Settings::default()
+        };
+        assert!(telegram_source_ready(&hires_channels, user, true));
+        // Бот с каналами для Hi-Res допустим: запрещён именно «бот один».
+        assert!(telegram_source_ready(&hires_channels, bot, true));
+        // Обычный режим: активный Telegram поднимается к активным, без входа его нет.
+        let s = Settings {
+            music_format: "flac".into(),
+            ..Settings::default()
+        };
+        assert!(!source_order_ready(&s, false, None).contains(&"telegram"));
+        if p2p_available() {
+            let order = source_order_ready(&s, false, user);
+            let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
+            assert!(order.contains(&"telegram"));
+            assert!(
+                pos("telegram") < pos("ia"),
+                "активный Telegram выше пассивных"
+            );
+        }
+        // Readiness отражает BASE_SOURCES и внедрённый маркер (без живого APPDATA).
+        let summary = readiness_summary_in(&Settings::default(), false, user);
+        assert_eq!(summary.total, BASE_SOURCES.len());
+        let telegram = summary.items.iter().find(|i| i.key == "telegram").unwrap();
+        assert_eq!(telegram.ready, p2p_available());
+        let summary = readiness_summary_in(&Settings::default(), false, None);
+        assert!(!summary.items.iter().any(|i| i.key == "telegram" && i.ready));
+    }
+
+    #[test]
+    fn telegram_registry_custom_priority() {
+        // Миграция дописывает Telegram ровно один раз; пустой строгий список не трогается.
+        let mut fresh = Settings {
+            music_order: vec!["youtube".into()],
+            ..Settings::default()
+        };
+        assert!(fresh.migrate_music_order());
+        assert_eq!(
+            fresh.music_order.last().map(String::as_str),
+            Some("telegram")
+        );
+        assert_eq!(
+            fresh
+                .music_order
+                .iter()
+                .filter(|k| k.as_str() == "telegram")
+                .count(),
+            1
+        );
+        assert!(!fresh.migrate_music_order());
+        let mut empty = Settings {
+            custom_source_priority: true,
+            ..Settings::default()
+        };
+        assert!(!empty.migrate_music_order());
+        assert!(empty.music_order.is_empty());
+        // Строгий режим сохраняет относительную позицию Telegram и не выдумывает его.
+        let custom = Settings {
+            custom_source_priority: true,
+            music_order: vec!["youtube".into(), "telegram".into(), "deezer".into()],
+            ..Settings::default()
+        };
+        if p2p_available() {
+            let user = Some(TelegramAccount { bot: false });
+            assert_eq!(
+                source_order_ready(&custom, false, user),
+                vec!["youtube", "telegram", "deezer"]
+            );
+            assert_eq!(
+                source_order_ready(&custom, false, None),
+                vec!["youtube", "deezer"]
+            );
+        }
+        // Маркер C02/C05 читается из явной папки: пустая и анонимная сессия не активны.
+        let dir = std::env::temp_dir().join(format!(
+            "vgd-telegram-marker-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(telegram_account_in(&dir), None);
+        std::fs::write(
+            dir.join("telegram.session"),
+            r#"{"version":1,"authorized_user_id":null}"#,
+        )
+        .unwrap();
+        assert_eq!(telegram_account_in(&dir), None);
+        // Неизвестная версия формата сессии не считается входом.
+        std::fs::write(
+            dir.join("telegram.session"),
+            r#"{"version":2,"authorized_user_id":42,"authorized_bot":false}"#,
+        )
+        .unwrap();
+        assert_eq!(telegram_account_in(&dir), None);
+        std::fs::write(
+            dir.join("telegram.session"),
+            r#"{"version":1,"authorized_user_id":42,"authorized_bot":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            telegram_account_in(&dir),
+            Some(TelegramAccount { bot: false })
+        );
+        // Флаг бота из сессии сохраняется: Hi-Res не считает его одним активным.
+        std::fs::write(
+            dir.join("telegram.session"),
+            r#"{"version":1,"authorized_user_id":42,"authorized_bot":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            telegram_account_in(&dir),
+            Some(TelegramAccount { bot: true })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

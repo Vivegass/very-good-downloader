@@ -160,7 +160,6 @@ fn resolve(ui: UiLang, system: Lang) -> Lang {
 }
 
 /// Чистая пара строк для конкретного языка (тесты и места без глобального состояния).
-#[cfg(test)]
 fn tr_for(lang: Lang, ru: &'static str, en: &'static str) -> &'static str {
     match lang {
         Lang::Ru => ru,
@@ -222,22 +221,27 @@ pub fn tr(ru: &'static str, en: &'static str) -> &'static str {
 /// Nominative labels used in source status and cascade rows (not the localized
 /// prepositional forms needed when describing where a track was found).
 pub(crate) fn music_source_label(kind: &str) -> &'static str {
+    music_source_label_for(current(), kind)
+}
+
+fn music_source_label_for(lang: Lang, kind: &str) -> &'static str {
     match kind {
         "vk" => "VK",
-        "yandex" => tr("Яндекс Музыка", "Yandex Music"),
+        "yandex" => tr_for(lang, "Яндекс Музыка", "Yandex Music"),
         "ytmusic" => "YouTube Music",
         "soundcloud" => "SoundCloud",
         "audius" => "Audius",
         "soulseek" => "Soulseek",
-        "trackers" => tr("трекеры", "trackers"),
+        "trackers" => tr_for(lang, "трекеры", "trackers"),
         "deezer" => "Deezer",
         "hires" => "Hi-Res (Tidal/Qobuz)",
         "khinsider" => "KHInsider",
         "ia" => "Internet Archive",
         "netease" => "NetEase",
-        "zvuk" => tr("Звук", "Zvuk"),
+        "zvuk" => tr_for(lang, "Звук", "Zvuk"),
         "bandcamp" => "Bandcamp",
         "hitmoz" => "Hitmoz",
+        "telegram" => "Telegram",
         _ => "YouTube",
     }
 }
@@ -246,23 +250,28 @@ pub(crate) fn music_source_label(kind: &str) -> &'static str {
 /// “on/from”; ordinary status and winner rows should use [`music_source_label`].
 #[allow(dead_code)]
 pub(crate) fn music_source_location(kind: &str) -> &'static str {
+    music_source_location_for(current(), kind)
+}
+
+fn music_source_location_for(lang: Lang, kind: &str) -> &'static str {
     match kind {
-        "soulseek" => tr("на Soulseek", "on Soulseek"),
-        "trackers" => tr("на трекерах", "on trackers"),
-        "vk" => tr("из VK", "from VK"),
-        "yandex" => tr("на Яндекс Музыке", "on Yandex Music"),
-        "ytmusic" => tr("из YouTube Music", "from YouTube Music"),
-        "soundcloud" => tr("из SoundCloud", "from SoundCloud"),
-        "audius" => tr("из Audius", "from Audius"),
-        "deezer" => tr("из Deezer", "from Deezer"),
-        "hires" => tr("из Hi-Res", "from Hi-Res"),
-        "khinsider" => tr("из KHInsider", "from KHInsider"),
-        "ia" => tr("из Internet Archive", "from Internet Archive"),
-        "netease" => tr("из NetEase", "from NetEase"),
-        "zvuk" => tr("из Звука", "from Zvuk"),
-        "bandcamp" => tr("из Bandcamp", "from Bandcamp"),
-        "hitmoz" => tr("из Hitmoz", "from Hitmoz"),
-        _ => tr("из YouTube", "from YouTube"),
+        "soulseek" => tr_for(lang, "на Soulseek", "on Soulseek"),
+        "trackers" => tr_for(lang, "на трекерах", "on trackers"),
+        "vk" => tr_for(lang, "из VK", "from VK"),
+        "yandex" => tr_for(lang, "на Яндекс Музыке", "on Yandex Music"),
+        "ytmusic" => tr_for(lang, "из YouTube Music", "from YouTube Music"),
+        "soundcloud" => tr_for(lang, "из SoundCloud", "from SoundCloud"),
+        "audius" => tr_for(lang, "из Audius", "from Audius"),
+        "deezer" => tr_for(lang, "из Deezer", "from Deezer"),
+        "hires" => tr_for(lang, "из Hi-Res", "from Hi-Res"),
+        "khinsider" => tr_for(lang, "из KHInsider", "from KHInsider"),
+        "ia" => tr_for(lang, "из Internet Archive", "from Internet Archive"),
+        "netease" => tr_for(lang, "из NetEase", "from NetEase"),
+        "zvuk" => tr_for(lang, "из Звука", "from Zvuk"),
+        "bandcamp" => tr_for(lang, "из Bandcamp", "from Bandcamp"),
+        "hitmoz" => tr_for(lang, "из Hitmoz", "from Hitmoz"),
+        "telegram" => tr_for(lang, "из Telegram", "from Telegram"),
+        _ => tr_for(lang, "из YouTube", "from YouTube"),
     }
 }
 
@@ -350,6 +359,25 @@ mod tests {
                 &[("n", "2"), ("total", "5")]
             ),
             expected
+        );
+    }
+
+    #[test]
+    fn telegram_i18n_source_label_is_brand() {
+        // Telegram is a brand name: same Latin casing in both languages.
+        assert_eq!(music_source_label_for(Lang::Ru, "telegram"), "Telegram");
+        assert_eq!(music_source_label_for(Lang::En, "telegram"), "Telegram");
+    }
+
+    #[test]
+    fn telegram_i18n_source_location_ru_en() {
+        assert_eq!(
+            music_source_location_for(Lang::Ru, "telegram"),
+            "из Telegram"
+        );
+        assert_eq!(
+            music_source_location_for(Lang::En, "telegram"),
+            "from Telegram"
         );
     }
 }

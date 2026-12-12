@@ -130,6 +130,7 @@ import io.github.vivegass.vgd.core.Topic
 import io.github.vivegass.vgd.core.defaultTopics
 import io.github.vivegass.vgd.I18n
 import io.github.vivegass.vgd.T
+import io.github.vivegass.vgd.tg
 import io.github.vivegass.vgd.core.saveSettingsJson
 import io.github.vivegass.vgd.core.saveTopics
 import io.github.vivegass.vgd.core.settingsJson
@@ -228,6 +229,7 @@ private val SOURCES = listOf(
     "zvuk" to T("Звук", "Zvuk"),
     "bandcamp" to "Bandcamp",
     "hitmoz" to T("Hitmoz (MP3) — из коробки / только lossy", "Hitmoz (MP3) — ready to use / lossy only"),
+    "telegram" to "Telegram",
 )
 
 /** Сервисы, у которых программа берёт только список треков (звук защищён): название, что даёт, сайт. */
@@ -401,6 +403,7 @@ fun SettingsContent(
                     T("Где вы вошли — оттуда звук берётся первым и в лучшем качестве (при формате «Как есть»). Пароли программа не видит: вход — на страницах самих сервисов.", "Signed-in services are tried first — at the best quality available (when the format is «As is»). The app never sees your passwords: You're signing in to the services directly — on their own pages.")
                 }
                 Group(T("Аккаунты", "Accounts"), footer = footer) {
+                    nav(tg(ctx, "telegram_settings_title"), subtitle = tg(ctx, "telegram_settings_description"), icon = Icons.Rounded.Cloud, tint = Tint.BLUE) { sheet = "telegram" }
                     custom("? какие аккаунты нужны гид шпаргалка источники") {
                         Row(Modifier.fillMaxWidth().padding(horizontal = rowPad(), vertical = 10.dp)) {
                             KitButton(T("? Какие аккаунты нужны", "? Which accounts do I need"), { guide = true }, kind = Btn.TONAL)
@@ -840,6 +843,13 @@ fun SettingsContent(
         )
     }
 
+    if (sheet == "telegram") {
+        TelegramSettingsSheet(onDismiss = { sheet = null }, onSaved = { values ->
+            save { target ->
+                listOf("telegram_channels_enabled", "telegram_bot_enabled", "telegram_custom_channels", "telegram_api_id", "telegram_api_hash").forEach { key -> target.put(key, values.opt(key)) }
+            }
+        })
+    }
     if (guide) {
         MusicGuideSheet(
             readiness = readiness,
@@ -852,6 +862,11 @@ fun SettingsContent(
             onBandcampZvuk = { guide = false },
             onTorznab = { guide = false; sheet = "torznab" },
             onScanQr = { guide = false; h.lanScan() },
+            onTelegramSaved = { values ->
+                save { target ->
+                    listOf("telegram_channels_enabled", "telegram_bot_enabled", "telegram_custom_channels", "telegram_api_id", "telegram_api_hash").forEach { key -> target.put(key, values.opt(key)) }
+                }
+            },
         )
     }
 }

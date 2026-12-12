@@ -2640,10 +2640,39 @@ mod tests {
         let mut bytes = [0; 128];
         assert!(socket.read(&mut bytes).unwrap() > 0);
 
+        // Cancel while the client is waiting for the response, not while it is
+        // still sending the request and can see the socket shutdown immediately.
+        std::thread::sleep(Duration::from_millis(100));
         cancel.cancel();
 
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
         client.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn music_http_accepts_a_response_slower_than_the_cancel_poll() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert!(socket.read(&mut [0; 128]).unwrap() > 0);
+            std::thread::sleep(Duration::from_millis(550));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npa")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(550));
+            socket.write_all(b"ss").unwrap();
+        });
+
+        let cancel = CancelHandle::default();
+        let _step = MusicStep::new(&cancel, Duration::from_secs(5));
+        let response = crate::http::get(&format!("http://{addr}/")).direct().text();
+        server.join().unwrap();
+        assert_eq!(response.unwrap(), "pass");
     }
 
     #[test]

@@ -359,6 +359,23 @@ fn yandex_codec_ok(format: &str, codec: &str) -> bool {
     }
 }
 
+fn telegram_cascade_allowed(preset: MusicPreset, lossless: bool, lossy_fallback: bool) -> bool {
+    lossless && preset != MusicPreset::Medium && !lossy_fallback
+}
+
+fn telegram_candidate_codec_ok(extension: &str, codec: &str) -> bool {
+    let extension = extension.trim().trim_start_matches('.').to_ascii_lowercase();
+    let codec = codec.trim().to_ascii_lowercase();
+    // M4A/MP4 is only a container: a probed AAC stream must never pass as ALAC
+    // just because the extension says "m4a".
+    if matches!(extension.as_str(), "m4a" | "mp4") {
+        return codec == "alac";
+    }
+    // Native containers (aiff/aif/ape/wv/wav/flac) are judged by the probed
+    // codec, not the extension: AIFF is big-endian PCM, WAV may hold mp3, etc.
+    crate::media::is_lossless_codec(&codec)
+}
+
 /// VK id из ключа трека: `vk:{owner_id}_{audio_id}` (расширение) или
 /// `vkname:{owner_id}_{audio_id}` (ссылка без входа) → «{owner_id}_{audio_id}»
 /// для `vk::by_id`. Хвост после первых двух сегментов (ключ доступа) не теряем.
@@ -678,7 +695,10 @@ fn existing_tracks(root: &Path) -> std::collections::HashMap<String, Vec<PathBuf
                 .extension()
                 .map(|x| x.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            if !["opus", "m4a", "mp3", "flac", "ogg", "webm", "wav"].contains(&ext.as_str())
+            if ![
+                "opus", "m4a", "mp3", "flac", "ogg", "webm", "wav", "aiff", "aif", "ape", "wv",
+            ]
+            .contains(&ext.as_str())
                 || e.metadata().map(|m| m.len()).unwrap_or(0) == 0
             {
                 continue;
@@ -812,6 +832,12 @@ impl Downloader {
         lossless: bool,
         best: Option<u8>,
     ) -> bool {
+        // Telegram's SQLite hard miss is bot-scoped and must never suppress
+        // later channel searches; transient/fake candidate observations are
+        // intentionally not persisted by the generic JSON ledger either.
+        if kind == "telegram" {
+            return false;
+        }
         let reason = match ledger.skip(kind, lossless, best) {
             Some(Skip::CatalogAbsent) => tr("ничего похожего не нашлось", "no match found"),
             Some(Skip::FakeSpectrum) => tr(
@@ -1459,6 +1485,315 @@ impl Downloader {
         Ok(result)
     }
 
+    /// Telegram channels first, then the optional configured bot. The C10
+    /// matcher receives this job's explicit variant flags and every candidate
+    /// is locally downloaded and verified before it can become a Got.
+    #[cfg(feature = "p2p")]
+    fn music_telegram_track(
+        &mut self,
+        want: &Track,
+        _num: usize,
+        dir: &Path,
+        _name: Option<&str>,
+        ledger: &TrackLedger,
+        sample: &mut crate::fingerprint::ReferenceCache,
+        hires: bool,
+    ) -> R<Got> {
+        use crate::telegram_dl::{
+            bot::{self, BotTrackOutcome, GrammersBotBackend},
+            download,
+            peers::{GrammersPeerBackend, PeerResolver, TokioPacing},
+            search::{self, GrammersSearchBackend},
+            transport::{OperationDeadline, TelegramTransport},
+        };
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        // Capture the MusicStep budget on the synchronous queue thread. All
+        // Telegram work runs on the shared runtime and may not consult its TLS.
+        let budget = super::music_step_remaining()
+            .unwrap_or(std::time::Duration::from_secs(240));
+        let token = CancellationToken::new();
+        let (watch_token, cancel_handle) = (token.clone(), self.cancel.clone());
+        let watcher = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + budget;
+            while !watch_token.is_cancelled() {
+                if cancel_handle.is_cancelled() || std::time::Instant::now() >= deadline {
+                    watch_token.cancel();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        let deadline = OperationDeadline::capture(token.clone(), Some(budget))
+            .map_err(|e| DlError::Failed(e.to_string()))?;
+        let settings = self.s.clone();
+        let want = want.clone();
+        let directory = dir.to_path_buf();
+        let variants = self.allow_variants_on();
+        let uncensored = self.prefer_uncensored_on();
+        let data_dir = crate::accounts::telegram_dir();
+        let account_id = std::fs::read(data_dir.join("telegram.session"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|value| value.get("authorized_user_id").and_then(Value::as_i64))
+            .ok_or_else(|| DlError::Failed(tr("аккаунт Telegram не авторизован", "Telegram account is not authorized").into()))?;
+        let credentials = match (settings.telegram_api_id, settings.telegram_api_hash.trim()) {
+            (Some(id), hash) if id > 0 && !hash.is_empty() => {
+                (id, hash.to_owned())
+            }
+            _ => crate::telegram_dl::auth::AuthCredentials::configured()
+                .map(|credentials| (credentials.api_id, credentials.api_hash))
+                .map_err(|e| DlError::Failed(e.to_string()))?,
+        };
+        let database = crate::db::Db::global().map_err(|e| DlError::Failed(e.to_string()))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let effective_force = effective_force(
+            self.opts.force_redownload,
+            self.subscription_run(),
+        );
+        let result = crate::p2p::block_on(async {
+            let transport = TelegramTransport::open(
+                &data_dir,
+                &settings,
+                credentials.0,
+                deadline.clone(),
+            )
+            .await
+            .map_err(|e| DlError::Failed(e.to_string()))?;
+            let peer_transport = TelegramTransport::open(
+                &data_dir,
+                &settings,
+                credentials.0,
+                deadline.clone(),
+            )
+            .await
+            .map_err(|e| DlError::Failed(e.to_string()))?;
+            let peer_backend = Arc::new(GrammersPeerBackend::new(peer_transport, token.clone()));
+            let resolver = PeerResolver::new(
+                peer_backend.clone(),
+                Arc::new(TokioPacing),
+                token.clone(),
+            );
+            let search_transport = TelegramTransport::open(
+                &data_dir,
+                &settings,
+                credentials.0,
+                deadline.clone(),
+            )
+            .await
+            .map_err(|e| DlError::Failed(e.to_string()))?;
+            let search_backend =
+                Arc::new(GrammersSearchBackend::new(search_transport, token.clone()));
+            let outcome = search::search_music(
+                search_backend,
+                &resolver,
+                database,
+                account_id,
+                now,
+                &settings,
+                &want,
+                variants,
+                uncensored,
+                token.clone(),
+            )
+            .await;
+            let mut best: Option<(u8, Got)> = None;
+            let mut candidates = outcome.candidates;
+            for sourced in candidates.drain(..) {
+                if token.is_cancelled() {
+                    return Err(DlError::Cancelled(String::new()));
+                }
+                let path = match download::download_candidate(
+                    &transport,
+                    &sourced,
+                    &directory,
+                    deadline.clone(),
+                )
+                .await
+                {
+                    Ok(path) => path,
+                    Err(crate::telegram_dl::download::DownloadError::Cancelled)
+                        if self.cancel.is_cancelled() =>
+                    {
+                        return Err(DlError::Cancelled(String::new()));
+                    }
+                    Err(crate::telegram_dl::download::DownloadError::Cancelled) => {
+                        continue;
+                    }
+                    Err(error) => {
+                        self.log(tr_format!(
+                            "Telegram: кандидат не скачался ({}) — проверяю следующий.",
+                            "Telegram candidate download failed ({}) — trying the next one.",
+                            format!("{error:?}")
+                        ));
+                        continue;
+                    }
+                };
+                let probe = crate::media::probe(&path);
+                let ext = sourced.candidate.extension.as_str();
+                let codec_ok = telegram_candidate_codec_ok(ext, &probe.audio_codec);
+                let got = Got {
+                    path: path.clone(),
+                    from: tr("Telegram", "Telegram").into(),
+                    url: format!(
+                        "telegram://{}/{}/{}",
+                        sourced.source_peer_key,
+                        sourced.candidate.message_id,
+                        sourced.candidate.document_id
+                    ),
+                };
+                if !codec_ok
+                    || !self.check_source_spectrum(
+                        &path,
+                        &want,
+                        "Telegram",
+                        ledger,
+                        "telegram",
+                        hires,
+                    )
+                {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(path.with_extension("lrc"));
+                    continue;
+                }
+                if let Err(reason) = self.sample_check(sample, &want, &path, "Telegram") {
+                    self.log(tr_format!(
+                        "Telegram: звук кандидата не совпал ({reason}) — проверяю следующий.",
+                        "Telegram candidate audio did not match ({reason}) — trying the next one."
+                    ));
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                let converted = self.wav_to_flac(&got.path)?;
+                let got = Got { path: converted, ..got };
+                if hires {
+                    let Some(quality) = hires_quality(&path) else {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    };
+                    let rank = crate::media::hires_rank(&quality);
+                    if best.as_ref().is_some_and(|(old, _)| *old >= rank) {
+                        let _ = std::fs::remove_file(path);
+                    } else {
+                        if let Some((_, old)) = best.take() {
+                            let _ = std::fs::remove_file(old.path);
+                        }
+                        best = Some((rank, got));
+                    }
+                } else {
+                    return Ok(got);
+                }
+            }
+            if !hires && settings.telegram_bot_enabled {
+                let bot_transport = TelegramTransport::open(
+                    &data_dir,
+                    &settings,
+                    credentials.0,
+                    deadline.clone(),
+                )
+                .await
+                .map_err(|e| DlError::Failed(e.to_string()))?;
+                let backend = GrammersBotBackend::new(
+                    TelegramTransport::open(
+                        &data_dir,
+                        &settings,
+                        credentials.0,
+                        deadline.clone(),
+                    )
+                    .await
+                    .map_err(|e| DlError::Failed(e.to_string()))?,
+                    token.clone(),
+                );
+                let mut bot_track = want.clone();
+                if let Some(key) = source_ledger::recording_key(&bot_track) {
+                    bot_track.key = key;
+                }
+                match bot::request_track(
+                    &backend,
+                    database,
+                    account_id,
+                    now,
+                    &bot_track,
+                    settings.telegram_channels_enabled && outcome.definitive_empty,
+                    effective_force,
+                    token.clone(),
+                )
+                .await
+                {
+                    BotTrackOutcome::Candidate(sourced) => {
+                        let path = download::download_candidate(
+                            &bot_transport,
+                            &sourced,
+                            &directory,
+                            deadline.clone(),
+                        )
+                        .await
+                        .map_err(|e| DlError::Failed(format!("{e:?}")))?;
+                        let probe = crate::media::probe(&path);
+                        if !telegram_candidate_codec_ok(
+                            &sourced.candidate.extension,
+                            &probe.audio_codec,
+                        ) {
+                            let _ = std::fs::remove_file(path);
+                            return Err(DlError::Failed(tr("Telegram bot отдал lossy-аудио", "Telegram bot returned lossy audio").into()));
+                        }
+                        let got = Got {
+                            path,
+                            from: tr("Telegram", "Telegram").into(),
+                            url: format!("telegram://bot/{}/{}", sourced.candidate.message_id, sourced.candidate.document_id),
+                        };
+                        if !self.check_source_spectrum(&got.path, &want, "Telegram", ledger, "telegram", false) {
+                            let _ = std::fs::remove_file(got.path);
+                            return Err(DlError::Failed(tr("фейковый lossless-кандидат", "fake lossless candidate").into()));
+                        }
+                        if let Err(reason) =
+                            self.sample_check(sample, &want, &got.path, "Telegram")
+                        {
+                            let _ = std::fs::remove_file(&got.path);
+                            return Err(DlError::Failed(reason));
+                        }
+                        let converted = self.wav_to_flac(&got.path)?;
+                        let got = Got { path: converted, ..got };
+                        return Ok(got);
+                    }
+                    BotTrackOutcome::Error(bot::BotError::Cancelled)
+                        if self.cancel.is_cancelled() =>
+                    {
+                        return Err(DlError::Cancelled(String::new()));
+                    }
+                    _ => {}
+                }
+            }
+            if hires {
+                if let Some((_, got)) = best {
+                    return Ok(got);
+                }
+            }
+            Err(DlError::Failed(tr("ничего похожего не нашлось в Telegram", "no Telegram match found").into()))
+        });
+        token.cancel();
+        let _ = watcher.join();
+        result
+    }
+
+    #[cfg(not(feature = "p2p"))]
+    fn music_telegram_track(
+        &mut self,
+        _want: &Track,
+        _num: usize,
+        _dir: &Path,
+        _name: Option<&str>,
+        _ledger: &TrackLedger,
+        _sample: &mut crate::fingerprint::ReferenceCache,
+        _hires: bool,
+    ) -> R<Got> {
+        fail(tr("P2P нет в этой сборке", "Telegram unavailable in this build"))
+    }
+
     /// Один трек: в обычном режиме сначала прямой источник; в строгом — только список пользователя.
     fn music_track_inner(
         &mut self,
@@ -1916,6 +2251,11 @@ impl Downloader {
                     self.prefer_uncensored_on(),
                     self.lossless_now(),
                 );
+                // Telegram channels follow the fast Bandcamp path; bot fallback
+                // is handled by the Telegram source after channel candidates.
+                if crate::accounts::active(&self.s, "telegram") {
+                    move_after(&mut order, "bandcamp", "telegram");
+                }
                 // Региональная перестановка уже сделана: подтверждённый коллекцией
                 // купленный трек/альбом поднимает bandcamp на 0, остальные не двигаются.
                 self.bandcamp_load(&mut bc);
@@ -1934,6 +2274,9 @@ impl Downloader {
                         want,
                         &mut fetch,
                     );
+                }
+                if crate::accounts::active(&self.s, "telegram") {
+                    move_after(&mut order, "bandcamp", "telegram");
                 }
                 match self.run_cascade(t, want, num, dir, name, &order, true, &mut sample, dead_hosts, ledger, &mut bc) {
                     Ok(g) => Ok(g),
@@ -2156,7 +2499,7 @@ impl Downloader {
                 // Deezer, Hi-Res шлюз, KHInsider, Internet Archive, NetEase, Звук,
                 // Bandcamp и Hitmoz качают напрямую через свои страницы/API —
                 // строка поиска им нужна только внутри.
-                "deezer" | "hires" | "khinsider" | "ia" | "netease" | "zvuk" | "bandcamp"
+            "deezer" | "hires" | "khinsider" | "ia" | "netease" | "zvuk" | "bandcamp" | "telegram"
                 | "hitmoz" => queries.push((kind, label, base.clone())),
                 _ => {
                     if let (Some(isrc), "ytmusic") = (&want.isrc, kind) {
@@ -2239,6 +2582,22 @@ impl Downloader {
                         || (!lossless && ledger.skip(kind, true, None) == Some(Skip::FakeSpectrum));
                 }
                 if ledger_blocked {
+                    continue;
+                }
+                // Telegram is lossless-only and never participates in Medium or
+                // the High/Hi-Res lossy fallback pass.
+                if kind == "telegram"
+                    && !telegram_cascade_allowed(
+                        self.music_preset(),
+                        self.lossless_now(),
+                        lossy_fallback,
+                    )
+                {
+                    self.cascade(
+                        kind,
+                        "skipped",
+                        tr("участвует только в lossless-режиме", "lossless modes only"),
+                    );
                     continue;
                 }
                 // YouTube breaker: анти-бот/таймауты замораживают источник на 15 минут —
@@ -2619,6 +2978,19 @@ impl Downloader {
                         }
                         Err(DlError::Failed(m)) => {
                             self.log(format!("{label}: {}", first_line(&m)));
+                            self.cascade(kind, "failed", first_line(&m));
+                            last_err = m;
+                        }
+                    }
+                    continue;
+                }
+                if kind == "telegram" {
+                    match self.music_telegram_track(
+                        want, num, dir, name, ledger, &mut sample, false,
+                    ) {
+                        Ok(g) => break 'search Ok(g),
+                        Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
+                        Err(DlError::Failed(m)) => {
                             self.cascade(kind, "failed", first_line(&m));
                             last_err = m;
                         }
@@ -4961,7 +5333,7 @@ impl Downloader {
         reject_unreadable: bool,
     ) -> bool {
         let verdict = self.anti_fake_check(p, want, label, reject_unreadable);
-        if !self.cancel.is_cancelled() {
+        if !self.cancel.is_cancelled() && kind != "telegram" {
             ledger.record_spectrum(kind, &verdict);
         }
         verdict.accepted(reject_unreadable)
@@ -5029,6 +5401,12 @@ impl Downloader {
         verdict
     }
 
+    /// WAV is converted to FLAC only when FLAC is explicitly selected. Native
+    /// Telegram containers (aiff/aif/ape/wv/m4a) and "as is" keep their file.
+    fn wav_to_flac_selected(ext: &str, audio_format: &str) -> bool {
+        ext.eq_ignore_ascii_case("wav") && audio_format == "flac"
+    }
+
     /// Скачанный `.wav` при формате «flac» перекодируется через ffmpeg в чистый FLAC —
     /// без изменения частоты дискретизации и битности (`-c:a flac`). Возвращает путь
     /// к `.flac` (или исходный путь, если перекодировать не нужно). Временный `.wav`
@@ -5039,7 +5417,7 @@ impl Downloader {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if ext != "wav" || self.audio_format() != "flac" {
+        if !Self::wav_to_flac_selected(&ext, &self.audio_format()) {
             return Ok(src.to_path_buf());
         }
         self.check_cancel()?;
@@ -5163,7 +5541,7 @@ impl Downloader {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if ["flac", "mp3", "m4a", "ogg", "opus", "wav"].contains(&ext.as_str()) {
+        if crate::media::supports_tag_finalize(&ext) {
             let cover = cover_path.as_deref().filter(|p| p.is_file());
             let tmp = path.with_extension(format!("vgdtag-{}.{}", rand_u64(), ext));
             let run_tag = |cover: Option<&Path>, tmp: &Path| {
@@ -5864,6 +6242,11 @@ impl Downloader {
         let region = crate::music::detect_track_region(&want.artist, &want.title);
         let uncensored = self.prefer_uncensored_on();
         let mut order = high_order_region(hires_order(&self.s), region, uncensored, true);
+        // Channels join the initial Hi-Res group. The bot is deliberately
+        // excluded from the shootout, even when its setting is enabled.
+        if self.s.telegram_channels_enabled && crate::accounts::active(&self.s, "telegram") {
+            move_after(&mut order, "hires", "telegram");
+        }
         // После региональной перестановки: подтверждённый коллекцией купленный
         // трек/альбом поднимает bandcamp на 0, остальной порядок турнира цел.
         self.bandcamp_load(bc);
@@ -5880,6 +6263,9 @@ impl Downloader {
                 want,
                 &mut fetch,
             );
+        }
+        if self.s.telegram_channels_enabled && crate::accounts::active(&self.s, "telegram") {
+            move_after(&mut order, "hires", "telegram");
         }
         for kind in order {
             self.check_cancel()?;
@@ -6104,6 +6490,16 @@ impl Downloader {
             "netease" => self.music_netease_track(want, dir, name)?,
             "zvuk" => self.music_zvuk_track(want, dir, name)?,
             "bandcamp" => self.music_bandcamp_track(want, num, dir, name, Some(spectrum), bc)?,
+            "telegram" => {
+                let got = self.music_telegram_track(
+                    want, num, dir, name, ledger, sample, true,
+                )?;
+                let Some(quality) = hires_quality(&got.path) else {
+                    let _ = std::fs::remove_file(&got.path);
+                    return fail(tr("файл не читается", "audio file is unreadable"));
+                };
+                return Ok((got, quality));
+            }
             "ia" => self.music_ia_track(want, num, dir, name, 25, Some(spectrum))?,
             "khinsider" => self.music_khinsider_track(want, num, dir, name, Some(spectrum))?,
             other => {
@@ -6438,6 +6834,9 @@ fn high_order_steps(
         out.push("netease");
     }
     out.push("bandcamp"); // $0/купленное мгновенно, платное отсекается без трафика
+    if crate::accounts::active(s, "telegram") {
+        out.push("telegram");
+    }
                           // Эшелон 2: тяжеловесы — медленнее, но находят редкости.
     if !s.slsk_username.trim().is_empty() && !s.slsk_password.trim().is_empty() {
         out.push("soulseek");
@@ -6477,6 +6876,9 @@ fn hires_order_steps(
     let mut out = Vec::new();
     if !crate::pool_breaker::is_open("hires") {
         out.push("hires"); // Tidal/Qobuz master — самый вероятный 24-bit
+    }
+    if s.telegram_channels_enabled && crate::accounts::active(s, "telegram") {
+        out.push("telegram");
     }
     if crate::zvuk_dl::token_of(s).is_some() {
         out.push("zvuk");
@@ -6598,6 +7000,145 @@ mod tests {
     use super::*;
     use crate::settings::{JobOpts, MusicFileFormat, Settings};
     use std::sync::Arc;
+
+    #[test]
+    fn telegram_cascade_preset_matrix() {
+        assert!(!telegram_cascade_allowed(MusicPreset::Medium, false, false));
+        assert!(!telegram_cascade_allowed(MusicPreset::Medium, true, false));
+        assert!(telegram_cascade_allowed(MusicPreset::High, true, false));
+        assert!(!telegram_cascade_allowed(MusicPreset::High, false, true));
+        assert!(!telegram_cascade_allowed(MusicPreset::HiRes, true, true));
+        assert!(telegram_cascade_allowed(MusicPreset::Custom, true, false));
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn telegram_cascade_hard_miss_skips_bot_only() {
+        let db = crate::db::Db::in_memory().unwrap();
+        let track = Track {
+            key: "spotify:5XuU9htN358NTMCcqRvfDV".into(),
+            artist: "Artist".into(),
+            title: "Title".into(),
+            ..Default::default()
+        };
+        crate::telegram_dl::cache::record_telegram_hard_miss(&db, &track.key, 100, 1)
+            .unwrap();
+        assert!(crate::telegram_dl::cache::telegram_hard_miss(
+            &db, &track.key, 100, 2, false
+        )
+        .unwrap());
+        assert!(!crate::telegram_dl::cache::telegram_hard_miss(
+            &db, &track.key, 101, 2, false
+        )
+        .unwrap());
+        let directory = std::env::temp_dir().join(format!(
+            "vgd-telegram-ledger-{}-{}",
+            std::process::id(),
+            rand_u64()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let ledger = TrackLedger::open_in(&directory, &track);
+        assert_eq!(ledger.skip("telegram", true, None), None);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn telegram_cascade_rejected_candidate_continues() {
+        let first = [("m4a", "aac"), ("m4a", "ALAC"), ("flac", "flac")]
+            .into_iter()
+            .find(|(extension, codec)| telegram_candidate_codec_ok(extension, codec));
+        assert_eq!(first, Some(("m4a", "ALAC")));
+        assert!(!telegram_candidate_codec_ok("m4a", "aac"));
+        assert!(!telegram_candidate_codec_ok("flac", "aac"));
+    }
+
+    #[test]
+    fn telegram_native_extensions_in_archive() {
+        let dir = TestDir::new("telegram-native");
+        let native = ["aiff", "aif", "ape", "wv", "flac", "wav", "m4a"];
+        for ext in native {
+            let file = format!("01 - Artist - Title.{ext}");
+            std::fs::write(dir.0.join(&file), b"audio").unwrap();
+            // Legacy archive import classifies native containers as audio.
+            assert!(crate::db::is_audio_ext(&file), "archive: {ext}");
+        }
+        let have = existing_tracks(&dir.0);
+        let files = have.get(&track_key("Artist", "Title")).expect("track");
+        for ext in native {
+            assert!(
+                files
+                    .iter()
+                    .any(|p| p.extension().and_then(|e| e.to_str()) == Some(ext)),
+                "dedup: {ext}"
+            );
+        }
+        // Format filtering sees native containers by their own extension.
+        for ext in ["aiff", "aif", "ape", "wv"] {
+            assert!(ext_matches_format(Path::new(&format!("x.{ext}")), Some(ext)));
+        }
+        // Zero-length native files are not "downloaded".
+        std::fs::write(dir.0.join("02 - Artist - Empty.ape"), b"").unwrap();
+        assert!(!existing_tracks(&dir.0).contains_key(&track_key("Artist", "Empty")));
+        // Finalization supports the native muxers it can write, and preserves
+        // `.ape` (no ffmpeg muxer) instead of replacing it with a broken file.
+        for ext in ["aiff", "aif", "wv", "flac", "wav", "m4a"] {
+            assert!(crate::media::supports_tag_finalize(ext), "tag: {ext}");
+        }
+        assert!(!crate::media::supports_tag_finalize("ape"));
+    }
+
+    #[test]
+    fn telegram_native_alac_is_not_aac() {
+        // An M4A/MP4 extension alone proves nothing: only a probed ALAC stream
+        // may pass, a probed AAC stream is rejected.
+        assert!(telegram_candidate_codec_ok("m4a", "alac"));
+        assert!(telegram_candidate_codec_ok("mp4", "ALAC"));
+        assert!(!telegram_candidate_codec_ok("m4a", "aac"));
+        assert!(!telegram_candidate_codec_ok("mp4", "aac"));
+        // Native containers are judged by the probed codec, including the
+        // big-endian PCM an AIFF carries.
+        for (ext, codec) in [
+            ("aiff", "pcm_s16be"),
+            ("aif", "pcm_s24be"),
+            ("ape", "ape"),
+            ("wv", "wavpack"),
+            ("flac", "flac"),
+            ("wav", "pcm_s16le"),
+            ("wav", "pcm_f32le"),
+        ] {
+            assert!(telegram_candidate_codec_ok(ext, codec), "{ext}: {codec}");
+        }
+        assert!(!telegram_candidate_codec_ok("mp3", "mp3"));
+        assert!(!telegram_candidate_codec_ok("ogg", "vorbis"));
+    }
+
+    #[test]
+    fn telegram_native_wav_conversion_policy() {
+        // WAV becomes FLAC only when FLAC is explicitly selected.
+        assert!(Downloader::wav_to_flac_selected("wav", "flac"));
+        assert!(Downloader::wav_to_flac_selected("WAV", "flac"));
+        assert!(!Downloader::wav_to_flac_selected("wav", "best"));
+        assert!(!Downloader::wav_to_flac_selected("wav", "mp3"));
+        assert!(!Downloader::wav_to_flac_selected("wav", "opus"));
+        for ext in ["aiff", "aif", "ape", "wv", "m4a", "flac"] {
+            assert!(
+                !Downloader::wav_to_flac_selected(ext, "flac"),
+                "native {ext} must never be re-encoded"
+            );
+        }
+
+        let dir = TestDir::new("telegram-wav-policy");
+        let mut dl = dl_for_test(Settings::default());
+        let native = dir.0.join("01 - Artist - Title.aiff");
+        std::fs::write(&native, b"audio").unwrap();
+        assert_eq!(dl.wav_to_flac(&native).unwrap(), native);
+        assert!(native.exists());
+        // Default format is "best": WAV stays WAV (no ffmpeg call, no rewrite).
+        let wav = dir.0.join("02 - Artist - Title.wav");
+        std::fs::write(&wav, b"audio").unwrap();
+        assert_eq!(dl.wav_to_flac(&wav).unwrap(), wav);
+        assert!(wav.exists());
+    }
 
     // ---------- yt_extractor_args: mweb-клиент YouTube ----------
 

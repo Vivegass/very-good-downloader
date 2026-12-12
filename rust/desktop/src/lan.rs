@@ -92,6 +92,10 @@ pub const SYNC_SETTINGS: &[&str] = &[
     "ytm_acc",
     "sc_acc",
     "bc_acc",
+    // Telegram: только предпочтения источника. Ни сессия, ни api_id/hash, ни БД сюда не входят.
+    "telegram_channels_enabled",
+    "telegram_bot_enabled",
+    "telegram_custom_channels",
 ];
 
 /// Файлы в папке данных, которые переезжают (куки аккаунтов, токен Яндекса и состояние VK).
@@ -103,11 +107,16 @@ pub const SYNC_FILES: &[&str] = &[
     "vk_state.json",
 ];
 
-/// Содержимое bundle до шифрования: whitelisted настройки и файлы. Ничего постороннего:
-/// lan_* токены, spotify_secret и прочие ключи/файлы сюда не попадают.
-pub fn bundle_plaintext(data_dir: &std::path::Path) -> Value {
+/// Содержимое bundle до шифрования из уже загруженных настроек: без чтения живого
+/// `%APPDATA%`, поэтому тесты передают свой `Settings` и временную папку данных.
+/// Ничего постороннего: lan_* токены, spotify_secret, telegram api_id/hash и прочие
+/// ключи/файлы сюда не попадают.
+pub fn bundle_plaintext_with(
+    data_dir: &std::path::Path,
+    saved_settings: &crate::settings::Settings,
+) -> Value {
     let mut settings = serde_json::Map::new();
-    let saved = serde_json::to_value(crate::settings::Settings::load())
+    let saved = serde_json::to_value(saved_settings)
         .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
     let all = saved.as_object().cloned().unwrap_or_default();
     for k in SYNC_SETTINGS {
@@ -123,6 +132,11 @@ pub fn bundle_plaintext(data_dir: &std::path::Path) -> Value {
         }
     }
     serde_json::json!({ "v": 1, "settings": Value::Object(settings), "files": Value::Object(files) })
+}
+
+/// Живой вариант для IPC: настройки с диска + whitelisted файлы из папки данных.
+pub fn bundle_plaintext(data_dir: &std::path::Path) -> Value {
+    bundle_plaintext_with(data_dir, &crate::settings::Settings::load())
 }
 
 /// Ключ bundle: SHA256(paired_token в UTF-8).
@@ -361,7 +375,8 @@ mod tests {
         std::fs::write(dir.join("accounts/extra.txt"), "посторонний").unwrap();
         std::fs::write(dir.join("yandex_token.json"), "{}").unwrap();
         std::fs::write(dir.join("spotify_secret.txt"), "не входить").unwrap();
-        let v = bundle_plaintext(&dir);
+        // Изолированно: свой Settings, без чтения живого %APPDATA%.
+        let v = bundle_plaintext_with(&dir, &crate::settings::Settings::default());
         let s = v["settings"].as_object().unwrap();
         // Только whitelisted ключи, что есть в Settings на этой сборке (поля W1/W7 появятся
         // при merge — их имена уже в SYNC_SETTINGS, лишних ключей быть не должно ни когда).
@@ -395,11 +410,102 @@ mod tests {
     #[test]
     fn bundle_plaintext_is_sealable() {
         let token = new_token();
-        let plain =
-            serde_json::to_vec(&bundle_plaintext(&std::env::temp_dir().join("нет-такой"))).unwrap();
+        let dir = std::env::temp_dir().join(format!("vgd-lan-seal-{}", std::process::id()));
+        let plain = serde_json::to_vec(&bundle_plaintext_with(
+            &dir,
+            &crate::settings::Settings::default(),
+        ))
+        .unwrap();
         let env = seal(&token, &plain).unwrap();
         let back = open(&token, &env).unwrap();
         assert_eq!(back, plain);
+    }
+
+    #[test]
+    fn telegram_lan_exports_preferences_only() {
+        let dir = std::env::temp_dir().join(format!("vgd-lan-tg-prefs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = crate::settings::Settings::default();
+        s.telegram_channels_enabled = false;
+        s.telegram_bot_enabled = true;
+        s.telegram_custom_channels = vec!["@my_archive".into(), "@second".into()];
+        // Интеграционные секреты: в bundle им нельзя попадать никогда.
+        s.telegram_api_id = Some(123456);
+        s.telegram_api_hash = "api-hash-secret".into();
+        s.lan_paired_token = "pair-token-secret".into();
+        let v = bundle_plaintext_with(&dir, &s);
+        let st = v["settings"].as_object().unwrap();
+        // Предпочтения источника уходят со своими значениями.
+        assert_eq!(st["telegram_channels_enabled"], false);
+        assert_eq!(st["telegram_bot_enabled"], true);
+        assert_eq!(
+            st["telegram_custom_channels"],
+            serde_json::json!(["@my_archive", "@second"])
+        );
+        // Ровно три telegram-ключа: без api_id/hash и любых session-полей.
+        let mut tg: Vec<&str> = st
+            .keys()
+            .map(String::as_str)
+            .filter(|k| k.starts_with("telegram"))
+            .collect();
+        tg.sort_unstable();
+        assert_eq!(
+            tg,
+            [
+                "telegram_bot_enabled",
+                "telegram_channels_enabled",
+                "telegram_custom_channels"
+            ]
+        );
+        assert!(!st.contains_key("telegram_api_id"));
+        assert!(!st.contains_key("telegram_api_hash"));
+        assert!(!st.contains_key("lan_paired_token"));
+        let text = v.to_string();
+        assert!(!text.contains("api-hash-secret"), "{text}");
+        assert!(!text.contains("pair-token-secret"), "{text}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn telegram_lan_session_never_exported() {
+        let dir = std::env::temp_dir().join(format!("vgd-lan-tg-session-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("accounts")).unwrap();
+        std::fs::write(dir.join("accounts/youtube.txt"), "cookies").unwrap();
+        // Сессия Telegram, её временные варианты и SQLite-БД с WAL/SHM:
+        // ни один из этих файлов не whitelisted.
+        for name in [
+            "telegram.session",
+            "telegram.session.tmp",
+            "telegram.session-journal",
+            "telegram.session.tmp-wal",
+            "telegram.db",
+            "telegram.db-wal",
+            "telegram.db-shm",
+        ] {
+            std::fs::write(dir.join(name), "session-secret").unwrap();
+        }
+        let mut s = crate::settings::Settings::default();
+        s.telegram_api_id = Some(777);
+        s.telegram_api_hash = "hash-secret".into();
+        s.telegram_custom_channels = vec!["@archive".into()];
+        let v = bundle_plaintext_with(&dir, &s);
+        let files = v["files"].as_object().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files["accounts/youtube.txt"], "cookies");
+        assert!(!files.keys().any(|k| k.contains("telegram")));
+        let st = v["settings"].as_object().unwrap();
+        assert!(!st.contains_key("telegram_api_id"));
+        assert!(!st.contains_key("telegram_api_hash"));
+        let text = v.to_string();
+        for bad in [
+            "telegram.session",
+            "telegram.db",
+            "session-secret",
+            "hash-secret",
+        ] {
+            assert!(!text.contains(bad), "{bad} leaked: {text}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

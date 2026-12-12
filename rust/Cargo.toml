@@ -16,6 +16,11 @@ edition = "2021"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+# Telegram MTProto (P2P-клиент в ядре): точные версии, API молодых крейтов меняется между минорными релизами.
+grammers-client = { version = "=0.12.0", default-features = false }
+grammers-mtsender = { version = "=0.12.0", features = ["proxy"] }
+grammers-session = { version = "=0.12.0", default-features = false, features = ["serde"] }
+grammers-tl-types = { version = "=0.12.0", features = ["tl-mtproto"] }
 
 [profile.release]
 opt-level = "s"

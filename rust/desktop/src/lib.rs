@@ -3,7 +3,7 @@
 
 pub use vgd_core::{
     accounts, bench, catalog, downloader, fingerprint, http, i18n, media, music, net, p2p, queue,
-    settings, sort, update, vk, yandex_acc,
+    settings, sort, telegram_dl, update, vk, yandex_acc,
 };
 pub use vgd_core::tr_format;
 

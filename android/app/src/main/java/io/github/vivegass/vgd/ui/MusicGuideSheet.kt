@@ -3,6 +3,7 @@
 package io.github.vivegass.vgd.ui
 
 import io.github.vivegass.vgd.T
+import io.github.vivegass.vgd.tg
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -26,10 +27,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
 
 // ---------- шпаргалка по источникам и качеству музыки ----------
 // Тексты — зеркало десктопной шпаргалки (rust/desktop/src/bin/gui/music_guide.rs);
@@ -139,9 +145,12 @@ fun MusicGuideSheet(
     onBandcampZvuk: () -> Unit,
     onTorznab: () -> Unit,
     onScanQr: () -> Unit,
+    onTelegramSaved: (org.json.JSONObject) -> Unit = {},
 ) {
     val st = LocalVgdStyle.current
     val c = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    var telegramOpen by remember { mutableStateOf(false) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -161,7 +170,7 @@ fun MusicGuideSheet(
                 KitCard(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
                     KitRow(
                         T("Перенос с компьютера", "Import from PC"),
-                        T("Уже настроил аккаунты на компьютере? Перенеси все входы в 1 тап по QR-коду!", "Already set up your accounts on PC? Copy all your sign-ins in 1 tap with a QR code!"),
+                        T("Перенесите поддерживаемые входы с ПК по QR-коду.", "Import supported sign-ins from your PC with a QR code.") + " " + tg(context, "telegram_lan_note"),
                         icon = Icons.Rounded.QrCodeScanner,
                         tint = Tint.BLUE,
                         trailing = {
@@ -199,6 +208,10 @@ fun MusicGuideSheet(
             }
             item {
                 GuideCard(T("Охота за FLAC, Hi-Res 24-bit и редкостями", "Find FLAC, 24-bit Hi-Res and rarities")) {
+                    GuideRow(tg(context, "telegram_settings_title"), tg(context, "telegram_settings_description")) {
+                        if (readiness?.telegram == true) GuideBadge(T("✓ Готово", "✓ Ready"))
+                        else GuideAction(T("Настроить", "Set up")) { telegramOpen = true }
+                    }
                     GuideRow("Soulseek", T("главная P2P-сеть аудиофилов 24/192; впиши любой придуманный логин/пароль", "The go-to P2P network for 24/192 audio; pick any username/password")) {
                         if (readiness?.soulseek == true) {
                             GuideBadge(T("✓ Настроен", "✓ Set up"))
@@ -236,4 +249,5 @@ fun MusicGuideSheet(
             }
         }
     }
+    if (telegramOpen) TelegramSettingsSheet(onDismiss = { telegramOpen = false }, onSaved = onTelegramSaved)
 }

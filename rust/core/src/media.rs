@@ -117,6 +117,15 @@ pub(crate) fn tag_ffmpeg_args(
         args.extend(["-map".into(), "0:v:disp:attached_pic?".into(), "-c:v".into(), "copy".into()]);
     }
     args.extend(["-c:a".into(), "copy".into()]);
+    if matches!(
+        tmp.extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .as_deref(),
+        Some("aif" | "aiff")
+    ) {
+        // The AIFF muxer silently drops most metadata unless ID3v2 writing is on.
+        args.extend(["-write_id3v2".into(), "1".into()]);
+    }
     for (key, value) in [
         ("artist", t.artist.trim().to_string()),
         ("title", t.title.trim().to_string()),
@@ -184,6 +193,16 @@ pub fn is_lossless_extension(ext: &str) -> bool {
     matches!(
         ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
         "flac" | "ape" | "wv" | "wav" | "aif" | "aiff" | "tta" | "tak"
+    )
+}
+
+/// Containers whose ffmpeg muxer can take our stream-copy metadata (and, where
+/// the muxer allows it, an attached cover). Native Telegram containers missing
+/// here (`.ape` has no muxer in the shipped ffmpeg) keep the downloaded file as is.
+pub(crate) fn supports_tag_finalize(ext: &str) -> bool {
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "flac" | "mp3" | "m4a" | "ogg" | "opus" | "wav" | "wv" | "aif" | "aiff"
     )
 }
 
@@ -420,7 +439,7 @@ pub fn parse_filename_meta(name: &str) -> (Option<u32>, String, String) {
         Some((stem, ext))
             if matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "flac" | "mp3" | "m4a" | "opus" | "ogg" | "wav"
+                "flac" | "mp3" | "m4a" | "opus" | "ogg" | "wav" | "aiff" | "aif" | "ape" | "wv"
             ) =>
         {
             stem

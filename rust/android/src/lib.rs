@@ -396,8 +396,8 @@ pub fn detect_music_input(text: String) -> bool {
     })
 }
 
-/// Готовность источников для шпаргалки: пять базовых («vk», «yandex», «soulseek»,
-/// «khinsider», «bandcamp») плюс входы и сопутствующие флаги.
+/// Готовность источников для шпаргалки: базовые («vk», «yandex», «soulseek»,
+/// «khinsider», «bandcamp», «telegram») плюс входы и сопутствующие флаги.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ReadinessInfo {
     pub ready_count: u32,
@@ -407,6 +407,7 @@ pub struct ReadinessInfo {
     pub soulseek: bool,
     pub khinsider: bool,
     pub bandcamp: bool,
+    pub telegram: bool,
     pub lan_paired: bool,
     pub vk_logged_in: bool,
     pub yandex_logged_in: bool,
@@ -428,6 +429,7 @@ pub fn sources_readiness() -> ReadinessInfo {
         soulseek: ready("soulseek"),
         khinsider: ready("khinsider"),
         bandcamp: ready("bandcamp"),
+        telegram: ready("telegram"),
         // как `Lan.paired` на ПК: и адрес, и токен пары непустые
         lan_paired: !s.lan_pc_url.trim().is_empty() && !s.lan_paired_token.trim().is_empty(),
         vk_logged_in: vgd_core::vk::logged_in(),
@@ -435,6 +437,208 @@ pub fn sources_readiness() -> ReadinessInfo {
         khinsider_state: vgd_core::khinsider_dl::read_state(),
         zvuk_configured: !s.zvuk_token.trim().is_empty(),
     }
+}
+
+// ---------- Telegram account and setup facade ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Error)]
+pub enum TelegramBridgeError {
+    Configuration,
+    NotAuthorized,
+    NoPendingLogin,
+    InvalidCode,
+    InvalidPassword,
+    Cancelled,
+    Timeout,
+    Network,
+    Storage,
+    Unavailable,
+}
+
+impl From<vgd_core::telegram_dl::TelegramError> for TelegramBridgeError {
+    fn from(error: vgd_core::telegram_dl::TelegramError) -> Self {
+        use vgd_core::telegram_dl::TelegramError as E;
+        match error {
+            E::Configuration => Self::Configuration,
+            E::NotAuthorized => Self::NotAuthorized,
+            E::NoPendingLogin => Self::NoPendingLogin,
+            E::InvalidCode => Self::InvalidCode,
+            E::InvalidPassword => Self::InvalidPassword,
+            E::Cancelled => Self::Cancelled,
+            E::Timeout => Self::Timeout,
+            E::Network => Self::Network,
+            E::Storage => Self::Storage,
+            E::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl std::fmt::Display for TelegramBridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let error = match self {
+            Self::Configuration => vgd_core::telegram_dl::TelegramError::Configuration,
+            Self::NotAuthorized => vgd_core::telegram_dl::TelegramError::NotAuthorized,
+            Self::NoPendingLogin => vgd_core::telegram_dl::TelegramError::NoPendingLogin,
+            Self::InvalidCode => vgd_core::telegram_dl::TelegramError::InvalidCode,
+            Self::InvalidPassword => vgd_core::telegram_dl::TelegramError::InvalidPassword,
+            Self::Cancelled => vgd_core::telegram_dl::TelegramError::Cancelled,
+            Self::Timeout => vgd_core::telegram_dl::TelegramError::Timeout,
+            Self::Network => vgd_core::telegram_dl::TelegramError::Network,
+            Self::Storage => vgd_core::telegram_dl::TelegramError::Storage,
+            Self::Unavailable => vgd_core::telegram_dl::TelegramError::Unavailable,
+        };
+        f.write_str(&error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TelegramAuthState {
+    Pending,
+    PasswordRequired,
+    SignedIn,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TelegramQrChallenge {
+    pub url: String,
+    pub expires_in_seconds: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TelegramAccountStatus {
+    pub authorized: bool,
+    pub account_id: Option<i64>,
+    pub account_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TelegramQrPollState {
+    Pending,
+    PasswordRequired,
+    SignedIn,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TelegramQrPoll {
+    pub state: TelegramQrPollState,
+    pub refreshed: Option<TelegramQrChallenge>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TelegramArchiveJoin {
+    Joined,
+    AlreadyJoined,
+    ApprovalPending,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TelegramBotFlacSetup {
+    Configured,
+    AlreadyConfigured,
+    NeedsStart,
+    UserActionRequired,
+    Unconfirmed,
+}
+
+fn telegram_facade() -> Result<vgd_core::telegram_dl::TelegramFacade, TelegramBridgeError> {
+    vgd_core::telegram_dl::TelegramFacade::new_in(&appinfo::data_dir()).map_err(Into::into)
+}
+
+#[uniffi::export]
+pub fn telegram_account_status() -> Result<TelegramAccountStatus, TelegramBridgeError> {
+    let status = telegram_facade()?.status().map_err(TelegramBridgeError::from)?;
+    Ok(TelegramAccountStatus {
+        authorized: status.authorized,
+        account_id: status.account_id,
+        account_name: status.account_name,
+    })
+}
+
+#[uniffi::export]
+pub fn telegram_request_phone_code(phone: String) -> Result<(), TelegramBridgeError> {
+    telegram_facade()?.request_phone_code(phone).map_err(Into::into)
+}
+
+#[uniffi::export]
+pub fn telegram_submit_code(code: String) -> Result<TelegramAuthState, TelegramBridgeError> {
+    use vgd_core::telegram_dl::TelegramAuthState as Core;
+    Ok(match telegram_facade()?.submit_code(code).map_err(TelegramBridgeError::from)? {
+        Core::Pending => TelegramAuthState::Pending,
+        Core::PasswordRequired => TelegramAuthState::PasswordRequired,
+        Core::SignedIn => TelegramAuthState::SignedIn,
+    })
+}
+
+#[uniffi::export]
+pub fn telegram_submit_password(password: String) -> Result<TelegramAuthState, TelegramBridgeError> {
+    use vgd_core::telegram_dl::TelegramAuthState as Core;
+    Ok(match telegram_facade()?.submit_password(password).map_err(TelegramBridgeError::from)? {
+        Core::Pending => TelegramAuthState::Pending,
+        Core::PasswordRequired => TelegramAuthState::PasswordRequired,
+        Core::SignedIn => TelegramAuthState::SignedIn,
+    })
+}
+
+#[uniffi::export]
+pub fn telegram_start_qr() -> Result<TelegramQrChallenge, TelegramBridgeError> {
+    let challenge = telegram_facade()?.start_qr().map_err(TelegramBridgeError::from)?;
+    Ok(TelegramQrChallenge { url: challenge.url, expires_in_seconds: challenge.expires_in_seconds })
+}
+
+#[uniffi::export]
+pub fn telegram_poll_qr() -> Result<TelegramQrPoll, TelegramBridgeError> {
+    use vgd_core::telegram_dl::TelegramQrPoll as Core;
+    let result = telegram_facade()?.poll_qr().map_err(TelegramBridgeError::from)?;
+    let (state, refreshed) = match result {
+        Core::Pending { refreshed } => (TelegramQrPollState::Pending, refreshed),
+        Core::PasswordRequired => (TelegramQrPollState::PasswordRequired, None),
+        Core::SignedIn => (TelegramQrPollState::SignedIn, None),
+    };
+    Ok(TelegramQrPoll {
+        state,
+        refreshed: refreshed.map(|c| TelegramQrChallenge { url: c.url, expires_in_seconds: c.expires_in_seconds }),
+    })
+}
+
+#[uniffi::export]
+pub fn telegram_cancel_qr() -> Result<(), TelegramBridgeError> {
+    telegram_facade()?.cancel_qr().map_err(Into::into)
+}
+
+#[uniffi::export]
+pub fn telegram_logout() -> Result<(), TelegramBridgeError> {
+    telegram_facade()?.logout().map_err(Into::into)
+}
+
+#[uniffi::export]
+pub fn telegram_check_private_archive() -> Result<bool, TelegramBridgeError> {
+    telegram_facade()?.check_private_archive().map_err(Into::into)
+}
+
+#[uniffi::export]
+pub fn telegram_join_private_archive() -> Result<TelegramArchiveJoin, TelegramBridgeError> {
+    use vgd_core::telegram_dl::TelegramArchiveJoin as Core;
+    Ok(match telegram_facade()?.join_private_archive().map_err(TelegramBridgeError::from)? {
+        Core::Joined => TelegramArchiveJoin::Joined,
+        Core::AlreadyJoined => TelegramArchiveJoin::AlreadyJoined,
+        Core::ApprovalPending => TelegramArchiveJoin::ApprovalPending,
+        Core::NotFound => TelegramArchiveJoin::NotFound,
+    })
+}
+
+#[uniffi::export]
+pub fn telegram_configure_bot_flac(force: bool) -> Result<TelegramBotFlacSetup, TelegramBridgeError> {
+    use vgd_core::telegram_dl::TelegramFacade;
+    let facade = TelegramFacade::new_in(&appinfo::data_dir()).map_err(TelegramBridgeError::from)?;
+    let result = facade.configure_bot_flac(force).map_err(TelegramBridgeError::from)?;
+    Ok(match result {
+        vgd_core::telegram_dl::TelegramBotFlacSetup::Configured => TelegramBotFlacSetup::Configured,
+        vgd_core::telegram_dl::TelegramBotFlacSetup::AlreadyConfigured => TelegramBotFlacSetup::AlreadyConfigured,
+        vgd_core::telegram_dl::TelegramBotFlacSetup::NeedsStart => TelegramBotFlacSetup::NeedsStart,
+        vgd_core::telegram_dl::TelegramBotFlacSetup::UserActionRequired => TelegramBotFlacSetup::UserActionRequired,
+        vgd_core::telegram_dl::TelegramBotFlacSetup::Unconfirmed => TelegramBotFlacSetup::Unconfirmed,
+    })
 }
 
 // ---------- очередь ----------
@@ -1912,6 +2116,59 @@ pub fn is_music_url(url: String) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_bridge_auth_states() {
+        assert_ne!(TelegramAuthState::PasswordRequired, TelegramAuthState::SignedIn);
+        assert_eq!(TelegramQrPollState::Pending, TelegramQrPollState::Pending);
+        let poll = TelegramQrPoll {
+            state: TelegramQrPollState::Pending,
+            refreshed: Some(TelegramQrChallenge {
+                url: "tg://login?token=short-lived".into(),
+                expires_in_seconds: 30,
+            }),
+        };
+        assert_eq!(poll.refreshed.unwrap().expires_in_seconds, 30);
+    }
+
+    #[test]
+    fn telegram_bridge_account_status() {
+        let signed_out = TelegramAccountStatus {
+            authorized: false,
+            account_id: None,
+            account_name: None,
+        };
+        let signed_in = TelegramAccountStatus {
+            authorized: true,
+            account_id: Some(42),
+            account_name: Some("example".into()),
+        };
+        assert!(!signed_out.authorized);
+        assert_eq!(signed_in.account_id, Some(42));
+        assert_eq!(signed_in.account_name.as_deref(), Some("example"));
+    }
+
+    #[test]
+    fn telegram_bridge_errors_redacted() {
+        let messages = [
+            TelegramBridgeError::Configuration,
+            TelegramBridgeError::NotAuthorized,
+            TelegramBridgeError::NoPendingLogin,
+            TelegramBridgeError::InvalidCode,
+            TelegramBridgeError::InvalidPassword,
+            TelegramBridgeError::Cancelled,
+            TelegramBridgeError::Timeout,
+            TelegramBridgeError::Network,
+            TelegramBridgeError::Storage,
+            TelegramBridgeError::Unavailable,
+        ];
+        for error in messages {
+            let message = error.to_string();
+            assert!(!message.contains("api_hash"));
+            assert!(!message.contains("token="));
+            assert!(!message.contains("RPC payload"));
+        }
+    }
 
     /// Проверка на ПК с настоящими yt-dlp/ffmpeg в PATH: `cargo test -p vgd-android -- --ignored --nocapture`.
     #[test]

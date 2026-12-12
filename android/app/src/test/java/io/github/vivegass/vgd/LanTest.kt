@@ -64,6 +64,7 @@ class LanTest {
             "slsk_username", "slsk_password", "deezer_arl",
             "zvuk_token", "netease_music_u",
             "vk_search", "yandex_acc", "ytm_acc", "sc_acc", "bc_acc",
+            "telegram_channels_enabled", "telegram_bot_enabled", "telegram_custom_channels",
         )))
         assertTrue(Lan.SYNC_FILES.containsAll(setOf(
             "accounts/youtube.txt", "accounts/soundcloud.txt", "accounts/bandcamp.txt",
@@ -136,6 +137,65 @@ class LanTest {
         val back = Lan.decryptEnvelope(token, plain)
         assertEquals("127.0.0.1:10808", back.getJSONObject("settings").optString("p2p_socks"))
         assertEquals("cookies", back.getJSONObject("files").optString("accounts/youtube.txt"))
+    }
+
+    @Test
+    fun telegram_bundle_rejects_session_and_credentials() {
+        // Текущие локальные значения: язык, пара, адрес ПК и torznab не должны пострадать.
+        val current = JSONObject()
+            .put("language", "ru")
+            .put("lan_paired_token", "local-pair-token")
+            .put("lan_pc_url", "http://192.168.1.5:38517")
+            .put("torznab_api_key", "local-torznab")
+            .put("telegram_channels_enabled", false)
+            .put("telegram_bot_enabled", true)
+            .put("telegram_custom_channels", org.json.JSONArray(listOf("@local")))
+        // Враждебный bundle: предпочтения + секреты интеграции + чужие локальные поля.
+        val payload = JSONObject()
+            .put(
+                "settings",
+                JSONObject()
+                    .put("telegram_channels_enabled", true)
+                    .put("telegram_custom_channels", org.json.JSONArray(listOf("@remote")))
+                    .put("telegram_api_id", 123)
+                    .put("telegram_api_hash", "hash-secret")
+                    .put("telegram.session", "session-secret")
+                    .put("telegram_session", "session-secret")
+                    .put("language", "en"),
+            )
+            .put(
+                "files",
+                JSONObject()
+                    .put("telegram.session", "session-secret")
+                    .put("telegram.session.tmp", "session-secret")
+                    .put("telegram.db", "db-secret")
+                    .put("telegram.db-wal", "db-secret")
+                    .put("telegram.db-shm", "db-secret"),
+            )
+
+        val merged = Lan.mergeSettings(current, payload)
+        // Whitelisted-предпочтения применились.
+        assertEquals(true, merged.getBoolean("telegram_channels_enabled"))
+        assertEquals("@remote", merged.getJSONArray("telegram_custom_channels").getString(0))
+        // Отсутствующее в payload предпочтение сохранило текущее значение.
+        assertEquals(true, merged.getBoolean("telegram_bot_enabled"))
+        // Локальные значения не затёрты.
+        assertEquals("ru", merged.getString("language"))
+        assertEquals("local-pair-token", merged.getString("lan_paired_token"))
+        assertEquals("http://192.168.1.5:38517", merged.getString("lan_pc_url"))
+        assertEquals("local-torznab", merged.getString("torznab_api_key"))
+        // Секреты Telegram не приняты ни под каким именем.
+        assertFalse(merged.has("telegram_api_id"))
+        assertFalse(merged.has("telegram_api_hash"))
+        assertFalse(merged.has("telegram.session"))
+        assertFalse(merged.has("telegram_session"))
+        assertFalse(merged.toString().contains("session-secret"))
+        assertFalse(merged.toString().contains("hash-secret"))
+
+        // Файлы: сессия, её temp-варианты и БД/WAL/SHM не проходят whitelist.
+        val files = Lan.acceptedFiles(payload)
+        assertTrue(files.isEmpty())
+        assertFalse(files.keys.any { it.contains("telegram") })
     }
 
     @Test

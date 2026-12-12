@@ -153,7 +153,7 @@ impl CatalogChecks {
     }
 }
 
-fn recording_key(track: &Track) -> Option<String> {
+pub(super) fn recording_key(track: &Track) -> Option<String> {
     // Archive keys can also be generated from artist/title. Only accept shapes
     // used for recording IDs; prefer a catalog ID over cross-catalog guesses.
     if let Some((kind, id)) = track.key.split_once(':') {

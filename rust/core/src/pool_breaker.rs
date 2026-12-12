@@ -14,6 +14,46 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use crate::i18n::tr;
 
+/// Telegram's sponsor/captcha gate is deliberately separate from shared-source
+/// breakers and is scoped to the logged-in account/session.
+pub(crate) const TELEGRAM_BOT_GATE_TTL: Duration = Duration::from_secs(30 * 60);
+
+fn telegram_bot_gates() -> &'static Mutex<HashMap<String, Instant>> {
+    static GATES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stable gate key. The caller supplies an opaque session identity (never a
+/// credential); including the account prevents one login from gating another.
+pub(crate) fn telegram_bot_gate_key(account_id: i64, session_id: &str) -> String {
+    format!("telegram-bot:{account_id}:{session_id}")
+}
+
+pub(crate) fn telegram_bot_gate_is_open(account_id: i64, session_id: &str) -> bool {
+    let key = telegram_bot_gate_key(account_id, session_id);
+    let mut gates = telegram_bot_gates()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match gates.get(&key).copied() {
+        Some(until) if Instant::now() < until => true,
+        Some(_) => {
+            gates.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn open_telegram_bot_gate(account_id: i64, session_id: &str) {
+    telegram_bot_gates()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            telegram_bot_gate_key(account_id, session_id),
+            Instant::now() + TELEGRAM_BOT_GATE_TTL,
+        );
+}
+
 /// Сколько открытый breaker остаётся закрытым для пула.
 pub const POOL_BREAKER_TTL: Duration = Duration::from_secs(20 * 60);
 /// Провалов подряд, после которых пул открывается.
@@ -115,6 +155,10 @@ pub fn record_success(pool: &str) {
 /// Сброс всего состояния (для тестов).
 pub fn reset_for_tests() {
     cells().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    telegram_bot_gates()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 // ---------- YouTube breaker (youtube / ytmusic) ----------
@@ -552,6 +596,20 @@ mod tests {
         assert!(!is_netease_death("gdstudio ответил кодом 404"));
         assert!(!is_netease_death("отказ шлюза (code 401)"));
         let _g = test_lock();
+        reset_for_tests();
+    }
+
+    #[test]
+    fn telegram_bot_gate_scope_isolated() {
+        let _g = test_lock();
+        reset_for_tests();
+        open_telegram_bot_gate(901, "session-a");
+        assert!(telegram_bot_gate_is_open(901, "session-a"));
+        assert!(!telegram_bot_gate_is_open(901, "session-b"));
+        assert!(!telegram_bot_gate_is_open(902, "session-a"));
+        // A sponsor gate is not a recorded hard miss (there is no miss state
+        // in this breaker, and it does not affect unrelated source breakers).
+        assert!(!is_open("telegram"));
         reset_for_tests();
     }
 }

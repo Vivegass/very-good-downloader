@@ -77,3 +77,14 @@ object I18n {
 
 /** Пара «русский, английский» для Compose и обычных строк: `T("Готово", "Done")`. */
 fun T(ru: String, en: String): String = if (I18n.lang == "ru") ru else en
+
+/**
+ * Разрешение `telegram_*` строки через приложенный контекст.
+ * Язык берётся из конфигурированного приложения: `I18n.apply` уже задала
+ * приложечную локаль (LocaleManager), поэтому `getString` следует ей.
+ * Compose-перерисовка обеспечивается обычным чтением состояния в `collectAsState`.
+ */
+fun tg(context: Context, key: String): String {
+    val resId = context.resources.getIdentifier(key, "string", context.packageName)
+    return if (resId == 0) key else context.getString(resId)
+}

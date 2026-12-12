@@ -1,0 +1,524 @@
+//! Bounded `upload.getFile` streaming for C11.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use super::{
+    candidate::TgCandidate,
+    search::SourcedCandidate,
+    transport::{OperationDeadline, TelegramTransport, TelegramTransportError},
+};
+use futures::{stream, StreamExt};
+use grammers_tl_types::{
+    enums::{messages::Messages, upload::File as UploadFile, InputMessage, InputPeer},
+    functions,
+    types::{InputDocumentFileLocation, InputMessageId},
+};
+
+const CHUNK_SIZE: usize = 512 * 1024;
+const MAX_IN_FLIGHT: usize = 4;
+const MAX_MIGRATIONS: usize = 2;
+static PART_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub(crate) enum DownloadError {
+    Cancelled,
+    Timeout,
+    Transport,
+    Rpc(String),
+    InvalidResponse,
+    Io,
+    InvalidSource,
+}
+
+impl From<TelegramTransportError> for DownloadError {
+    fn from(error: TelegramTransportError) -> Self {
+        match error {
+            TelegramTransportError::Cancelled => Self::Cancelled,
+            TelegramTransportError::Timeout => Self::Timeout,
+            TelegramTransportError::Rpc { name, .. } => Self::Rpc(name),
+            _ => Self::Transport,
+        }
+    }
+}
+
+pub(crate) trait FileBackend: Send + Sync {
+    fn get_chunk<'a>(
+        &'a self,
+        candidate: &'a TgCandidate,
+        offset: u64,
+        limit: usize,
+        deadline: OperationDeadline,
+    ) -> DownloadFuture<'a, Vec<u8>>;
+
+    fn refresh<'a>(
+        &'a self,
+        sourced: &'a SourcedCandidate,
+        deadline: OperationDeadline,
+    ) -> DownloadFuture<'a, TgCandidate>;
+}
+
+type DownloadFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, DownloadError>> + Send + 'a>>;
+
+/// Stream a source into a unique sibling part file. The guard removes both the
+/// uncommitted part and any reserved artifacts on every exit path.
+pub(crate) async fn download_candidate(
+    transport: &TelegramTransport,
+    sourced: &SourcedCandidate,
+    directory: &Path,
+    deadline: OperationDeadline,
+) -> Result<PathBuf, DownloadError> {
+    let backend = GrammersFileBackend { transport };
+    download_with_backend(&backend, sourced, directory, deadline).await
+}
+
+async fn download_with_backend(
+    backend: &dyn FileBackend,
+    sourced: &SourcedCandidate,
+    directory: &Path,
+    deadline: OperationDeadline,
+) -> Result<PathBuf, DownloadError> {
+    let size =
+        usize::try_from(sourced.candidate.size).map_err(|_| DownloadError::InvalidResponse)?;
+    if size == 0 || sourced.candidate.extension.is_empty() {
+        return Err(DownloadError::InvalidResponse);
+    }
+    fs::create_dir_all(directory).map_err(|_| DownloadError::Io)?;
+    let (part_path, file) = reserve_part(directory, &sourced.candidate.extension)?;
+    let mut reservation = PartReservation {
+        part_path: part_path.clone(),
+        file: Some(file),
+    };
+    let mut candidate = sourced.candidate.clone();
+    let mut refreshed = false;
+    let mut written = 0usize;
+
+    while written < size {
+        deadline.ensure_active().map_err(DownloadError::from)?;
+        let count = ((size - written).div_ceil(CHUNK_SIZE)).min(MAX_IN_FLIGHT);
+        let requests = (0..count).map(|i| {
+            let offset = written + i * CHUNK_SIZE;
+            let backend = backend;
+            let candidate = &candidate;
+            let deadline = deadline.clone();
+            async move {
+                let expected = (size - offset).min(CHUNK_SIZE);
+                let bytes = backend
+                    .get_chunk(candidate, offset as u64, CHUNK_SIZE, deadline)
+                    .await?;
+                if bytes.len() != expected {
+                    return Err(DownloadError::InvalidResponse);
+                }
+                Ok::<_, DownloadError>((offset, bytes))
+            }
+        });
+        let chunks = stream::iter(requests)
+            .buffer_unordered(MAX_IN_FLIGHT)
+            .collect::<Vec<_>>()
+            .await;
+        if let Some(error) = chunks.iter().find_map(|r| r.as_ref().err()) {
+            if matches!(error, DownloadError::Rpc(name) if is_stale_reference(name)) && !refreshed {
+                candidate = backend.refresh(sourced, deadline.clone()).await?;
+                verify_refreshed(&sourced.candidate, &candidate)?;
+                refreshed = true;
+                continue;
+            }
+            return Err(match chunks.into_iter().find_map(Result::err) {
+                Some(e) => e,
+                None => DownloadError::InvalidResponse,
+            });
+        }
+        let mut chunks = chunks.into_iter().map(Result::unwrap).collect::<Vec<_>>();
+        chunks.sort_by_key(|(offset, _)| *offset);
+        for (offset, bytes) in chunks {
+            if offset != written {
+                return Err(DownloadError::InvalidResponse);
+            }
+            reservation
+                .file
+                .as_mut()
+                .ok_or(DownloadError::Io)?
+                .write_all(&bytes)
+                .map_err(|_| DownloadError::Io)?;
+            written = written
+                .checked_add(bytes.len())
+                .ok_or(DownloadError::InvalidResponse)?;
+        }
+    }
+    deadline.ensure_active().map_err(DownloadError::from)?;
+    let file = reservation.file.as_mut().ok_or(DownloadError::Io)?;
+    file.flush()
+        .and_then(|_| file.sync_all())
+        .map_err(|_| DownloadError::Io)?;
+    drop(reservation.file.take());
+    let final_path = publish(&part_path, directory, &sourced.candidate)?;
+    reservation.part_path = PathBuf::new();
+    Ok(final_path)
+}
+
+fn is_stale_reference(name: &str) -> bool {
+    matches!(
+        name,
+        "FILE_REFERENCE_EXPIRED" | "FILE_REFERENCE_INVALID" | "FILE_REFERENCE_EMPTY"
+    )
+}
+
+fn verify_refreshed(original: &TgCandidate, updated: &TgCandidate) -> Result<(), DownloadError> {
+    if original.document_id != updated.document_id || original.size != updated.size {
+        Err(DownloadError::InvalidSource)
+    } else {
+        Ok(())
+    }
+}
+
+struct PartReservation {
+    part_path: PathBuf,
+    file: Option<File>,
+}
+
+impl Drop for PartReservation {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.part_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.part_path);
+        }
+    }
+}
+
+fn reserve_part(directory: &Path, extension: &str) -> Result<(PathBuf, File), DownloadError> {
+    loop {
+        let id = PART_ID.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(".telegram-{id}.{extension}.part"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(DownloadError::Io),
+        }
+    }
+}
+
+fn publish(
+    part: &Path,
+    directory: &Path,
+    candidate: &TgCandidate,
+) -> Result<PathBuf, DownloadError> {
+    let stem = safe_stem(&candidate.file_name);
+    loop {
+        let id = PART_ID.fetch_add(1, Ordering::Relaxed);
+        let suffix = if id == 0 {
+            String::new()
+        } else {
+            format!(" ({id})")
+        };
+        let path = directory.join(format!("{stem}{suffix}.{}", candidate.extension));
+        match fs::hard_link(part, &path) {
+            Ok(()) => {
+                fs::remove_file(part).map_err(|_| {
+                    let _ = fs::remove_file(&path);
+                    DownloadError::Io
+                })?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(DownloadError::Io),
+        }
+    }
+}
+
+fn safe_stem(name: &str) -> String {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.');
+    if cleaned.is_empty() {
+        "telegram-audio".into()
+    } else {
+        cleaned.chars().take(120).collect()
+    }
+}
+
+struct GrammersFileBackend<'a> {
+    transport: &'a TelegramTransport,
+}
+
+impl FileBackend for GrammersFileBackend<'_> {
+    fn get_chunk<'a>(
+        &'a self,
+        candidate: &'a TgCandidate,
+        offset: u64,
+        limit: usize,
+        deadline: OperationDeadline,
+    ) -> DownloadFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            if offset % 4096 != 0 || limit > 1024 * 1024 || limit % 4096 != 0 {
+                return Err(DownloadError::InvalidResponse);
+            }
+            let location = InputDocumentFileLocation {
+                id: candidate.document_id,
+                access_hash: candidate.access_hash,
+                file_reference: candidate.file_reference.clone(),
+                thumb_size: String::new(),
+            };
+            let request = functions::upload::GetFile {
+                precise: false,
+                cdn_supported: false,
+                location: location.into(),
+                offset: i64::try_from(offset).map_err(|_| DownloadError::InvalidResponse)?,
+                limit: i32::try_from(limit).map_err(|_| DownloadError::InvalidResponse)?,
+            };
+            let mut dc = candidate.dc_id;
+            let mut migrations = 0;
+            loop {
+                match self
+                    .transport
+                    .invoke_in_dc(dc, &request, deadline.clone())
+                    .await
+                {
+                    Ok(UploadFile::File(file)) => return Ok(file.bytes),
+                    Ok(UploadFile::CdnRedirect(_)) => {
+                        return Err(DownloadError::Rpc("FILE_CDN_UNSUPPORTED".into()));
+                    }
+                    Err(TelegramTransportError::Rpc { name, .. })
+                        if name.starts_with("FILE_MIGRATE_") && migrations < MAX_MIGRATIONS =>
+                    {
+                        dc = name["FILE_MIGRATE_".len()..]
+                            .parse()
+                            .map_err(|_| DownloadError::Rpc(name))?;
+                        migrations += 1;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        sourced: &'a SourcedCandidate,
+        deadline: OperationDeadline,
+    ) -> DownloadFuture<'a, TgCandidate> {
+        Box::pin(async move {
+            let id: InputMessage = InputMessageId {
+                id: sourced.candidate.message_id,
+            }
+            .into();
+            let result = match &sourced.source_peer {
+                InputPeer::Channel(channel) => {
+                    let request = functions::channels::GetMessages {
+                        channel: grammers_tl_types::types::InputChannel {
+                            channel_id: channel.channel_id,
+                            access_hash: channel.access_hash,
+                        }
+                        .into(),
+                        id: vec![id],
+                    };
+                    self.transport.invoke(&request, deadline).await?
+                }
+                _ => {
+                    let request = functions::messages::GetMessages { id: vec![id] };
+                    self.transport.invoke(&request, deadline).await?
+                }
+            };
+            let messages = match result {
+                Messages::Messages(m) => m.messages,
+                Messages::Slice(m) => m.messages,
+                Messages::ChannelMessages(m) => m.messages,
+                Messages::NotModified(_) => return Err(DownloadError::InvalidSource),
+            };
+            for message in messages {
+                if let grammers_tl_types::enums::Message::Message(message) = message {
+                    if message.id != sourced.candidate.message_id {
+                        continue;
+                    }
+                    if let Some(grammers_tl_types::enums::MessageMedia::Document(media)) =
+                        message.media
+                    {
+                        if let Some(grammers_tl_types::enums::Document::Document(document)) =
+                            media.document
+                        {
+                            let refreshed =
+                                super::candidate::candidate_from_document(message.id, &document)
+                                    .map_err(|_| DownloadError::InvalidSource)?;
+                            verify_refreshed(&sourced.candidate, &refreshed)?;
+                            return Ok(refreshed);
+                        }
+                    }
+                }
+            }
+            Err(DownloadError::InvalidSource)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering as AtomicOrdering},
+            Mutex,
+        },
+        time::Duration,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    struct Fake {
+        bytes: Vec<u8>,
+        refresh_to: Option<TgCandidate>,
+        calls: Mutex<Vec<u64>>,
+        cancel: Option<CancellationToken>,
+        stale_once: AtomicBool,
+    }
+
+    impl FileBackend for Fake {
+        fn get_chunk<'a>(
+            &'a self,
+            _c: &'a TgCandidate,
+            offset: u64,
+            limit: usize,
+            _d: OperationDeadline,
+        ) -> DownloadFuture<'a, Vec<u8>> {
+            Box::pin(async move {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(DownloadError::Cancelled);
+                }
+                if offset == 0 && !self.stale_once.swap(true, AtomicOrdering::SeqCst) {
+                    return Err(DownloadError::Rpc("FILE_REFERENCE_EXPIRED".into()));
+                }
+                tokio::time::sleep(Duration::from_millis(
+                    4u64.saturating_sub(offset as u64 / CHUNK_SIZE as u64),
+                ))
+                .await;
+                self.calls.lock().unwrap().push(offset);
+                let start = offset as usize;
+                Ok(self.bytes[start..(start + limit).min(self.bytes.len())].to_vec())
+            })
+        }
+        fn refresh<'a>(
+            &'a self,
+            _s: &'a SourcedCandidate,
+            _d: OperationDeadline,
+        ) -> DownloadFuture<'a, TgCandidate> {
+            Box::pin(async move { self.refresh_to.clone().ok_or(DownloadError::InvalidSource) })
+        }
+    }
+
+    fn sourced(size: usize) -> SourcedCandidate {
+        SourcedCandidate {
+            candidate: TgCandidate {
+                message_id: 8,
+                document_id: 55,
+                access_hash: 3,
+                file_reference: vec![1],
+                dc_id: 2,
+                size: size as i64,
+                mime_type: "audio/flac".into(),
+                file_name: "test.flac".into(),
+                extension: "flac".into(),
+                title: "test".into(),
+                performer: "artist".into(),
+                duration: 1,
+                bitrate_bps: 1,
+            },
+            source_peer: InputPeer::Chat(grammers_tl_types::types::InputPeerChat { chat_id: 7 }),
+            source_peer_key: "test".into(),
+        }
+    }
+
+    fn deadline(cancel: CancellationToken) -> OperationDeadline {
+        TelegramTransport::capture_deadline(cancel, Some(Duration::from_secs(10))).unwrap()
+    }
+
+    fn temp() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "vgd-telegram-download-{}",
+            PART_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[tokio::test]
+    async fn telegram_download_out_of_order_chunks() {
+        let dir = temp();
+        let src = sourced(CHUNK_SIZE * 5 + 13);
+        let bytes: Vec<u8> = (0..src.candidate.size as usize)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let fake = Fake {
+            bytes: bytes.clone(),
+            refresh_to: None,
+            calls: Mutex::new(Vec::new()),
+            cancel: None,
+            stale_once: AtomicBool::new(true),
+        };
+        let output = download_with_backend(&fake, &src, &dir, deadline(CancellationToken::new()))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        let calls = fake.calls.lock().unwrap();
+        assert!(
+            calls.windows(2).any(|w| w[0] > w[1]),
+            "fake completions are deliberately interleaved"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn telegram_download_short_tail_and_reference_refresh() {
+        let dir = temp();
+        let src = sourced(CHUNK_SIZE + 17);
+        let bytes = vec![19; src.candidate.size as usize];
+        let mut refreshed = src.candidate.clone();
+        refreshed.file_reference = vec![2];
+        let fake = Fake {
+            bytes: bytes.clone(),
+            refresh_to: Some(refreshed),
+            calls: Mutex::new(Vec::new()),
+            cancel: None,
+            stale_once: AtomicBool::new(false),
+        };
+        let output = download_with_backend(&fake, &src, &dir, deadline(CancellationToken::new()))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        assert_eq!(output.extension().and_then(|e| e.to_str()), Some("flac"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn telegram_download_cancel_removes_part() {
+        let dir = temp();
+        let cancel = CancellationToken::new();
+        let src = sourced(1_000_000);
+        let fake = Fake {
+            bytes: vec![1; src.candidate.size as usize],
+            refresh_to: None,
+            calls: Mutex::new(Vec::new()),
+            cancel: Some(cancel.clone()),
+            stale_once: AtomicBool::new(true),
+        };
+        let captured = deadline(cancel.clone());
+        cancel.cancel();
+        assert!(download_with_backend(&fake, &src, &dir, captured)
+            .await
+            .is_err());
+        assert!(fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_none()));
+        let _ = fs::remove_dir_all(dir);
+    }
+}

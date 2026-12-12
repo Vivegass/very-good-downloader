@@ -6145,8 +6145,8 @@
     "where": "MusicGuideSheet.kt"
   },
   "android.guide.card.qr.sub": {
-    "ru": "Уже настроил аккаунты на компьютере? Перенеси все входы в 1 тап по QR-коду!",
-    "en": "Already set up your accounts on PC? Copy all your sign-ins in 1 tap with a QR code!",
+    "ru": "Перенесите поддерживаемые входы с ПК по QR-коду.",
+    "en": "Import supported sign-ins from your PC with a QR code.",
     "where": "MusicGuideSheet.kt"
   },
   "android.guide.badge.synced": {
@@ -7642,6 +7642,16 @@
   "casc.dl.location.trackers": {
     "ru": "на трекерах",
     "en": "on trackers",
+    "where": "i18n.rs"
+  },
+  "casc.dl.label.telegram": {
+    "ru": "Telegram",
+    "en": "Telegram",
+    "where": "i18n.rs"
+  },
+  "casc.dl.location.telegram": {
+    "ru": "из Telegram",
+    "en": "from Telegram",
     "where": "i18n.rs"
   },
   "casc.dl.location.yandex_music": {
@@ -11968,5 +11978,655 @@
     "ru": "не создать временную папку {}: {e}",
     "en": "couldn't create temporary folder {}: {e}",
     "where": "appearance.rs"
+  },
+  "android.telegram.settings_title": {
+    "ru": "Telegram",
+    "en": "Telegram",
+    "where": "strings.xml"
+  },
+  "android.telegram.settings_description": {
+    "ru": "Аккаунт Telegram: каналы, приватный архив и FLAC бота",
+    "en": "Telegram account: channels, private archive and bot FLAC",
+    "where": "strings.xml"
+  },
+  "android.telegram.phone": {
+    "ru": "Номер телефона",
+    "en": "Phone number",
+    "where": "strings.xml"
+  },
+  "android.telegram.code": {
+    "ru": "Код",
+    "en": "Code",
+    "where": "strings.xml"
+  },
+  "android.telegram.password": {
+    "ru": "Пароль",
+    "en": "Password",
+    "where": "strings.xml"
+  },
+  "android.telegram.send": {
+    "ru": "Отправить",
+    "en": "Send",
+    "where": "strings.xml"
+  },
+  "android.telegram.sign_in": {
+    "ru": "Войти",
+    "en": "Sign in",
+    "where": "strings.xml"
+  },
+  "android.telegram.confirm": {
+    "ru": "Подтвердить",
+    "en": "Confirm",
+    "where": "strings.xml"
+  },
+  "android.telegram.cancel": {
+    "ru": "Отмена",
+    "en": "Cancel",
+    "where": "strings.xml"
+  },
+  "android.telegram.logout": {
+    "ru": "Выйти",
+    "en": "Log out",
+    "where": "strings.xml"
+  },
+  "android.telegram.status_signed_out": {
+    "ru": "Вне аккаунта",
+    "en": "Signed out",
+    "where": "strings.xml"
+  },
+  "android.telegram.status_pending": {
+    "ru": "Ожидание",
+    "en": "Pending",
+    "where": "strings.xml"
+  },
+  "android.telegram.status_signed_in": {
+    "ru": "Вход выполнен",
+    "en": "Signed in",
+    "where": "strings.xml"
+  },
+  "android.telegram.login_request_code": {
+    "ru": "Запросить код",
+    "en": "Request code",
+    "where": "strings.xml"
+  },
+  "android.telegram.login_submit_code": {
+    "ru": "Отправить код",
+    "en": "Submit code",
+    "where": "strings.xml"
+  },
+  "android.telegram.login_submit_password": {
+    "ru": "Отправить пароль",
+    "en": "Submit password",
+    "where": "strings.xml"
+  },
+  "android.telegram.login_start_qr": {
+    "ru": "Вход по QR",
+    "en": "Start QR login",
+    "where": "strings.xml"
+  },
+  "android.telegram.archive_invite": {
+    "ru": "Приглашение",
+    "en": "Invite",
+    "where": "strings.xml"
+  },
+  "android.telegram.archive_check": {
+    "ru": "Проверить архив",
+    "en": "Check archive",
+    "where": "strings.xml"
+  },
+  "android.telegram.archive_joined": {
+    "ru": "В архиве",
+    "en": "Joined",
+    "where": "strings.xml"
+  },
+  "android.telegram.archive_already_joined": {
+    "ru": "Уже в архиве",
+    "en": "Already joined",
+    "where": "strings.xml"
+  },
+  "android.telegram.archive_pending": {
+    "ru": "Ожидает одобрения",
+    "en": "Pending",
+    "where": "strings.xml"
+  },
+  "android.telegram.archive_not_found": {
+    "ru": "Не найдено",
+    "en": "Not found",
+    "where": "strings.xml"
+  },
+  "android.telegram.bot_open": {
+    "ru": "Открыть бота",
+    "en": "Open bot",
+    "where": "strings.xml"
+  },
+  "android.telegram.bot_check_flac": {
+    "ru": "Проверить FLAC бота",
+    "en": "Check bot FLAC",
+    "where": "strings.xml"
+  },
+  "android.telegram.channels_enabled": {
+    "ru": "Каналы включены",
+    "en": "Channels enabled",
+    "where": "strings.xml"
+  },
+  "android.telegram.bot_enabled": {
+    "ru": "Бот включён",
+    "en": "Bot enabled",
+    "where": "strings.xml"
+  },
+  "android.telegram.channels_input": {
+    "ru": "Список каналов",
+    "en": "Channel list",
+    "where": "strings.xml"
+  },
+  "android.telegram.api_id": {
+    "ru": "API ID (необязательно)",
+    "en": "API ID (optional)",
+    "where": "strings.xml"
+  },
+  "android.telegram.api_hash": {
+    "ru": "API-хеш (необязательно)",
+    "en": "API hash (optional)",
+    "where": "strings.xml"
+  },
+  "android.telegram.loading": {
+    "ru": "Загружаю Telegram…",
+    "en": "Loading Telegram…",
+    "where": "strings.xml"
+  },
+  "android.telegram.error": {
+    "ru": "Что-то пошло не так",
+    "en": "Something went wrong",
+    "where": "strings.xml"
+  },
+  "android.telegram.common": {
+    "ru": "Общее",
+    "en": "Common",
+    "where": "strings.xml"
+  },
+  "android.telegram.guide": {
+    "ru": "Гид по Telegram",
+    "en": "Telegram guide",
+    "where": "strings.xml"
+  },
+  "android.telegram.lan_note": {
+    "ru": "Вход в Telegram не завязан на мост с ПК",
+    "en": "Telegram login works independently of the PC bridge",
+    "where": "strings.xml"
+  },
+  "android.telegram.error_configuration": {
+    "ru": "Учётные данные Telegram API не настроены",
+    "en": "Telegram API credentials are not configured",
+    "where": "strings.xml"
+  },
+  "android.telegram.error_not_authorized": {
+    "ru": "Аккаунт Telegram не авторизован",
+    "en": "Telegram account is not authorized",
+    "where": "strings.xml"
+  },
+  "android.telegram.error_no_pending_login": {
+    "ru": "Нет ожидающего входа в Telegram",
+    "en": "There is no pending Telegram login",
+    "where": "strings.xml"
+  },
+  "android.telegram.error_invalid_code": {
+    "ru": "Неверный код Telegram",
+    "en": "Invalid Telegram login code",
+    "where": "strings.xml"
+  },
+  "android.telegram.error_invalid_password": {
+    "ru": "Неверный пароль 2FA Telegram",
+    "en": "Invalid Telegram 2FA password",
+    "where": "strings.xml"
+  },
+  "android.telegram.error_cancelled": {
+    "ru": "Операция Telegram отменена",
+    "en": "Telegram operation was cancelled",
+    "where": "strings.xml"
+  },
+  "android.telegram.error_timeout": {
+    "ru": "Время операции Telegram истекло",
+    "en": "Telegram operation timed out",
+    "where": "strings.xml"
+  },
+  "android.telegram.error_network": {
+    "ru": "Ошибка запроса Telegram",
+    "en": "Telegram request failed",
+    "where": "strings.xml"
+  },
+  "android.telegram.error_storage": {
+    "ru": "Ошибка хранилища Telegram",
+    "en": "Telegram storage failed",
+    "where": "strings.xml"
+  },
+  "android.telegram.error_unavailable": {
+    "ru": "Операция Telegram недоступна",
+    "en": "Telegram operation is unavailable",
+    "where": "strings.xml"
+  },
+  "android.telegram.one_channel_per_line": {
+    "ru": "По одному каналу на строку.",
+    "en": "One channel per line.",
+    "where": "TelegramSettings.kt"
+  },
+  "android.telegram.credentials_hint": {
+    "ru": "При отсутствии встроенных ключей получите свои на my.telegram.org и сохраните их перед входом.",
+    "en": "If built-in credentials are unavailable, get your own at my.telegram.org and save them before signing in.",
+    "where": "TelegramSettings.kt"
+  },
+  "android.telegram.settings_saved": {
+    "ru": "Настройки сохранены",
+    "en": "Settings saved",
+    "where": "TelegramSettings.kt"
+  },
+  "android.telegram.save_settings": {
+    "ru": "Сохранить настройки",
+    "en": "Save settings",
+    "where": "TelegramSettings.kt"
+  },
+  "android.telegram.refresh_status": {
+    "ru": "Обновить статус",
+    "en": "Refresh status",
+    "where": "TelegramSettings.kt"
+  },
+  "android.telegram.flac_confirmed": {
+    "ru": "FLAC подтверждён",
+    "en": "FLAC confirmed",
+    "where": "TelegramSettings.kt"
+  },
+  "android.telegram.flac_needs_start": {
+    "ru": "Откройте бота и нажмите Start, затем проверьте снова.",
+    "en": "Open the bot and press Start, then check again.",
+    "where": "TelegramSettings.kt"
+  },
+  "android.telegram.flac_user_action": {
+    "ru": "Завершите настройку в боте и проверьте снова.",
+    "en": "Complete setup in the bot and check again.",
+    "where": "TelegramSettings.kt"
+  },
+  "android.telegram.flac_unconfirmed": {
+    "ru": "FLAC не подтверждён. Проверьте настройки бота.",
+    "en": "FLAC is not confirmed. Check the bot settings.",
+    "where": "TelegramSettings.kt"
+  },
+  "android.settings.source.telegram": {
+    "ru": "Telegram",
+    "en": "Telegram",
+    "where": "Settings.kt"
+  },
+  "guide.telegram.desc": {
+    "ru": "войдите в telegram, подключите архивы или бота и настройте flac в аккаунтах.",
+    "en": "sign in to telegram, connect archives or the bot, and configure flac in accounts.",
+    "where": "music_guide.rs"
+  },
+  "guide.telegram.status.active": {
+    "ru": "активен",
+    "en": "active",
+    "where": "music_guide.rs"
+  },
+  "settings.telegram.status.code_sent": {
+    "ru": "код отправлен",
+    "en": "code sent",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.status.signed_in": {
+    "ru": "вход выполнен",
+    "en": "signed in",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.status.signed_out": {
+    "ru": "нет входа",
+    "en": "signed out",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.status.logged_out": {
+    "ru": "выход выполнен",
+    "en": "signed out",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.account.desc": {
+    "ru": "вход в аккаунт для поиска в каналах и боте",
+    "en": "sign in to search channels and the bot",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.check_sign_in": {
+    "ru": "проверить вход",
+    "en": "check sign-in",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.account.name": {
+    "ru": "аккаунт telegram",
+    "en": "telegram account",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.account.tip": {
+    "ru": "завершить сеанс на этом устройстве",
+    "en": "end the session on this device",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.sign_out": {
+    "ru": "выйти",
+    "en": "sign out",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.phone.name": {
+    "ru": "номер телефона",
+    "en": "phone number",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.phone.tip": {
+    "ru": "номер с кодом страны для входа в telegram",
+    "en": "phone number with country code for telegram sign-in",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.phone_login.name": {
+    "ru": "вход по телефону",
+    "en": "phone sign-in",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.phone_login.tip": {
+    "ru": "отправить код в telegram",
+    "en": "send a code to telegram",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.send_code": {
+    "ru": "получить код",
+    "en": "send code",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.qr.name": {
+    "ru": "вход по qr",
+    "en": "qr sign-in",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.qr.tip": {
+    "ru": "отсканируйте код в настройках устройств telegram",
+    "en": "scan the code in telegram device settings",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.show_qr": {
+    "ru": "показать qr",
+    "en": "show qr",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.password.name": {
+    "ru": "пароль 2fa",
+    "en": "2fa password",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.code.name": {
+    "ru": "код входа",
+    "en": "sign-in code",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.secret.tip": {
+    "ru": "значение скрыто и не записывается в журнал",
+    "en": "the value is masked and not logged",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.confirm.name": {
+    "ru": "подтверждение входа",
+    "en": "confirm sign-in",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.confirm.tip": {
+    "ru": "отправить введённый код или пароль",
+    "en": "submit the entered code or password",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.confirm": {
+    "ru": "подтвердить",
+    "en": "confirm",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.cancel.name": {
+    "ru": "отмена входа",
+    "en": "cancel sign-in",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.cancel.tip": {
+    "ru": "отменить текущий вход и скрыть qr",
+    "en": "cancel the current sign-in and hide the qr",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.cancel": {
+    "ru": "отменить",
+    "en": "cancel",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.channels.name": {
+    "ru": "каналы telegram",
+    "en": "telegram channels",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.channels.tip": {
+    "ru": "искать аудио в доступных каналах",
+    "en": "search audio in accessible channels",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.bot.name": {
+    "ru": "бот telegram",
+    "en": "telegram bot",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.bot.tip": {
+    "ru": "разрешить поиск через бота",
+    "en": "allow searching through the bot",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.custom_channels.name": {
+    "ru": "свои каналы",
+    "en": "custom channels",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.custom_channels.tip": {
+    "ru": "имена или ссылки через запятую",
+    "en": "names or links separated by commas",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.archive.name": {
+    "ru": "архив telegram",
+    "en": "telegram archive",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.archive.tip": {
+    "ru": "вступить в архив по приглашению; запасной поиск доступен в tgstat",
+    "en": "join the archive by invitation; reserve search is available on tgstat",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.join": {
+    "ru": "вступить",
+    "en": "join",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.archive_check.name": {
+    "ru": "проверить архив",
+    "en": "check archive",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.archive_check.tip": {
+    "ru": "проверить доступ без вступления",
+    "en": "check access without joining",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.check": {
+    "ru": "проверить",
+    "en": "check",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.archive_link.name": {
+    "ru": "ссылка на архив",
+    "en": "archive link",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.archive_link.tip": {
+    "ru": "открыть основное приглашение в telegram",
+    "en": "open the primary telegram invitation",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.open": {
+    "ru": "открыть",
+    "en": "open",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.reserve.name": {
+    "ru": "резервный поиск",
+    "en": "reserve search",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.reserve.tip": {
+    "ru": "открыть поиск каналов tgstat",
+    "en": "open tgstat channel search",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.bot_open.name": {
+    "ru": "открыть бота",
+    "en": "open bot",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.bot_open.tip": {
+    "ru": "откройте бота и нажмите start перед настройкой",
+    "en": "open the bot and press start before configuring it",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.flac.name": {
+    "ru": "настроить flac",
+    "en": "configure flac",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.flac.tip": {
+    "ru": "запросить формат flac у бота",
+    "en": "request flac format from the bot",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.configure": {
+    "ru": "настроить",
+    "en": "configure",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.credentials.name": {
+    "ru": "ключи telegram api",
+    "en": "telegram api credentials",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.credentials.tip": {
+    "ru": "необязательные личные ключи с my.telegram.org; хранятся локально",
+    "en": "optional personal credentials from my.telegram.org; stored locally",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.hide": {
+    "ru": "скрыть",
+    "en": "hide",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.btn.show": {
+    "ru": "показать",
+    "en": "show",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.api_id.name": {
+    "ru": "идентификатор api",
+    "en": "api id",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.api_id.tip": {
+    "ru": "личный числовой идентификатор приложения",
+    "en": "personal numeric application identifier",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.api_hash.name": {
+    "ru": "ключ api",
+    "en": "api hash",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.row.api_hash.tip": {
+    "ru": "личный секрет приложения; не передаётся через lan",
+    "en": "personal application secret; not shared over lan",
+    "where": "settings_ui.rs"
+  },
+  "casc.dl.fail.telegram_not_authorized": {
+    "ru": "аккаунт Telegram не авторизован",
+    "en": "Telegram account is not authorized",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.got.from_telegram": {
+    "ru": "Telegram",
+    "en": "Telegram",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.fail.telegram_bot_lossy": {
+    "ru": "Telegram bot отдал lossy-аудио",
+    "en": "Telegram bot returned lossy audio",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.fail.fake_lossless_candidate": {
+    "ru": "фейковый lossless-кандидат",
+    "en": "fake lossless candidate",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.fail.telegram_no_match": {
+    "ru": "ничего похожего не нашлось в Telegram",
+    "en": "no Telegram match found",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.fail.telegram_unavailable": {
+    "ru": "P2P нет в этой сборке",
+    "en": "Telegram unavailable in this build",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.skip.telegram_lossless_only": {
+    "ru": "участвует только в lossless-режиме",
+    "en": "lossless modes only",
+    "where": "music_dl.rs"
+  },
+  "core.telegram.error.configuration": {
+    "ru": "не настроены учётные данные Telegram API",
+    "en": "Telegram API credentials are not configured",
+    "where": "telegram_dl.rs"
+  },
+  "core.telegram.error.not_authorized": {
+    "ru": "аккаунт Telegram не авторизован",
+    "en": "Telegram account is not authorized",
+    "where": "telegram_dl.rs"
+  },
+  "core.telegram.error.no_pending_login": {
+    "ru": "нет ожидающего входа в Telegram",
+    "en": "there is no pending Telegram login",
+    "where": "telegram_dl.rs"
+  },
+  "core.telegram.error.invalid_code": {
+    "ru": "неверный код Telegram",
+    "en": "invalid Telegram login code",
+    "where": "telegram_dl.rs"
+  },
+  "core.telegram.error.invalid_password": {
+    "ru": "неверный пароль 2FA Telegram",
+    "en": "invalid Telegram 2FA password",
+    "where": "telegram_dl.rs"
+  },
+  "core.telegram.error.cancelled": {
+    "ru": "операция Telegram отменена",
+    "en": "Telegram operation was cancelled",
+    "where": "telegram_dl.rs"
+  },
+  "core.telegram.error.timeout": {
+    "ru": "истекло время операции Telegram",
+    "en": "Telegram operation timed out",
+    "where": "telegram_dl.rs"
+  },
+  "core.telegram.error.network": {
+    "ru": "ошибка запроса Telegram",
+    "en": "Telegram request failed",
+    "where": "telegram_dl.rs"
+  },
+  "core.telegram.error.storage": {
+    "ru": "ошибка хранилища Telegram",
+    "en": "Telegram storage failed",
+    "where": "telegram_dl.rs"
+  },
+  "core.telegram.error.unavailable": {
+    "ru": "операция Telegram недоступна",
+    "en": "Telegram operation is unavailable",
+    "where": "telegram_dl.rs"
   }
 }
