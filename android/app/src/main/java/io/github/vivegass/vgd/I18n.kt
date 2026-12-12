@@ -1,6 +1,7 @@
 package io.github.vivegass.vgd
 
 import android.content.Context
+import android.content.res.Configuration
 import android.os.Build
 import android.os.LocaleList
 import io.github.vivegass.vgd.core.saveSettingsJson
@@ -80,11 +81,15 @@ fun T(ru: String, en: String): String = if (I18n.lang == "ru") ru else en
 
 /**
  * Разрешение `telegram_*` строки через приложенный контекст.
- * Язык берётся из конфигурированного приложения: `I18n.apply` уже задала
- * приложечную локаль (LocaleManager), поэтому `getString` следует ей.
- * Compose-перерисовка обеспечивается обычным чтением состояния в `collectAsState`.
+ * На Android до 13 тоже используем выбранный язык приложения.
  */
 fun tg(context: Context, key: String): String {
-    val resId = context.resources.getIdentifier(key, "string", context.packageName)
-    return if (resId == 0) key else context.getString(resId)
+    val config = Configuration(context.resources.configuration)
+    val locale = Locale.forLanguageTag(I18n.lang)
+    val localized = if (config.locales[0]?.language == locale.language) context else {
+        config.setLocale(locale)
+        context.createConfigurationContext(config)
+    }
+    val resId = localized.resources.getIdentifier(key, "string", context.packageName)
+    return if (resId == 0) key else localized.getString(resId)
 }

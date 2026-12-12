@@ -509,6 +509,8 @@ pub struct TelegramAccountStatus {
     pub authorized: bool,
     pub account_id: Option<i64>,
     pub account_name: Option<String>,
+    pub archive_connected: bool,
+    pub bot_flac_configured: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -552,6 +554,8 @@ pub fn telegram_account_status() -> Result<TelegramAccountStatus, TelegramBridge
         authorized: status.authorized,
         account_id: status.account_id,
         account_name: status.account_name,
+        archive_connected: status.archive_connected,
+        bot_flac_configured: status.bot_flac_configured,
     })
 }
 
@@ -2137,11 +2141,15 @@ mod tests {
             authorized: false,
             account_id: None,
             account_name: None,
+            archive_connected: false,
+            bot_flac_configured: false,
         };
         let signed_in = TelegramAccountStatus {
             authorized: true,
             account_id: Some(42),
             account_name: Some("example".into()),
+            archive_connected: true,
+            bot_flac_configured: true,
         };
         assert!(!signed_out.authorized);
         assert_eq!(signed_in.account_id, Some(42));

@@ -75,6 +75,8 @@ pub struct TelegramAccountStatus {
     pub authorized: bool,
     pub account_id: Option<i64>,
     pub account_name: Option<String>,
+    pub archive_connected: bool,
+    pub bot_flac_configured: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,10 +288,22 @@ impl TelegramFacade {
                 *flow = Some(make_auth_flow(&directory, &settings, cancel).await?);
             }
             let account = flow.as_mut().ok_or(TelegramError::Unavailable)?.get_me().await.map_err(facade_error)?;
+            let account_id = account.as_ref().map(|a| a.id);
+            let (archive_connected, bot_flac_configured) = account_id
+                .and_then(|id| FacadeDb::for_directory(&directory).ok().map(|db| {
+                    let now = now_seconds();
+                    let archive = cache::load_peer(db.db(), id, cache::PeerVisibility::Private,
+                        peers::ARCHIVE_PEER_KEY, now).ok().flatten().is_some();
+                    let bot = cache::load_bot_flac_configured(db.db(), id, now).ok().flatten().unwrap_or(false);
+                    (archive, bot)
+                }))
+                .unwrap_or_default();
             Ok(TelegramAccountStatus {
                 authorized: account.is_some(),
-                account_id: account.as_ref().map(|a| a.id),
+                account_id,
                 account_name: account.and_then(|a| a.username),
+                archive_connected,
+                bot_flac_configured,
             })
         }))
     }
