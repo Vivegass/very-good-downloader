@@ -222,6 +222,16 @@ pub fn telegram_connection_labels() -> (&'static str, &'static str) {
     (tr("подключен", "connected"), tr("не подключен", "not connected"))
 }
 
+pub fn telegram_cloud_password_labels() -> (&'static str, &'static str) {
+    (
+        tr("облачный пароль telegram", "telegram cloud password"),
+        tr(
+            "пароль двухэтапной проверки из настроек конфиденциальности telegram",
+            "two-step verification password from telegram privacy settings",
+        ),
+    )
+}
+
 /// Nominative labels used in source status and cascade rows (not the localized
 /// prepositional forms needed when describing where a track was found).
 pub(crate) fn music_source_label(kind: &str) -> &'static str {

@@ -268,6 +268,7 @@ fun TelegramSettingsSheet(onDismiss: () -> Unit, onSaved: (JSONObject) -> Unit =
                             value = value,
                             onValueChange = { if (phoneStep) phone = it else verification = it },
                             label = { Text(text(if (phoneStep) "phone" else if (passwordStep) "password" else "code")) },
+                            supportingText = if (passwordStep) ({ Text(text("cloud_password_hint")) }) else null,
                             modifier = Modifier.fillMaxWidth(),
                             enabled = !busy,
                             singleLine = true,

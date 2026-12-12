@@ -5,7 +5,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use futures::{stream, StreamExt};
 use grammers_tl_types::{
     enums::{
-        messages::Messages, DocumentAttribute, InputPeer, Message, MessageMedia, MessagesFilter,
+        messages::Messages, InputPeer, Message, MessageMedia, MessagesFilter,
     },
     functions,
     types::Document,
@@ -60,6 +60,7 @@ pub(crate) trait SearchBackend: Send + Sync {
         peer: &'a InputPeer,
         query: &'a str,
         offset_id: i32,
+        filter: MessagesFilter,
     ) -> SearchFuture<'a, SearchPage>;
 }
 
@@ -201,33 +202,35 @@ async fn search_targets(
             if cancel.is_cancelled() {
                 return (target, Err(SearchError::Cancelled), false, Vec::new());
             }
-            let mut offset = 0;
             let mut docs = Vec::new();
             let mut incomplete = false;
-            for page_no in 0..MAX_PAGES {
-                let page = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return (target, Err(SearchError::Cancelled), true, docs),
-                    result = backend.search_page(&target.peer, query, offset) => result,
-                };
-                match page {
-                    Err(error) => return (target, Err(error), true, docs),
-                    Ok(page) => {
-                        incomplete |= page.incomplete;
-                        let next = page.next_offset_id;
-                        let count = page.documents.len();
-                        docs.extend(page.documents);
-                        match next {
-                            Some(next) if next > 0 && next != offset && count >= PAGE_SIZE as usize => {
-                                offset = next;
-                                if page_no + 1 == MAX_PAGES {
-                                    incomplete = true;
-                                }
-                            }
-                            _ => {
-                                incomplete |= count >= PAGE_SIZE as usize;
-                                break;
-                            }
+            let filters = if target.key == "archive" {
+                &[MessagesFilter::InputMessagesFilterMusic, MessagesFilter::InputMessagesFilterEmpty][..]
+            } else {
+                &[MessagesFilter::InputMessagesFilterMusic][..]
+            };
+            for filter in filters {
+                let mut offset = 0;
+                for page_no in 0..MAX_PAGES {
+                    let page = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return (target, Err(SearchError::Cancelled), true, docs),
+                        result = backend.search_page(&target.peer, query, offset, filter.clone()) => result,
+                    };
+                    let page = match page {
+                        Ok(page) => page,
+                        Err(error) => return (target, Err(error), true, docs),
+                    };
+                    incomplete |= page.incomplete;
+                    docs.extend(page.documents);
+                    match page.next_offset_id {
+                        Some(next) if next > 0 && next != offset => {
+                            offset = next;
+                            incomplete |= page_no + 1 == MAX_PAGES;
+                        }
+                        _ => {
+                            incomplete |= page.next_offset_id.is_some();
+                            break;
                         }
                     }
                 }
@@ -286,7 +289,7 @@ async fn search_targets(
 }
 
 /// Production raw-RPC implementation. Search is whole-supergroup: `top_msg_id`
-/// is deliberately unset and the music filter is sent for every request.
+/// is deliberately unset. Archive files can also be posted as generic documents.
 pub(crate) struct GrammersSearchBackend {
     transport: TelegramTransport,
     cancel: CancellationToken,
@@ -309,6 +312,7 @@ impl SearchBackend for GrammersSearchBackend {
         peer: &'a InputPeer,
         query: &'a str,
         offset_id: i32,
+        filter: MessagesFilter,
     ) -> SearchFuture<'a, SearchPage> {
         Box::pin(async move {
             let request = functions::messages::Search {
@@ -318,7 +322,7 @@ impl SearchBackend for GrammersSearchBackend {
                 saved_peer_id: None,
                 saved_reaction: None,
                 top_msg_id: None,
-                filter: MessagesFilter::InputMessagesFilterMusic,
+                filter,
                 min_date: 0,
                 max_date: 0,
                 offset_id,
@@ -369,6 +373,7 @@ impl SearchBackend for GrammersSearchBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grammers_tl_types::enums::DocumentAttribute;
     use grammers_tl_types::types::{DocumentAttributeAudio, DocumentAttributeFilename};
 
     fn want() -> Track {
@@ -407,7 +412,7 @@ mod tests {
     }
 
     struct Fake {
-        pages: std::sync::Mutex<std::collections::HashMap<i64, Result<SearchPage, SearchError>>>,
+        pages: std::collections::HashMap<(i64, bool), Result<SearchPage, SearchError>>,
     }
 
     impl SearchBackend for Fake {
@@ -416,16 +421,16 @@ mod tests {
             peer: &'a InputPeer,
             _query: &'a str,
             _offset: i32,
+            filter: MessagesFilter,
         ) -> SearchFuture<'a, SearchPage> {
             Box::pin(async move {
                 let id = match peer {
                     InputPeer::Chat(p) => p.chat_id,
                     _ => 0,
                 };
+                let unfiltered = filter == MessagesFilter::InputMessagesFilterEmpty;
                 self.pages
-                    .lock()
-                    .unwrap()
-                    .get(&id)
+                    .get(&(id, unfiltered))
                     .cloned()
                     .unwrap_or_else(|| {
                         Ok(SearchPage {
@@ -460,10 +465,10 @@ mod tests {
     #[tokio::test]
     async fn telegram_search_merges_and_deduplicates() {
         let fake = Arc::new(Fake {
-            pages: std::sync::Mutex::new(
+            pages:
                 [
                     (
-                        1,
+                        (1, false),
                         Ok(SearchPage {
                             documents: vec![(3, doc(7))],
                             incomplete: false,
@@ -471,22 +476,30 @@ mod tests {
                         }),
                     ),
                     (
-                        2,
+                        (2, false),
                         Ok(SearchPage {
                             documents: vec![(2, doc(7)), (4, doc(8))],
                             incomplete: false,
                             next_offset_id: None,
                         }),
                     ),
+                    (
+                        (2, true),
+                        Ok(SearchPage {
+                            documents: vec![(5, doc(9)), (4, doc(8))],
+                            incomplete: false,
+                            next_offset_id: None,
+                        }),
+                    ),
                 ]
                 .into_iter()
-                .collect(),
-            ),
+                    .collect(),
         });
         let db = Db::in_memory().unwrap();
+        let archive = Target { key: "archive".into(), ..target(2) };
         let result = search_targets(
             fake,
-            vec![target(1), target(2)],
+            vec![target(1), archive],
             &db,
             1,
             "The Artist Meaningful Title",
@@ -502,7 +515,7 @@ mod tests {
                 .iter()
                 .map(|c| c.candidate.document_id)
                 .collect::<Vec<_>>(),
-            [7, 8]
+            [7, 8, 9]
         );
         assert!(!result.inconclusive);
     }
@@ -510,21 +523,20 @@ mod tests {
     #[tokio::test]
     async fn telegram_search_partial_failure_not_empty() {
         let fake = Arc::new(Fake {
-            pages: std::sync::Mutex::new(
+            pages:
                 [
                     (
-                        1,
+                        (1, false),
                         Ok(SearchPage {
                             documents: vec![],
                             incomplete: false,
                             next_offset_id: None,
                         }),
                     ),
-                    (2, Err(SearchError::Unavailable)),
+                    ((2, false), Err(SearchError::Unavailable)),
                 ]
                 .into_iter()
-                .collect(),
-            ),
+                    .collect(),
         });
         let db = Db::in_memory().unwrap();
         let result = search_targets(

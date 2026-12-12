@@ -86,6 +86,16 @@ pub enum TelegramQrPoll {
     SignedIn,
 }
 
+/// Dropping the watch stops background polling; cancelling the login itself
+/// remains an explicit operation so a completed QR can continue into 2FA.
+pub struct TelegramQrWatch(CancellationToken);
+
+impl Drop for TelegramQrWatch {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TelegramArchiveJoin {
     Joined,
@@ -132,23 +142,15 @@ fn facade_error(error: auth::AuthError) -> TelegramError {
         auth::AuthError::NoPendingLogin => TelegramError::NoPendingLogin,
         auth::AuthError::Rpc => TelegramError::Network,
         auth::AuthError::Session => TelegramError::Storage,
-        auth::AuthError::Configuration => TelegramError::Configuration,
-    }
-}
-
-fn credentials(settings: &crate::settings::Settings) -> Result<auth::AuthCredentials, TelegramError> {
-    match (settings.telegram_api_id, settings.telegram_api_hash.trim()) {
-        (Some(id), hash) if id > 0 && !hash.is_empty() => Ok(auth::AuthCredentials::new(id, hash)),
-        _ => auth::AuthCredentials::configured().map_err(facade_error),
     }
 }
 
 async fn make_auth_flow(
     directory: &Path,
     settings: &crate::settings::Settings,
+    creds: auth::AuthCredentials,
     cancel: CancellationToken,
 ) -> Result<auth::AuthFlow<auth::GrammersAuthBackend>, TelegramError> {
-    let creds = credentials(settings)?;
     let deadline = transport::TelegramTransport::capture_deadline(cancel.clone(), None)
         .map_err(|_| TelegramError::Cancelled)?;
     let transport = transport::TelegramTransport::open(directory, settings, creds.api_id, deadline)
@@ -201,10 +203,12 @@ impl TelegramFacade {
         let init_slot = slot.clone();
         crate::p2p::runtime().block_on(async move {
             let mut flow = init_slot.flow.lock().await;
-            if flow.is_none() {
+            let settings = crate::settings::Settings::load();
+            let creds = auth::AuthCredentials::for_settings(&settings)
+                .ok_or(TelegramError::Configuration)?;
+            if !flow.as_ref().is_some_and(|active| active.uses_credentials(&creds)) {
                 let cancel = init_slot.cancel.lock().map_err(|_| TelegramError::Storage)?.clone();
-                let settings = crate::settings::Settings::load();
-                *flow = Some(make_auth_flow(&init_directory, &settings, cancel).await?);
+                *flow = Some(make_auth_flow(&init_directory, &settings, creds, cancel).await?);
             }
             Ok::<(), TelegramError>(())
         })?;
@@ -253,16 +257,55 @@ impl TelegramFacade {
     }
 
     pub fn poll_qr(&self) -> Result<TelegramQrPoll, TelegramError> {
-        self.run(|_, slot| crate::p2p::runtime().block_on(async move {
-            let mut flow = slot.flow.lock().await;
-            match flow.as_mut().ok_or(TelegramError::Unavailable)?.poll_qr().await.map_err(facade_error)? {
-                auth::QrLoginPoll::Pending { refreshed } => Ok(TelegramQrPoll::Pending {
-                    refreshed: refreshed.map(|c| TelegramQrChallenge { url: c.url, expires_in_seconds: c.expires_in.as_secs() }),
-                }),
-                auth::QrLoginPoll::PasswordRequired => Ok(TelegramQrPoll::PasswordRequired),
-                auth::QrLoginPoll::SignedIn => Ok(TelegramQrPoll::SignedIn),
+        self.run(|_, slot| crate::p2p::runtime().block_on(async move { Self::poll_qr_slot(&slot).await }))
+    }
+
+    async fn poll_qr_slot(slot: &AuthSlot) -> Result<TelegramQrPoll, TelegramError> {
+        let mut flow = slot.flow.lock().await;
+        match flow.as_mut().ok_or(TelegramError::Unavailable)?.poll_qr().await.map_err(facade_error)? {
+            auth::QrLoginPoll::Pending { refreshed } => Ok(TelegramQrPoll::Pending {
+                refreshed: refreshed.map(|c| TelegramQrChallenge { url: c.url, expires_in_seconds: c.expires_in.as_secs() }),
+            }),
+            auth::QrLoginPoll::PasswordRequired => Ok(TelegramQrPoll::PasswordRequired),
+            auth::QrLoginPoll::SignedIn => Ok(TelegramQrPoll::SignedIn),
+        }
+    }
+
+    pub fn watch_qr(
+        &self,
+        mut publish: impl FnMut(Result<TelegramQrPoll, TelegramError>) + Send + 'static,
+    ) -> TelegramQrWatch {
+        let directory = self.directory.clone();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        crate::p2p::runtime().spawn(async move {
+            let slot = match auth_slot(&directory) {
+                Ok((_, slot)) => slot,
+                Err(error) => {
+                    if !task_cancel.is_cancelled() { publish(Err(error)); }
+                    return;
+                }
+            };
+            loop {
+                let result = tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => return,
+                    result = async {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        Self::poll_qr_slot(&slot).await
+                    } => result,
+                };
+                match result {
+                    Ok(TelegramQrPoll::Pending { refreshed: None }) => {}
+                    Ok(pending @ TelegramQrPoll::Pending { .. }) => publish(Ok(pending)),
+                    finished => {
+                        publish(finished);
+                        return;
+                    }
+                }
             }
-        }))
+        });
+        TelegramQrWatch(cancel)
     }
 
     pub fn cancel_qr(&self) -> Result<(), TelegramError> {
@@ -282,11 +325,6 @@ impl TelegramFacade {
     pub fn status(&self) -> Result<TelegramAccountStatus, TelegramError> {
         self.run(|directory, slot| crate::p2p::runtime().block_on(async move {
             let mut flow = slot.flow.lock().await;
-            let settings = crate::settings::Settings::load();
-            if flow.is_none() {
-                let cancel = slot.cancel.lock().map_err(|_| TelegramError::Storage)?.clone();
-                *flow = Some(make_auth_flow(&directory, &settings, cancel).await?);
-            }
             let account = flow.as_mut().ok_or(TelegramError::Unavailable)?.get_me().await.map_err(facade_error)?;
             let account_id = account.as_ref().map(|a| a.id);
             let (archive_connected, bot_flac_configured) = account_id
@@ -309,15 +347,22 @@ impl TelegramFacade {
     }
 
     pub fn logout(&self) -> Result<(), TelegramError> {
-        self.run(|directory, slot| crate::p2p::runtime().block_on(async move {
-            if let Some(flow) = slot.flow.lock().await.as_mut() {
+        let logout = |directory: PathBuf, slot: Arc<AuthSlot>| crate::p2p::runtime().block_on(async move {
+            let mut active = slot.flow.lock().await;
+            if let Some(flow) = active.as_mut() {
                 flow.logout().await.map_err(facade_error)?;
             } else {
                 session::FileSession::logout_in(&directory).map_err(|_| TelegramError::Storage)?;
             }
-            *slot.flow.lock().await = None;
+            *active = None;
             Ok(())
-        }))
+        });
+        if auth::AuthCredentials::for_settings(&crate::settings::Settings::load()).is_some() {
+            self.run(logout)
+        } else {
+            let (directory, slot) = auth_slot(&self.directory)?;
+            logout(directory, slot)
+        }
     }
 
     pub fn check_private_archive(&self) -> Result<bool, TelegramError> {
@@ -331,7 +376,8 @@ impl TelegramFacade {
     fn private_archive(&self, join: bool) -> Result<TelegramArchiveJoin, TelegramError> {
         self.run(move |directory, slot| crate::p2p::runtime().block_on(async move {
             let settings = crate::settings::Settings::load();
-            let creds = credentials(&settings)?;
+            let creds = auth::AuthCredentials::for_settings(&settings)
+                .ok_or(TelegramError::Configuration)?;
             let cancel = CancellationToken::new();
             let deadline = transport::TelegramTransport::capture_deadline(cancel.clone(), None).map_err(|_| TelegramError::Cancelled)?;
             let transport = transport::TelegramTransport::open(&directory, &settings, creds.api_id, deadline).await.map_err(|_| TelegramError::Network)?;
@@ -349,7 +395,7 @@ impl TelegramFacade {
                     peers::ArchiveJoin::ApprovalPending => Ok(TelegramArchiveJoin::ApprovalPending),
                 }
             } else {
-                Ok(if peers::resolve_archive_peer(&backend, db.db(), account_id, now_seconds()).await.map_err(|_| TelegramError::Unavailable)?.is_some() {
+                Ok(if peers::check_archive_peer(&backend, db.db(), account_id, now_seconds()).await.map_err(|_| TelegramError::Unavailable)?.is_some() {
                     TelegramArchiveJoin::AlreadyJoined
                 } else {
                     TelegramArchiveJoin::NotFound
@@ -361,7 +407,8 @@ impl TelegramFacade {
     pub fn configure_bot_flac(&self, force: bool) -> Result<TelegramBotFlacSetup, TelegramError> {
         self.run(move |directory, slot| crate::p2p::runtime().block_on(async move {
             let settings = crate::settings::Settings::load();
-            let creds = credentials(&settings)?;
+            let creds = auth::AuthCredentials::for_settings(&settings)
+                .ok_or(TelegramError::Configuration)?;
             let cancel = CancellationToken::new();
             let deadline = transport::TelegramTransport::capture_deadline(cancel.clone(), None).map_err(|_| TelegramError::Cancelled)?;
             let transport = transport::TelegramTransport::open(&directory, &settings, creds.api_id, deadline).await.map_err(|_| TelegramError::Network)?;

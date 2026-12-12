@@ -24,9 +24,7 @@ use std::{
 use grammers_tl_types::{
     enums::{Chat, InputPeer, Peer, Updates, User},
     functions,
-    types::{
-        self, InputPeerChannel, InputPeerChat, InputPeerUser, PeerChannel, PeerChat, PeerUser,
-    },
+    types::{self, PeerChannel, PeerChat, PeerUser},
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -51,7 +49,7 @@ pub(crate) const PUBLIC_PRESET_CHANNELS: [&str; 8] = [
 ];
 
 /// Title used to discover the private archive among joined dialogs.
-pub(crate) const ARCHIVE_TITLE_FALLBACK: &str = "FLAC Music (Lossless)";
+pub(crate) const ARCHIVE_TITLE_FALLBACK: &str = "flac music";
 /// Invite hash used only by an explicit archive join.
 pub(crate) const ARCHIVE_INVITE_HASH: &str = "znafqvGCHmMyM2Vi";
 /// Account-scoped cache key for the archive peer (numeric id + access hash).
@@ -59,8 +57,7 @@ pub(crate) const ARCHIVE_PEER_KEY: &str = "archive";
 /// Minimum spacing between uncached public resolve requests.
 pub(crate) const RESOLVE_PACING: Duration = Duration::from_millis(250);
 
-const DIALOG_PAGE_SIZE: i32 = 100;
-const MAX_DIALOG_PAGES: usize = 10;
+const MAX_ARCHIVE_DIALOGS: usize = 1_000;
 
 pub(crate) type PeerFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, PeerError>> + Send + 'a>>;
 
@@ -534,8 +531,19 @@ pub(crate) async fn resolve_archive_peer(
     if let Some(peer) = load_private(db, account_id, ARCHIVE_PEER_KEY, now_seconds)? {
         return Ok(Some(peer));
     }
+    check_archive_peer(backend, db, account_id, now_seconds).await
+}
+
+pub(crate) async fn check_archive_peer(
+    backend: &dyn PeerBackend,
+    db: &Db,
+    account_id: i64,
+    now_seconds: i64,
+) -> Result<Option<CachedPeer>, PeerError> {
     let dialogs = backend.joined_dialogs().await?;
     let Some(peer) = archive_from_dialogs(&dialogs) else {
+        cache::invalidate_peer(db, account_id, PeerVisibility::Private, ARCHIVE_PEER_KEY)
+            .map_err(|_| PeerError::Cache)?;
         return Ok(None);
     };
     store_private(db, account_id, ARCHIVE_PEER_KEY, &peer, now_seconds)?;
@@ -543,19 +551,15 @@ pub(crate) async fn resolve_archive_peer(
 }
 
 fn archive_from_dialogs(dialogs: &[DialogChat]) -> Option<CachedPeer> {
-    let matches = |dialog: &&DialogChat| {
-        dialog.joined
-            && dialog
-                .title
-                .trim()
-                .eq_ignore_ascii_case(ARCHIVE_TITLE_FALLBACK)
-    };
     dialogs
         .iter()
-        .filter(matches)
-        .find(|dialog| matches!(dialog.peer, CachedPeer::Channel { .. }))
-        .or_else(|| dialogs.iter().filter(matches).next())
+        .find(|dialog| is_archive_dialog(dialog))
         .map(|dialog| dialog.peer.clone())
+}
+
+fn is_archive_dialog(dialog: &DialogChat) -> bool {
+    dialog.joined && matches!(dialog.peer, CachedPeer::Channel { .. })
+        && dialog.title.to_ascii_lowercase().contains(ARCHIVE_TITLE_FALLBACK)
 }
 
 /// Explicit archive join. Uses the invite hash, handles already-joined and
@@ -661,30 +665,6 @@ fn cached_peer_from_resolved(resolved: &types::contacts::ResolvedPeer) -> Option
     }
 }
 
-fn input_peer_for(peer: &Peer, chats: &[Chat], users: &[User]) -> Option<InputPeer> {
-    match peer {
-        Peer::Channel(PeerChannel { channel_id }) => chats.iter().find_map(|chat| match chat {
-            Chat::Channel(channel) if channel.id == *channel_id => {
-                Some(InputPeer::Channel(InputPeerChannel {
-                    channel_id: channel.id,
-                    access_hash: channel.access_hash?,
-                }))
-            }
-            _ => None,
-        }),
-        Peer::Chat(PeerChat { chat_id }) => {
-            Some(InputPeer::Chat(InputPeerChat { chat_id: *chat_id }))
-        }
-        Peer::User(PeerUser { user_id }) => users.iter().find_map(|user| match user {
-            User::User(user) if user.id == *user_id => Some(InputPeer::User(InputPeerUser {
-                user_id: user.id,
-                access_hash: user.access_hash?,
-            })),
-            _ => None,
-        }),
-    }
-}
-
 fn unique_peer_from_updates(updates: &Updates) -> Option<CachedPeer> {
     let chats = match updates {
         Updates::Updates(updates) => &updates.chats,
@@ -734,74 +714,25 @@ impl PeerBackend for GrammersPeerBackend {
 
     fn joined_dialogs<'a>(&'a self) -> PeerFuture<'a, Vec<DialogChat>> {
         Box::pin(async move {
-            let mut offset_peer = InputPeer::Empty;
-            let mut offset_id = 0;
-            let mut offset_date = 0;
-            let mut seen = HashSet::new();
-            let mut result = Vec::new();
-
-            for _ in 0..MAX_DIALOG_PAGES {
-                let request = functions::messages::GetDialogs {
-                    exclude_pinned: true,
-                    folder_id: None,
-                    offset_date,
-                    offset_id,
-                    offset_peer: offset_peer.clone(),
-                    limit: DIALOG_PAGE_SIZE,
-                    hash: 0,
-                };
-                let deadline = self.deadline()?;
-                let response = self
-                    .transport
-                    .invoke(&request, deadline)
-                    .await
-                    .map_err(PeerError::from)?;
-                let (dialogs, chats, users) = match response {
-                    grammers_tl_types::enums::messages::Dialogs::Dialogs(dialogs) => {
-                        (dialogs.dialogs, dialogs.chats, dialogs.users)
-                    }
-                    grammers_tl_types::enums::messages::Dialogs::Slice(dialogs) => {
-                        (dialogs.dialogs, dialogs.chats, dialogs.users)
-                    }
-                    grammers_tl_types::enums::messages::Dialogs::NotModified(_) => break,
-                };
-
-                for chat in chats.iter().cloned() {
-                    if let Some(entry) = dialog_chat(chat) {
-                        let key = format!("{:?}", entry.peer);
-                        if seen.insert(key) {
-                            result.push(entry);
-                        }
+            use grammers_client::peer::Peer as ClientPeer;
+            let deadline = TelegramTransport::capture_deadline(
+                self.cancel.clone(), Some(Duration::from_secs(30)),
+            )?;
+            let scan = async {
+                let mut dialogs = self.transport.client().iter_dialogs().limit(MAX_ARCHIVE_DIALOGS);
+                while let Some(dialog) = dialogs.next().await? {
+                    let entry = match dialog.peer {
+                        ClientPeer::Channel(channel) => dialog_chat(Chat::Channel(channel.raw)),
+                        ClientPeer::Group(group) => dialog_chat(group.raw),
+                        _ => None,
+                    };
+                    if let Some(entry) = entry.filter(is_archive_dialog) {
+                        return Ok(vec![entry]);
                     }
                 }
-
-                if dialogs.len() < DIALOG_PAGE_SIZE as usize {
-                    break;
-                }
-                let Some((peer, top_message)) =
-                    dialogs.iter().rev().find_map(|dialog| match dialog {
-                        grammers_tl_types::enums::Dialog::Dialog(dialog) => {
-                            Some((&dialog.peer, dialog.top_message))
-                        }
-                        grammers_tl_types::enums::Dialog::Folder(folder) => {
-                            Some((&folder.peer, folder.top_message))
-                        }
-                        grammers_tl_types::enums::Dialog::Community(_) => None,
-                    })
-                else {
-                    break;
-                };
-                let Some(next_peer) = input_peer_for(peer, &chats, &users) else {
-                    break;
-                };
-                if next_peer == offset_peer && top_message == offset_id {
-                    break;
-                }
-                offset_peer = next_peer;
-                offset_id = top_message;
-                offset_date = 0;
-            }
-            Ok(result)
+                Ok(Vec::new())
+            };
+            self.transport.run_client(scan, deadline).await.map_err(PeerError::from)
         })
     }
 
@@ -1260,7 +1191,7 @@ mod tests {
             id: 222,
             access_hash: 22,
         };
-        backend.set_dialogs(vec![
+        let mut dialogs = vec![
             DialogChat {
                 peer: CachedPeer::Channel {
                     id: 111,
@@ -1277,12 +1208,18 @@ mod tests {
                 title: ARCHIVE_TITLE_FALLBACK.to_owned(),
                 joined: false,
             },
-            DialogChat {
-                peer: archive.clone(),
-                title: "FLAC Music (Lossless)".to_owned(),
-                joined: true,
-            },
-        ]);
+        ];
+        dialogs.extend((0..305).map(|id| DialogChat {
+            peer: CachedPeer::Chat { id },
+            title: "Older chat".into(),
+            joined: true,
+        }));
+        dialogs.push(DialogChat {
+            peer: archive.clone(),
+            title: "FlAc MuSiC (Lossless) (Hi-Res)".into(),
+            joined: true,
+        });
+        backend.set_dialogs(dialogs);
 
         // Resolve-only: title fallback stores the stable numeric id/hash and
         // never joins.
@@ -1293,6 +1230,7 @@ mod tests {
             Some(archive.clone())
         );
         assert_eq!(backend.dialog_calls.load(Ordering::SeqCst), 1);
+        assert!(crate::db::metadata_cache_get(&db, "tg:v1:111:archive:flac_music", NOW).unwrap().is_some());
         assert_eq!(backend.joins.load(Ordering::SeqCst), 0);
         assert_eq!(backend.invite_checks.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -1317,6 +1255,12 @@ mod tests {
             Some(archive.clone())
         );
         assert_eq!(backend.dialog_calls.load(Ordering::SeqCst), 2);
+
+        assert_eq!(
+            check_archive_peer(backend.as_ref(), &db, 111, NOW).await.unwrap(),
+            Some(archive.clone()),
+        );
+        assert_eq!(backend.dialog_calls.load(Ordering::SeqCst), 3);
 
         // Explicit join prefers the peer returned by the join.
         let joined = CachedPeer::Channel {

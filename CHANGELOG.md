@@ -8,6 +8,24 @@ Versions `1.18` and `1.19` were never shipped as separate releases: everything p
 landed in the anniversary **`2.0.0`**. The full release note for GitHub Releases (and the in-app
 "what's new" window) lives in [docs/RELEASE_2.0.0.md](docs/RELEASE_2.0.0.md).
 
+## [2.3.0] - 2026-12-12
+
+### Русский
+
+- **Telegram как источник музыки на Windows и Android.** Подключите аккаунт по QR или номеру телефона, чтобы искать lossless в подборке каналов и в доступном аккаунту архиве. DeezLoad может найти FLAC, когда в каналах нет подходящего файла: VGD отправляет ссылку на трек, а при её отсутствии пробует найти запись в каталоге Deezer.
+- **Настройка Telegram API.** Официальные сборки VGD содержат пару приложения. Если указать свои `api_id` и `api_hash` в настройках Telegram, VGD будет использовать их.
+- **Быстрее выбирается лучший файл из Telegram.** VGD сначала читает заголовки FLAC, а затем скачивает версии, которые могут превзойти уже проверенный файл. Скачанное аудио по-прежнему проверяется на апсэмпл и завышенную разрядность.
+- **Telegram и приём с телефона на Windows.** Добавлены статусы проверки облачного пароля и настройки DeezLoad. Исправлено скачивание файлов Telegram из другого дата-центра. Окно приёма с телефона больше не строит QR-код заново в каждом кадре.
+- **Хранилище SQLite.** История загрузок, часть локальных кэшей и очередь Android переносятся в `vgd.db`. Данные из поддерживаемых старых файлов импортируются автоматически.
+
+### English
+
+- **Telegram as a music source on Windows and Android.** Sign in by QR code or phone number to search for lossless audio in curated channels and in the archive available to your account. DeezLoad can find FLAC when the channels have no match: VGD sends a track link and tries to resolve it through the Deezer catalog when none is provided.
+- **Telegram API setup.** Official VGD builds include the app's API credentials. If you enter your own `api_id` and `api_hash` in Telegram settings, VGD will use those instead.
+- **Faster quality selection for Telegram downloads.** VGD reads the FLAC headers first and then downloads versions that can beat the current verified file. Downloaded audio is still checked for upsampling and inflated bit depth.
+- **Telegram and phone reception on Windows.** Added progress messages for cloud password verification and DeezLoad setup. Fixed Telegram file transfers from another data center. The phone reception screen no longer rebuilds the pairing QR code on every frame.
+- **SQLite storage.** Download history, some local caches, and the Android queue now use `vgd.db`. Data from supported legacy files is imported automatically.
+
 ## [2.2.0] - 2026-12-11
 
 ### Русский

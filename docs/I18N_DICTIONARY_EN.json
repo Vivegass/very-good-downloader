@@ -12000,8 +12000,13 @@
     "where": "strings.xml"
   },
   "android.telegram.password": {
-    "ru": "Пароль 2FA",
-    "en": "2FA password",
+    "ru": "Облачный пароль Telegram",
+    "en": "Telegram cloud password",
+    "where": "strings.xml"
+  },
+  "android.telegram.cloud_password_hint": {
+    "ru": "Пароль двухэтапной проверки из настроек конфиденциальности Telegram",
+    "en": "Two-step verification password from Telegram privacy settings",
     "where": "strings.xml"
   },
   "android.telegram.send": {
@@ -12339,6 +12344,21 @@
     "en": "sign in by qr or phone; personal api credentials are in the sign-in panel",
     "where": "settings_ui.rs"
   },
+  "settings.telegram.status.busy": {
+    "ru": "операция telegram… подождите",
+    "en": "working with telegram… please wait",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.status.checking_cloud_password": {
+    "ru": "проверяю облачный пароль… подождите",
+    "en": "checking the cloud password… please wait",
+    "where": "settings_ui.rs"
+  },
+  "settings.telegram.status.waiting_for_deezload": {
+    "ru": "жду ответ deezload и проверяю flac…",
+    "en": "waiting for deezload and checking flac…",
+    "where": "settings_ui.rs"
+  },
   "settings.telegram.btn.sign_in": {
     "ru": "войти",
     "en": "sign in",
@@ -12370,9 +12390,14 @@
     "where": "settings_ui.rs"
   },
   "settings.telegram.row.password.name": {
-    "ru": "пароль 2fa",
-    "en": "2fa password",
-    "where": "settings_ui.rs"
+    "ru": "облачный пароль telegram",
+    "en": "telegram cloud password",
+    "where": "i18n.rs"
+  },
+  "settings.telegram.row.password.hint": {
+    "ru": "пароль двухэтапной проверки из настроек конфиденциальности telegram",
+    "en": "two-step verification password from telegram privacy settings",
+    "where": "i18n.rs"
   },
   "settings.telegram.row.code.name": {
     "ru": "код",
@@ -12494,9 +12519,14 @@
     "en": "personal api credentials",
     "where": "settings_ui.rs"
   },
+  "settings.telegram.row.credentials.configured": {
+    "ru": "свои ключи заданы",
+    "en": "personal credentials set",
+    "where": "settings_ui.rs"
+  },
   "settings.telegram.row.credentials.tip": {
-    "ru": "необязательные ключи с my.telegram.org хранятся локально",
-    "en": "optional credentials from my.telegram.org are stored locally",
+    "ru": "если в сборке нет ключей, укажите свои с my.telegram.org — они хранятся локально",
+    "en": "if the build has no api credentials, enter your own from my.telegram.org — they are stored locally",
     "where": "settings_ui.rs"
   },
   "settings.telegram.row.api_id.name": {
@@ -12532,6 +12562,56 @@
   "casc.dl.fail.telegram_no_match": {
     "ru": "ничего похожего не нашлось в Telegram",
     "en": "no Telegram match found",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.progress.telegram_channels": {
+    "ru": "ищу в каналах telegram…",
+    "en": "searching telegram channels…",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.got.telegram_quality": {
+    "ru": "telegram: выбран вариант {quality} ({})",
+    "en": "telegram: selected {quality} ({})",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.progress.telegram_bot": {
+    "ru": "жду flac от deezload…",
+    "en": "waiting for flac from deezload…",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.fail.telegram_bot_no_match": {
+    "ru": "бот deezload не вернул подходящий flac",
+    "en": "deezload did not return a matching flac",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.fail.telegram_bot_cancelled": {
+    "ru": "запрос к боту telegram отменён",
+    "en": "telegram bot request cancelled",
+    "where": "bot.rs"
+  },
+  "casc.dl.fail.telegram_bot_timeout": {
+    "ru": "бот telegram не ответил вовремя",
+    "en": "telegram bot request timed out",
+    "where": "bot.rs"
+  },
+  "casc.dl.fail.telegram_bot_cache": {
+    "ru": "ошибка кэша бота telegram",
+    "en": "telegram bot cache error",
+    "where": "bot.rs"
+  },
+  "casc.dl.fail.telegram_bot_rpc": {
+    "ru": "ошибка запроса к боту telegram: {name}",
+    "en": "telegram bot rpc error: {name}",
+    "where": "bot.rs"
+  },
+  "casc.dl.fail.telegram_bot_offline": {
+    "ru": "бот telegram недоступен",
+    "en": "telegram bot unavailable",
+    "where": "bot.rs"
+  },
+  "casc.dl.fail.telegram_partial_search": {
+    "ru": "поиск в telegram завершился не полностью",
+    "en": "telegram search did not complete",
     "where": "music_dl.rs"
   },
   "casc.dl.fail.telegram_unavailable": {

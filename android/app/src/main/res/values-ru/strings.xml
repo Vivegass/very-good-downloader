@@ -25,7 +25,8 @@
     <string name="telegram_settings_description">Аккаунт Telegram: каналы, приватный архив и FLAC бота</string>
     <string name="telegram_phone">Номер телефона</string>
     <string name="telegram_code">Код</string>
-    <string name="telegram_password">Пароль 2FA</string>
+    <string name="telegram_password">Облачный пароль Telegram</string>
+    <string name="telegram_cloud_password_hint">Пароль двухэтапной проверки из настроек конфиденциальности Telegram</string>
     <string name="telegram_send">Отправить</string>
     <string name="telegram_sign_in">Войти</string>
     <string name="telegram_confirm">Подтвердить</string>

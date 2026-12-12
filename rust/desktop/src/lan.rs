@@ -241,6 +241,10 @@ pub fn device_name() -> String {
     if !n.is_empty() {
         return n.to_string();
     }
+    default_device_name()
+}
+
+pub fn default_device_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .map(|n| n.trim().to_string())

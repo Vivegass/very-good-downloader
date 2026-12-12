@@ -5,6 +5,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 use super::{
@@ -20,6 +21,8 @@ use grammers_tl_types::{
 };
 
 const CHUNK_SIZE: usize = 512 * 1024;
+const FLAC_PROBE_SIZE: usize = 4096;
+const FLAC_PROBE_BUDGET: Duration = Duration::from_secs(5);
 const MAX_IN_FLIGHT: usize = 4;
 const MAX_MIGRATIONS: usize = 2;
 static PART_ID: AtomicU64 = AtomicU64::new(0);
@@ -64,6 +67,89 @@ pub(crate) trait FileBackend: Send + Sync {
 
 type DownloadFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, DownloadError>> + Send + 'a>>;
+
+/// Read declared FLAC quality for ranking only. Missing headers, other formats
+/// and slow probes leave candidates eligible for ordinary full verification.
+pub(crate) async fn probe_flac_candidates(
+    transport: &TelegramTransport,
+    candidates: &[SourcedCandidate],
+    deadline: OperationDeadline,
+) -> Vec<Option<crate::media::AudioQuality>> {
+    let mut qualities = vec![None; candidates.len()];
+    if candidates.len() < 2 {
+        return qualities;
+    }
+
+    let backend = GrammersFileBackend { transport };
+    let mut probes = stream::iter(
+        candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, sourced)| sourced.candidate.extension == "flac")
+            .map(|(index, sourced)| {
+                let backend = &backend;
+                let deadline = deadline.clone();
+                async move {
+                    let quality = probe_flac(backend, sourced, deadline).await.ok().flatten();
+                    (index, quality)
+                }
+            }),
+    )
+    .buffer_unordered(MAX_IN_FLIGHT);
+    // Keep completed results when the optional preflight budget expires. Don't
+    // pass this shorter deadline to the transport: that would close its pool.
+    let until = tokio::time::Instant::now() + FLAC_PROBE_BUDGET;
+    while let Ok(Some((index, quality))) = tokio::time::timeout_at(until, probes.next()).await {
+        qualities[index] = quality;
+    }
+    qualities
+}
+
+async fn probe_flac(
+    backend: &dyn FileBackend,
+    sourced: &SourcedCandidate,
+    deadline: OperationDeadline,
+) -> Result<Option<crate::media::AudioQuality>, DownloadError> {
+    deadline.ensure_active()?;
+    let bytes = match backend
+        .get_chunk(&sourced.candidate, 0, FLAC_PROBE_SIZE, deadline.clone())
+        .await
+    {
+        Err(DownloadError::Rpc(name)) if is_stale_reference(&name) => {
+            let refreshed = backend.refresh(sourced, deadline.clone()).await?;
+            verify_refreshed(&sourced.candidate, &refreshed)?;
+            backend
+                .get_chunk(&refreshed, 0, FLAC_PROBE_SIZE, deadline)
+                .await?
+        }
+        result => result?,
+    };
+    Ok(flac_stream_info(&bytes))
+}
+
+fn flac_stream_info(bytes: &[u8]) -> Option<crate::media::AudioQuality> {
+    // Native FLAC starts with a 34-byte STREAMINFO block (type 0).
+    if bytes.len() < 42
+        || &bytes[..4] != b"fLaC"
+        || bytes[4] & 0x7f != 0
+        || bytes[5..8] != [0, 0, 34]
+    {
+        return None;
+    }
+    // The packed field is sample rate (20), channels minus one (3), bits
+    // per sample minus one (5), and total samples (36).
+    let packed = u64::from_be_bytes(bytes[18..26].try_into().ok()?);
+    let sample_rate = (packed >> 44) as u32;
+    let bit_depth = ((packed >> 36) & 31) as u32 + 1;
+    // The full probe can report the decoder's wider sample format for unusual
+    // depths (e.g. 20-bit FLAC as s32), so those headers can't establish a ceiling.
+    (sample_rate > 0 && matches!(bit_depth, 16 | 24 | 32)).then_some(crate::media::AudioQuality {
+        bit_depth,
+        sample_rate,
+        padded: false,
+        upsampled: false,
+    })
+}
 
 /// Stream a source into a unique sibling part file. The guard removes both the
 /// uncommitted part and any reserved artifacts on every exit path.
@@ -281,6 +367,7 @@ impl FileBackend for GrammersFileBackend<'_> {
             };
             let mut dc = candidate.dc_id;
             let mut migrations = 0;
+            let mut auth_attempted = None;
             loop {
                 match self
                     .transport
@@ -298,6 +385,14 @@ impl FileBackend for GrammersFileBackend<'_> {
                             .parse()
                             .map_err(|_| DownloadError::Rpc(name))?;
                         migrations += 1;
+                    }
+                    Err(TelegramTransportError::Rpc { name, .. })
+                        if name == "AUTH_KEY_UNREGISTERED"
+                            && auth_attempted != Some(dc)
+                            && dc != self.transport.home_dc_id()? =>
+                    {
+                        self.transport.authorize_file_dc(dc, deadline.clone()).await?;
+                        auth_attempted = Some(dc);
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -378,7 +473,7 @@ mod tests {
     struct Fake {
         bytes: Vec<u8>,
         refresh_to: Option<TgCandidate>,
-        calls: Mutex<Vec<u64>>,
+        calls: Mutex<Vec<(u64, usize)>>,
         cancel: Option<CancellationToken>,
         stale_once: AtomicBool,
     }
@@ -406,7 +501,7 @@ mod tests {
                     4u64.saturating_sub(offset as u64 / CHUNK_SIZE as u64),
                 ))
                 .await;
-                self.calls.lock().unwrap().push(offset);
+                self.calls.lock().unwrap().push((offset, limit));
                 let start = offset as usize;
                 Ok(self.bytes[start..(start + limit).min(self.bytes.len())].to_vec())
             })
@@ -454,6 +549,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_flac_probe_reads_only_header_and_refreshes_reference() {
+        let src = sourced(CHUNK_SIZE * 3);
+        let mut bytes = vec![0; src.candidate.size as usize];
+        bytes[..8].copy_from_slice(b"fLaC\x80\x00\x00\x22");
+        let packed = (96_000_u64 << 44) | (1 << 41) | (23 << 36) | 22_560_000;
+        bytes[18..26].copy_from_slice(&packed.to_be_bytes());
+        assert!(flac_stream_info(&bytes[..41]).is_none());
+        assert!(flac_stream_info(&bytes[4..]).is_none());
+        let mut unusual = bytes[..42].to_vec();
+        let packed_20_bit = (packed & !(31 << 36)) | (19 << 36);
+        unusual[18..26].copy_from_slice(&packed_20_bit.to_be_bytes());
+        assert!(flac_stream_info(&unusual).is_none());
+        let mut refreshed = src.candidate.clone();
+        refreshed.file_reference = vec![2];
+        let fake = Fake {
+            bytes,
+            refresh_to: Some(refreshed),
+            calls: Mutex::new(Vec::new()),
+            cancel: None,
+            stale_once: AtomicBool::new(false),
+        };
+        let quality = probe_flac(&fake, &src, deadline(CancellationToken::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((quality.bit_depth, quality.sample_rate), (24, 96_000));
+        assert_eq!(*fake.calls.lock().unwrap(), [(0, 4096)]);
+    }
+
+    #[tokio::test]
     async fn telegram_download_out_of_order_chunks() {
         let dir = temp();
         let src = sourced(CHUNK_SIZE * 5 + 13);
@@ -473,7 +598,7 @@ mod tests {
         assert_eq!(fs::read(&output).unwrap(), bytes);
         let calls = fake.calls.lock().unwrap();
         assert!(
-            calls.windows(2).any(|w| w[0] > w[1]),
+            calls.windows(2).any(|w| w[0].0 > w[1].0),
             "fake completions are deliberately interleaved"
         );
         fs::remove_dir_all(dir).unwrap();

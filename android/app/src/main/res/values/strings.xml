@@ -25,7 +25,8 @@
     <string name="telegram_settings_description">Telegram account: channels, private archive and bot FLAC</string>
     <string name="telegram_phone">Phone number</string>
     <string name="telegram_code">Code</string>
-    <string name="telegram_password">2FA password</string>
+    <string name="telegram_password">Telegram cloud password</string>
+    <string name="telegram_cloud_password_hint">Two-step verification password from Telegram privacy settings</string>
     <string name="telegram_send">Send</string>
     <string name="telegram_sign_in">Sign in</string>
     <string name="telegram_confirm">Confirm</string>

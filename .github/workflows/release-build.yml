@@ -1,0 +1,145 @@
+name: Build release artifacts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc) -and -not (Test-Path "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version=6.4.3 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build Windows installer and portable ZIP
+        shell: pwsh
+        env:
+          VGD_TELEGRAM_API_ID: ${{ secrets.VGD_TELEGRAM_API_ID }}
+          VGD_TELEGRAM_API_HASH: ${{ secrets.VGD_TELEGRAM_API_HASH }}
+          VGD_SKIP_ANDROID: "1"
+        run: |
+          if ($env:VGD_TELEGRAM_API_ID -notmatch '^[1-9][0-9]*$' -or
+              $env:VGD_TELEGRAM_API_HASH -notmatch '^[0-9a-fA-F]{32}$') {
+            throw 'Configure VGD_TELEGRAM_API_ID and VGD_TELEGRAM_API_HASH in Actions secrets.'
+          }
+          & ./rust/build.ps1
+          $version = (Select-String -Path rust/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          foreach ($asset in @("VeryGoodDownloader-Setup-$version.exe", "VeryGoodDownloader-$version-portable.zip")) {
+            if (!(Test-Path "release/$asset") -or !(Test-Path "release/$asset.sha256")) {
+              throw "Missing $asset or its checksum."
+            }
+          }
+
+      - name: Store Windows release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            release/*.exe
+            release/*.zip
+            release/*.sha256
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK and Rust build tools
+        run: |
+          sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Configure Android release signing
+        env:
+          VGD_ANDROID_KEYSTORE_BASE64: ${{ secrets.VGD_ANDROID_KEYSTORE_BASE64 }}
+          VGD_ANDROID_STORE_PASSWORD: ${{ secrets.VGD_ANDROID_STORE_PASSWORD }}
+          VGD_ANDROID_KEY_ALIAS: ${{ secrets.VGD_ANDROID_KEY_ALIAS }}
+          VGD_ANDROID_KEY_PASSWORD: ${{ secrets.VGD_ANDROID_KEY_PASSWORD }}
+        run: |
+          umask 077
+          python3 - <<'PY'
+          import base64
+          import binascii
+          import os
+          from pathlib import Path
+
+          secrets = {
+              key: os.environ.get(f"VGD_ANDROID_{name}")
+              for key, name in (
+                  ("storePassword", "STORE_PASSWORD"),
+                  ("keyAlias", "KEY_ALIAS"),
+                  ("keyPassword", "KEY_PASSWORD"),
+              )
+          }
+          encoded_store = os.environ.get("VGD_ANDROID_KEYSTORE_BASE64", "")
+          if not encoded_store or not all(secrets.values()):
+              raise SystemExit("Configure the Android release signing secrets.")
+          try:
+              store_bytes = base64.b64decode("".join(encoded_store.split()), validate=True)
+          except binascii.Error:
+              raise SystemExit("The Android keystore is not valid base64.") from None
+          keystore = Path(os.environ["RUNNER_TEMP"]) / "vgd-release.jks"
+          keystore.write_bytes(store_bytes)
+          secrets["storeFile"] = str(keystore)
+
+          # Properties.load(InputStream) expects Java Unicode escapes.
+          def escape(value):
+              units = value.encode("utf-16-be")
+              return "".join(r"\u" + units[i:i + 2].hex() for i in range(0, len(units), 2))
+
+          Path("android/keystore.properties").write_text(
+              "".join(f"{key}={escape(value)}\n" for key, value in secrets.items()),
+              encoding="ascii",
+          )
+          PY
+
+      - name: Build and verify signed Android APK
+        timeout-minutes: 10
+        env:
+          VGD_TELEGRAM_API_ID: ${{ secrets.VGD_TELEGRAM_API_ID }}
+          VGD_TELEGRAM_API_HASH: ${{ secrets.VGD_TELEGRAM_API_HASH }}
+        run: |
+          if [[ ! "$VGD_TELEGRAM_API_ID" =~ ^[1-9][0-9]*$ || ! "$VGD_TELEGRAM_API_HASH" =~ ^[0-9a-fA-F]{32}$ ]]; then
+            echo 'Configure VGD_TELEGRAM_API_ID and VGD_TELEGRAM_API_HASH in Actions secrets.' >&2
+            exit 1
+          fi
+          (cd android && bash ./gradlew --no-daemon :app:assembleRelease)
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' rust/Cargo.toml)
+          mkdir -p release
+          asset="VeryGoodDownloader-android-$version-arm64.apk"
+          cp "$apk" "release/$asset"
+          (cd release && sha256sum "$asset" > "$asset.sha256")
+
+      - name: Remove temporary signing files
+        if: always()
+        run: rm -f android/keystore.properties "$RUNNER_TEMP/vgd-release.jks"
+
+      - name: Store Android release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: |
+            release/*.apk
+            release/*.sha256
+          if-no-files-found: error

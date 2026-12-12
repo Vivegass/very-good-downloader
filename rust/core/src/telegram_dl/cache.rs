@@ -82,6 +82,9 @@ impl CachedPeer {
 }
 
 fn peer_cache_key(account_id: i64, visibility: PeerVisibility, peer_key: &str) -> String {
+    if visibility == PeerVisibility::Private && peer_key == super::peers::ARCHIVE_PEER_KEY {
+        return format!("tg:v1:{account_id}:archive:flac_music");
+    }
     format!(
         "telegram:peer:v1:{account_id}:{}:{peer_key}",
         visibility.as_str()
@@ -98,7 +101,11 @@ pub(crate) fn load_peer(
     now_seconds: i64,
 ) -> Result<Option<CachedPeer>> {
     let key = peer_cache_key(account_id, visibility, peer_key);
-    match db::metadata_cache_get(db, &key, now_seconds)? {
+    let mut entry = db::metadata_cache_get(db, &key, now_seconds)?;
+    if entry.is_none() && visibility == PeerVisibility::Private && peer_key == super::peers::ARCHIVE_PEER_KEY {
+        entry = db::metadata_cache_get(db, &format!("telegram:peer:v1:{account_id}:private:archive"), now_seconds)?;
+    }
+    match entry {
         Some(json) => Ok(Some(serde_json::from_str(&json)?)),
         None => Ok(None),
     }
@@ -124,7 +131,12 @@ pub(crate) fn invalidate_peer(
     visibility: PeerVisibility,
     peer_key: &str,
 ) -> Result<bool> {
-    db::metadata_cache_remove(db, &peer_cache_key(account_id, visibility, peer_key))
+    let removed = db::metadata_cache_remove(db, &peer_cache_key(account_id, visibility, peer_key))?;
+    if visibility == PeerVisibility::Private && peer_key == super::peers::ARCHIVE_PEER_KEY {
+        let legacy = db::metadata_cache_remove(db, &format!("telegram:peer:v1:{account_id}:private:archive"))?;
+        return Ok(removed || legacy);
+    }
+    Ok(removed)
 }
 
 /// RPC outcomes which may prove a cached peer mapping stale.
@@ -259,7 +271,8 @@ pub(crate) fn store_deezer_id_for_isrc(
 /// write; C14 must treat the result as opaque. A negative answer from one
 /// account can then never suppress another account.
 pub(crate) fn hard_miss_recording_key(track_key: &str, account_id: i64) -> String {
-    format!("{track_key}\u{1f}telegram-account:{account_id}")
+    // Older misses were recorded before trying the Deezer catalog.
+    format!("{track_key}\u{1f}telegram-account-v2:{account_id}")
 }
 
 /// Whether a definite Telegram miss is cached for this account.

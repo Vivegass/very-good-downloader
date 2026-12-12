@@ -1,7 +1,7 @@
 //! Bounded, cancellable grammers transport and per-directory pool ownership.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
@@ -65,9 +65,8 @@ impl OperationDeadline {
             return Err(TelegramTransportError::Cancelled);
         }
         let remaining = crate::downloader::music_step_remaining();
-        let duration = requested
-            .unwrap_or(DEFAULT_OPERATION_TIMEOUT)
-            .min(remaining.unwrap_or(DEFAULT_OPERATION_TIMEOUT));
+        let duration = requested.unwrap_or(DEFAULT_OPERATION_TIMEOUT);
+        let duration = remaining.map_or(duration, |remaining| duration.min(remaining));
         if duration.is_zero() {
             return Err(TelegramTransportError::Timeout);
         }
@@ -111,6 +110,7 @@ struct PoolEntry {
     handle: SenderPoolFatHandle,
     runner: StdMutex<Option<JoinHandle<()>>>,
     closed: CancellationToken,
+    authorized_file_dcs: Mutex<HashSet<i32>>,
 }
 
 impl PoolEntry {
@@ -213,6 +213,7 @@ impl TelegramTransport {
             handle,
             runner: StdMutex::new(Some(task)),
             closed: CancellationToken::new(),
+            authorized_file_dcs: Mutex::new(HashSet::new()),
         });
         registry
             .by_directory
@@ -231,12 +232,20 @@ impl TelegramTransport {
     where
         R: grammers_tl_types::RemoteCall + Sync,
     {
+        self.run_client(self.entry.client.invoke(request), deadline).await
+    }
+
+    pub(crate) async fn run_client<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, InvocationError>>,
+        deadline: OperationDeadline,
+    ) -> Result<T, TelegramTransportError> {
         if self.entry.closed.is_cancelled() {
             return Err(TelegramTransportError::Network);
         }
-        let operation = self.entry.client.invoke(request);
-        let response = run_bounded(operation, deadline, || self.entry.shutdown()).await?;
-        response.map_err(map_invocation_error)
+        run_bounded(operation, deadline, || self.entry.shutdown())
+            .await?
+            .map_err(map_invocation_error)
     }
 
     /// Invoke an authorization request on a specific DC (used by QR login
@@ -264,6 +273,34 @@ impl TelegramTransport {
             .session
             .home_dc_id()
             .map_err(|_| TelegramTransportError::Session)
+    }
+
+    /// File servers use their own MTProto keys. Import the signed-in user's
+    /// authorization once after the first AUTH_KEY_UNREGISTERED for that DC.
+    pub(crate) async fn authorize_file_dc(
+        &self,
+        dc_id: i32,
+        deadline: OperationDeadline,
+    ) -> Result<(), TelegramTransportError> {
+        let mut authorized = tokio::select! {
+            biased;
+            _ = deadline.cancel.cancelled() => return Err(TelegramTransportError::Cancelled),
+            guard = tokio::time::timeout(deadline.remaining()?, self.entry.authorized_file_dcs.lock()) => {
+                guard.map_err(|_| TelegramTransportError::Timeout)?
+            }
+        };
+        if authorized.contains(&dc_id) {
+            return Ok(());
+        }
+        use grammers_tl_types::{enums::auth::ExportedAuthorization, functions::auth};
+        let ExportedAuthorization::Authorization(exported) =
+            self.invoke(&auth::ExportAuthorization { dc_id }, deadline.clone()).await?;
+        self.invoke_in_dc(dc_id, &auth::ImportAuthorization {
+            id: exported.id,
+            bytes: exported.bytes,
+        }, deadline).await?;
+        authorized.insert(dc_id);
+        Ok(())
     }
 
     pub(crate) fn api_id(&self) -> i32 {
@@ -310,14 +347,18 @@ async fn proxy_url(
     deadline: &OperationDeadline,
 ) -> Result<Option<String>, TelegramTransportError> {
     let remaining = deadline.remaining()?;
-    let resolved = tokio::select! {
-        biased;
-        _ = deadline.cancel.cancelled() => return Err(TelegramTransportError::Cancelled),
-        result = tokio::time::timeout(remaining, crate::p2p::resolve_p2p_socks(settings)) => {
-            result.map_err(|_| TelegramTransportError::Timeout)?
-                .map_err(|_| TelegramTransportError::ProxyConfiguration)?
-        }
+    // MTProto does not use HTTP proxy/no_proxy routing or the P2P port sweep.
+    // Honor an explicit SOCKS endpoint without silently falling back to direct.
+    let configured = if !settings.p2p_socks.trim().is_empty() {
+        Some(settings.p2p_socks.clone())
+    } else {
+        crate::net::detected_proxy_url(settings).filter(|url| {
+            url.to_ascii_lowercase().starts_with("socks5://")
+                || url.to_ascii_lowercase().starts_with("socks5h://")
+        })
     };
+    let resolved = configured.as_deref().map(crate::p2p::SocksEndpoint::parse_setting)
+        .transpose().map_err(|_| TelegramTransportError::ProxyConfiguration)?.flatten();
     let Some(endpoint) = resolved else {
         return Ok(None);
     };
@@ -333,7 +374,7 @@ async fn proxy_url(
     let addresses = tokio::select! {
         biased;
         _ = deadline.cancel.cancelled() => return Err(TelegramTransportError::Cancelled),
-        result = tokio::time::timeout(deadline.remaining()?, lookup) => {
+        result = tokio::time::timeout(remaining.min(deadline.remaining()?).min(Duration::from_secs(4)), lookup) => {
             result.map_err(|_| TelegramTransportError::Timeout)?
                 .map_err(|_| TelegramTransportError::ProxyResolution)?
                 .collect::<Vec<_>>()
@@ -355,6 +396,12 @@ fn map_invocation_error(error: InvocationError) -> TelegramTransportError {
         InvocationError::Rpc(error) if error.code == 420 && error.is("FLOOD_WAIT") => {
             TelegramTransportError::FloodWait {
                 seconds: error.value.unwrap_or(0),
+            }
+        }
+        InvocationError::Rpc(error) if error.name == "FILE_MIGRATE" && error.value.is_some() => {
+            TelegramTransportError::Rpc {
+                code: error.code,
+                name: format!("FILE_MIGRATE_{}", error.value.unwrap_or_default()),
             }
         }
         InvocationError::Rpc(error) => TelegramTransportError::Rpc {

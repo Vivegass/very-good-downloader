@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
@@ -114,6 +115,18 @@ val cargoNdk by tasks.registering(Exec::class) {
     inputs.dir(rustDir.resolve("android/src"))
     inputs.files(rustDir.resolve("Cargo.toml"), rustDir.resolve("Cargo.lock"), rustDir.resolve("core/Cargo.toml"), rustDir.resolve("android/Cargo.toml"))
     inputs.property("abis", abis)
+    // Let Cargo see changed compile-time defaults even when the Rust sources
+    // didn't change. Keep the actual credentials out of Gradle task inputs.
+    inputs.property(
+        "telegramBuildCredentials",
+        providers.environmentVariable("VGD_TELEGRAM_API_ID").orElse("").zip(
+            providers.environmentVariable("VGD_TELEGRAM_API_HASH").orElse("")
+        ) { id, hash ->
+            MessageDigest.getInstance("SHA-256")
+                .digest("$id\u0000$hash".toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        },
+    )
     outputs.dir(rustJniLibs)
 }
 

@@ -365,6 +365,15 @@ SHA-256 берётся из поля `digest` ассета в ответе API (
 `android\keystore.properties` со своим ключом подписи) → создать релиз с тегом `v<версия>` и приложить файлы из
 `release\РЕЛИЗ-<версия>.txt` (установщик, zip, APK и их `.sha256`).
 
+Для Telegram у релизной сборки должна быть собственная пара приложения: передайте
+`VGD_TELEGRAM_API_ID` и `VGD_TELEGRAM_API_HASH` как переменные окружения при сборке Rust.
+Личная пара пользователя имеет приоритет; в сборке без встроенной пары её нужно указать в настройках Telegram.
+
+Вручную запущенный workflow **Build release artifacts** собирает и сохраняет файлы без
+публикации GitHub Release. Добавьте обе переменные Telegram в Actions Secrets. Для подписанного APK
+также нужны `VGD_ANDROID_KEYSTORE_BASE64` (тот же keystore, что у предыдущего релиза, в Base64),
+`VGD_ANDROID_STORE_PASSWORD`, `VGD_ANDROID_KEY_ALIAS` и `VGD_ANDROID_KEY_PASSWORD`.
+
 ### Как обновляется ПК
 
 - при запуске окна (и в фоне, в трее) — проверка, если включено «проверять обновления автоматически»

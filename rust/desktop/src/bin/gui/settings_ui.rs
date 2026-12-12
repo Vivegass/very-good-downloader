@@ -69,8 +69,28 @@ pub(crate) struct SettingsUi {
     slsk_edit: bool,
     extension_jump_pending: bool,
     /// QR пары с телефоном: (URI `vgd://pair?d=…` для QR, когда создан — ctx.time)
-    lan_qr: Option<(String, f64)>,
+    lan_qr: Option<LanPairingQr>,
+    lan_qr_pending: Option<std::sync::mpsc::Receiver<LanPairingQr>>,
     telegram: TelegramUi,
+}
+
+struct LanPairingQr {
+    ips: Vec<String>,
+    code: String,
+    uri: String,
+    created: std::time::Instant,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl LanPairingQr {
+    fn show(&mut self, ui: &mut egui::Ui, side: f32) {
+        if self.texture.is_none() {
+            self.texture = qr_texture(ui.ctx(), "phone-bridge-qr", &self.uri);
+        }
+        if let Some(texture) = &self.texture {
+            ui.image((texture.id(), Vec2::splat(side)));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -90,8 +110,15 @@ struct TelegramUi {
     archive_connected: bool,
     bot_configured: bool,
     qr: Option<(String, std::time::Instant)>,
-    next_poll: Option<std::time::Instant>,
+    qr_texture: Option<egui::TextureHandle>,
+    qr_updates: Option<TelegramQrUpdates>,
     receiver: Option<std::sync::mpsc::Receiver<TelegramResult>>,
+    busy_label: Option<&'static str>,
+}
+
+struct TelegramQrUpdates {
+    _watch: vgd::telegram_dl::TelegramQrWatch,
+    receiver: std::sync::mpsc::Receiver<TelegramResult>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -106,7 +133,7 @@ enum TelegramPhase {
 enum TelegramResult {
     CodeSent,
     Auth(vgd::telegram_dl::TelegramAuthState),
-    Qr(vgd::telegram_dl::TelegramQrChallenge),
+    Qr(vgd::telegram_dl::TelegramQrChallenge, TelegramQrUpdates),
     Poll(vgd::telegram_dl::TelegramQrPoll),
     Status(vgd::telegram_dl::TelegramAccountStatus),
     Archive(bool),
@@ -120,6 +147,7 @@ impl TelegramUi {
     fn start(&mut self, ctx: &egui::Context, job: impl FnOnce(&vgd::telegram_dl::TelegramFacade) -> TelegramResult + Send + 'static) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.receiver = Some(rx);
+        self.busy_label = Some(tr("операция telegram… подождите", "working with telegram… please wait"));
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = match vgd::telegram_dl::TelegramFacade::new_in(&vgd::accounts::telegram_dir()) {
@@ -132,18 +160,32 @@ impl TelegramUi {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        let result = self.receiver.as_ref().and_then(|rx| rx.try_recv().ok());
+        let response = self.receiver.as_ref().map(|rx| rx.try_recv());
+        let result = match response {
+            Some(Ok(result)) => {
+                self.receiver = None;
+                self.busy_label = None;
+                Some(result)
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.receiver = None;
+                self.busy_label = None;
+                Some(TelegramResult::Error(vgd::telegram_dl::TelegramError::Unavailable))
+            }
+            _ => self.qr_updates.as_ref().and_then(|updates| updates.receiver.try_recv().ok()),
+        };
         if let Some(result) = result {
-            self.receiver = None;
             let was_signed_in = self.phase == TelegramPhase::SignedIn;
             match result {
                 TelegramResult::CodeSent => { self.phase = TelegramPhase::Code; self.status = tr("код отправлен", "code sent").into(); }
                 TelegramResult::Auth(state) => self.auth(state),
-                TelegramResult::Qr(qr) => self.set_qr(qr),
+                TelegramResult::Qr(qr, updates) => {
+                    self.set_qr(qr);
+                    self.qr_updates = Some(updates);
+                }
                 TelegramResult::Poll(poll) => match poll {
                     vgd::telegram_dl::TelegramQrPoll::Pending { refreshed } => {
                         if let Some(qr) = refreshed { self.set_qr(qr); }
-                        self.next_poll = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                     }
                     vgd::telegram_dl::TelegramQrPoll::PasswordRequired => self.auth(vgd::telegram_dl::TelegramAuthState::PasswordRequired),
                     vgd::telegram_dl::TelegramQrPoll::SignedIn => self.auth(vgd::telegram_dl::TelegramAuthState::SignedIn),
@@ -179,8 +221,11 @@ impl TelegramUi {
                 }
                 TelegramResult::Error(error) => {
                     self.status = error.to_string().to_lowercase();
-                    self.qr = None;
-                    self.next_poll = None;
+                    self.stop_qr();
+                    if error == vgd::telegram_dl::TelegramError::Configuration {
+                        self.phase = TelegramPhase::Phone;
+                        self.credentials_open = true;
+                    }
                     self.auth_active = self.phase != TelegramPhase::Phone;
                 }
             }
@@ -188,31 +233,59 @@ impl TelegramUi {
                 self.start(ctx, Self::check_status);
             }
         }
-        if self.receiver.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        } else if let Some(next) = self.next_poll {
-            if std::time::Instant::now() >= next {
-                self.next_poll = None;
-                self.start(ctx, |f| match f.poll_qr() { Ok(v) => TelegramResult::Poll(v), Err(e) => TelegramResult::Error(e) });
+        if let Some((_, expiry)) = &self.qr {
+            let remaining = expiry.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                self.qr = None;
+                self.qr_texture = None;
             } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                ctx.request_repaint_after(remaining);
             }
-        }
-        if self.qr.as_ref().is_some_and(|(_, expiry)| std::time::Instant::now() >= *expiry) {
-            self.qr = None;
         }
     }
 
     fn set_qr(&mut self, qr: vgd::telegram_dl::TelegramQrChallenge) {
+        if self.qr.as_ref().is_none_or(|(url, _)| url != &qr.url) {
+            self.qr_texture = None;
+        }
         self.qr = Some((qr.url, std::time::Instant::now() + std::time::Duration::from_secs(qr.expires_in_seconds)));
-        self.next_poll = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    }
+
+    fn stop_qr(&mut self) {
+        self.qr_updates = None;
+        self.qr = None;
+        self.qr_texture = None;
+    }
+
+    fn show_qr(&mut self, ui: &mut egui::Ui, side: f32) {
+        if self.qr_texture.is_none() {
+            self.qr_texture = self.qr.as_ref()
+                .and_then(|(url, _)| qr_texture(ui.ctx(), "telegram-login-qr", url));
+        }
+        if let Some(texture) = &self.qr_texture {
+            ui.image((texture.id(), Vec2::splat(side)));
+        } else {
+            ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+        }
     }
 
     fn start_qr(&mut self, ctx: &egui::Context) {
         self.auth_active = true;
+        self.credentials_open = false;
         self.status.clear();
-        self.start(ctx, |f| match f.start_qr() {
-            Ok(qr) => TelegramResult::Qr(qr),
+        let repaint = ctx.clone();
+        self.start(ctx, move |f| match f.cancel_qr().and_then(|_| f.start_qr()) {
+            Ok(qr) => {
+                let (tx, receiver) = std::sync::mpsc::channel();
+                let watch = f.watch_qr(move |result| {
+                    let event = match result {
+                        Ok(poll) => TelegramResult::Poll(poll),
+                        Err(error) => TelegramResult::Error(error),
+                    };
+                    if tx.send(event).is_ok() { repaint.request_repaint(); }
+                });
+                TelegramResult::Qr(qr, TelegramQrUpdates { _watch: watch, receiver })
+            }
             Err(error) => TelegramResult::Error(error),
         });
     }
@@ -225,8 +298,7 @@ impl TelegramUi {
     }
 
     fn auth(&mut self, state: vgd::telegram_dl::TelegramAuthState) {
-        self.qr = None;
-        self.next_poll = None;
+        self.stop_qr();
         self.phase = match state {
             vgd::telegram_dl::TelegramAuthState::Pending => TelegramPhase::Code,
             vgd::telegram_dl::TelegramAuthState::PasswordRequired => TelegramPhase::Password,
@@ -244,8 +316,7 @@ impl TelegramUi {
 
     fn cancel(&mut self, ctx: &egui::Context) {
         self.receiver = None;
-        self.qr = None;
-        self.next_poll = None;
+        self.stop_qr();
         self.code.clear();
         self.password.clear();
         self.phase = TelegramPhase::Phone;
@@ -1669,11 +1740,14 @@ impl App {
                     tr("как телефон подписывает этот компьютер", "how this computer appears on your phone"),
                     None,
                     |ui| {
-                        ui.add(
+                        let name = ui.add(
                             egui::TextEdit::singleline(&mut self.s.lan_device_name)
-                                .hint_text(vgd::lan::device_name())
+                                .hint_text(vgd::lan::default_device_name())
                                 .desired_width(160.0),
                         );
+                        if name.lost_focus() {
+                            self.settings_ui.lan_qr = None;
+                        }
                         if small_button(tr("по умолчанию", "use default")).show(ui).clicked()
                             && !self.s.lan_device_name.is_empty()
                         {
@@ -1686,42 +1760,9 @@ impl App {
         });
     }
 
-    /// QR пары: свежий одноразовый код, матрица egui Painter'ом (тихая зона, палитра), без PNG.
+    /// QR пары: свежий одноразовый код и одна текстура на время жизни кода.
     /// В QR — URI `vgd://pair?d=…`: системная камера телефона откроет его как deep link.
     fn ui_lan_qr(&mut self, ui: &mut egui::Ui) {
-        let now = ui.input(|i| i.time);
-        let ttl = vgd::lan::PAIR_TTL_SECS as f64;
-        // Код протух — новый (и с ним же пересчитываются адреса).
-        if self
-            .settings_ui
-            .lan_qr
-            .as_ref()
-            .is_none_or(|(_, at)| now - *at >= ttl - 5.0)
-        {
-            let ips = vgd::lan::lan_ips();
-            let code = ipc::new_pair_code();
-            let uri = vgd::lan::qr_uri(&ips, &code);
-            self.settings_ui.lan_qr = Some((uri, now));
-        }
-        let (uri, at) = self
-            .settings_ui
-            .lan_qr
-            .as_ref()
-            .map(|(j, at)| (j.clone(), *at))
-            .unwrap_or_default();
-        let left = (ttl - (now - at)).max(0.0);
-        // Для списка адресов и кнопки «копировать код» URI разворачивается обратно в JSON.
-        let payload = vgd::lan::qr_json_from_uri(&uri).unwrap_or_default();
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
-        let ips: Vec<String> = value["ips"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|i| i.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-
         // Заголовок настройки остаётся стандартным и регистрирует строку в поиске.
         indexed_row(
             ui,
@@ -1733,6 +1774,43 @@ impl App {
             )),
             |_| {},
         );
+        if SET_INDEX.with(|index| index.borrow().is_some()) {
+            return;
+        }
+
+        let pending = self.settings_ui.lan_qr_pending.as_ref().map(|rx| rx.try_recv());
+        match pending {
+            Some(Ok(qr)) => {
+                self.settings_ui.lan_qr = Some(qr);
+                self.settings_ui.lan_qr_pending = None;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.settings_ui.lan_qr_pending = None;
+            }
+            _ => {}
+        }
+        let ttl = std::time::Duration::from_secs(vgd::lan::PAIR_TTL_SECS as u64);
+        if self.settings_ui.lan_qr.as_ref().is_some_and(|qr| qr.created.elapsed() >= ttl) {
+            self.settings_ui.lan_qr = None;
+        }
+        if self.settings_ui.lan_qr.is_none() && self.settings_ui.lan_qr_pending.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ui.ctx().clone();
+            self.settings_ui.lan_qr_pending = Some(rx);
+            std::thread::spawn(move || {
+                let ips = vgd::lan::lan_ips();
+                let code = ipc::new_pair_code();
+                let uri = vgd::lan::qr_uri(&ips, &code);
+                let _ = tx.send(LanPairingQr {
+                    ips, code, uri, created: std::time::Instant::now(), texture: None,
+                });
+                ctx.request_repaint();
+            });
+        }
+        let Some(qr) = self.settings_ui.lan_qr.as_mut() else { return; };
+        let left = ttl.saturating_sub(qr.created.elapsed());
+        ui.ctx().request_repaint_after(left.min(std::time::Duration::from_secs(1)));
+        let ips = &qr.ips;
 
         // QR живёт в отдельном контейнере с реальной высотой, а не в
         // стандартной однострочной SettingRow.
@@ -1758,7 +1836,7 @@ impl App {
         } else {
             inner_w
         };
-        let left_text = (left as u64).to_string();
+        let left_text = left.as_secs().saturating_add(1).to_string();
         let timer_text = vgd::i18n::trf(
             "код ещё {left} с — потом сам сменится",
             "code expires in {left} s — then refreshes automatically",
@@ -1797,7 +1875,7 @@ impl App {
             ));
             left_ui.add_space(spacing.xs);
         } else {
-            for ip in &ips {
+            for ip in ips {
                 left_ui.label(ui_kit::text(
                     format!("{}:{}", ip, vgd::lan::PORT),
                     ui_kit::TextRole::Body,
@@ -1806,14 +1884,11 @@ impl App {
             }
         }
         left_ui.add_space(spacing.sm);
-        if small_button(tr("новый код", "new code")).show(&mut left_ui).clicked() {
-            self.settings_ui.lan_qr = None;
-        }
+        let refresh = small_button(tr("новый код", "new code")).show(&mut left_ui).clicked();
         left_ui.add_space(spacing.xs);
         if small_button(tr("копировать код", "copy code")).show(&mut left_ui).clicked() {
             if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                let _ =
-                    clipboard.set_text(value["one_time_code"].as_str().unwrap_or("").to_string());
+                let _ = clipboard.set_text(qr.code.clone());
             }
         }
 
@@ -1828,9 +1903,13 @@ impl App {
                     .layout(Layout::top_down(Align::Min)),
             );
             qr_ui.spacing_mut().item_spacing.y = 0.0;
-            lan_qr_painter(&mut qr_ui, &uri, qr_w);
+            qr.show(&mut qr_ui, qr_w);
             qr_ui.add_space(spacing.xs);
             qr_ui.label(ui_kit::caption(timer_text, ui_kit::CaptionTone::Muted));
+        }
+        if refresh {
+            self.settings_ui.lan_qr = None;
+            ui.ctx().request_repaint();
         }
     }
 
@@ -2675,8 +2754,9 @@ fn telegram_settings(ui: &mut egui::Ui, s: &mut Settings, state: &mut TelegramUi
                 }
             }
         });
-    if state.login_open && !signed_in && !indexing {
-        telegram_login_panel(ui, s, state);
+    let panel_visible = state.login_open && !signed_in && !indexing;
+    if panel_visible {
+        ui.indent("telegram-login", |ui| telegram_login_panel(ui, s, state));
     }
     ui_kit::SettingCard::divider(ui);
     telegram_row(ui, tr("режим поиска", "search mode"),
@@ -2734,13 +2814,14 @@ fn telegram_settings(ui: &mut egui::Ui, s: &mut Settings, state: &mut TelegramUi
                     Ok(result) => TelegramResult::Bot(result),
                     Err(error) => TelegramResult::Error(error),
                 });
+                state.busy_label = Some(tr("жду ответ deezload и проверяю flac…", "waiting for deezload and checking flac…"));
             }
             if small_button(tr("открыть", "open")).show(ui).clicked() {
                 vgd::appinfo::open_url("tg://resolve?domain=deezload2bot");
             }
         });
-    if !state.status.is_empty() {
-        ui.label(ui_kit::caption(&state.status, ui_kit::CaptionTone::Muted));
+    if !panel_visible {
+        telegram_work_label(ui, state);
     }
 }
 
@@ -2749,17 +2830,14 @@ fn telegram_login_panel(ui: &mut egui::Ui, s: &mut Settings, state: &mut Telegra
     let qr_side = dens(110.0).min(ui.available_width());
     ui.horizontal_top(|ui| {
         if state.phase == TelegramPhase::Phone {
-            if let Some((url, _)) = &state.qr {
-                paint_qr(ui, url, qr_side, (Color32::WHITE, Color32::BLACK));
-            } else {
-                ui.allocate_exact_size(Vec2::splat(qr_side), Sense::hover());
-            }
+            state.show_qr(ui, qr_side);
         }
         ui.vertical(|ui| {
+            let (password_label, password_hint) = vgd::i18n::telegram_cloud_password_labels();
             let (field, label, action) = match state.phase {
                 TelegramPhase::Phone => (&mut state.phone, tr("телефон", "phone"), tr("получить код", "send code")),
                 TelegramPhase::Code => (&mut state.code, tr("код", "code"), tr("подтвердить", "confirm")),
-                TelegramPhase::Password => (&mut state.password, tr("пароль 2fa", "2fa password"), tr("подтвердить", "confirm")),
+                TelegramPhase::Password => (&mut state.password, password_label, tr("подтвердить", "confirm")),
                 TelegramPhase::SignedIn => return,
             };
             if state.phase == TelegramPhase::Phone {
@@ -2768,14 +2846,16 @@ fn telegram_login_panel(ui: &mut egui::Ui, s: &mut Settings, state: &mut Telegra
             ui.label(ui_kit::caption(label, ui_kit::CaptionTone::Muted));
             ui.add(egui::TextEdit::singleline(field).password(state.phase != TelegramPhase::Phone)
                 .desired_width(dens(145.0).min(ui.available_width())));
+            if state.phase == TelegramPhase::Password {
+                ui.label(ui_kit::caption(password_hint, ui_kit::CaptionTone::Muted));
+            }
             if small_button(action).enabled(!busy && !field.trim().is_empty()).show(ui).clicked() {
                 let value = field.clone();
                 let phone = state.phase == TelegramPhase::Phone;
                 let password = state.phase == TelegramPhase::Password;
                 if !phone { field.clear(); }
                 state.auth_active = true;
-                state.qr = None;
-                state.next_poll = None;
+                state.stop_qr();
                 state.start(ui.ctx(), move |f| {
                     if phone {
                         return match f.cancel_qr().and_then(|_| f.request_phone_code(value.trim().into())) {
@@ -2788,27 +2868,73 @@ fn telegram_login_panel(ui: &mut egui::Ui, s: &mut Settings, state: &mut Telegra
                         Err(error) => TelegramResult::Error(error),
                     }
                 });
+                if password {
+                    state.busy_label = Some(tr("проверяю облачный пароль… подождите", "checking the cloud password… please wait"));
+                }
             }
             if state.auth_active && small_button(tr("отмена", "cancel")).show(ui).clicked() {
                 state.cancel(ui.ctx());
             }
         });
     });
-    if small_button(tr("свои api ключи", "personal api credentials")).show(ui).clicked() {
-        state.credentials_open = !state.credentials_open;
-    }
-    if state.credentials_open {
-        ui.label(ui_kit::caption(tr("необязательные ключи с my.telegram.org хранятся локально", "optional credentials from my.telegram.org are stored locally"), ui_kit::CaptionTone::Muted));
-        if ui.add(egui::TextEdit::singleline(&mut state.api_id).password(true).hint_text("api_id").desired_width(dens(145.0))).changed() {
-            s.telegram_api_id = state.api_id.trim().parse::<i32>().ok().filter(|id| *id > 0);
+    if state.phase != TelegramPhase::Password {
+        ui.horizontal_wrapped(|ui| {
+            if small_button(tr("свои api ключи", "personal api credentials")).show(ui).clicked() {
+                state.credentials_open = !state.credentials_open;
+            }
+            if s.telegram_api_id.is_some_and(|id| id > 0) && !s.telegram_api_hash.trim().is_empty() {
+                ui_kit::StatusBadge::ok(tr("свои ключи заданы", "personal credentials set")).show(ui);
+            }
+        });
+        if state.credentials_open {
+            ui.label(ui_kit::caption(tr("если в сборке нет ключей, укажите свои с my.telegram.org — они хранятся локально", "if the build has no api credentials, enter your own from my.telegram.org — they are stored locally"), ui_kit::CaptionTone::Muted));
+            if ui.add(egui::TextEdit::singleline(&mut state.api_id).password(true).hint_text("api_id").desired_width(dens(145.0))).changed() {
+                s.telegram_api_id = state.api_id.trim().parse::<i32>().ok().filter(|id| *id > 0);
+            }
+            ui.add(egui::TextEdit::singleline(&mut s.telegram_api_hash).password(true).hint_text("api_hash").desired_width(dens(145.0)));
         }
-        ui.add(egui::TextEdit::singleline(&mut s.telegram_api_hash).password(true).hint_text("api_hash").desired_width(dens(145.0)));
+    }
+    telegram_work_label(ui, state);
+}
+
+fn telegram_work_label(ui: &mut egui::Ui, state: &TelegramUi) {
+    let message = match state.busy_label {
+        Some(label) => label,
+        None => state.status.as_str(),
+    };
+    if !message.is_empty() {
+        ui.label(ui_kit::caption(message, ui_kit::CaptionTone::Muted));
     }
 }
 
 #[cfg(test)]
 mod telegram_ui_tests {
     use super::*;
+
+    #[test]
+    fn telegram_ui_phone_bridge_qr_uploads_once() {
+        let ctx = egui::Context::default();
+        let mut qr = LanPairingQr {
+            ips: vec!["192.0.2.1".into()],
+            code: "fixture".into(),
+            uri: "vgd://pair?d=fixture".into(),
+            created: std::time::Instant::now(),
+            texture: None,
+        };
+        let mut render = || ctx.run_pass(egui::RawInput::default(), &mut |ctx: &egui::Context| {
+            let mut ui = egui::Ui::new(ctx.clone(), egui::Id::unique("cached-bridge-qr"), egui::UiBuilder::new());
+            qr.show(&mut ui, 168.0);
+        });
+        let mut first = render();
+        let mut second = render();
+        let texture = qr.texture.as_ref().unwrap().id();
+        let uploaded = first.textures_delta.set.iter().any(|(id, _)| *id == texture);
+        let reuploaded = second.textures_delta.set.iter().any(|(id, _)| *id == texture);
+        first.textures_delta.clear();
+        second.textures_delta.clear();
+        assert!(uploaded);
+        assert!(!reuploaded);
+    }
 
     fn render(ctx: &egui::Context, state: &mut TelegramUi, settings: &mut Settings, indexing: bool) -> (Vec<egui::Rect>, Vec<(String, String, String, String)>) {
         TELEGRAM_ROWS.with(|rows| rows.borrow_mut().clear());
@@ -2851,6 +2977,9 @@ mod telegram_ui_tests {
                 assert!(pair[0].bottom() <= pair[1].top(), "overlapping rows: {pair:?}");
             }
         }
+        let texture_id = state.qr_texture.as_ref().expect("QR texture").id();
+        render(&ctx, &mut state, &mut settings, false);
+        assert_eq!(state.qr_texture.as_ref().map(egui::TextureHandle::id), Some(texture_id));
         state.auth(vgd::telegram_dl::TelegramAuthState::SignedIn);
         state.account = Some("long_telegram_username_123456789".into());
         state.archive_connected = true;
@@ -2878,7 +3007,8 @@ mod telegram_ui_tests {
         assert!(state.qr.is_none());
         state.auth(vgd::telegram_dl::TelegramAuthState::PasswordRequired);
         assert!(state.phase == TelegramPhase::Password);
-        assert!(state.next_poll.is_none());
+        assert!(state.qr_updates.is_none());
+        assert!(state.qr_texture.is_none());
         state.auth(vgd::telegram_dl::TelegramAuthState::SignedIn);
         assert!(state.phase == TelegramPhase::SignedIn);
     }
@@ -2886,39 +3016,17 @@ mod telegram_ui_tests {
 
 // ---------- QR пары с телефоном ----------
 
-/// Матрица QR на egui Painter: тихая зона 4 модуля, палитра темы. Без PNG и сети.
-/// `payload` — URI `vgd://pair?d=…` (системная камера откроет его приложением).
-fn lan_qr_painter(ui: &mut egui::Ui, payload: &str, side: f32) {
-    paint_qr(ui, payload, side, (pal().window, pal().text));
-}
-
-fn paint_qr(ui: &mut egui::Ui, payload: &str, side: f32, (background, foreground): (Color32, Color32)) {
-    let Ok(code) = qrcode::QrCode::new(payload.as_bytes()) else {
-        ui.label(ui_kit::caption(
-            tr("не удалось построить qr", "couldn't generate QR code"),
-            ui_kit::CaptionTone::Muted,
-        ));
-        return;
-    };
+/// Один пиксель на модуль, плюс тихая зона; egui масштабирует без сглаживания.
+fn qr_texture(ctx: &egui::Context, name: &str, payload: &str) -> Option<egui::TextureHandle> {
+    let code = qrcode::QrCode::new(payload.as_bytes()).ok()?;
     let quiet = 4usize;
-    let modules = code.width() + quiet * 2;
-    let module = side / modules as f32;
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, background);
-    for (i, c) in code.to_colors().into_iter().enumerate() {
-        if c != qrcode::Color::Dark {
-            continue;
+    let width = code.width() + quiet * 2;
+    let mut pixels = vec![Color32::WHITE; width * width];
+    for (i, color) in code.to_colors().into_iter().enumerate() {
+        if color == qrcode::Color::Dark {
+            let (x, y) = (i % code.width() + quiet, i / code.width() + quiet);
+            pixels[y * width + x] = Color32::BLACK;
         }
-        let x = (i % code.width()) as f32 + quiet as f32;
-        let y = (i / code.width()) as f32 + quiet as f32;
-        painter.rect_filled(
-            egui::Rect::from_min_size(
-                rect.min + Vec2::new(x * module, y * module),
-                Vec2::splat(module * 1.02), // лёгкое перекрытие — без белых щелей
-            ),
-            0.0,
-            foreground,
-        );
     }
+    Some(ctx.load_texture(name, egui::ColorImage::new([width, width], pixels), egui::TextureOptions::NEAREST))
 }

@@ -48,7 +48,6 @@ pub(crate) enum AuthError {
     NoPendingLogin,
     Rpc,
     Session,
-    Configuration,
 }
 
 impl std::fmt::Display for AuthError {
@@ -61,7 +60,6 @@ impl std::fmt::Display for AuthError {
                 Self::NoPendingLogin => "нет ожидающего входа в Telegram",
                 Self::Rpc => "ошибка запроса Telegram",
                 Self::Session => "ошибка хранилища сессии Telegram",
-                Self::Configuration => "не настроены учётные данные Telegram API",
             },
             match self {
                 Self::Cancelled => "Telegram login cancelled",
@@ -70,7 +68,6 @@ impl std::fmt::Display for AuthError {
                 Self::NoPendingLogin => "there is no pending Telegram login",
                 Self::Rpc => "Telegram request failed",
                 Self::Session => "Telegram session storage failed",
-                Self::Configuration => "Telegram API credentials are not configured",
             },
         ))
     }
@@ -237,29 +234,42 @@ impl<B: AuthBackend> AuthFlow<B> {
     }
 }
 
-/// Build credentials from explicit input, or from deployment-time build options.
+/// Credentials are selected as a pair; an incomplete override never mixes two apps.
 pub(crate) struct AuthCredentials {
     pub(crate) api_id: i32,
     pub(crate) api_hash: String,
 }
 
 impl AuthCredentials {
-    pub(crate) fn new(api_id: i32, api_hash: impl Into<String>) -> Self {
-        Self {
-            api_id,
-            api_hash: api_hash.into(),
-        }
+    pub(crate) fn for_settings(settings: &crate::settings::Settings) -> Option<Self> {
+        Self::select(
+            settings,
+            option_env!("VGD_TELEGRAM_API_ID"),
+            option_env!("VGD_TELEGRAM_API_HASH"),
+        )
     }
 
-    pub(crate) fn configured() -> Result<Self, AuthError> {
-        let api_id = option_env!("VGD_TELEGRAM_API_ID")
-            .and_then(|value| value.parse::<i32>().ok())
-            .ok_or(AuthError::Configuration)?;
-        let api_hash = option_env!("VGD_TELEGRAM_API_HASH")
-            .filter(|value| !value.is_empty())
-            .ok_or(AuthError::Configuration)?
-            .to_owned();
-        Ok(Self { api_id, api_hash })
+    fn select(
+        settings: &crate::settings::Settings,
+        build_id: Option<&str>,
+        build_hash: Option<&str>,
+    ) -> Option<Self> {
+        let personal = (settings.telegram_api_id, Some(settings.telegram_api_hash.as_str()));
+        let build = (build_id.and_then(|id| id.trim().parse().ok()), build_hash);
+        let (api_id, api_hash) = [personal, build]
+            .into_iter()
+            .find_map(|(id, hash)| {
+                id.filter(|value| *value > 0)
+                    .zip(hash.map(str::trim).filter(|value| !value.is_empty()))
+            })?;
+        Some(Self { api_id, api_hash: api_hash.to_owned() })
+    }
+}
+
+impl AuthFlow<GrammersAuthBackend> {
+    pub(crate) fn uses_credentials(&self, credentials: &AuthCredentials) -> bool {
+        self.backend.transport.api_id() == credentials.api_id
+            && self.backend.api_hash == credentials.api_hash
     }
 }
 
@@ -677,6 +687,31 @@ async fn export_qr_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_auth_credentials_are_selected_as_a_pair() {
+        let mut settings = crate::settings::Settings {
+            telegram_api_id: Some(123),
+            telegram_api_hash: " personal ".into(),
+            ..Default::default()
+        };
+        let personal = AuthCredentials::select(&settings, Some(" 456 "), Some(" build ")).unwrap();
+        assert_eq!((personal.api_id, personal.api_hash.as_str()), (123, "personal"));
+
+        settings.telegram_api_hash.clear();
+        let build = AuthCredentials::select(&settings, Some(" 456 "), Some(" build ")).unwrap();
+        assert_eq!((build.api_id, build.api_hash.as_str()), (456, "build"));
+
+        for (id, hash) in [
+            (None, None),
+            (Some("0"), Some("build")),
+            (Some("456"), None),
+            (None, Some("build")),
+            (Some("456"), Some(" ")),
+        ] {
+            assert!(AuthCredentials::select(&settings, id, hash).is_none());
+        }
+    }
     use std::{collections::VecDeque, future::ready};
 
     struct Fake {
