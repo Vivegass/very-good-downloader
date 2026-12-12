@@ -62,12 +62,13 @@ class CoreBindingTest {
         val idle = CountDownLatch(1)
         var last: JobInfo? = null
         val logs = mutableListOf<String>()
-        val core = Core(object : QueueListener {
+        val listener = object : QueueListener {
             override fun onJobs(jobs: List<JobInfo>) {}
             override fun onLog(line: String) { synchronized(logs) { logs += line } }
             override fun onFinished(job: JobInfo) { last = job; finished.countDown() }
             override fun onIdle(active: Boolean) { if (!active) idle.countDown() }
-        })
+        }
+        val core = Core(listener)
         val id = core.add("https://www.youtube.com/watch?v=jNQXAC9IVRw", false)
         assertTrue("загрузка не закончилась за 90 с", finished.await(90, TimeUnit.SECONDS))
         assertNotNull(last)
@@ -87,8 +88,12 @@ class CoreBindingTest {
         assertEquals("1:30", opts.getString("from"))
         assertTrue(opts.getBoolean("split_tracks"))
         core.pause(id2)
-        // незаконченное сохраняется на случай, если Android закроет процесс
-        assertTrue(File(tmp, "data/android_queue.json").isFile)
+        // Новая очередь восстанавливает незаконченный трек из SQLite на паузе.
+        Core(listener).use { restored ->
+            val saved = restored.jobs().single { it.url == j2.url }
+            assertEquals(JobState.PAUSED, saved.state)
+            assertEquals("1:30", JSONObject(saved.optsJson).getString("from"))
+        }
 
         // категории раскладки
         val t = io.github.vivegass.vgd.core.topics()
