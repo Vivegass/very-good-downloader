@@ -682,14 +682,25 @@ fn unique_peer_from_updates(updates: &Updates) -> Option<CachedPeer> {
 pub(crate) struct GrammersPeerBackend {
     transport: TelegramTransport,
     cancel: CancellationToken,
+    attempt_deadline: Option<OperationDeadline>,
 }
 
 impl GrammersPeerBackend {
     pub(crate) fn new(transport: TelegramTransport, cancel: CancellationToken) -> Self {
-        Self { transport, cancel }
+        Self { transport, cancel, attempt_deadline: None }
+    }
+
+    pub(crate) fn with_deadline(mut self, deadline: OperationDeadline) -> Self {
+        self.attempt_deadline = Some(deadline);
+        self
     }
 
     fn deadline(&self) -> Result<OperationDeadline, PeerError> {
+        if let Some(deadline) = &self.attempt_deadline {
+            let deadline = deadline.capped(Duration::from_secs(30));
+            deadline.ensure_active().map_err(PeerError::from)?;
+            return Ok(deadline);
+        }
         TelegramTransport::capture_deadline(self.cancel.clone(), None).map_err(PeerError::from)
     }
 }

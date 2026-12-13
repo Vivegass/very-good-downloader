@@ -3048,7 +3048,8 @@ pub(crate) fn matches_ex(
             return false;
         }
     }
-    let hay = normalize(&format!("{cand_artist} {cand_title}"));
+    // A guest credit in the artist tag must not trim the following title.
+    let hay = format!("{} {}", normalize(cand_artist), normalize(cand_title));
     let title = normalize(&want.title);
     let words: Vec<&str> = title.split_whitespace().collect();
     if words.is_empty() {

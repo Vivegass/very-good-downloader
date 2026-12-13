@@ -51,7 +51,11 @@ fn account_request_times() -> &'static Mutex<HashMap<i64, tokio::time::Instant>>
 
 /// Pace request sends across both setup and search exchanges for one account.
 /// The caller must hold `account_exchange_lock` while invoking this helper.
-async fn pace_request_send(account_id: i64, cancel: &CancellationToken) -> Result<(), BotError> {
+async fn pace_request_send(
+    account_id: i64,
+    cancel: &CancellationToken,
+    deadline: Option<&OperationDeadline>,
+) -> Result<(), BotError> {
     let wait = {
         let times = account_request_times().lock().await;
         let now = tokio::time::Instant::now();
@@ -63,6 +67,15 @@ async fn pace_request_send(account_id: i64, cancel: &CancellationToken) -> Resul
     if wait.is_zero() {
         if cancel.is_cancelled() {
             return Err(BotError::Cancelled);
+        }
+    } else if let Some(deadline) = deadline {
+        let remaining = deadline.remaining().map_err(BotError::from)?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(BotError::Cancelled),
+            result = tokio::time::timeout(remaining, tokio::time::sleep(wait)) => {
+                result.map_err(|_| BotError::Timeout)?;
+            }
         }
     } else {
         tokio::select! {
@@ -138,6 +151,22 @@ pub(crate) async fn account_exchange_lock(
     account_id: i64,
     cancel: &CancellationToken,
 ) -> Result<OwnedMutexGuard<()>, BotError> {
+    account_exchange_lock_inner(account_id, cancel, None).await
+}
+
+async fn account_exchange_lock_until(
+    account_id: i64,
+    cancel: &CancellationToken,
+    deadline: &OperationDeadline,
+) -> Result<OwnedMutexGuard<()>, BotError> {
+    account_exchange_lock_inner(account_id, cancel, Some(deadline)).await
+}
+
+async fn account_exchange_lock_inner(
+    account_id: i64,
+    cancel: &CancellationToken,
+    deadline: Option<&OperationDeadline>,
+) -> Result<OwnedMutexGuard<()>, BotError> {
     let lock = {
         let mut locks = account_locks().lock().await;
         locks
@@ -145,11 +174,22 @@ pub(crate) async fn account_exchange_lock(
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     };
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(BotError::Cancelled),
-        guard = tokio::time::timeout(EXCHANGE_LOCK_TIMEOUT, lock.lock_owned()) => {
-            guard.map_err(|_| BotError::Timeout)
+    if let Some(deadline) = deadline {
+        let remaining = deadline.remaining().map_err(BotError::from)?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(BotError::Cancelled),
+            guard = tokio::time::timeout(remaining, lock.lock_owned()) => {
+                guard.map_err(|_| BotError::Timeout)
+            }
+        }
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(BotError::Cancelled),
+            guard = tokio::time::timeout(EXCHANGE_LOCK_TIMEOUT, lock.lock_owned()) => {
+                guard.map_err(|_| BotError::Timeout)
+            }
         }
     }
 }
@@ -160,6 +200,8 @@ pub(crate) type BotFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BotErro
 pub(crate) enum BotError {
     Cancelled,
     Timeout,
+    ConnectionLost,
+    FloodWait { seconds: u32 },
     Cache,
     Rpc { name: String },
     Unavailable,
@@ -175,6 +217,14 @@ impl std::fmt::Display for BotError {
             Self::Timeout => f.write_str(crate::i18n::tr(
                 "бот telegram не ответил вовремя",
                 "telegram bot request timed out",
+            )),
+            Self::ConnectionLost => f.write_str(crate::i18n::tr(
+                "соединение с ботом telegram потеряно",
+                "telegram bot connection lost",
+            )),
+            Self::FloodWait { seconds } => f.write_str(&crate::tr_format!(
+                "telegram просит подождать {seconds} с",
+                "telegram asks to wait {seconds}s"
             )),
             Self::Cache => f.write_str(crate::i18n::tr(
                 "ошибка кэша бота telegram",
@@ -199,6 +249,8 @@ impl From<TelegramTransportError> for BotError {
         match error {
             TelegramTransportError::Cancelled => Self::Cancelled,
             TelegramTransportError::Timeout => Self::Timeout,
+            TelegramTransportError::ConnectionLost => Self::ConnectionLost,
+            TelegramTransportError::FloodWait { seconds } => Self::FloodWait { seconds },
             TelegramTransportError::Rpc { name, .. } => Self::Rpc { name },
             _ => Self::Unavailable,
         }
@@ -321,6 +373,35 @@ pub(crate) async fn request_track(
     force: bool,
     cancel: CancellationToken,
 ) -> BotTrackOutcome {
+    let deadline = match TelegramTransport::capture_deadline(cancel.clone(), None) {
+        Ok(deadline) => deadline,
+        Err(error) => return BotTrackOutcome::Error(error.into()),
+    };
+    request_track_until(
+        backend,
+        db,
+        account_id,
+        now_seconds,
+        track,
+        channel_definitive_empty,
+        force,
+        cancel,
+        deadline,
+    )
+    .await
+}
+
+pub(crate) async fn request_track_until(
+    backend: &dyn BotBackend,
+    db: &Db,
+    account_id: i64,
+    now_seconds: i64,
+    track: &Track,
+    channel_definitive_empty: bool,
+    force: bool,
+    cancel: CancellationToken,
+    deadline: OperationDeadline,
+) -> BotTrackOutcome {
     let gate_session = account_id.to_string();
     if crate::pool_breaker::telegram_bot_gate_is_open(account_id, &gate_session) {
         return user_action_outcome();
@@ -335,7 +416,11 @@ pub(crate) async fn request_track(
     match cache::load_bot_flac_configured(db, account_id, now_seconds) {
         Ok(Some(true)) => {}
         Ok(_) => {
-            match configure_bot(backend, db, account_id, now_seconds, false, cancel.clone()).await {
+            match configure_bot_inner(
+                backend, db, account_id, now_seconds, false, cancel.clone(), Some(&deadline),
+            )
+            .await
+            {
                 BotSetupOutcome::Configured { .. } | BotSetupOutcome::AlreadyConfigured => {}
                 BotSetupOutcome::UserActionRequired => return user_action_outcome(),
                 BotSetupOutcome::Error(error) => return BotTrackOutcome::Error(error),
@@ -348,14 +433,14 @@ pub(crate) async fn request_track(
     }
     let mut track_url = canonical_track_url(track);
     if track_url.is_none() {
-        match resolve_deezer_isrc(db, track, now_seconds, cancel.clone()).await {
+        match resolve_deezer_isrc(db, track, now_seconds, &cancel, &deadline).await {
             Ok(Some(id)) => track_url = Some(format!("https://www.deezer.com/track/{id}")),
             Ok(None) => {}
             Err(error) => return BotTrackOutcome::Error(error),
         }
     }
     let (inferred_url, catalog_incomplete) = if track_url.is_none() {
-        match resolve_deezer_search(backend, track, &cancel).await {
+        match resolve_deezer_search(backend, track, &cancel, &deadline).await {
             Ok(CatalogSearch::Found(id)) => {
                 (Some(format!("https://www.deezer.com/track/{id}")), false)
             }
@@ -366,7 +451,7 @@ pub(crate) async fn request_track(
     } else {
         (None, false)
     };
-    let _exchange = match account_exchange_lock(account_id, &cancel).await {
+    let _exchange = match account_exchange_lock_until(account_id, &cancel, &deadline).await {
         Ok(guard) => guard,
         Err(error) => return BotTrackOutcome::Error(error),
     };
@@ -423,6 +508,7 @@ pub(crate) async fn request_track(
             &peer,
             url,
             &cancel,
+            &deadline,
         )
         .await
     };
@@ -459,13 +545,14 @@ async fn exchange_track(
     peer: &CachedPeer,
     track_url: Option<&str>,
     cancel: &CancellationToken,
+    deadline: &OperationDeadline,
 ) -> BotTrackOutcome {
     let CachedPeer::User { id: bot_id, .. } = *peer else {
         return BotTrackOutcome::Error(BotError::Unavailable);
     };
     let input_peer = peer.input_peer();
     let (boundary, expected_document) = if let Some(url) = track_url {
-        if let Err(error) = pace_request_send(account_id, cancel).await {
+        if let Err(error) = pace_request_send(account_id, cancel, Some(deadline)).await {
             return BotTrackOutcome::Error(error);
         }
         match backend.send_track_link(&input_peer, url).await {
@@ -511,7 +598,7 @@ async fn exchange_track(
         else {
             return BotTrackOutcome::Error(BotError::Unavailable);
         };
-        if let Err(error) = pace_request_send(account_id, cancel).await {
+        if let Err(error) = pace_request_send(account_id, cancel, Some(deadline)).await {
             return BotTrackOutcome::Error(error);
         }
         let results = match backend
@@ -554,7 +641,7 @@ async fn exchange_track(
             };
         };
 
-        if let Err(error) = pace_request_send(account_id, cancel).await {
+        if let Err(error) = pace_request_send(account_id, cancel, Some(deadline)).await {
             return BotTrackOutcome::Error(error);
         }
         match backend
@@ -613,10 +700,16 @@ async fn exchange_track(
             }
         }
         if check + 1 < MAX_TRACK_REPLY_CHECKS {
+            let remaining = match deadline.remaining() {
+                Ok(remaining) => remaining,
+                Err(error) => return BotTrackOutcome::Error(error.into()),
+            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return BotTrackOutcome::Error(BotError::Cancelled),
-                _ = tokio::time::sleep(TRACK_REPLY_PAUSE) => {}
+                result = tokio::time::timeout(remaining, tokio::time::sleep(TRACK_REPLY_PAUSE)) => {
+                    if result.is_err() { return BotTrackOutcome::Error(BotError::Timeout); }
+                }
             }
         }
     }
@@ -708,6 +801,7 @@ async fn resolve_deezer_search(
     backend: &dyn BotBackend,
     track: &Track,
     cancel: &CancellationToken,
+    deadline: &OperationDeadline,
 ) -> Result<CatalogSearch, BotError> {
     let artist = track.artist.trim();
     let title = track.title.trim();
@@ -722,6 +816,7 @@ async fn resolve_deezer_search(
     // Deezer's fielded query can omit catalog hits that the plain query returns.
     let mut incomplete = false;
     for query in [exact, format!("{artist} {title}")] {
+        deadline.ensure_active().map_err(BotError::from)?;
         let reply = backend.search_deezer(&query, cancel).await?;
         let Some(rows) = reply.as_ref().and_then(|value| value["data"].as_array()) else {
             incomplete = true;
@@ -744,6 +839,7 @@ async fn deezer_metadata(
     url: String,
     timeout: u64,
     cancel: &CancellationToken,
+    deadline: Option<&OperationDeadline>,
 ) -> Result<Option<Value>, BotError> {
     if cancel.is_cancelled() {
         return Err(BotError::Cancelled);
@@ -760,11 +856,24 @@ async fn deezer_metadata(
             .then(|| serde_json::from_slice(&response.body).ok())
             .flatten()
     });
+    let timeout = Duration::from_secs(timeout);
+    let timeout = if let Some(deadline) = deadline {
+        timeout.min(deadline.remaining().map_err(BotError::from)?)
+    } else {
+        timeout
+    };
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(BotError::Cancelled),
-        result = tokio::time::timeout(Duration::from_secs(timeout + 1), request) => {
-            Ok(result.ok().and_then(Result::ok).flatten())
+        result = tokio::time::timeout(timeout, request) => {
+            match result {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(_)) => Ok(None),
+                Err(_) if deadline.is_some_and(|deadline| deadline.remaining().is_err()) => {
+                    Err(BotError::Timeout)
+                }
+                Err(_) => Ok(None),
+            }
         }
     }
 }
@@ -773,7 +882,8 @@ async fn resolve_deezer_isrc(
     db: &Db,
     track: &Track,
     now_seconds: i64,
-    cancel: CancellationToken,
+    cancel: &CancellationToken,
+    deadline: &OperationDeadline,
 ) -> Result<Option<i64>, BotError> {
     let Some(isrc) = track.isrc.as_deref().and_then(cache::normalize_isrc) else {
         return Ok(None);
@@ -784,7 +894,7 @@ async fn resolve_deezer_isrc(
         return Ok(Some(id));
     }
     let url = format!("https://api.deezer.com/track/isrc:{isrc}");
-    let id = deezer_metadata(url, 8, &cancel)
+    let id = deezer_metadata(url, 8, cancel, Some(deadline))
         .await?
         .and_then(|json| json["id"].as_i64())
         .filter(|id| *id > 0);
@@ -804,11 +914,27 @@ pub(crate) async fn configure_bot(
     force: bool,
     cancel: CancellationToken,
 ) -> BotSetupOutcome {
+    configure_bot_inner(backend, db, account_id, now_seconds, force, cancel, None).await
+}
+
+async fn configure_bot_inner(
+    backend: &dyn BotBackend,
+    db: &Db,
+    account_id: i64,
+    now_seconds: i64,
+    force: bool,
+    cancel: CancellationToken,
+    deadline: Option<&OperationDeadline>,
+) -> BotSetupOutcome {
     let gate_session = account_id.to_string();
     if crate::pool_breaker::telegram_bot_gate_is_open(account_id, &gate_session) {
         return BotSetupOutcome::UserActionRequired;
     }
-    let _exchange = match account_exchange_lock(account_id, &cancel).await {
+    let lock = match deadline {
+        Some(deadline) => account_exchange_lock_until(account_id, &cancel, deadline).await,
+        None => account_exchange_lock(account_id, &cancel).await,
+    };
+    let _exchange = match lock {
         Ok(guard) => guard,
         Err(error) => return BotSetupOutcome::Error(error),
     };
@@ -862,7 +988,7 @@ pub(crate) async fn configure_bot(
     };
     let input_peer = peer.input_peer();
 
-    if let Err(error) = pace_request_send(account_id, &cancel).await {
+    if let Err(error) = pace_request_send(account_id, &cancel, None).await {
         return BotSetupOutcome::Error(error);
     }
     let command_boundary = match backend.send_settings(&input_peer).await {
@@ -1003,15 +1129,29 @@ pub(crate) fn flac_button(text: &str, data: &[u8]) -> Option<FlacButton> {
 pub(crate) struct GrammersBotBackend {
     transport: TelegramTransport,
     cancel: CancellationToken,
+    deadline: Option<OperationDeadline>,
 }
 
 impl GrammersBotBackend {
     pub(crate) fn new(transport: TelegramTransport, cancel: CancellationToken) -> Self {
-        Self { transport, cancel }
+        Self { transport, cancel, deadline: None }
+    }
+
+    pub(crate) fn new_with_deadline(
+        transport: TelegramTransport,
+        cancel: CancellationToken,
+        deadline: OperationDeadline,
+    ) -> Self {
+        Self { transport, cancel, deadline: Some(deadline) }
     }
 
     fn deadline(&self) -> Result<OperationDeadline, BotError> {
-        TelegramTransport::capture_deadline(self.cancel.clone(), None).map_err(BotError::from)
+        if let Some(deadline) = &self.deadline {
+            deadline.ensure_active().map_err(BotError::from)?;
+            Ok(deadline.clone())
+        } else {
+            TelegramTransport::capture_deadline(self.cancel.clone(), None).map_err(BotError::from)
+        }
     }
 }
 
@@ -1025,7 +1165,7 @@ impl BotBackend for GrammersBotBackend {
             "https://api.deezer.com/search?q={}&limit=15",
             crate::music::qenc(query)
         );
-        Box::pin(deezer_metadata(url, 4, cancel))
+        Box::pin(deezer_metadata(url, 4, cancel, self.deadline.as_ref()))
     }
 
     fn resolve_bot<'a>(&'a self, username: &'a str) -> BotFuture<'a, CachedPeer> {
@@ -1408,9 +1548,14 @@ fn parse_settings_markup(markup: &ReplyMarkup) -> (Option<FlacButton>, Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as StdMutex;
+    use grammers_tl_types::enums::DocumentAttribute;
+    use std::sync::{
+        Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     struct FakeBot {
+        skip_first_history_read: AtomicBool,
         replies: StdMutex<Vec<BotReply>>,
         clicked: StdMutex<Vec<Vec<u8>>>,
         muted_archived: StdMutex<usize>,
@@ -1465,6 +1610,9 @@ mod tests {
             edited_message: Option<i32>,
         ) -> BotFuture<'a, Vec<BotReply>> {
             Box::pin(async move {
+                if self.skip_first_history_read.swap(false, Ordering::Relaxed) {
+                    return Ok(Vec::new());
+                }
                 let clicks = self.clicked.lock().unwrap().len();
                 if let Some(reply) = clicks.checked_sub(1).and_then(|i| self.after_click.get(i)) {
                     if edited_message.is_some() {
@@ -1753,6 +1901,17 @@ mod tests {
         account_request_times().lock().await.remove(&772);
         assert!(!cancel.is_cancelled());
 
+        let account_id = 770;
+        account_request_times().lock().await.remove(&account_id);
+        pace_request_send(account_id, &cancel, None).await.unwrap();
+        let sent_at = tokio::time::Instant::now();
+        pace_request_send(account_id, &cancel, None).await.unwrap();
+        assert!(
+            tokio::time::Instant::now().duration_since(sent_at) >= REQUEST_SEND_INTERVAL,
+            "bot sends must be paced by the full 3.5 seconds"
+        );
+        account_request_times().lock().await.remove(&account_id);
+
         let db = db();
         let account_id = 781;
         cache::store_bot_flac_configured(&db, account_id, true, 1000).unwrap();
@@ -1841,6 +2000,117 @@ mod tests {
             BotTrackOutcome::Candidate(_),
         ));
         assert_eq!(*bot.inline_sent.lock().unwrap(), vec!["flac-result"]);
+        account_request_times().lock().await.remove(&account_id);
+    }
+
+    #[tokio::test]
+    async fn telegram_bot_account_queue_bounds_expired_and_cancelled_waiters() {
+        let account_id = 769;
+        let head = account_exchange_lock(account_id, &CancellationToken::new())
+            .await
+            .unwrap();
+        let first = tokio::spawn({
+            let cancel = CancellationToken::new();
+            async move {
+                let deadline = TelegramTransport::capture_deadline(
+                    cancel.clone(),
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap();
+                account_exchange_lock_until(account_id, &cancel, &deadline).await
+            }
+        });
+        let expired = tokio::spawn({
+            let cancel = CancellationToken::new();
+            async move {
+                let deadline = TelegramTransport::capture_deadline(
+                    cancel.clone(),
+                    Some(Duration::from_millis(35)),
+                )
+                .unwrap();
+                account_exchange_lock_until(account_id, &cancel, &deadline).await
+            }
+        });
+        let cancelled_token = CancellationToken::new();
+        let cancelled = tokio::spawn({
+            let cancel = cancelled_token.clone();
+            async move {
+                let deadline = TelegramTransport::capture_deadline(
+                    cancel.clone(),
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap();
+                account_exchange_lock_until(account_id, &cancel, &deadline).await
+            }
+        });
+        let fourth = tokio::spawn({
+            let cancel = CancellationToken::new();
+            async move {
+                let deadline = TelegramTransport::capture_deadline(
+                    cancel.clone(),
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap();
+                account_exchange_lock_until(account_id, &cancel, &deadline).await
+            }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        cancelled_token.cancel();
+        drop(head);
+
+        assert!(first.await.unwrap().is_ok());
+        assert_eq!(expired.await.unwrap().err(), Some(BotError::Timeout));
+        assert_eq!(cancelled.await.unwrap().err(), Some(BotError::Cancelled));
+        assert!(fourth.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn telegram_bot_four_queued_requests_receive_their_own_files() {
+        let db = db();
+        let account_id = 765;
+        cache::store_bot_flac_configured(&db, account_id, true, 1000).unwrap();
+        let jobs: Vec<_> = ["Prelude", "Overture", "Interlude", "Finale"]
+            .into_iter()
+            .zip(701..)
+            .map(|(title, document_id)| {
+                let mut document = flac_document();
+                document.id = document_id;
+                for attr in &mut document.attributes {
+                    match attr {
+                        DocumentAttribute::Filename(attr) => {
+                            attr.file_name = format!("{title}.flac");
+                        }
+                        DocumentAttribute::Audio(attr) => attr.title = Some(title.into()),
+                        _ => {}
+                    }
+                }
+                let backend = fake(BotReply { document: Some(document), ..reply(11, false) }, None);
+                backend.skip_first_history_read.store(true, Ordering::Relaxed);
+                let track = Track {
+                    key: format!("deezer:{document_id}"),
+                    artist: "The Artist".into(),
+                    title: title.into(),
+                    ..Default::default()
+                };
+                (backend, track, document_id)
+            })
+            .collect();
+        let start = tokio::time::Instant::now();
+        let results = futures::future::join_all(jobs.iter().map(|(backend, track, _)| {
+            let cancel = CancellationToken::new();
+            let deadline = OperationDeadline::capture(cancel.clone(), Some(Duration::from_secs(60)))
+                .unwrap();
+            request_track_until(backend, &db, account_id, 1000, track, false, false, cancel, deadline)
+        }))
+        .await;
+        for ((_, track, document_id), outcome) in jobs.iter().zip(results) {
+            let BotTrackOutcome::Candidate(sourced) = outcome else {
+                panic!("{}: {outcome:?}", track.title);
+            };
+            assert_eq!(sourced.candidate.document_id, *document_id);
+        }
+        assert!(start.elapsed() >= 3 * REQUEST_SEND_INTERVAL);
         account_request_times().lock().await.remove(&account_id);
     }
 
@@ -1950,6 +2220,7 @@ mod tests {
 
     fn fake(initial: BotReply, after_click: Option<BotReply>) -> FakeBot {
         FakeBot {
+            skip_first_history_read: AtomicBool::new(false),
             replies: StdMutex::new(vec![initial.clone()]),
             clicked: StdMutex::new(Vec::new()),
             muted_archived: StdMutex::new(0),

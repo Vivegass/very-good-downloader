@@ -31,6 +31,8 @@ static PART_ID: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum DownloadError {
     Cancelled,
     Timeout,
+    ConnectionLost,
+    FloodWait { seconds: u32 },
     Transport,
     Rpc(String),
     InvalidResponse,
@@ -43,6 +45,8 @@ impl From<TelegramTransportError> for DownloadError {
         match error {
             TelegramTransportError::Cancelled => Self::Cancelled,
             TelegramTransportError::Timeout => Self::Timeout,
+            TelegramTransportError::ConnectionLost => Self::ConnectionLost,
+            TelegramTransportError::FloodWait { seconds } => Self::FloodWait { seconds },
             TelegramTransportError::Rpc { name, .. } => Self::Rpc(name),
             _ => Self::Transport,
         }
@@ -58,11 +62,37 @@ pub(crate) trait FileBackend: Send + Sync {
         deadline: OperationDeadline,
     ) -> DownloadFuture<'a, Vec<u8>>;
 
+    fn reconnect<'a>(
+        &'a self,
+        deadline: OperationDeadline,
+    ) -> DownloadFuture<'a, ()>;
+
     fn refresh<'a>(
         &'a self,
         sourced: &'a SourcedCandidate,
         deadline: OperationDeadline,
     ) -> DownloadFuture<'a, TgCandidate>;
+}
+
+async fn get_chunk_with_retry(
+    backend: &dyn FileBackend,
+    candidate: &TgCandidate,
+    offset: u64,
+    limit: usize,
+    deadline: OperationDeadline,
+) -> Result<Vec<u8>, DownloadError> {
+    match backend
+        .get_chunk(candidate, offset, limit, deadline.clone())
+        .await
+    {
+        Err(DownloadError::ConnectionLost) => {
+            backend.reconnect(deadline.clone()).await?;
+            backend
+                .get_chunk(candidate, offset, limit, deadline)
+                .await
+        }
+        result => result,
+    }
 }
 
 type DownloadFuture<'a, T> =
@@ -80,7 +110,7 @@ pub(crate) async fn probe_flac_candidates(
         return qualities;
     }
 
-    let backend = GrammersFileBackend { transport };
+    let backend = GrammersFileBackend::new(transport);
     let mut probes = stream::iter(
         candidates
             .iter()
@@ -159,7 +189,7 @@ pub(crate) async fn download_candidate(
     directory: &Path,
     deadline: OperationDeadline,
 ) -> Result<PathBuf, DownloadError> {
-    let backend = GrammersFileBackend { transport };
+    let backend = GrammersFileBackend::new(transport);
     download_with_backend(&backend, sourced, directory, deadline).await
 }
 
@@ -194,9 +224,14 @@ async fn download_with_backend(
             let deadline = deadline.clone();
             async move {
                 let expected = (size - offset).min(CHUNK_SIZE);
-                let bytes = backend
-                    .get_chunk(candidate, offset as u64, CHUNK_SIZE, deadline)
-                    .await?;
+                let bytes = get_chunk_with_retry(
+                    backend,
+                    candidate,
+                    offset as u64,
+                    CHUNK_SIZE,
+                    deadline,
+                )
+                .await?;
                 if bytes.len() != expected {
                     return Err(DownloadError::InvalidResponse);
                 }
@@ -338,6 +373,23 @@ fn safe_stem(name: &str) -> String {
 
 struct GrammersFileBackend<'a> {
     transport: &'a TelegramTransport,
+    replacement: tokio::sync::RwLock<Option<TelegramTransport>>,
+}
+
+impl<'a> GrammersFileBackend<'a> {
+    fn new(transport: &'a TelegramTransport) -> Self {
+        Self {
+            transport,
+            replacement: tokio::sync::RwLock::new(None),
+        }
+    }
+
+    async fn reconnect(&self, deadline: OperationDeadline) -> Result<(), DownloadError> {
+        let mut replacement = self.replacement.write().await;
+        let transport = replacement.as_ref().unwrap_or(self.transport);
+        *replacement = Some(transport.reconnect(deadline).await?);
+        Ok(())
+    }
 }
 
 impl FileBackend for GrammersFileBackend<'_> {
@@ -368,9 +420,10 @@ impl FileBackend for GrammersFileBackend<'_> {
             let mut dc = candidate.dc_id;
             let mut migrations = 0;
             let mut auth_attempted = None;
+            let replacement = self.replacement.read().await;
+            let transport = replacement.as_ref().unwrap_or(self.transport);
             loop {
-                match self
-                    .transport
+                match transport
                     .invoke_in_dc(dc, &request, deadline.clone())
                     .await
                 {
@@ -389,15 +442,22 @@ impl FileBackend for GrammersFileBackend<'_> {
                     Err(TelegramTransportError::Rpc { name, .. })
                         if name == "AUTH_KEY_UNREGISTERED"
                             && auth_attempted != Some(dc)
-                            && dc != self.transport.home_dc_id()? =>
+                            && dc != transport.home_dc_id()? =>
                     {
-                        self.transport.authorize_file_dc(dc, deadline.clone()).await?;
+                        transport.authorize_file_dc(dc, deadline.clone()).await?;
                         auth_attempted = Some(dc);
                     }
                     Err(error) => return Err(error.into()),
                 }
             }
         })
+    }
+
+    fn reconnect<'a>(
+        &'a self,
+        deadline: OperationDeadline,
+    ) -> DownloadFuture<'a, ()> {
+        Box::pin(async move { GrammersFileBackend::reconnect(self, deadline).await })
     }
 
     fn refresh<'a>(
@@ -410,6 +470,8 @@ impl FileBackend for GrammersFileBackend<'_> {
                 id: sourced.candidate.message_id,
             }
             .into();
+            let replacement = self.replacement.read().await;
+            let transport = replacement.as_ref().unwrap_or(self.transport);
             let result = match &sourced.source_peer {
                 InputPeer::Channel(channel) => {
                     let request = functions::channels::GetMessages {
@@ -420,11 +482,11 @@ impl FileBackend for GrammersFileBackend<'_> {
                         .into(),
                         id: vec![id],
                     };
-                    self.transport.invoke(&request, deadline).await?
+                    transport.invoke(&request, deadline).await?
                 }
                 _ => {
                     let request = functions::messages::GetMessages { id: vec![id] };
-                    self.transport.invoke(&request, deadline).await?
+                    transport.invoke(&request, deadline).await?
                 }
             };
             let messages = match result {
@@ -463,7 +525,7 @@ mod tests {
     use super::*;
     use std::{
         sync::{
-            atomic::{AtomicBool, Ordering as AtomicOrdering},
+            atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
             Mutex,
         },
         time::Duration,
@@ -474,8 +536,11 @@ mod tests {
         bytes: Vec<u8>,
         refresh_to: Option<TgCandidate>,
         calls: Mutex<Vec<(u64, usize)>>,
+        attempts: Mutex<Vec<(u64, usize)>>,
         cancel: Option<CancellationToken>,
         stale_once: AtomicBool,
+        reset_offset: Option<u64>,
+        resets_remaining: AtomicUsize,
     }
 
     impl FileBackend for Fake {
@@ -497,6 +562,19 @@ mod tests {
                 if offset == 0 && !self.stale_once.swap(true, AtomicOrdering::SeqCst) {
                     return Err(DownloadError::Rpc("FILE_REFERENCE_EXPIRED".into()));
                 }
+                self.attempts.lock().unwrap().push((offset, limit));
+                if self.reset_offset == Some(offset)
+                    && self
+                        .resets_remaining
+                        .try_update(
+                            AtomicOrdering::SeqCst,
+                            AtomicOrdering::SeqCst,
+                            |remaining| remaining.checked_sub(1),
+                        )
+                        .is_ok()
+                {
+                    return Err(DownloadError::ConnectionLost);
+                }
                 tokio::time::sleep(Duration::from_millis(
                     4u64.saturating_sub(offset as u64 / CHUNK_SIZE as u64),
                 ))
@@ -505,6 +583,12 @@ mod tests {
                 let start = offset as usize;
                 Ok(self.bytes[start..(start + limit).min(self.bytes.len())].to_vec())
             })
+        }
+        fn reconnect<'a>(
+            &'a self,
+            _d: OperationDeadline,
+        ) -> DownloadFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
         }
         fn refresh<'a>(
             &'a self,
@@ -567,8 +651,11 @@ mod tests {
             bytes,
             refresh_to: Some(refreshed),
             calls: Mutex::new(Vec::new()),
+            attempts: Mutex::new(Vec::new()),
             cancel: None,
             stale_once: AtomicBool::new(false),
+            reset_offset: None,
+            resets_remaining: AtomicUsize::new(0),
         };
         let quality = probe_flac(&fake, &src, deadline(CancellationToken::new()))
             .await
@@ -589,8 +676,11 @@ mod tests {
             bytes: bytes.clone(),
             refresh_to: None,
             calls: Mutex::new(Vec::new()),
+            attempts: Mutex::new(Vec::new()),
             cancel: None,
             stale_once: AtomicBool::new(true),
+            reset_offset: None,
+            resets_remaining: AtomicUsize::new(0),
         };
         let output = download_with_backend(&fake, &src, &dir, deadline(CancellationToken::new()))
             .await
@@ -615,8 +705,11 @@ mod tests {
             bytes: bytes.clone(),
             refresh_to: Some(refreshed),
             calls: Mutex::new(Vec::new()),
+            attempts: Mutex::new(Vec::new()),
             cancel: None,
             stale_once: AtomicBool::new(false),
+            reset_offset: None,
+            resets_remaining: AtomicUsize::new(0),
         };
         let output = download_with_backend(&fake, &src, &dir, deadline(CancellationToken::new()))
             .await
@@ -624,6 +717,66 @@ mod tests {
         assert_eq!(fs::read(&output).unwrap(), bytes);
         assert_eq!(output.extension().and_then(|e| e.to_str()), Some("flac"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn telegram_download_connection_reset_retries_once_after_committed_batch() {
+        let dir = temp();
+        let src = sourced(CHUNK_SIZE * 5);
+        let bytes: Vec<u8> = (0..src.candidate.size as usize)
+            .map(|n| (n % 239) as u8)
+            .collect();
+        let fake = Fake {
+            bytes: bytes.clone(),
+            refresh_to: None,
+            calls: Mutex::new(Vec::new()),
+            attempts: Mutex::new(Vec::new()),
+            cancel: None,
+            stale_once: AtomicBool::new(true),
+            reset_offset: Some((CHUNK_SIZE * 4) as u64),
+            resets_remaining: AtomicUsize::new(1),
+        };
+        let output = download_with_backend(&fake, &src, &dir, deadline(CancellationToken::new()))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        let calls = fake.attempts.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(offset, _)| *offset == (CHUNK_SIZE * 4) as u64)
+                .count(),
+            2
+        );
+        assert_eq!(
+            calls.iter().filter(|(offset, _)| *offset < (CHUNK_SIZE * 4) as u64).count(),
+            4,
+            "previously committed chunks must not be fetched again"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn telegram_download_persistent_connection_reset_fails_and_removes_part() {
+        let dir = temp();
+        let src = sourced(CHUNK_SIZE);
+        let fake = Fake {
+            bytes: vec![7; src.candidate.size as usize],
+            refresh_to: None,
+            calls: Mutex::new(Vec::new()),
+            attempts: Mutex::new(Vec::new()),
+            cancel: None,
+            stale_once: AtomicBool::new(true),
+            reset_offset: Some(0),
+            resets_remaining: AtomicUsize::new(2),
+        };
+        assert!(matches!(
+            download_with_backend(&fake, &src, &dir, deadline(CancellationToken::new())).await,
+            Err(DownloadError::ConnectionLost)
+        ));
+        assert_eq!(fake.attempts.lock().unwrap().len(), 2);
+        assert!(fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_none()));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -635,8 +788,11 @@ mod tests {
             bytes: vec![1; src.candidate.size as usize],
             refresh_to: None,
             calls: Mutex::new(Vec::new()),
+            attempts: Mutex::new(Vec::new()),
             cancel: Some(cancel.clone()),
             stale_once: AtomicBool::new(true),
+            reset_offset: None,
+            resets_remaining: AtomicUsize::new(0),
         };
         let captured = deadline(cancel.clone());
         cancel.cancel();

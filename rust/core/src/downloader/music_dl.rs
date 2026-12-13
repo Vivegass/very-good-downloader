@@ -1510,7 +1510,7 @@ impl Downloader {
             bot::{self, BotTrackOutcome, GrammersBotBackend},
             download,
             peers::{GrammersPeerBackend, PeerResolver, TokioPacing},
-            search::{self, GrammersSearchBackend},
+            search::{self, GrammersSearchBackend, SearchError},
             transport::{OperationDeadline, TelegramTransport},
         };
         use std::sync::Arc;
@@ -1548,9 +1548,10 @@ impl Downloader {
         );
         let (watch_token, cancel_handle) = (token.clone(), self.cancel.clone());
         let watcher = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + budget;
             while !watch_token.is_cancelled() {
-                if cancel_handle.is_cancelled() || std::time::Instant::now() >= deadline {
+                // The absolute OperationDeadline reports Timeout. This watcher
+                // mirrors only caller cancellation, preserving Cancelled vs Timeout.
+                if cancel_handle.is_cancelled() {
                     watch_token.cancel();
                     return;
                 }
@@ -1566,33 +1567,26 @@ impl Downloader {
             )
             .await
             .map_err(|e| DlError::Failed(e.to_string()))?;
-            let peer_transport = TelegramTransport::open(
-                &data_dir,
-                &settings,
-                api_id,
-                deadline.clone(),
-            )
-            .await
-            .map_err(|e| DlError::Failed(e.to_string()))?;
-            let peer_backend = Arc::new(GrammersPeerBackend::new(peer_transport, token.clone()));
-            let resolver = PeerResolver::new(
-                peer_backend.clone(),
-                Arc::new(TokioPacing),
-                token.clone(),
-            );
-            let search_transport = TelegramTransport::open(
-                &data_dir,
-                &settings,
-                api_id,
-                deadline.clone(),
-            )
-            .await
-            .map_err(|e| DlError::Failed(e.to_string()))?;
-            let search_backend =
-                Arc::new(GrammersSearchBackend::new(search_transport, token.clone()));
             let outcome = if settings.telegram_channels_enabled {
                 self.p.message = tr("ищу в каналах telegram…", "searching telegram channels…").into();
                 self.emit();
+                let peer_transport = TelegramTransport::open(
+                    &data_dir, &settings, api_id, deadline.clone(),
+                )
+                .await
+                .map_err(|e| DlError::Failed(e.to_string()))?;
+                let peer_backend = GrammersPeerBackend::new(peer_transport, token.clone())
+                    .with_deadline(deadline.clone());
+                let resolver = PeerResolver::new(
+                    Arc::new(peer_backend), Arc::new(TokioPacing), token.clone(),
+                );
+                let search_transport = TelegramTransport::open(
+                    &data_dir, &settings, api_id, deadline.clone(),
+                )
+                .await
+                .map_err(|e| DlError::Failed(e.to_string()))?;
+                let search_backend =
+                    Arc::new(GrammersSearchBackend::new(search_transport, deadline.clone()));
                 search::search_music(
                     search_backend,
                     &resolver,
@@ -1609,9 +1603,23 @@ impl Downloader {
             } else {
                 search::SearchOutcome::default()
             };
+            self.check_cancel()?;
+            let track = want.display();
+            for failure in &outcome.failures {
+                if failure.reason != SearchError::Cancelled {
+                    let source = telegram_source_label(&failure.peer_key);
+                    let reason = telegram_search_error(&failure.reason);
+                    self.log(tr_format!(
+                        "«{track}» — {source}: ошибка поиска ({reason}).",
+                        "«{track}» — {source}: search failed ({reason})."
+                    ));
+                }
+            }
             let mut best: Option<(_, Got, _)> = None;
             let mut files = TmpFiles::default();
             let mut verified = 0;
+            let had_candidates = !outcome.candidates.is_empty();
+            let mut channel_transfer_failed = false;
             let headers = download::probe_flac_candidates(
                 &transport,
                 &outcome.candidates,
@@ -1632,7 +1640,7 @@ impl Downloader {
             candidates.sort_by_key(|(ceiling, _)| std::cmp::Reverse(*ceiling));
             for (ceiling, sourced) in candidates {
                 self.check_cancel()?;
-                if token.is_cancelled() {
+                if deadline.ensure_active().is_err() {
                     break;
                 }
                 // Verification can only lower declared FLAC quality. Never
@@ -1642,6 +1650,7 @@ impl Downloader {
                 }) {
                     continue;
                 }
+                let source = telegram_source_label(&sourced.source_peer_key);
                 let path = match download::download_candidate(
                     &transport,
                     &sourced,
@@ -1660,10 +1669,11 @@ impl Downloader {
                         continue;
                     }
                     Err(error) => {
+                        channel_transfer_failed = true;
+                        let reason = telegram_download_error(&error);
                         self.log(tr_format!(
-                            "Telegram: кандидат не скачался ({}) — проверяю следующий.",
-                            "Telegram candidate download failed ({}) — trying the next one.",
-                            format!("{error:?}")
+                            "«{track}» — {source}: кандидат не скачался ({reason}).",
+                            "«{track}» — {source}: candidate download failed ({reason})."
                         ));
                         continue;
                     }
@@ -1674,7 +1684,7 @@ impl Downloader {
                 let codec_ok = telegram_candidate_codec_ok(ext, &probe.audio_codec);
                 let got = Got {
                     path: path.clone(),
-                    from: tr("Telegram", "Telegram").into(),
+                    from: source.clone(),
                     url: format!(
                         "telegram://{}/{}/{}",
                         sourced.source_peer_key,
@@ -1682,23 +1692,24 @@ impl Downloader {
                         sourced.candidate.document_id
                     ),
                 };
-                if !codec_ok
-                    || !self.check_source_spectrum(
-                        &path,
-                        &want,
-                        "Telegram",
-                        ledger,
-                        "telegram",
-                        hires,
-                    )
-                {
+                if !codec_ok {
+                    self.log(tr_format!(
+                        "«{track}» — {source}: кандидат отклонён (кодек).",
+                        "«{track}» — {source}: candidate rejected (codec)."
+                    ));
                     files.discard(&path);
                     continue;
                 }
-                if let Err(reason) = self.sample_check(sample, &want, &path, "Telegram") {
+                if !self.check_source_spectrum(
+                    &path, &want, &source, ledger, "telegram", hires,
+                ) {
+                    files.discard(&path);
+                    continue;
+                }
+                if let Err(reason) = self.sample_check(sample, &want, &path, &source) {
                     self.log(tr_format!(
-                        "Telegram: звук кандидата не совпал ({reason}) — проверяю следующий.",
-                        "Telegram candidate audio did not match ({reason}) — trying the next one."
+                        "«{track}» — {source}: звук кандидата не совпал ({reason}).",
+                        "«{track}» — {source}: candidate audio did not match ({reason})."
                     ));
                     files.discard(&path);
                     continue;
@@ -1729,17 +1740,18 @@ impl Downloader {
                 let converted = self.wav_to_flac(&got.path)?;
                 files.release(&converted);
                 got.path = converted;
-                if let Some(quality) = quality {
-                    let quality = crate::media::hires_quality_text(&quality);
-                    self.log(tr_format!(
-                        "telegram: выбран вариант {quality} ({})",
-                        "telegram: selected {quality} ({})",
-                        got.url
-                    ));
-                }
+                self.log(telegram_selected(&track, &got, quality.as_ref()));
                 return Ok(got);
             }
-            if !hires && settings.telegram_bot_enabled {
+            if let Err(error) = deadline.ensure_active() {
+                return fail(error.to_string());
+            }
+            if settings.telegram_bot_enabled {
+                let source = telegram_source_label("bot");
+                self.log(tr_format!(
+                    "«{track}» — {source}: запрашиваю flac.",
+                    "«{track}» — {source}: requesting flac."
+                ));
                 self.p.message = tr("жду flac от deezload…", "waiting for flac from deezload…").into();
                 self.emit();
                 let bot_transport = TelegramTransport::open(
@@ -1750,7 +1762,7 @@ impl Downloader {
                 )
                 .await
                 .map_err(|e| DlError::Failed(e.to_string()))?;
-                let backend = GrammersBotBackend::new(
+                let backend = GrammersBotBackend::new_with_deadline(
                     TelegramTransport::open(
                         &data_dir,
                         &settings,
@@ -1760,12 +1772,13 @@ impl Downloader {
                     .await
                     .map_err(|e| DlError::Failed(e.to_string()))?,
                     token.clone(),
+                    deadline.clone(),
                 );
                 let mut bot_track = want.clone();
                 if let Some(key) = source_ledger::recording_key(&bot_track) {
                     bot_track.key = key;
                 }
-                match bot::request_track(
+                match bot::request_track_until(
                     &backend,
                     database,
                     account_id,
@@ -1774,6 +1787,7 @@ impl Downloader {
                     settings.telegram_channels_enabled && outcome.definitive_empty,
                     effective_force,
                     token.clone(),
+                    deadline.clone(),
                 )
                 .await
                 {
@@ -1785,32 +1799,49 @@ impl Downloader {
                             deadline.clone(),
                         )
                         .await
-                        .map_err(|e| DlError::Failed(format!("{e:?}")))?;
+                        .map_err(|error| {
+                            if self.cancel.is_cancelled() {
+                                return DlError::Cancelled(String::new());
+                            }
+                            let reason = telegram_download_error(&error);
+                            DlError::Failed(tr_format!(
+                                "«{track}» — {source}: файл не скачался ({reason}).",
+                                "«{track}» — {source}: file download failed ({reason})."
+                            ))
+                        })?;
+                        files.track(&path);
+                        self.check_cancel()?;
                         let probe = crate::media::probe(&path);
                         if !telegram_candidate_codec_ok(
                             &sourced.candidate.extension,
                             &probe.audio_codec,
                         ) {
-                            let _ = std::fs::remove_file(path);
-                            return Err(DlError::Failed(tr("Telegram bot отдал lossy-аудио", "Telegram bot returned lossy audio").into()));
+                            return fail(tr_format!(
+                                "«{track}» — {source}: кандидат отклонён (кодек).",
+                                "«{track}» — {source}: candidate rejected (codec)."
+                            ));
                         }
                         let got = Got {
                             path,
-                            from: tr("Telegram", "Telegram").into(),
+                            from: source.clone(),
                             url: format!("telegram://bot/{}/{}", sourced.candidate.message_id, sourced.candidate.document_id),
                         };
-                        if !self.check_source_spectrum(&got.path, &want, "Telegram", ledger, "telegram", false) {
-                            let _ = std::fs::remove_file(got.path);
-                            return Err(DlError::Failed(tr("фейковый lossless-кандидат", "fake lossless candidate").into()));
+                        if !self.check_source_spectrum(&got.path, &want, &source, ledger, "telegram", hires) {
+                            return fail(tr_format!(
+                                "«{track}» — {source}: кандидат отклонён (спектр).",
+                                "«{track}» — {source}: candidate rejected (spectrum)."
+                            ));
                         }
-                        if let Err(reason) =
-                            self.sample_check(sample, &want, &got.path, "Telegram")
-                        {
-                            let _ = std::fs::remove_file(&got.path);
-                            return Err(DlError::Failed(reason));
+                        self.sample_check(sample, &want, &got.path, &source)
+                            .map_err(DlError::Failed)?;
+                        let quality = hires_quality(&got.path);
+                        if hires && quality.is_none() {
+                            return fail(tr("файл не читается", "audio file is unreadable"));
                         }
                         let converted = self.wav_to_flac(&got.path)?;
+                        files.release(&converted);
                         let got = Got { path: converted, ..got };
+                        self.log(telegram_selected(&track, &got, quality.as_ref()));
                         return Ok(got);
                     }
                     BotTrackOutcome::Error(bot::BotError::Cancelled)
@@ -1822,16 +1853,25 @@ impl Downloader {
                         return Err(DlError::Failed(guidance.into()));
                     }
                     BotTrackOutcome::Error(error) => {
-                        return Err(DlError::Failed(error.to_string()));
+                        return fail(format!("«{track}» — {source}: {error}"));
                     }
                     BotTrackOutcome::Inconclusive => {
-                        return fail(tr("бот deezload не вернул подходящий flac", "deezload did not return a matching flac"));
+                        return fail(tr_format!(
+                            "«{track}» — {source}: бот не вернул подходящий flac.",
+                            "«{track}» — {source}: the bot did not return a matching flac."
+                        ));
                     }
                     BotTrackOutcome::HardMiss | BotTrackOutcome::SkippedHardMiss => {}
                 }
             }
             if outcome.inconclusive {
                 return fail(tr("поиск в telegram завершился не полностью", "telegram search did not complete"));
+            }
+            if channel_transfer_failed {
+                return fail(tr("файлы кандидатов не скачались", "candidate files could not be downloaded"));
+            }
+            if had_candidates {
+                return fail(tr("кандидаты не прошли проверку аудио", "candidates did not pass audio verification"));
             }
             Err(DlError::Failed(tr("ничего похожего не нашлось в Telegram", "no Telegram match found").into()))
         });
@@ -6302,11 +6342,7 @@ impl Downloader {
         let region = crate::music::detect_track_region(&want.artist, &want.title);
         let uncensored = self.prefer_uncensored_on();
         let mut order = high_order_region(hires_order(&self.s), region, uncensored, true);
-        // Channels join the initial Hi-Res group. The bot is deliberately
-        // excluded from the shootout, even when its setting is enabled.
-        if self.s.telegram_channels_enabled && crate::accounts::active(&self.s, "telegram") {
-            move_after(&mut order, "hires", "telegram");
-        }
+        move_after(&mut order, "hires", "telegram");
         // После региональной перестановки: подтверждённый коллекцией купленный
         // трек/альбом поднимает bandcamp на 0, остальной порядок турнира цел.
         self.bandcamp_load(bc);
@@ -6324,9 +6360,7 @@ impl Downloader {
                 &mut fetch,
             );
         }
-        if self.s.telegram_channels_enabled && crate::accounts::active(&self.s, "telegram") {
-            move_after(&mut order, "hires", "telegram");
-        }
+        move_after(&mut order, "hires", "telegram");
         for kind in order {
             self.check_cancel()?;
             if best.as_ref().is_some_and(|(r, _, _)| *r >= 4) {
@@ -6364,6 +6398,7 @@ impl Downloader {
             ) {
                 Ok((g, q)) => {
                     self.check_cancel()?;
+                    let label = if kind == "telegram" { &g.from } else { label };
                     let rank = crate::media::hires_rank(&q);
                     ledger.record_quality(kind, rank);
                     let text = crate::media::hires_quality_text(&q);
@@ -6922,6 +6957,7 @@ fn high_order_steps(
 fn hires_order(s: &crate::settings::Settings) -> Vec<&'static str> {
     hires_order_steps(
         s,
+        crate::accounts::active(s, "telegram"),
         crate::accounts::active(s, "yandex"),
         crate::khinsider_dl::state_ready(),
     )
@@ -6930,6 +6966,7 @@ fn hires_order(s: &crate::settings::Settings) -> Vec<&'static str> {
 /// То же с явными флагами «яндекс готов» и «проверка khinsider пройдена» — для теста.
 fn hires_order_steps(
     s: &crate::settings::Settings,
+    telegram_ready: bool,
     yandex_ready: bool,
     khinsider_ready: bool,
 ) -> Vec<&'static str> {
@@ -6937,7 +6974,7 @@ fn hires_order_steps(
     if !crate::pool_breaker::is_open("hires") {
         out.push("hires"); // Tidal/Qobuz master — самый вероятный 24-bit
     }
-    if s.telegram_channels_enabled && crate::accounts::active(s, "telegram") {
+    if telegram_ready {
         out.push("telegram");
     }
     if crate::zvuk_dl::token_of(s).is_some() {
@@ -6971,6 +7008,64 @@ fn hires_order_steps(
 
 /// Один порядок для заявленного потолка FLAC и качества после проверки.
 #[cfg(feature = "p2p")]
+#[cfg(feature = "p2p")]
+fn telegram_source_label(peer: &str) -> String {
+    match peer {
+        "bot" => "Telegram (DeezLoad)".into(),
+        "archive" => tr("Telegram (архив FLAC Music)", "Telegram (FLAC Music archive)").into(),
+        "saved" => tr("Telegram (избранное)", "Telegram (saved messages)").into(),
+        username => tr_format!("Telegram (канал @{username})", "Telegram (channel @{username})"),
+    }
+}
+
+#[cfg(feature = "p2p")]
+fn telegram_selected(track: &str, got: &Got, quality: Option<&crate::media::AudioQuality>) -> String {
+    let Got { from, url, .. } = got;
+    if let Some(quality) = quality {
+        let quality = crate::media::hires_quality_text(quality);
+        tr_format!(
+            "«{track}» — {from}: выбран вариант {quality} ({url}).",
+            "«{track}» — {from}: selected {quality} ({url})."
+        )
+    } else {
+        tr_format!(
+            "«{track}» — {from}: файл принят ({url}).",
+            "«{track}» — {from}: file accepted ({url})."
+        )
+    }
+}
+
+#[cfg(feature = "p2p")]
+fn telegram_search_error(error: &crate::telegram_dl::search::SearchError) -> String {
+    use crate::telegram_dl::search::SearchError::*;
+    match error {
+        Cancelled => tr("поиск отменён", "search cancelled").into(),
+        Timeout => tr("истекло время ожидания", "request timed out").into(),
+        ConnectionLost => tr("соединение оборвалось", "connection lost").into(),
+        FloodWait { seconds } => tr_format!("FLOOD_WAIT: {seconds} с", "FLOOD_WAIT: {seconds}s"),
+        Rpc { code, name } => format!("{name} ({code})"),
+        Session => tr("ошибка сессии", "session error").into(),
+        Proxy => tr("ошибка прокси", "proxy error").into(),
+        Unavailable => tr("сервер недоступен", "server unavailable").into(),
+    }
+}
+
+#[cfg(feature = "p2p")]
+fn telegram_download_error(error: &crate::telegram_dl::download::DownloadError) -> String {
+    use crate::telegram_dl::download::DownloadError::*;
+    match error {
+        Cancelled => tr("скачивание отменено", "download cancelled").into(),
+        Timeout => tr("истекло время ожидания", "request timed out").into(),
+        ConnectionLost => tr("соединение оборвалось", "connection lost").into(),
+        FloodWait { seconds } => tr_format!("FLOOD_WAIT: {seconds} с", "FLOOD_WAIT: {seconds}s"),
+        Transport => tr("ошибка передачи", "transport error").into(),
+        Rpc(name) => name.clone(),
+        InvalidResponse => tr("некорректный ответ", "invalid response").into(),
+        Io => tr("не удалось сохранить файл", "could not save file").into(),
+        InvalidSource => tr("исходный файл недоступен", "source file unavailable").into(),
+    }
+}
+
 fn telegram_quality_score(
     quality: Option<&crate::media::AudioQuality>,
     bitrate: u64,
@@ -7088,6 +7183,48 @@ mod tests {
         assert!(!telegram_cascade_allowed(MusicPreset::High, false, true));
         assert!(!telegram_cascade_allowed(MusicPreset::HiRes, true, true));
         assert!(telegram_cascade_allowed(MusicPreset::Custom, true, false));
+    }
+
+    #[test]
+    fn telegram_hires_admits_bot_only_and_compares_actual_quality() {
+        let settings = Settings {
+            telegram_channels_enabled: false,
+            telegram_bot_enabled: true,
+            music_preset: MusicPreset::HiRes,
+            ..Settings::default()
+        };
+        assert!(hires_order_steps(&settings, true, false, false).contains(&"telegram"));
+        assert!(!hires_order_steps(&settings, false, false, false).contains(&"telegram"));
+        let rank = |bit_depth, sample_rate| {
+            crate::media::hires_rank(&crate::media::AudioQuality {
+                bit_depth,
+                sample_rate,
+                padded: false,
+                upsampled: false,
+            })
+        };
+        assert_eq!(rank(16, 44_100), 1);
+        assert!(rank(24, 44_100) > rank(16, 44_100));
+        assert!(rank(24, 96_000) > rank(16, 44_100));
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn telegram_journal_distinguishes_sources_and_flood_wait() {
+        assert_eq!(telegram_source_label("bot"), "Telegram (DeezLoad)");
+        assert!(telegram_source_label("test_channel").contains("@test_channel"));
+        assert!(telegram_source_label("archive").contains("FLAC Music"));
+        assert_ne!(telegram_source_label("saved"), telegram_source_label("archive"));
+        let reason = telegram_search_error(
+            &crate::telegram_dl::search::SearchError::FloodWait { seconds: 17 },
+        );
+        assert!(reason.starts_with("FLOOD_WAIT: 17"));
+        assert_eq!(
+            reason,
+            telegram_download_error(
+                &crate::telegram_dl::download::DownloadError::FloodWait { seconds: 17 }
+            )
+        );
     }
 
     #[cfg(feature = "p2p")]
@@ -7560,14 +7697,14 @@ mod tests {
         assert!(pos("khinsider") > pos("yandex"), "{order:?}");
         assert!(pos("khinsider") > pos("netease"), "{order:?}");
         assert!(pos("khinsider") > pos("soulseek"), "{order:?}");
-        let order = hires_order_steps(&s, true, true);
+        let order = hires_order_steps(&s, false, true, true);
         let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
         assert!(pos("khinsider") > pos("yandex"), "{order:?}");
         assert!(pos("khinsider") > pos("netease"), "{order:?}");
         assert!(pos("khinsider") > pos("soulseek"), "{order:?}");
         // без готовой проверки khinsider в каскаде нет (как и было)
         assert!(!high_order_steps(&s, true, false).contains(&"khinsider"));
-        assert!(!hires_order_steps(&s, true, false).contains(&"khinsider"));
+        assert!(!hires_order_steps(&s, false, true, false).contains(&"khinsider"));
     }
 
     /// Разрешение per-task значений в загрузчике (CONTRACT.md, раздел 1).

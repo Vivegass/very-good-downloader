@@ -480,8 +480,8 @@ struct TelegramAccount {
 /// Telegram участвует в каскаде только когда есть P2P-сборка, локальный маркер
 /// авторизованного аккаунта (C02/C05) и включён хотя бы один способ поиска.
 /// «Средний» пресет быстрый и lossy-only — Telegram там никогда не пробуется.
-/// «Hi-Res» турнир не может опираться на бота одного: без каналов бот-аккаунт
-/// не считается активным.
+/// В «Hi-Res» пользовательский аккаунт может искать только через DeezLoad;
+/// авторизация самим бот-аккаунтом по-прежнему требует включённых каналов.
 fn telegram_source_ready(s: &Settings, account: Option<TelegramAccount>, p2p: bool) -> bool {
     let Some(account) = account else {
         return false;
@@ -1117,7 +1117,8 @@ mod tests {
         // P2P обязателен: без него Telegram не admitted даже с входом и флагами.
         assert!(!telegram_source_ready(&Settings::default(), user, false));
         assert!(telegram_source_ready(&Settings::default(), user, true));
-        // Medium никогда не пробует Telegram, HiRes не считает бота одним активным.
+        // Medium никогда не пробует Telegram. В Hi-Res «только DeezLoad»
+        // доступен пользовательскому аккаунту, но не бот-аккаунту.
         let medium = Settings {
             music_preset: MusicPreset::Medium,
             ..Settings::default()
@@ -1129,6 +1130,7 @@ mod tests {
             telegram_bot_enabled: true,
             ..Settings::default()
         };
+        assert!(telegram_source_ready(&hires_bot, user, true));
         assert!(!telegram_source_ready(&hires_bot, bot, true));
         let hires_channels = Settings {
             music_preset: MusicPreset::HiRes,

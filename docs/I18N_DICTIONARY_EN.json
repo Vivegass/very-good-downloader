@@ -12004,6 +12004,46 @@
     "en": "Telegram cloud password",
     "where": "strings.xml"
   },
+  "casc.dl.telegram.channel": {
+    "ru": "Telegram (канал @{username})",
+    "en": "Telegram (channel @{username})",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.archive": {
+    "ru": "Telegram (архив FLAC Music)",
+    "en": "Telegram (FLAC Music archive)",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.saved": {
+    "ru": "Telegram (избранное)",
+    "en": "Telegram (saved messages)",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.search_failed": {
+    "ru": "«{track}» — {source}: ошибка поиска ({reason}).",
+    "en": "«{track}» — {source}: search failed ({reason}).",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.candidate_download_failed": {
+    "ru": "«{track}» — {source}: кандидат не скачался ({reason}).",
+    "en": "«{track}» — {source}: candidate download failed ({reason}).",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.selected": {
+    "ru": "«{track}» — {from}: выбран вариант {quality} ({url}).",
+    "en": "«{track}» — {from}: selected {quality} ({url}).",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.bot_request": {
+    "ru": "«{track}» — {source}: запрашиваю flac.",
+    "en": "«{track}» — {source}: requesting flac.",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.flood_wait": {
+    "ru": "FLOOD_WAIT: {seconds} с",
+    "en": "FLOOD_WAIT: {seconds}s",
+    "where": "music_dl.rs"
+  },
   "android.telegram.cloud_password_hint": {
     "ru": "Пароль двухэтапной проверки из настроек конфиденциальности Telegram",
     "en": "Two-step verification password from Telegram privacy settings",

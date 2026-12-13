@@ -23,12 +23,20 @@ const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) enum TelegramTransportError {
     Cancelled,
     Timeout,
+    /// The socket itself was lost (standard socket I/O kinds only), as opposed
+    /// to an arbitrary transport failure.
+    ConnectionLost,
     Session,
     ProxyConfiguration,
     ProxyResolution,
     Network,
-    FloodWait { seconds: u32 },
-    Rpc { code: i32, name: String },
+    FloodWait {
+        seconds: u32,
+    },
+    Rpc {
+        code: i32,
+        name: String,
+    },
 }
 
 impl std::fmt::Display for TelegramTransportError {
@@ -36,6 +44,7 @@ impl std::fmt::Display for TelegramTransportError {
         match self {
             Self::Cancelled => f.write_str("Telegram operation cancelled"),
             Self::Timeout => f.write_str("Telegram operation timed out"),
+            Self::ConnectionLost => f.write_str("Telegram connection lost"),
             Self::Session => f.write_str("Telegram session storage error"),
             Self::ProxyConfiguration => f.write_str("invalid Telegram SOCKS proxy configuration"),
             Self::ProxyResolution => f.write_str("Telegram SOCKS proxy could not be resolved"),
@@ -76,7 +85,7 @@ impl OperationDeadline {
         })
     }
 
-    fn remaining(&self) -> Result<Duration, TelegramTransportError> {
+    pub(crate) fn remaining(&self) -> Result<Duration, TelegramTransportError> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             Err(TelegramTransportError::Timeout)
@@ -85,11 +94,41 @@ impl OperationDeadline {
         }
     }
 
+    pub(crate) fn capped(&self, duration: Duration) -> Self {
+        Self {
+            deadline: self.deadline.min(Instant::now() + duration),
+            cancel: self.cancel.clone(),
+        }
+    }
+
     pub(crate) fn ensure_active(&self) -> Result<(), TelegramTransportError> {
         if self.cancel.is_cancelled() {
             return Err(TelegramTransportError::Cancelled);
         }
         self.remaining().map(|_| ())
+    }
+
+    /// Waits for an RAII slot from `semaphore`, bounded by this deadline and its
+    /// cancellation token. Waiting for the slot and the following RPC share one
+    /// deadline, so queueing can never extend the operation's total budget.
+    pub(crate) async fn acquire_slot(
+        &self,
+        semaphore: Arc<tokio::sync::Semaphore>,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, TelegramTransportError> {
+        if self.cancel.is_cancelled() {
+            return Err(TelegramTransportError::Cancelled);
+        }
+        let remaining = self.remaining()?;
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(TelegramTransportError::Cancelled),
+            result = tokio::time::timeout(remaining, semaphore.acquire_owned()) => match result {
+                Ok(Ok(permit)) => Ok(permit),
+                // The semaphore is only closed on shutdown; treat it as unavailable.
+                Ok(Err(_)) => Err(TelegramTransportError::Network),
+                Err(_) => Err(TelegramTransportError::Timeout),
+            },
+        }
     }
 }
 
@@ -106,15 +145,65 @@ impl PartialEq for PoolConfiguration {
 
 struct PoolEntry {
     configuration: PoolConfiguration,
+    lineage: Arc<()>,
     client: Client,
     handle: SenderPoolFatHandle,
     runner: StdMutex<Option<JoinHandle<()>>>,
     closed: CancellationToken,
     authorized_file_dcs: Mutex<HashSet<i32>>,
+    lifecycle: StdMutex<PoolLifecycle>,
+}
+
+#[derive(Default)]
+struct PoolLifecycle {
+    in_flight: usize,
+    suspect: bool,
+    reconnectable: bool,
+}
+
+struct OperationGuard {
+    entry: Arc<PoolEntry>,
 }
 
 impl PoolEntry {
-    fn shutdown(&self) {
+    fn runner_finished(&self) -> bool {
+        self.runner
+            .lock()
+            .ok()
+            .and_then(|runner| runner.as_ref().map(JoinHandle::is_finished))
+            .unwrap_or(true)
+    }
+
+    fn admit(self: &Arc<Self>) -> Result<OperationGuard, TelegramTransportError> {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.is_cancelled() || lifecycle.suspect {
+            return Err(TelegramTransportError::ConnectionLost);
+        }
+        lifecycle.in_flight += 1;
+        Ok(OperationGuard {
+            entry: self.clone(),
+        })
+    }
+
+    fn mark_suspect(&self) {
+        let close = {
+            let mut lifecycle = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lifecycle.suspect = true;
+            lifecycle.reconnectable = true;
+            lifecycle.in_flight == 0
+        };
+        if close {
+            self.close_generation();
+        }
+    }
+
+    fn close_generation(&self) {
         if self.closed.is_cancelled() {
             return;
         }
@@ -122,10 +211,37 @@ impl PoolEntry {
         let _ = self.handle.quit();
         if let Ok(mut runner) = self.runner.lock() {
             if let Some(task) = runner.take() {
-                // SenderPoolRunner::run joins active sender tasks. Aborting the
-                // owner task drops those connections even if socket I/O stalled.
                 task.abort();
             }
+        }
+    }
+
+    fn shutdown(&self) {
+        {
+            let mut lifecycle = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lifecycle.suspect = true;
+            lifecycle.reconnectable = false;
+        }
+        self.close_generation();
+    }
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        let close = {
+            let mut lifecycle = self
+                .entry
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lifecycle.in_flight = lifecycle.in_flight.saturating_sub(1);
+            lifecycle.suspect && lifecycle.in_flight == 0
+        };
+        if close {
+            self.entry.close_generation();
         }
     }
 }
@@ -142,6 +258,34 @@ impl Drop for PoolEntry {
             task.abort();
         }
     }
+}
+
+fn create_entry(
+    directory: &Path,
+    configuration: PoolConfiguration,
+    lineage: Arc<()>,
+) -> Result<Arc<PoolEntry>, TelegramTransportError> {
+    let session = Arc::new(
+        FileSession::open_in(directory)
+            .map_err(|_: SessionError| TelegramTransportError::Session)?,
+    );
+    let mut params = ConnectionParams::default();
+    params.retry_policy = Box::new(NoRetries);
+    params.proxy_url = configuration.proxy_url.clone();
+    let pool = SenderPool::with_configuration(session, configuration.api_id, params);
+    let handle = pool.handle;
+    let client = Client::new(handle.clone());
+    let task = crate::p2p::runtime().spawn(pool.runner.run());
+    Ok(Arc::new(PoolEntry {
+        configuration,
+        lineage,
+        client,
+        handle,
+        runner: StdMutex::new(Some(task)),
+        closed: CancellationToken::new(),
+        authorized_file_dcs: Mutex::new(HashSet::new()),
+        lifecycle: StdMutex::new(PoolLifecycle::default()),
+    }))
 }
 
 #[derive(Default)]
@@ -183,11 +327,13 @@ impl TelegramTransport {
 
         let mut registry = registry().lock().await;
         if let Some(entry) = registry.by_directory.get(&directory) {
-            if entry.configuration == configuration && !entry.closed.is_cancelled() {
-                return Ok(Self {
+            if entry.configuration == configuration {
+                let transport = Self {
                     entry: entry.clone(),
                     directory,
-                });
+                };
+                drop(registry);
+                return transport.reconnect(deadline).await;
             }
         }
 
@@ -196,34 +342,82 @@ impl TelegramTransport {
         if let Some(old) = registry.by_directory.remove(&directory) {
             old.shutdown();
         }
-        let session = Arc::new(
-            FileSession::open_in(&directory)
-                .map_err(|_: SessionError| TelegramTransportError::Session)?,
-        );
-        let mut params = ConnectionParams::default();
-        params.retry_policy = Box::new(NoRetries);
-        params.proxy_url = configuration.proxy_url.clone();
-        let pool = SenderPool::with_configuration(session, api_id, params);
-        let handle = pool.handle;
-        let client = Client::new(handle.clone());
-        let task = crate::p2p::runtime().spawn(pool.runner.run());
-        let entry = Arc::new(PoolEntry {
-            configuration,
-            client,
-            handle,
-            runner: StdMutex::new(Some(task)),
-            closed: CancellationToken::new(),
-            authorized_file_dcs: Mutex::new(HashSet::new()),
-        });
+        deadline.ensure_active()?;
+        let entry = create_entry(&directory, configuration, Arc::new(()))?;
         registry
             .by_directory
             .insert(directory.clone(), entry.clone());
         Ok(Self { entry, directory })
     }
 
+    /// Reuses or rebuilds the pool for this session and configuration. Old
+    /// handles may adopt a recovered pool, but not one opened after logout or
+    /// after a change of API/proxy configuration.
+    pub(crate) async fn reconnect(
+        &self,
+        deadline: OperationDeadline,
+    ) -> Result<Self, TelegramTransportError> {
+        loop {
+            deadline.ensure_active()?;
+            let active = {
+                let mut registry = registry().lock().await;
+                let Some(active) = registry.by_directory.get(&self.directory).cloned() else {
+                    return Err(TelegramTransportError::Network);
+                };
+                if !Arc::ptr_eq(&active.lineage, &self.entry.lineage) {
+                    return Err(TelegramTransportError::Network);
+                }
+                if active.runner_finished() {
+                    active.mark_suspect();
+                }
+                let (suspect, reconnectable, drained) = {
+                    let lifecycle = active
+                        .lifecycle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (lifecycle.suspect, lifecycle.reconnectable, lifecycle.in_flight == 0)
+                };
+                if !suspect {
+                    return Ok(Self { entry: active, directory: self.directory.clone() });
+                }
+                if !reconnectable {
+                    return Err(TelegramTransportError::Network);
+                }
+                if drained && active.closed.is_cancelled() {
+                    deadline.ensure_active()?;
+                    let entry = create_entry(
+                        &self.directory,
+                        PoolConfiguration {
+                            api_id: active.configuration.api_id,
+                            proxy_url: active.configuration.proxy_url.clone(),
+                        },
+                        active.lineage.clone(),
+                    )?;
+                    registry
+                        .by_directory
+                        .insert(self.directory.clone(), entry.clone());
+                    return Ok(Self {
+                        entry,
+                        directory: self.directory.clone(),
+                    });
+                }
+                active
+            };
+
+            let remaining = deadline.remaining()?;
+            tokio::select! {
+                biased;
+                _ = deadline.cancel.cancelled() => return Err(TelegramTransportError::Cancelled),
+                result = tokio::time::timeout(remaining, active.closed.cancelled()) => {
+                    result.map_err(|_| TelegramTransportError::Timeout)?;
+                }
+            }
+        }
+    }
+
     /// Requests are bounded by the synchronously captured total deadline.
-    /// Cancellation or a stalled read closes this pool generation to guarantee
-    /// the underlying socket is dropped; no retry/sleep is performed here.
+    /// After cancellation or a stalled read this generation lets in-flight
+    /// operations drain before closing. Invocations are never replayed here.
     pub(crate) async fn invoke<R>(
         &self,
         request: &R,
@@ -232,7 +426,8 @@ impl TelegramTransport {
     where
         R: grammers_tl_types::RemoteCall + Sync,
     {
-        self.run_client(self.entry.client.invoke(request), deadline).await
+        self.run_client(self.entry.client.invoke(request), deadline)
+            .await
     }
 
     pub(crate) async fn run_client<T>(
@@ -240,12 +435,19 @@ impl TelegramTransport {
         operation: impl std::future::Future<Output = Result<T, InvocationError>>,
         deadline: OperationDeadline,
     ) -> Result<T, TelegramTransportError> {
-        if self.entry.closed.is_cancelled() {
-            return Err(TelegramTransportError::Network);
-        }
-        run_bounded(operation, deadline, || self.entry.shutdown())
-            .await?
-            .map_err(map_invocation_error)
+        let _admitted = self.entry.admit()?;
+        let result = run_bounded(operation, deadline, || self.entry.mark_suspect()).await?;
+        let result = result.map_err(|error| {
+            let mapped = map_invocation_error(error);
+            if mapped == TelegramTransportError::ConnectionLost || self.entry.runner_finished() {
+                self.entry.mark_suspect();
+                if mapped == TelegramTransportError::Network {
+                    return TelegramTransportError::ConnectionLost;
+                }
+            }
+            mapped
+        });
+        result
     }
 
     /// Invoke an authorization request on a specific DC (used by QR login
@@ -259,12 +461,19 @@ impl TelegramTransport {
     where
         R: grammers_tl_types::RemoteCall + Sync,
     {
-        if self.entry.closed.is_cancelled() {
-            return Err(TelegramTransportError::Network);
-        }
+        let _admitted = self.entry.admit()?;
         let operation = self.entry.handle.invoke_in_dc(dc_id, request);
-        let response = run_bounded(operation, deadline, || self.entry.shutdown()).await?;
-        response.map_err(map_invocation_error)
+        let response = run_bounded(operation, deadline, || self.entry.mark_suspect()).await?;
+        response.map_err(|error| {
+            let mapped = map_invocation_error(error);
+            if mapped == TelegramTransportError::ConnectionLost || self.entry.runner_finished() {
+                self.entry.mark_suspect();
+                if mapped == TelegramTransportError::Network {
+                    return TelegramTransportError::ConnectionLost;
+                }
+            }
+            mapped
+        })
     }
 
     pub(crate) fn home_dc_id(&self) -> Result<i32, TelegramTransportError> {
@@ -293,12 +502,18 @@ impl TelegramTransport {
             return Ok(());
         }
         use grammers_tl_types::{enums::auth::ExportedAuthorization, functions::auth};
-        let ExportedAuthorization::Authorization(exported) =
-            self.invoke(&auth::ExportAuthorization { dc_id }, deadline.clone()).await?;
-        self.invoke_in_dc(dc_id, &auth::ImportAuthorization {
-            id: exported.id,
-            bytes: exported.bytes,
-        }, deadline).await?;
+        let ExportedAuthorization::Authorization(exported) = self
+            .invoke(&auth::ExportAuthorization { dc_id }, deadline.clone())
+            .await?;
+        self.invoke_in_dc(
+            dc_id,
+            &auth::ImportAuthorization {
+                id: exported.id,
+                bytes: exported.bytes,
+            },
+            deadline,
+        )
+        .await?;
         authorized.insert(dc_id);
         Ok(())
     }
@@ -329,9 +544,11 @@ impl TelegramTransport {
         if registry
             .by_directory
             .get(&self.directory)
-            .is_some_and(|active| Arc::ptr_eq(active, &self.entry))
+            .is_some_and(|active| Arc::ptr_eq(&active.lineage, &self.entry.lineage))
         {
-            registry.by_directory.remove(&self.directory);
+            if let Some(active) = registry.by_directory.remove(&self.directory) {
+                active.shutdown();
+            }
         }
         self.entry.shutdown();
     }
@@ -357,8 +574,12 @@ async fn proxy_url(
                 || url.to_ascii_lowercase().starts_with("socks5h://")
         })
     };
-    let resolved = configured.as_deref().map(crate::p2p::SocksEndpoint::parse_setting)
-        .transpose().map_err(|_| TelegramTransportError::ProxyConfiguration)?.flatten();
+    let resolved = configured
+        .as_deref()
+        .map(crate::p2p::SocksEndpoint::parse_setting)
+        .transpose()
+        .map_err(|_| TelegramTransportError::ProxyConfiguration)?
+        .flatten();
     let Some(endpoint) = resolved else {
         return Ok(None);
     };
@@ -408,6 +629,17 @@ fn map_invocation_error(error: InvocationError) -> TelegramTransportError {
             code: error.code,
             name: error.name,
         },
+        // Only standard socket I/O kinds mean the connection itself was lost;
+        // an arbitrary transport error stays a generic network failure.
+        InvocationError::Io(error) => match error.kind() {
+            std::io::ErrorKind::TimedOut => TelegramTransportError::Timeout,
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::UnexpectedEof => TelegramTransportError::ConnectionLost,
+            _ => TelegramTransportError::Network,
+        },
         _ => TelegramTransportError::Network,
     }
 }
@@ -417,13 +649,15 @@ async fn run_bounded<T>(
     deadline: OperationDeadline,
     shutdown: impl FnOnce(),
 ) -> Result<T, TelegramTransportError> {
+    deadline.ensure_active()?;
+    let remaining = deadline.remaining()?;
     tokio::select! {
         biased;
         _ = deadline.cancel.cancelled() => {
             shutdown();
             Err(TelegramTransportError::Cancelled)
         }
-        result = tokio::time::timeout(deadline.remaining()?, future) => match result {
+        result = tokio::time::timeout(remaining, future) => match result {
             Ok(value) => Ok(value),
             Err(_) => {
                 shutdown();
@@ -441,6 +675,27 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
     };
 
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "vgd-telegram-transport-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[tokio::test]
     async fn telegram_transport_cancel_inflight() {
         let cancel = CancellationToken::new();
@@ -448,16 +703,15 @@ mod tests {
             OperationDeadline::capture(cancel.clone(), Some(Duration::from_secs(2))).unwrap();
         let did_shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_flag = did_shutdown.clone();
-        let work_cancel = cancel.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
         let work = async move {
-            tokio::select! {
-                _ = pending::<()>() => (),
-                _ = work_cancel.cancelled() => (),
-            }
+            started.send(()).unwrap();
+            pending::<()>().await;
         };
         let task = tokio::spawn(run_bounded(work, deadline, move || {
             shutdown_flag.store(true, Ordering::SeqCst);
         }));
+        ready.await.unwrap();
         cancel.cancel();
         assert_eq!(task.await.unwrap(), Err(TelegramTransportError::Cancelled));
         assert!(did_shutdown.load(Ordering::SeqCst));
@@ -476,6 +730,124 @@ mod tests {
         .await;
         assert_eq!(result, Err(TelegramTransportError::Timeout));
         assert!(did_shutdown.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn telegram_transport_timeout_preserves_admitted_sibling() {
+        let directory = TestDirectory::new();
+        let deadline =
+            OperationDeadline::capture(CancellationToken::new(), Some(Duration::from_secs(2)))
+                .unwrap();
+        let transport = TelegramTransport::open(
+            &directory.0,
+            &crate::settings::Settings::default(),
+            1234,
+            deadline,
+        )
+        .await
+        .unwrap();
+
+        let timed = transport.run_client(
+            std::future::pending::<Result<(), InvocationError>>(),
+            OperationDeadline::capture(CancellationToken::new(), Some(Duration::from_millis(100)))
+                .unwrap(),
+        );
+        let sibling = transport.run_client(
+            async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok::<_, InvocationError>(7_u8)
+            },
+            OperationDeadline::capture(CancellationToken::new(), Some(Duration::from_secs(1)))
+                .unwrap(),
+        );
+        let (timed, sibling) = tokio::join!(timed, sibling);
+
+        assert_eq!(timed, Err(TelegramTransportError::Timeout));
+        assert_eq!(sibling, Ok(7));
+        assert!(transport.entry.closed.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn telegram_transport_reconnect_is_generation_and_logout_safe() {
+        let directory = TestDirectory::new();
+        let deadline = || {
+            OperationDeadline::capture(CancellationToken::new(), Some(Duration::from_secs(2)))
+                .unwrap()
+        };
+        let original = TelegramTransport::open(
+            &directory.0,
+            &crate::settings::Settings::default(),
+            1234,
+            deadline(),
+        )
+        .await
+        .unwrap();
+        let old_entry = original.entry.clone();
+        old_entry.mark_suspect();
+        assert!(old_entry.closed.is_cancelled());
+
+        let replacement = original.reconnect(deadline()).await.unwrap();
+        assert!(!Arc::ptr_eq(&old_entry, &replacement.entry));
+        let concurrent_retry = original.reconnect(deadline()).await.unwrap();
+        assert!(Arc::ptr_eq(&concurrent_retry.entry, &replacement.entry));
+        original.shutdown().await;
+        assert!(matches!(
+            replacement.reconnect(deadline()).await,
+            Err(TelegramTransportError::Network)
+        ));
+        let new_login = TelegramTransport::open(
+            &directory.0, &crate::settings::Settings::default(), 1234, deadline(),
+        )
+        .await
+        .unwrap();
+        assert!(!Arc::ptr_eq(&replacement.entry.lineage, &new_login.entry.lineage));
+        assert!(matches!(
+            original.reconnect(deadline()).await,
+            Err(TelegramTransportError::Network)
+        ));
+    }
+
+    #[test]
+    fn telegram_transport_maps_safe_reasons() {
+        use grammers_mtsender::RpcError;
+        use std::io::ErrorKind;
+
+        let io =
+            |kind| map_invocation_error(InvocationError::Io(std::io::Error::new(kind, "socket")));
+        assert_eq!(
+            io(ErrorKind::ConnectionReset),
+            TelegramTransportError::ConnectionLost
+        );
+        assert_eq!(
+            io(ErrorKind::BrokenPipe),
+            TelegramTransportError::ConnectionLost
+        );
+        assert_eq!(io(ErrorKind::Other), TelegramTransportError::Network);
+        assert_eq!(io(ErrorKind::TimedOut), TelegramTransportError::Timeout);
+
+        let flood = map_invocation_error(InvocationError::Rpc(RpcError {
+            code: 420,
+            name: "FLOOD_WAIT".into(),
+            value: Some(12),
+            caused_by: None,
+        }));
+        assert_eq!(flood, TelegramTransportError::FloodWait { seconds: 12 });
+
+        let rpc = map_invocation_error(InvocationError::Rpc(RpcError {
+            code: 400,
+            name: "CHANNEL_INVALID".into(),
+            value: None,
+            caused_by: None,
+        }));
+        assert_eq!(
+            rpc,
+            TelegramTransportError::Rpc {
+                code: 400,
+                name: "CHANNEL_INVALID".into()
+            }
+        );
+        // The safe display never echoes the upstream payload or proxy secrets.
+        assert_eq!(flood.to_string(), "Telegram FLOOD_WAIT (12s)");
     }
 
     #[tokio::test]

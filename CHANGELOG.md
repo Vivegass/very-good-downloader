@@ -8,6 +8,20 @@ Versions `1.18` and `1.19` were never shipped as separate releases: everything p
 landed in the anniversary **`2.0.0`**. The full release note for GitHub Releases (and the in-app
 "what's new" window) lives in [docs/RELEASE_2.0.0.md](docs/RELEASE_2.0.0.md).
 
+## [2.3.1] - 2026-12-13
+
+### Русский
+
+- **DeezLoad в Hi-Res.** Если каналы Telegram не дали подходящего файла, турнир проверяет FLAC от бота, в том числе в режиме «только бот». Проверенный 16-битный файл может победить, если нет более качественного кандидата.
+- **Поиск в архивах Telegram.** Для запроса убираются хвосты ремастера и `feat.`; при сверке записи используются исходные теги. Исправлен пропуск треков, у которых гость указан в поле исполнителя.
+- **Загрузка и журнал.** Параллельные поисковые запросы ограничены, очередь бота учитывает общий дедлайн, а при обрыве сокета загрузчик один раз повторяет оборванный блок. В журнале различаются канал, архив, избранное и DeezLoad, а также таймауты, обрывы и `FLOOD_WAIT`.
+
+### English
+
+- **DeezLoad in Hi-Res.** When Telegram channels have no suitable file, the shootout checks the bot's FLAC, including in bot-only mode. A verified 16-bit copy can win when no higher-quality candidate is available.
+- **Telegram archive search.** Remaster and guest-credit suffixes are trimmed from search queries while matching still uses the original tags. Fixed missed tracks whose guest credit appears in the artist field.
+- **Transfers and logs.** Concurrent searches are capped, the bot queue shares the source deadline, and an interrupted chunk is retried once on a socket disconnect. Logs identify channels, the archive, Saved Messages, and DeezLoad, and distinguish timeouts, disconnects, and `FLOOD_WAIT`.
+
 ## [2.3.0] - 2026-12-12
 
 ### Русский
