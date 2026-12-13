@@ -30,6 +30,8 @@ use crate::settings::Settings;
 use crate::i18n::tr;
 use crate::tr_format;
 
+pub mod verification;
+
 // ---------------------------------------------------------------------------
 // Конфигурация и фазы
 // ---------------------------------------------------------------------------
@@ -111,6 +113,165 @@ pub struct BenchAttempt {
     pub url: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TelegramBenchAnalysis {
+    pub fft: verification::FftVerdict,
+    pub similarity: Option<f32>,
+    pub reference_available: bool,
+    pub fft_ms: u64,
+    pub fingerprint_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TelegramBenchFailure {
+    NoMatch,
+    FloodWait { seconds: u32 },
+    Cancelled,
+    Paused,
+    Network,
+    Access,
+    RejectedCandidate,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TelegramBenchEvidence {
+    pub analysis: Option<TelegramBenchAnalysis>,
+    pub failure: Option<TelegramBenchFailure>,
+}
+
+impl TelegramBenchEvidence {
+    #[cfg(feature = "p2p")]
+    pub(crate) fn set_analysis(&mut self, analysis: TelegramBenchAnalysis) {
+        self.analysis = Some(analysis);
+    }
+
+    pub(crate) fn set_failure(&mut self, failure: TelegramBenchFailure) {
+        self.failure = match (self.failure, failure) {
+            (_, TelegramBenchFailure::Cancelled) => Some(TelegramBenchFailure::Cancelled),
+            (Some(TelegramBenchFailure::Cancelled), _) => self.failure,
+            (
+                Some(TelegramBenchFailure::FloodWait { seconds: old }),
+                TelegramBenchFailure::FloodWait { seconds },
+            ) => Some(TelegramBenchFailure::FloodWait {
+                seconds: old.max(seconds),
+            }),
+            (_, flood @ TelegramBenchFailure::FloodWait { .. }) => Some(flood),
+            (Some(existing), _) => Some(existing),
+            (_, failure) => Some(failure),
+        };
+    }
+
+    pub(crate) fn outcome(self) -> &'static str {
+        match self.failure {
+            Some(TelegramBenchFailure::FloodWait { .. }) => OUT_RATE,
+            Some(TelegramBenchFailure::Cancelled) => "cancelled",
+            Some(TelegramBenchFailure::Paused) => "paused",
+            Some(TelegramBenchFailure::Network) => OUT_NET,
+            Some(TelegramBenchFailure::Access) => "access_error",
+            Some(TelegramBenchFailure::RejectedCandidate) => "rejected_candidate",
+            Some(TelegramBenchFailure::NoMatch) => OUT_NOT_FOUND,
+            Some(TelegramBenchFailure::Other) | None => "source_error",
+        }
+    }
+
+    pub(crate) fn fail_reason(self) -> String {
+        match self.failure {
+            Some(TelegramBenchFailure::FloodWait { seconds }) => tr_format!("FLOOD_WAIT: Telegram, подождите {seconds} с", "FLOOD_WAIT: Telegram, wait {seconds}s"),
+            Some(TelegramBenchFailure::Cancelled) => tr("отменено", "cancelled").into(),
+            Some(TelegramBenchFailure::Paused) => tr("источник приостановлен", "source paused").into(),
+            Some(TelegramBenchFailure::Network) => tr("ошибка сети Telegram", "Telegram network error").into(),
+            Some(TelegramBenchFailure::Access) => tr("нет доступа к Telegram", "Telegram access unavailable").into(),
+            Some(TelegramBenchFailure::RejectedCandidate) => tr("кандидат не прошёл проверку", "candidate failed verification").into(),
+            Some(TelegramBenchFailure::NoMatch) => tr("подходящий трек не найден", "no matching track found").into(),
+            Some(TelegramBenchFailure::Other) => tr("ошибка источника Telegram", "Telegram source error").into(),
+            None => String::new(),
+        }
+    }
+
+}
+
+#[derive(Default)]
+pub(crate) struct TelegramCooldown {
+    deadline: Option<Instant>,
+}
+
+impl TelegramCooldown {
+    pub(crate) fn defer(&mut self, seconds: u32, now: Instant) {
+        let deadline = now + Duration::from_secs(u64::from(seconds));
+        if self.deadline.is_none_or(|current| deadline > current) {
+            self.deadline = Some(deadline);
+        }
+    }
+
+    pub(crate) fn remaining(&self, now: Instant) -> Duration {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+            .unwrap_or_default()
+    }
+}
+
+fn telegram_deferred_record(
+    track: &Track,
+    track_idx: usize,
+    remaining: Duration,
+    reference_available: bool,
+    reference_build_ms: u64,
+    reference_source: &str,
+) -> BenchRecord {
+    let mut record = BenchRecord::new(track, track_idx, "telegram");
+    let mut pause = TelegramBenchEvidence::default();
+    pause.set_failure(TelegramBenchFailure::Paused);
+    record.outcome = pause.outcome().into();
+    record.fail_reason = tr_format!(
+        "Telegram отложен на {} с после FLOOD_WAIT",
+        "Telegram deferred for {}s after FLOOD_WAIT",
+        remaining.as_secs_f64().ceil() as u64
+    );
+    record.baseline_rtt_ms = None;
+    record.t_ref_build_ms = reference_build_ms;
+    record.ref_source = reference_source.to_string();
+    record.reference_available = Some(reference_available);
+    record
+}
+
+pub(crate) fn analyze_telegram_candidate(
+    fft: impl FnOnce() -> verification::FftVerdict,
+    fingerprint: impl FnOnce() -> (Option<f32>, bool),
+) -> TelegramBenchAnalysis {
+    let fft_started = Instant::now();
+    let fft = fft();
+    let fft_ms = fft_started.elapsed().as_millis() as u64;
+    let fingerprint_started = Instant::now();
+    let (similarity, reference_available) = fingerprint();
+    let fingerprint_ms = fingerprint_started.elapsed().as_millis() as u64;
+    TelegramBenchAnalysis {
+        fft,
+        similarity,
+        reference_available,
+        fft_ms,
+        fingerprint_ms,
+    }
+}
+
+pub(crate) fn telegram_candidate_should_replace<T: Ord>(
+    candidate_score: T,
+    current_best: Option<T>,
+) -> bool {
+    current_best.is_none_or(|best| candidate_score > best)
+}
+
+pub(crate) fn telegram_should_use_bot(channel_match: bool, bot_enabled: bool) -> bool {
+    bot_enabled && !channel_match
+}
+
+pub(crate) fn telegram_attempt_should_stop(failure: Option<TelegramBenchFailure>) -> bool {
+    matches!(
+        failure,
+        Some(TelegramBenchFailure::FloodWait { .. } | TelegramBenchFailure::Cancelled)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Запись бенчмарка (строка bench_raw.jsonl)
 // ---------------------------------------------------------------------------
@@ -123,6 +284,19 @@ pub const OUT_PAID: &str = "skipped_paid";
 pub const OUT_RATE: &str = "rate_limited_cooldown";
 pub const OUT_NET: &str = "net_error";
 pub const OUT_INACTIVE: &str = "inactive_unconfigured";
+pub const OUT_UNVERIFIED: &str = "unverified";
+pub const OUT_UNREADABLE: &str = "rejected_unreadable";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationState {
+    Pending,
+    Confirmed,
+    Unverified,
+    Rejected,
+    #[default]
+    Historical,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BenchRecord {
@@ -154,6 +328,14 @@ pub struct BenchRecord {
     pub t_total_active_ms: u64,
     pub outcome: String,
     pub fail_reason: String,
+    #[serde(default)]
+    pub verification_state: VerificationState,
+    #[serde(default)]
+    pub downloaded_file: bool,
+    #[serde(default)]
+    pub reference_available: Option<bool>,
+    #[serde(default)]
+    pub verification_reasons: Vec<String>,
     pub container_codec: Option<String>,
     pub file_size_bytes: Option<u64>,
     pub actual_duration_s: Option<f64>,
@@ -190,6 +372,10 @@ impl BenchRecord {
             t_total_active_ms: 0,
             outcome: OUT_NOT_FOUND.into(),
             fail_reason: String::new(),
+            verification_state: VerificationState::Pending,
+            downloaded_file: false,
+            reference_available: None,
+            verification_reasons: Vec::new(),
             container_codec: None,
             file_size_bytes: None,
             actual_duration_s: None,
@@ -203,7 +389,9 @@ impl BenchRecord {
     }
 
     pub fn downloaded(&self) -> bool {
-        matches!(self.outcome.as_str(), OUT_OK | OUT_FAKE | OUT_FP)
+        self.downloaded_file
+            || (self.verification_state == VerificationState::Historical
+                && matches!(self.outcome.as_str(), OUT_OK | OUT_FAKE | OUT_FP))
     }
 
     pub fn is_lossless_file(&self) -> bool {
@@ -390,6 +578,7 @@ impl SourceRateLimiter {
 /// Хост для RTT-замера источника (TCP-connect к 443 ×3, медиана).
 pub fn baseline_host(source: &str) -> &'static str {
     match source {
+        "telegram" => "N/A",
         "hires" => "monochrome-api.samidy.com",
         "deezer" => "api.deezer.com",
         "netease" => "music-api.gdstudio.xyz",
@@ -409,6 +598,9 @@ pub fn baseline_host(source: &str) -> &'static str {
 }
 
 pub fn measure_baseline_rtt_ms(source: &str) -> Option<u64> {
+    if source == "telegram" {
+        return None;
+    }
     let host = baseline_host(source);
     let addr = format!("{host}:443");
     let mut samples: Vec<u64> = Vec::new();
@@ -451,8 +643,49 @@ pub fn source_available(s: &Settings, key: &str) -> bool {
     }
 }
 
+fn telegram_bench_available(s: &Settings, injected_session_ready: Option<bool>) -> bool {
+    if !cfg!(feature = "p2p") {
+        return false;
+    }
+    if !telegram_auth_configured(s) {
+        return false;
+    }
+    if !s.telegram_channels_enabled && !s.telegram_bot_enabled {
+        return false;
+    }
+    if s.effective_music_preset() == crate::settings::MusicPreset::Medium {
+        return false;
+    }
+    injected_session_ready.unwrap_or_else(|| accounts::active(s, "telegram"))
+}
+
+#[cfg(feature = "p2p")]
+fn telegram_auth_configured(s: &Settings) -> bool {
+    crate::telegram_dl::auth::AuthCredentials::for_settings(s).is_some()
+}
+
+#[cfg(not(feature = "p2p"))]
+fn telegram_auth_configured(_: &Settings) -> bool {
+    false
+}
+
+fn source_available_for_bench(
+    s: &Settings,
+    key: &str,
+    format: BenchFormat,
+    injected_telegram_session_ready: Option<bool>,
+) -> bool {
+    if key == "telegram" {
+        format == BenchFormat::Flac
+            && telegram_bench_available(s, injected_telegram_session_ready)
+    } else {
+        source_available(s, key)
+    }
+}
+
 pub fn inactive_reason(s: &Settings, key: &str) -> String {
     match key {
+        "telegram" => tr("Telegram не настроен для этого пресета, сборки или формата", "Telegram is unavailable for this preset, build, or format").to_string(),
         "vk" => tr("не выполнен вход VK или поиск VK выключен", "not signed in to VK or VK search is off").to_string(),
         "yandex" => tr("не выполнен вход Яндекс Музыки или источник выключен", "not signed in to Yandex Music or source is off").to_string(),
         "zvuk" => tr("нет токена «Звука» (zvuk_token)", "no «Zvuk» token (zvuk_token)").to_string(),
@@ -469,6 +702,14 @@ pub fn inactive_reason(s: &Settings, key: &str) -> String {
             let _ = s;
             tr("источник недоступен в этой конфигурации", "source unavailable in this configuration").to_string()
         }
+    }
+}
+
+fn inactive_reason_for_bench(s: &Settings, key: &str, format: BenchFormat) -> String {
+    if key == "telegram" && format != BenchFormat::Flac {
+        tr("Telegram в бенчмарке поддерживает только формат flac", "Telegram benchmark supports only the flac format").to_string()
+    } else {
+        inactive_reason(s, key)
     }
 }
 
@@ -638,31 +879,211 @@ pub fn normalize_container_codec(codec: &str, ext: &str) -> String {
 // Resume: чтение bench_raw.jsonl
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 pub struct LoadedRaw {
     pub records: Vec<BenchRecord>,
     pub done: HashSet<(usize, String)>,
+    /// Последняя строка файла оборвана (нет завершающего перевода строки).
+    pub torn_tail: bool,
+}
+
+impl LoadedRaw {
+    pub fn empty() -> Self {
+        Self {
+            records: Vec::new(),
+            done: HashSet::new(),
+            torn_tail: false,
+        }
+    }
+}
+
+/// Накопленные идентификаторы сохранённых строк одного трека: первая строка могла
+/// не иметь ISRC или длительности, поэтому сравниваются все доступные значения.
+#[derive(Default)]
+struct SavedIdentity {
+    isrc: Option<String>,
+    duration: Option<f64>,
+}
+
+impl SavedIdentity {
+    fn from_track(t: &Track) -> Self {
+        Self {
+            isrc: t.isrc.clone(),
+            duration: t.duration,
+        }
+    }
+
+    /// Сверить строку с накопленным. Деталь противоречия нейтральна к языку (данные).
+    fn merge(&mut self, rec: &BenchRecord) -> Result<(), String> {
+        if let Some(isrc) = rec.isrc.as_deref() {
+            match self.isrc.as_deref() {
+                Some(prev) if prev != isrc => {
+                    return Err(identity_conflict(
+                        rec.track_idx,
+                        format!("ISRC «{prev}» / «{isrc}»"),
+                    ))
+                }
+                Some(_) => {}
+                None => self.isrc = Some(isrc.to_string()),
+            }
+        }
+        if let Some(dur) = rec.want_duration_s {
+            match self.duration {
+                Some(prev) if (prev - dur).abs() > 0.5 => {
+                    return Err(identity_conflict(
+                        rec.track_idx,
+                        format!("{prev:.1} s / {dur:.1} s"),
+                    ))
+                }
+                Some(_) => {}
+                None => self.duration = Some(dur),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn identity_conflict(track_idx: usize, detail: String) -> String {
+    tr_format!(
+        "bench_raw.jsonl: идентификаторы трека №{} противоречат друг другу или текущему списку ({}) — raw смешан или повреждён; укажите новый --out",
+        "bench_raw.jsonl: track #{} identifiers contradict each other or the current list ({}) — the raw is mixed or damaged; pass a new --out",
+        track_idx,
+        detail
+    )
+}
+
+/// Сверить сохранённую строку с текущим списком треков (уже после `--limit`).
+fn check_saved_record(rec: &BenchRecord, tracks: &[Track]) -> Result<(), String> {
+    if rec.track_idx == 0 {
+        return Ok(());
+    }
+    if tracks
+        .get(rec.track_idx - 1)
+        .is_none_or(|t| t.artist != rec.artist || t.title != rec.title)
+    {
+        return Err(tr_format!(
+            "bench_raw.jsonl: трек №{} не совпадает с текущим списком (треков: {}) — другой список или --limit; укажите новый --out",
+            "bench_raw.jsonl: track #{} doesn't match the current list (tracks: {}) — a different list or --limit; pass a new --out",
+            rec.track_idx,
+            tracks.len()
+        ));
+    }
+    Ok(())
 }
 
 /// Прочитать уже готовые записи; битые строки пропускаются (обрыв мог оставить хвост).
-pub fn load_existing(raw_path: &Path) -> LoadedRaw {
-    let mut out = LoadedRaw {
-        records: Vec::new(),
-        done: HashSet::new(),
+/// Каждая строка сверяется с текущими треками (после `--limit`) ДО дедупликации; повтор
+/// пары (трек, источник) учитывается один раз (остаётся последняя).
+/// Ошибка, если сохранённые данные несовместимы с текущим прогоном: продолжать нельзя.
+pub fn load_existing(raw_path: &Path, tracks: &[Track]) -> Result<LoadedRaw, String> {
+    let bytes = match std::fs::read(raw_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LoadedRaw::empty()),
+        Err(e) => return Err(format!("bench_raw.jsonl: {e}")),
     };
-    let Ok(text) = std::fs::read_to_string(raw_path) else {
-        return out;
-    };
-    for line in text.lines() {
-        let line = line.trim();
+    let torn_tail = !bytes.is_empty() && !bytes.ends_with(b"\n");
+    let mut parsed: Vec<BenchRecord> = Vec::new();
+    for line in bytes.split(|b| *b == b'\n') {
+        let line = line.trim_ascii();
         if line.is_empty() {
             continue;
         }
-        if let Ok(rec) = serde_json::from_str::<BenchRecord>(line) {
-            out.done.insert((rec.track_idx, rec.source.clone()));
-            out.records.push(rec);
+        if let Ok(rec) = serde_json::from_slice::<BenchRecord>(line) {
+            parsed.push(rec);
         }
     }
-    out
+    // Совместимость проверяется по каждой строке до дедупликации: индекс в пределах
+    // текущего списка и идентификаторы трека. ISRC и длительность накапливаются:
+    // в первой строке их могло не быть, а поздние могут противоречить.
+    let mut identities: HashMap<usize, SavedIdentity> = HashMap::new();
+    for rec in &parsed {
+        check_saved_record(rec, tracks)?;
+        if rec.track_idx == 0 {
+            continue;
+        }
+        let id = identities
+            .entry(rec.track_idx)
+            .or_insert_with(|| SavedIdentity::from_track(&tracks[rec.track_idx - 1]));
+        id.merge(rec)?;
+    }
+    // Дедупликация пар: на диске может быть повтор, а в памяти и сводке пара
+    // должна учитываться один раз (как и в `done`).
+    let mut index: HashMap<(usize, String), usize> = HashMap::new();
+    let mut records: Vec<BenchRecord> = Vec::new();
+    for rec in parsed {
+        let key = (rec.track_idx, rec.source.clone());
+        match index.get(&key) {
+            Some(&pos) => records[pos] = rec,
+            None => {
+                index.insert(key, records.len());
+                records.push(rec);
+            }
+        }
+    }
+    let done = index.into_keys().collect();
+    Ok(LoadedRaw {
+        records,
+        done,
+        torn_tail,
+    })
+}
+
+/// Проверить каталог вывода до разрешения плейлиста (CLI) и до запросов источников (ядро).
+/// `resume == false` (`--no-resume`) означает новый запуск: старые raw/сводка НЕ удаляются
+/// и не затираются, прогон останавливается с предложением указать новый `--out`.
+pub fn check_bench_output(out_dir: &Path, resume: bool) -> Result<(), String> {
+    if resume {
+        // Продолжение файлы не трогает; raw сверяется с текущими треками и
+        // источниками в ядре (load_existing) — лишних чтений и preflight в CLI нет.
+        return Ok(());
+    }
+    let existing: Vec<&str> = ["bench_raw.jsonl", "bench_summary.md", "bench_summary.json"]
+        .into_iter()
+        .filter(|name| out_dir.join(name).exists())
+        .collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    Err(tr_format!(
+        "в «{}» уже есть {}: --no-resume начинает новый прогон. Укажите новый --out (старые файлы не тронуты)",
+        "«{}» already contains {}: --no-resume starts a fresh run. Pass a new --out (old files are untouched)",
+        out_dir.display(),
+        existing.join(", ")
+    ))
+}
+
+/// Открыть `bench_raw.jsonl` на дописывание.
+/// Новый запуск создаёт файл атомарно (`create_new`), а не по одному `exists()`:
+/// гонка двух процессов не затрёт чужие данные. Продолжение дописывает после обрыва
+/// с новой строки, чтобы неполный хвост не склеился с новой записью.
+fn open_raw_append(raw_path: &Path, resume: bool, torn_tail: bool) -> Result<std::fs::File, String> {
+    if !resume {
+        return std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(raw_path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    tr(
+                        "bench_raw.jsonl уже существует: укажите новый --out",
+                        "bench_raw.jsonl already exists: pass a new --out",
+                    )
+                    .to_string()
+                } else {
+                    format!("bench_raw.jsonl: {e}")
+                }
+            });
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(raw_path)
+        .map_err(|e| format!("bench_raw.jsonl: {e}"))?;
+    if torn_tail {
+        writeln!(file).map_err(|e| format!("bench_raw.jsonl: {e}"))?;
+        file.flush().map_err(|e| format!("bench_raw.jsonl: {e}"))?;
+    }
+    Ok(file)
 }
 
 // ---------------------------------------------------------------------------
@@ -697,8 +1118,15 @@ fn source_stats(records: &[BenchRecord], source: &str) -> Value {
         .filter(|r| r.source == source && r.track_idx >= 1)
         .collect();
     let n = attempts.len();
-    let ok: Vec<&&BenchRecord> = attempts.iter().filter(|r| r.outcome == OUT_OK).collect();
+    let ok: Vec<&&BenchRecord> = attempts
+        .iter()
+        .filter(|r| r.outcome == OUT_OK && r.verification_state == VerificationState::Confirmed)
+        .collect();
     let downloaded = attempts.iter().filter(|r| r.downloaded()).count();
+    let unverified = attempts.iter().filter(|r| r.outcome == OUT_UNVERIFIED).count();
+    let unreadable = attempts.iter().filter(|r| r.outcome == OUT_UNREADABLE).count();
+    let reference_available = attempts.iter().filter(|r| r.reference_available == Some(true)).count();
+    let reference_unavailable = attempts.iter().filter(|r| r.reference_available == Some(false)).count();
     let fake = attempts.iter().filter(|r| r.outcome == OUT_FAKE).count();
     let fp = attempts.iter().filter(|r| r.outcome == OUT_FP).count();
     let net = attempts
@@ -715,12 +1143,15 @@ fn source_stats(records: &[BenchRecord], source: &str) -> Value {
         })
         .count();
     let padded = ok.iter().filter(|r| r.is_padded_24bit).count();
-    let search_adj: Vec<f64> = attempts
+    // Throughput and active-time ranking describe confirmed results only. The
+    // hit-rate denominator remains all attempts, including unverified ones.
+    let confirmed: Vec<&&BenchRecord> = ok.clone();
+    let search_adj: Vec<f64> = confirmed
         .iter()
         .map(|r| r.t_search_net_adjusted_ms as f64)
         .collect();
-    let mbps: Vec<f64> = attempts.iter().filter_map(|r| r.download_mbps).collect();
-    let totals: Vec<f64> = attempts
+    let mbps: Vec<f64> = confirmed.iter().filter_map(|r| r.download_mbps).collect();
+    let totals: Vec<f64> = confirmed
         .iter()
         .map(|r| r.t_total_active_ms as f64)
         .collect();
@@ -741,6 +1172,11 @@ fn source_stats(records: &[BenchRecord], source: &str) -> Value {
         "hits": ok.len(),
         "hit_pct": hit_rate,
         "downloaded": downloaded,
+        "unverified": unverified,
+        "unreadable": unreadable,
+        "reference_available": reference_available,
+        "reference_unavailable": reference_unavailable,
+        "historical": attempts.iter().filter(|r| r.verification_state == VerificationState::Historical).count(),
         "honest_lossless": honest_lossless,
         "honest_lossless_pct_of_attempts": pct(honest_lossless, n),
         "hires_real": hires_real,
@@ -833,7 +1269,7 @@ pub fn summarize(
     let mut by_track: HashMap<usize, Vec<&BenchRecord>> = HashMap::new();
     for r in records
         .iter()
-        .filter(|r| r.track_idx >= 1 && r.outcome == OUT_OK)
+        .filter(|r| r.track_idx >= 1 && r.outcome == OUT_OK && r.verification_state == VerificationState::Confirmed)
     {
         by_track.entry(r.track_idx).or_default().push(r);
     }
@@ -856,7 +1292,7 @@ pub fn summarize(
     // Рекомендации.
     let scored: Vec<Value> = per_source
         .iter()
-        .filter(|s| s["attempts"].as_u64().unwrap_or(0) > 0)
+        .filter(|s| s["hits"].as_u64().unwrap_or(0) > 0)
         .cloned()
         .collect();
     let mut high_order: Vec<Value> = scored.clone();
@@ -944,6 +1380,17 @@ pub fn summarize(
         "baselines_rtt_ms": baselines.iter().map(|(k, v)| (k.clone(), *v)).collect::<HashMap<_, _>>(),
         "inactive_unconfigured": inactive,
         "sources": per_source,
+        "integrity": {
+            "downloaded": records.iter().filter(|r| r.track_idx >= 1 && r.downloaded()).count(),
+            "ok_authentic": records.iter().filter(|r| r.track_idx >= 1 && r.outcome == OUT_OK && r.verification_state == VerificationState::Confirmed).count(),
+            "unverified": records.iter().filter(|r| r.track_idx >= 1 && r.outcome == OUT_UNVERIFIED).count(),
+            "unreadable": records.iter().filter(|r| r.track_idx >= 1 && r.outcome == OUT_UNREADABLE).count(),
+            "historical": records.iter().filter(|r| r.track_idx >= 1 && r.verification_state == VerificationState::Historical).count(),
+            "rejected_fake": records.iter().filter(|r| r.track_idx >= 1 && r.outcome == OUT_FAKE).count(),
+            "rejected_fingerprint": records.iter().filter(|r| r.track_idx >= 1 && r.outcome == OUT_FP).count(),
+            "reference_available": records.iter().filter(|r| r.track_idx >= 1 && r.reference_available == Some(true)).count(),
+            "reference_unavailable": records.iter().filter(|r| r.track_idx >= 1 && r.reference_available == Some(false)).count(),
+        },
         "cpu": {
             "reference_by_source": ref_table,
             "anti_fake": phase_stats(records, |r| r.t_anti_fake_ms),
@@ -1015,7 +1462,7 @@ pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
                 let ms = v
                     .as_u64()
                     .map(|x| x.to_string())
-                    .unwrap_or_else(|| "—".into());
+                    .unwrap_or_else(|| "N/A".into());
                 md.push_str(&format!("| {k} | {} | {ms} |\n", baseline_host(k)));
             }
             md.push('\n');
@@ -1037,15 +1484,37 @@ pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
     }
 
     md.push_str("## 1. Эффективность источников\n\n");
-    md.push_str("| Источник | Находок (Hit %) | Честный Lossless (%) | Реальный Hi-Res 24-bit (%) | Фейки спектра / Padding (%) | Промах звука FP (%) | Медиана Search − RTT (мс) | Медиана Download (МБ/с) | Полное время p50 (мс) | p90 (мс) | Ошибки сети/503 (%) |\n");
-    md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    if let Some(integrity) = summary["integrity"].as_object() {
+        md.push_str(&tr_format!(
+            "### Проверка целостности\n\n- Загружено: {}\n- Подтверждено: {}\n- Не проверено: {}\n- Файл не прочитан: {}\n- Отклонено как фейк: {}\n- Несовпадение отпечатка: {}\n- Исторические записи: {}\n- Эталон доступен: {}\n- Эталон недоступен: {}\n\n",
+            "### Integrity verification\n\n- Downloaded: {}\n- Confirmed: {}\n- Unverified: {}\n- File unreadable: {}\n- Rejected as fake: {}\n- Fingerprint mismatch: {}\n- Historical records: {}\n- Reference available: {}\n- Reference unavailable: {}\n\n",
+            fmt_num(&integrity.get("downloaded").cloned().unwrap_or(Value::Null)),
+            fmt_num(&integrity.get("ok_authentic").cloned().unwrap_or(Value::Null)),
+            fmt_num(&integrity.get("unverified").cloned().unwrap_or(Value::Null)),
+            fmt_num(&integrity.get("unreadable").cloned().unwrap_or(Value::Null)),
+            fmt_num(&integrity.get("rejected_fake").cloned().unwrap_or(Value::Null)),
+            fmt_num(&integrity.get("rejected_fingerprint").cloned().unwrap_or(Value::Null)),
+            fmt_num(&integrity.get("historical").cloned().unwrap_or(Value::Null)),
+            fmt_num(&integrity.get("reference_available").cloned().unwrap_or(Value::Null)),
+            fmt_num(&integrity.get("reference_unavailable").cloned().unwrap_or(Value::Null)),
+        ));
+    }
+    md.push_str(tr(
+        "| Источник | Находок (Hit %) | Загружено | Не проверено | Эталон доступен | Эталон недоступен | Честный Lossless (%) | Реальный Hi-Res 24-bit (%) | Фейки спектра / Padding (%) | Промах звука FP (%) | Медиана Search − RTT (мс) | Медиана Download (МБ/с) | Полное время p50 (мс) | p90 (мс) | Ошибки сети/503 (%) |\n",
+        "| Source | Hits (Hit %) | Downloaded | Unverified | Reference available | Reference unavailable | Genuine Lossless (%) | Real Hi-Res 24-bit (%) | Fake spectrum / Padding (%) | Fingerprint mismatch (%) | Median Search − RTT (ms) | Median Download (MB/s) | Total p50 (ms) | p90 (ms) | Network/503 errors (%) |\n",
+    ));
+    md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
     if let Some(rows) = summary["sources"].as_array() {
         for s in rows {
             md.push_str(&format!(
-                "| {} | {} ({}) | {} ({}) | {} ({}) | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} ({}) | {} | {} | {} | {} | {} ({}) | {} ({}) | {} | {} | {} | {} | {} | {} | {} |\n",
                 s["source"].as_str().unwrap_or(""),
                 fmt_num(&s["hits"]),
                 format!("{:.1}", s["hit_pct"].as_f64().unwrap_or(0.0)),
+                fmt_num(&s["downloaded"]),
+                fmt_num(&s["unverified"]),
+                fmt_num(&s["reference_available"]),
+                fmt_num(&s["reference_unavailable"]),
                 fmt_num(&s["honest_lossless"]),
                 format!(
                     "{:.1}",
@@ -1077,7 +1546,10 @@ pub fn render_markdown(summary: &Value, records: &[BenchRecord]) -> String {
             ));
         }
     }
-    md.push_str("\nЗнаменатели: Hit/Lossless/Hi-Res/сеть — от числа попыток источника; фейки/Padding и FP — от числа скачанных файлов.\n\n");
+    md.push_str(tr(
+        "\nЗнаменатели: Hit/Lossless/Hi-Res/сеть — от числа попыток источника; скорость и активное время — только подтверждённые находки; фейки/Padding и FP — от числа скачанных файлов.\n\n",
+        "\nDenominators: Hit/Lossless/Hi-Res/network use all source attempts; speed and active time use confirmed hits only; fake/Padding and fingerprint mismatch use downloaded files.\n\n",
+    ));
 
     let cpu = &summary["cpu"];
     md.push_str("## 2. Стоимость этапов постобработки на CPU (p50 / p90 / max, мс)\n\n");
@@ -1232,6 +1704,9 @@ fn first_line(s: &str) -> String {
 }
 
 fn short_result(rec: &BenchRecord) -> String {
+    if rec.verification_state == VerificationState::Historical {
+        return format!("{} ({:.1}s)", tr("историческая запись", "historical record"), rec.t_total_active_ms as f64 / 1000.0);
+    }
     let total_s = rec.t_total_active_ms as f64 / 1000.0;
     let mut tail = format!("({total_s:.1}s");
     if rec.t_throttle_wait_ms > 0 {
@@ -1241,6 +1716,14 @@ fn short_result(rec: &BenchRecord) -> String {
         ));
     }
     tail.push(')');
+    if let Some(available) = rec.reference_available {
+        let label = if available {
+            tr("эталон есть", "reference available")
+        } else {
+            tr("эталона нет", "no reference")
+        };
+        tail.push_str(&format!(" · {label}"));
+    }
     match rec.outcome.as_str() {
         OUT_OK => {
             let bits = rec
@@ -1251,9 +1734,24 @@ fn short_result(rec: &BenchRecord) -> String {
         }
         OUT_FAKE => format!("fake-spectrum {tail}"),
         OUT_FP => format!("wrong-audio {tail}"),
+        OUT_UNVERIFIED => format!("{} {tail}", tr("не проверено", "unverified")),
+        OUT_UNREADABLE => format!("{} {tail}", tr("не удалось прочитать файл", "couldn't read the file")),
         OUT_PAID => format!("paid-skip {tail}"),
+        OUT_RATE if rec.source == "telegram" && !rec.fail_reason.trim().is_empty() => {
+            format!("{} {tail}", rec.fail_reason)
+        }
         OUT_RATE => format!("429/cooldown {tail}"),
+        OUT_NET if rec.source == "telegram" && !rec.fail_reason.trim().is_empty() => {
+            format!("{} {tail}", rec.fail_reason)
+        }
         OUT_NET => format!("net-err {tail}"),
+        "rejected_candidate" | "source_error" | "access_error" | "cancelled" | "paused" => {
+            if rec.fail_reason.trim().is_empty() {
+                format!("{} {tail}", tr("ошибка источника", "source error"))
+            } else {
+                format!("{} {tail}", rec.fail_reason)
+            }
+        }
         _ => format!("miss {tail}"),
     }
 }
@@ -1280,42 +1778,54 @@ pub fn run_bench(
         let _ = std::fs::create_dir_all(&files_dir);
     }
     let raw_path = opts.out_dir.join("bench_raw.jsonl");
+    // До запросов источников: новый запуск не смешивается с готовым каталогом.
+    check_bench_output(&opts.out_dir, opts.resume)?;
 
-    // Источники: запрос или все 15; неактивные — по одной служебной записи.
+    // Одно чтение raw ДО источников: сверка сохранённого с tracks (после --limit).
+    // Отсутствующий файл уже обрабатывается как пустой (NotFound в load_existing).
+    let loaded = if opts.resume {
+        load_existing(&raw_path, &tracks)?
+    } else {
+        LoadedRaw::empty()
+    };
+    let torn_tail = loaded.torn_tail;
+    let mut records: Vec<BenchRecord> = loaded.records;
+    let mut done: HashSet<(usize, String)> = loaded.done;
+    let resumed_count = records.iter().filter(|r| r.track_idx >= 1).count();
+
+    // Настройки готовим до partition: аккаунтная готовность должна учитывать
+    // эффективный пресет именно этого прогона, не исходное UI-состояние.
     let requested = if opts.sources.is_empty() {
         all_source_keys()
     } else {
         opts.sources.clone()
     };
+    let mut bench_settings = settings.clone();
+    bench_settings.music_format = opts.format.settings_value().to_string();
+    bench_settings.lyrics = false;
+    bench_settings.music_verify = true;
+    bench_settings.custom_source_priority = true;
+    bench_settings.music_order = requested.clone();
+
+    // Источники: запрос или все; неактивные — по одной служебной записи.
     let (active_sources, inactive_sources): (Vec<String>, Vec<String>) = requested
         .iter()
         .cloned()
-        .partition(|k| source_available(settings, k));
-
-    let loaded = if opts.resume && raw_path.exists() {
-        load_existing(&raw_path)
-    } else {
-        LoadedRaw {
-            records: Vec::new(),
-            done: HashSet::new(),
-        }
-    };
-    let mut records: Vec<BenchRecord> = loaded.records;
-    let mut done: HashSet<(usize, String)> = loaded.done;
-    let resumed_count = records.iter().filter(|r| r.track_idx >= 1).count();
+        .partition(|k| source_available_for_bench(&bench_settings, k, opts.format, None));
 
     // Дописывание сырого файла; каждая запись — сразу на диск (resume после обрыва).
-    let mut raw_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&raw_path)
-        .map_err(|e| format!("bench_raw.jsonl: {e}"))?;
-    let mut append_record = |rec: &BenchRecord, records: &mut Vec<BenchRecord>| {
-        if let Ok(line) = serde_json::to_string(rec) {
-            let _ = writeln!(raw_file, "{line}");
-            let _ = raw_file.flush();
-        }
+    // Ошибка записи останавливает прогон: успешной сводки из памяти быть не должно.
+    let mut raw_file = open_raw_append(&raw_path, opts.resume, torn_tail)?;
+    let mut append_record = |rec: &BenchRecord,
+                             records: &mut Vec<BenchRecord>|
+     -> Result<(), String> {
+        let line = serde_json::to_string(rec).map_err(|e| format!("bench_raw.jsonl: {e}"))?;
+        writeln!(raw_file, "{line}").map_err(|e| format!("bench_raw.jsonl: {e}"))?;
+        raw_file
+            .flush()
+            .map_err(|e| format!("bench_raw.jsonl: {e}"))?;
         records.push(rec.clone());
+        Ok(())
     };
 
     for key in &inactive_sources {
@@ -1325,8 +1835,8 @@ pub fn run_bench(
         let dummy = Track::default();
         let mut rec = BenchRecord::new(&dummy, 0, key);
         rec.outcome = OUT_INACTIVE.into();
-        rec.fail_reason = inactive_reason(settings, key);
-        append_record(&rec, &mut records);
+        rec.fail_reason = inactive_reason_for_bench(settings, key, opts.format);
+        append_record(&rec, &mut records)?;
         done.insert((0, key.clone()));
         log(format!(
             "[bench] {key}: inactive_unconfigured — {}",
@@ -1334,9 +1844,25 @@ pub fn run_bench(
         ));
     }
 
+    let pairs_already_done = tracks.iter().enumerate().all(|(index, _)| {
+        active_sources
+            .iter()
+            .all(|source| done.contains(&(index + 1, source.clone())))
+    });
+    if active_sources.is_empty() || pairs_already_done {
+        let summary = summarize(&records, &HashMap::new(), &opts.label, opts.format, tracks.len());
+        write_summary(&opts.out_dir, &summary, &records)?;
+        return Ok(summary);
+    }
+
     // Базовые RTT по активным источникам (3 TCP-подключения, медиана).
     let mut baselines: HashMap<String, Option<u64>> = HashMap::new();
     for key in &active_sources {
+        if key == "telegram" {
+            baselines.insert(key.clone(), None);
+            log(tr("[bench] baseline RTT telegram: N/A", "[bench] baseline RTT telegram: N/A").to_string());
+            continue;
+        }
         let rtt = measure_baseline_rtt_ms(key);
         baselines.insert(key.clone(), rtt);
         log(tr_format!("[bench] baseline RTT {key} ({}): {} мс", "[bench] baseline RTT {key} ({}): {} ms",
@@ -1345,13 +1871,7 @@ pub fn run_bench(
         ));
     }
 
-    // Настройки для попыток: формат запроса; лирика выключена (не сеть источника
-    // и не качает смысл в замеры), строгий порядок = наши источники по очереди.
-    let mut bench_settings = settings.clone();
-    bench_settings.music_format = opts.format.settings_value().to_string();
-    bench_settings.lyrics = false;
-    bench_settings.music_verify = true;
-    bench_settings.custom_source_priority = true;
+    // Strict order = requested sources one at a time.
     bench_settings.music_order = active_sources.clone();
 
     let progress_noop = std::sync::Arc::new(|_: &crate::downloader::Progress| {});
@@ -1368,9 +1888,18 @@ pub fn run_bench(
     let total_attempts_planned = total_tracks * active_sources.len().max(1);
     let mut completed_attempts = resumed_count;
     let run_started = Instant::now();
+    let mut telegram_cooldown = TelegramCooldown::default();
 
     for (idx, track) in tracks.iter().enumerate() {
         let track_idx = idx + 1;
+        let mut pending: Vec<String> = active_sources
+            .iter()
+            .filter(|k| !done.contains(&(track_idx, (*k).clone())))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            continue;
+        }
         // ISRC один раз на трек (как в каскаде: без него точное совпадение реже);
         // время подготовки в фазы источников не входит.
         let mut want = track.clone();
@@ -1394,11 +1923,6 @@ pub fn run_bench(
         let mut reference = crate::fingerprint::ReferenceCache::new();
         reference.set(frames);
 
-        let mut pending: Vec<String> = active_sources
-            .iter()
-            .filter(|k| !done.contains(&(track_idx, (*k).clone())))
-            .cloned()
-            .collect();
         let mut throttle_acc: HashMap<String, u64> = HashMap::new();
         let mut track_notes: Vec<String> = Vec::new();
 
@@ -1406,6 +1930,23 @@ pub fn run_bench(
         // остальные тестируются; спим только когда ждать осталось всем.
         while !pending.is_empty() {
             let now = Instant::now();
+            let cooldown = telegram_cooldown.remaining(now);
+            if cooldown > Duration::ZERO && pending.iter().any(|key| key == "telegram") {
+                let deferred = telegram_deferred_record(
+                    &raw_track,
+                    track_idx,
+                    cooldown,
+                    reference.frames().is_some(),
+                    t_ref_build_ms,
+                    ref_source,
+                );
+                append_record(&deferred, &mut records)?;
+                done.insert((track_idx, "telegram".into()));
+                completed_attempts += 1;
+                track_notes.push(format!("telegram: {}", short_result(&deferred)));
+                pending.retain(|key| key != "telegram");
+                continue;
+            }
             let mut best: Option<(String, Duration)> = None;
             for key in &pending {
                 let w = limiter.wait_for(key, now);
@@ -1428,20 +1969,44 @@ pub fn run_bench(
             rec.isrc = want.isrc.clone();
             rec.t_ref_build_ms = t_ref_build_ms;
             rec.ref_source = ref_source.to_string();
-            rec.baseline_rtt_ms = baselines.get(&source).copied().flatten();
+            rec.reference_available = Some(reference.frames().is_some());
+            rec.baseline_rtt_ms = if source == "telegram" {
+                None
+            } else {
+                baselines.get(&source).copied().flatten()
+            };
             rec.t_throttle_wait_ms = throttle_acc.remove(&source).unwrap_or(0);
 
             let mut phases = crate::bench::PhaseTimings::default();
             let num = track_idx;
-            let result = dl.bench_try_source(&want, &source, &attempt_dir, num, &mut phases);
+            let ledger_dir = attempt_dir.join("ledger");
+            let mut telegram_evidence = TelegramBenchEvidence::default();
+            let result = dl.bench_try_source(
+                &want,
+                &source,
+                &attempt_dir,
+                num,
+                &mut phases,
+                &mut reference,
+                &ledger_dir,
+                &mut telegram_evidence,
+            );
             rec.t_search_ms = phases.search_ms;
             rec.t_download_ms = phases.download_ms;
             rec.t_remux_encode_ms = phases.remux_ms;
             rec.t_tagging_ms = phases.tagging_ms;
+            if source == "telegram" {
+                if let Some(analysis) = telegram_evidence.analysis {
+                    rec.t_download_ms = rec
+                        .t_download_ms
+                        .saturating_sub(analysis.fft_ms + analysis.fingerprint_ms);
+                }
+            }
 
             match result {
                 Ok(attempt) => {
                     let path = attempt.path;
+                    rec.downloaded_file = true;
                     // Глубокая экспертиза ДО удаления файла (и до тарификации антифейка,
                     // чтобы его удаление не мешало зондам).
                     let probe = probe_downloaded(&path);
@@ -1467,33 +2032,46 @@ pub fn run_bench(
                         }
                     }
 
-                    // Антифейк: время — всегда, вердикт — только для lossless (как каскад).
-                    let af_started = Instant::now();
-                    let af =
-                        crate::media::is_authentic_lossless(&crate::appinfo::tool("ffmpeg"), &path);
-                    rec.t_anti_fake_ms = af_started.elapsed().as_millis() as u64;
-                    let fake = matches!(&af, Ok(false)) && probe.raw_codec_lossless();
+                    let is_lossless = probe.raw_codec_lossless();
+                    let readable = probe.file_size_bytes > 0
+                        && probe.actual_duration_s.is_finite()
+                        && probe.actual_duration_s > 0.0
+                        && !probe.raw_codec.is_empty();
 
-                    // Отпечаток против уже построенного эталона (эталон отдельно не тарифицируется).
-                    let fp_started = Instant::now();
-                    let sim = reference.compare_candidate(&path);
-                    rec.t_fingerprint_ms = if reference.frames().is_some() {
-                        fp_started.elapsed().as_millis() as u64
+                    if source == "telegram" {
+                        if let Some(analysis) = telegram_evidence.analysis {
+                            apply_telegram_analysis(&mut rec, analysis, readable, is_lossless);
+                        } else {
+                            apply_telegram_failure(&mut rec, telegram_evidence);
+                        }
                     } else {
-                        0
-                    };
-                    rec.fingerprint_similarity = sim;
-
-                    if fake {
-                        rec.outcome = OUT_FAKE.into();
-                        rec.fail_reason = tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)").into();
-                    } else if sim.is_some_and(|s| s < crate::fingerprint::SAME_MIN) {
-                        rec.outcome = OUT_FP.into();
-                        rec.fail_reason = tr_format!("звук не совпал с оригиналом (сходство {:.0}%)", "audio didn't match the original (similarity {:.0}%)",
-                            sim.unwrap() * 100.0
+                        // FFT/fingerprint are measured once here for non-Telegram sources.
+                        let af_started = Instant::now();
+                        let af =
+                            crate::media::is_authentic_lossless(&crate::appinfo::tool("ffmpeg"), &path);
+                        rec.t_anti_fake_ms = af_started.elapsed().as_millis() as u64;
+                        let fp_started = Instant::now();
+                        let sim = reference.compare_candidate(&path);
+                        rec.t_fingerprint_ms = if reference.frames().is_some() {
+                            fp_started.elapsed().as_millis() as u64
+                        } else {
+                            0
+                        };
+                        rec.fingerprint_similarity = sim;
+                        let fft = match af {
+                            Ok(true) => verification::FftVerdict::Authentic,
+                            Ok(false) => verification::FftVerdict::Fake,
+                            Err(_) if readable => verification::FftVerdict::Error,
+                            Err(_) => verification::FftVerdict::NotRun,
+                        };
+                        let verdict = verification::classify(
+                            readable,
+                            is_lossless,
+                            fft,
+                            rec.reference_available == Some(true),
+                            sim,
                         );
-                    } else {
-                        rec.outcome = OUT_OK.into();
+                        apply_verification(&mut rec, verdict, sim);
                     }
 
                     if rec.t_download_ms > 0 && probe.file_size_bytes > 0 {
@@ -1518,8 +2096,17 @@ pub fn run_bench(
                     }
                 }
                 Err(msg) => {
-                    rec.outcome = classify_error(&msg).to_string();
-                    rec.fail_reason = first_line(&msg);
+                    if source == "telegram" {
+                        apply_telegram_failure(&mut rec, telegram_evidence);
+                    } else {
+                        rec.outcome = classify_error(&msg).to_string();
+                        rec.fail_reason = first_line(&msg);
+                    }
+                }
+            }
+            if source == "telegram" {
+                if let Some(TelegramBenchFailure::FloodWait { seconds }) = telegram_evidence.failure {
+                    telegram_cooldown.defer(seconds, Instant::now());
                 }
             }
 
@@ -1531,7 +2118,7 @@ pub fn run_bench(
                 + rec.t_fingerprint_ms
                 + rec.t_tagging_ms;
 
-            append_record(&rec, &mut records);
+            append_record(&rec, &mut records)?;
             done.insert((track_idx, source.clone()));
             completed_attempts += 1;
             track_notes.push(format!("{source}: {}", short_result(&rec)));
@@ -1560,13 +2147,101 @@ pub fn run_bench(
 
         if track_idx % 10 == 0 {
             let summary = summarize(&records, &baselines, &opts.label, opts.format, total_tracks);
-            let _ = write_summary(&opts.out_dir, &summary, &records);
+            write_summary(&opts.out_dir, &summary, &records)?;
         }
     }
 
     let summary = summarize(&records, &baselines, &opts.label, opts.format, total_tracks);
     write_summary(&opts.out_dir, &summary, &records)?;
     Ok(summary)
+}
+
+fn apply_verification(
+    rec: &mut BenchRecord,
+    verdict: verification::Verification,
+    similarity: Option<f32>,
+) {
+    rec.verification_reasons = verdict
+        .reasons
+        .iter()
+        .map(|reason| format!("{reason:?}").to_ascii_lowercase())
+        .collect();
+    rec.fail_reason = verdict
+        .reasons
+        .iter()
+        .map(|reason| match reason {
+            verification::VerificationReason::NoReference => {
+                tr("эталон недоступен", "reference unavailable").to_string()
+            }
+            verification::VerificationReason::CompareFailed => {
+                tr("не удалось сравнить отпечаток", "fingerprint comparison failed").to_string()
+            }
+            verification::VerificationReason::Unreadable => {
+                tr("не удалось прочитать файл", "couldn't read the file").to_string()
+            }
+            verification::VerificationReason::FftError => {
+                tr("ошибка FFT-проверки", "FFT check failed").to_string()
+            }
+            verification::VerificationReason::FakeSpectrum => {
+                tr("фейковый lossless: обнаружен спектральный срез", "fake lossless: spectral cutoff detected")
+                    .to_string()
+            }
+            verification::VerificationReason::FingerprintMismatch => tr_format!(
+                "звук не совпал с оригиналом (сходство {:.0}%)",
+                "audio didn't match the original (similarity {:.0}%)",
+                similarity.unwrap_or(0.0) * 100.0
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    match verdict.outcome {
+        verification::VerificationOutcome::OkAuthentic => {
+            rec.outcome = OUT_OK.into();
+            rec.verification_state = VerificationState::Confirmed;
+        }
+        verification::VerificationOutcome::Unverified => {
+            rec.outcome = OUT_UNVERIFIED.into();
+            rec.verification_state = VerificationState::Unverified;
+        }
+        verification::VerificationOutcome::RejectedFake => {
+            rec.outcome = OUT_FAKE.into();
+            rec.verification_state = VerificationState::Rejected;
+        }
+        verification::VerificationOutcome::RejectedFingerprint => {
+            rec.outcome = OUT_FP.into();
+            rec.verification_state = VerificationState::Rejected;
+        }
+        verification::VerificationOutcome::RejectedUnreadable => {
+            rec.outcome = OUT_UNREADABLE.into();
+            rec.verification_state = VerificationState::Rejected;
+        }
+    }
+}
+
+pub(crate) fn apply_telegram_analysis(
+    rec: &mut BenchRecord,
+    analysis: TelegramBenchAnalysis,
+    readable: bool,
+    lossless: bool,
+) {
+    rec.downloaded_file = true;
+    rec.reference_available = Some(analysis.reference_available);
+    rec.fingerprint_similarity = analysis.similarity;
+    rec.t_anti_fake_ms = analysis.fft_ms;
+    rec.t_fingerprint_ms = analysis.fingerprint_ms;
+    let verdict = verification::classify(
+        readable,
+        lossless,
+        analysis.fft,
+        analysis.reference_available,
+        analysis.similarity,
+    );
+    apply_verification(rec, verdict, analysis.similarity);
+}
+
+pub(crate) fn apply_telegram_failure(rec: &mut BenchRecord, evidence: TelegramBenchEvidence) {
+    rec.outcome = evidence.outcome().into();
+    rec.fail_reason = evidence.fail_reason();
 }
 
 trait RawCodecLossless {
@@ -1584,15 +2259,175 @@ impl RawCodecLossless for AudioProbe {
 mod tests {
     use super::*;
 
-    fn rec(source: &str, outcome: &str) -> BenchRecord {
-        let t = Track {
+    fn track() -> Track {
+        Track {
             artist: "Artist".into(),
             title: "Title".into(),
             ..Default::default()
-        };
-        let mut r = BenchRecord::new(&t, 1, source);
+        }
+    }
+
+    fn rec(source: &str, outcome: &str) -> BenchRecord {
+        let mut r = BenchRecord::new(&track(), 1, source);
         r.outcome = outcome.into();
+        r.verification_state = match outcome {
+            OUT_OK => VerificationState::Confirmed,
+            OUT_FAKE | OUT_FP | OUT_UNREADABLE => VerificationState::Rejected,
+            OUT_UNVERIFIED => VerificationState::Unverified,
+            _ => VerificationState::Pending,
+        };
+        r.downloaded_file = matches!(outcome, OUT_OK | OUT_FAKE | OUT_FP | OUT_UNVERIFIED | OUT_UNREADABLE);
         r
+    }
+
+    #[test]
+    fn bench_integrity_telegram_readiness_uses_bench_mode_and_injected_session() {
+        let settings = Settings {
+            telegram_channels_enabled: true,
+            music_preset: crate::settings::MusicPreset::High,
+            telegram_api_id: Some(123),
+            telegram_api_hash: "test-api-hash".into(),
+            ..Settings::default()
+        };
+        assert_eq!(telegram_bench_available(&settings, Some(true)), cfg!(feature = "p2p"));
+        assert!(!source_available_for_bench(
+            &settings,
+            "telegram",
+            BenchFormat::AsIs,
+            Some(true),
+        ));
+        assert_eq!(
+            source_available_for_bench(&settings, "telegram", BenchFormat::Flac, Some(true)),
+            cfg!(feature = "p2p")
+        );
+        assert!(!telegram_bench_available(&settings, Some(false)));
+        let disabled = Settings {
+            telegram_channels_enabled: false,
+            telegram_bot_enabled: false,
+            ..settings
+        };
+        assert!(!telegram_bench_available(&disabled, Some(true)));
+    }
+
+    #[test]
+    fn bench_integrity_telegram_evidence_is_typed_and_secret_free() {
+        // Mock the channel-success and no-channel-match/bot-fallback paths. Both call
+        // the production analysis seam exactly once for the candidate they select.
+        for channel_scores in [vec![7, 11], vec![]] {
+            let fft_calls = std::cell::Cell::new(0);
+            let fp_calls = std::cell::Cell::new(0);
+            let mut selected_channel_score = None;
+            for score in channel_scores {
+                if telegram_candidate_should_replace(score, selected_channel_score) {
+                    selected_channel_score = Some(score);
+                }
+            }
+            let selected_source = if telegram_should_use_bot(selected_channel_score.is_some(), true) {
+                "bot"
+            } else {
+                "channel"
+            };
+            if selected_source == "channel" {
+                assert_eq!(selected_channel_score, Some(11));
+            }
+            let analysis = analyze_telegram_candidate(
+                || {
+                    fft_calls.set(fft_calls.get() + 1);
+                    verification::FftVerdict::Authentic
+                },
+                || {
+                    fp_calls.set(fp_calls.get() + 1);
+                    (Some(0.99), true)
+                },
+            );
+            let mut success = BenchRecord::new(&track(), 1, "telegram");
+            apply_telegram_analysis(&mut success, analysis, true, true);
+            let json = serde_json::to_string(&success).unwrap();
+            assert_eq!(success.source, "telegram");
+            assert_eq!(success.outcome, OUT_OK, "selected via {selected_source}");
+            assert_eq!(fft_calls.get(), 1);
+            assert_eq!(fp_calls.get(), 1);
+            assert!(!json.contains("telegram://"));
+            assert!(!json.contains("session"));
+            // B2 applies the captured verdict; it must not invoke either analyzer again.
+            assert_eq!(fft_calls.get(), 1);
+            assert_eq!(fp_calls.get(), 1);
+        }
+        let safe_failure = TelegramBenchEvidence {
+            analysis: None,
+            failure: Some(TelegramBenchFailure::FloodWait { seconds: 17 }),
+        };
+        assert!(safe_failure.fail_reason().contains("FLOOD_WAIT"));
+        let reason = safe_failure.fail_reason();
+        assert!(!reason.contains("telegram://"));
+        assert!(!reason.contains("session"));
+    }
+
+    #[test]
+    fn bench_integrity_telegram_no_candidate_is_not_not_found_for_deferred_errors() {
+        for (failure, expected) in [
+            (TelegramBenchFailure::FloodWait { seconds: 17 }, OUT_RATE),
+            (TelegramBenchFailure::Cancelled, "cancelled"),
+            (TelegramBenchFailure::Paused, "paused"),
+            (TelegramBenchFailure::NoMatch, OUT_NOT_FOUND),
+            (TelegramBenchFailure::RejectedCandidate, "rejected_candidate"),
+            (TelegramBenchFailure::Other, "source_error"),
+        ] {
+            let evidence = TelegramBenchEvidence {
+                analysis: None,
+                failure: Some(failure),
+            };
+            assert_eq!(evidence.outcome(), expected);
+        }
+        let now = Instant::now();
+        let mut cooldown = TelegramCooldown::default();
+        cooldown.defer(17, now);
+        assert_eq!(cooldown.remaining(now), Duration::from_secs(17));
+        let deferred = telegram_deferred_record(
+            &track(),
+            2,
+            cooldown.remaining(now),
+            false,
+            0,
+            "none",
+        );
+        assert_eq!(deferred.outcome, "paused");
+        assert_eq!(deferred.t_throttle_wait_ms, 0);
+        assert!(deferred.fail_reason.contains("17"));
+        let baselines = HashMap::from([("telegram".to_string(), None)]);
+        let rows = [deferred.clone()];
+        let summary = summarize(&rows, &baselines, "fixture", BenchFormat::Flac, 2);
+        assert!(render_markdown(&summary, &rows).contains("| telegram | N/A | N/A |"));
+        assert!(short_result(&deferred).contains(&deferred.fail_reason));
+        assert_eq!(cooldown.remaining(now + Duration::from_secs(17)), Duration::ZERO);
+        let mut cancelled = TelegramBenchEvidence::default();
+        cancelled.set_failure(TelegramBenchFailure::Network);
+        cancelled.set_failure(TelegramBenchFailure::Access);
+        cancelled.set_failure(TelegramBenchFailure::FloodWait { seconds: 17 });
+        assert!(telegram_attempt_should_stop(cancelled.failure));
+        cancelled.set_failure(TelegramBenchFailure::FloodWait { seconds: 29 });
+        assert_eq!(
+            cancelled.failure,
+            Some(TelegramBenchFailure::FloodWait { seconds: 29 })
+        );
+        cancelled.set_failure(TelegramBenchFailure::Access);
+        assert_eq!(
+            cancelled.failure,
+            Some(TelegramBenchFailure::FloodWait { seconds: 29 })
+        );
+        cancelled.set_failure(TelegramBenchFailure::Cancelled);
+        assert_eq!(cancelled.failure, Some(TelegramBenchFailure::Cancelled));
+        assert!(telegram_attempt_should_stop(cancelled.failure));
+        assert!(!telegram_attempt_should_stop(Some(TelegramBenchFailure::Network)));
+        let rejected = TelegramBenchEvidence {
+            analysis: None,
+            failure: Some(TelegramBenchFailure::RejectedCandidate),
+        };
+        let mut rejected_record = BenchRecord::new(&track(), 1, "telegram");
+        apply_telegram_failure(&mut rejected_record, rejected);
+        let rejected_summary = short_result(&rejected_record);
+        assert!(rejected_summary.contains(&rejected_record.fail_reason));
+        assert!(!rejected_summary.contains("miss"));
     }
 
     #[test]
@@ -1732,11 +2567,139 @@ mod tests {
             serde_json::to_string(&b).unwrap()
         );
         std::fs::write(&path, text).unwrap();
-        let loaded = load_existing(&path);
+        let loaded = load_existing(&path, &[track(), track()]).unwrap();
         assert_eq!(loaded.records.len(), 2);
         assert!(loaded.done.contains(&(1, "hires".to_string())));
         assert!(loaded.done.contains(&(2, "ia".to_string())));
         assert!(!loaded.done.contains(&(1, "ia".to_string())));
+    }
+
+    #[test]
+    fn bench_integrity_output_no_resume_refuses_existing() {
+        let dir = TestDir::new("output-refuse");
+        // Пустой каталог: новый запуск и продолжение разрешены.
+        assert!(check_bench_output(&dir.0, false).is_ok());
+        assert!(check_bench_output(&dir.0, true).is_ok());
+
+        // Новый запуск создаёт raw атомарно (create_new): повторное открытие отказано.
+        let raw = dir.0.join("bench_raw.jsonl");
+        let mut f = open_raw_append(&raw, false, false).unwrap();
+        writeln!(f, "old raw").unwrap();
+        f.flush().unwrap();
+        let err = open_raw_append(&raw, false, false).unwrap_err();
+        assert!(err.contains("--out"), "{err}");
+        let raw_before = std::fs::read(&raw).unwrap();
+
+        let md = dir.0.join("bench_summary.md");
+        std::fs::write(&md, b"old summary\n").unwrap();
+        let md_before = std::fs::read(&md).unwrap();
+
+        let err = check_bench_output(&dir.0, false).unwrap_err();
+        assert!(err.contains("--out"), "{err}");
+        assert!(err.contains("bench_raw.jsonl"), "{err}");
+        // Ничего не удалено и не затёрто.
+        assert_eq!(std::fs::read(&raw).unwrap(), raw_before);
+        assert_eq!(std::fs::read(&md).unwrap(), md_before);
+        // Продолжение поверх существующих файлов разрешено (raw читается в ядре).
+        assert!(check_bench_output(&dir.0, true).is_ok());
+
+        // Даже одна сводка (raw нет) блокирует новый запуск в этом каталоге.
+        let only = TestDir::new("output-summary-only");
+        std::fs::write(only.0.join("bench_summary.json"), b"{}\n").unwrap();
+        let err = check_bench_output(&only.0, false).unwrap_err();
+        assert!(err.contains("bench_summary.json"), "{err}");
+        assert!(check_bench_output(&only.0, true).is_ok());
+    }
+
+    #[test]
+    fn bench_integrity_output_resume_counts_pair_once() {
+        let dir = TestDir::new("output-resume");
+        let path = dir.0.join("bench_raw.jsonl");
+        let tracks = [track(), track()];
+        let mut a = rec("hires", OUT_OK);
+        a.track_idx = 1;
+        a.download_mbps = Some(20.0);
+        let mut a2 = a.clone();
+        a2.download_mbps = Some(21.0);
+        // Две записи одной пары + оборванный хвост без перевода строки.
+        let text = format!(
+            "{}\n{}\n{{битый хвост",
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&a2).unwrap()
+        );
+        std::fs::write(&path, text).unwrap();
+
+        let loaded = load_existing(&path, &tracks).unwrap();
+        assert_eq!(loaded.records.len(), 1, "пара учтена один раз");
+        assert_eq!(loaded.records[0].download_mbps, Some(21.0), "осталась последняя");
+        assert!(loaded.done.contains(&(1, "hires".to_string())));
+        assert!(loaded.torn_tail);
+
+        // Дописываем недостающую пару: оборванный хвост не склеивается с новой строкой.
+        let mut b = rec("ia", OUT_NOT_FOUND);
+        b.track_idx = 2;
+        let mut f = open_raw_append(&path, true, loaded.torn_tail).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&b).unwrap()).unwrap();
+        f.flush().unwrap();
+
+        let raw = std::fs::read(&path).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&raw).contains("битый хвост{"),
+            "хвост склеился: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        let again = load_existing(&path, &tracks).unwrap();
+        assert_eq!(again.records.len(), 2);
+        assert!(again.done.contains(&(1, "hires".to_string())));
+        assert!(again.done.contains(&(2, "ia".to_string())));
+        assert!(!again.torn_tail);
+    }
+
+    #[test]
+    fn bench_integrity_output_resume_rejects_other_run() {
+        let dir = TestDir::new("output-mismatch");
+        let path = dir.0.join("bench_raw.jsonl");
+        let mut a = rec("hires", OUT_OK);
+        a.track_idx = 1;
+        let text = format!("{}\n", serde_json::to_string(&a).unwrap());
+        std::fs::write(&path, text.clone()).unwrap();
+        // Один корректный сохранённый трек читается.
+        assert!(load_existing(&path, &[track()]).is_ok());
+
+        // Текущий список содержит другой трек: отказ до сети и записи.
+        let mut other = track();
+        other.title = "Другой трек".into();
+        let err = load_existing(&path, &[other]).unwrap_err();
+        assert!(err.contains("--out"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "raw переписан");
+
+        // Индекс за границами текущего списка (другой список или --limit).
+        let mut b = rec("ia", OUT_OK);
+        b.track_idx = 2;
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&b).unwrap())).unwrap();
+        let err = load_existing(&path, &[track()]).unwrap_err();
+        assert!(err.contains("--out"), "{err}");
+
+        // Первая строка без ISRC, поздние строки того же трека противоречат по ISRC.
+        let tracks = [track()];
+        let first = rec("hires", OUT_OK);
+        assert!(first.isrc.is_none());
+        let mut late_a = first.clone();
+        late_a.isrc = Some("USAAA0000001".into());
+        let mut late_b = first.clone();
+        late_b.isrc = Some("USAAA0000002".into());
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::to_string(&first).unwrap(),
+                serde_json::to_string(&late_a).unwrap(),
+                serde_json::to_string(&late_b).unwrap()
+            ),
+        )
+        .unwrap();
+        let err = load_existing(&path, &tracks).unwrap_err();
+        assert!(err.contains("ISRC"), "{err}");
     }
 
     #[test]
@@ -1760,6 +2723,20 @@ mod tests {
             miss.t_total_active_ms = 200;
             records.push(miss);
         }
+        let mut unverified = rec("hires", OUT_UNVERIFIED);
+        unverified.track_idx = 5;
+        unverified.download_mbps = Some(999.0);
+        unverified.reference_available = Some(false);
+        records.push(unverified);
+        // Old JSONL rows have no verification fields: readable, but historical
+        // and not promoted back into confirmed hits.
+        let mut historical_json = serde_json::to_value(rec("youtube", OUT_OK)).unwrap();
+        historical_json.as_object_mut().unwrap().remove("verification_state");
+        historical_json.as_object_mut().unwrap().remove("downloaded_file");
+        historical_json.as_object_mut().unwrap().remove("reference_available");
+        historical_json.as_object_mut().unwrap().remove("verification_reasons");
+        let historical: BenchRecord = serde_json::from_value(historical_json).unwrap();
+        records.push(historical);
         // Эксклюзив по hires на всех треках; ia — 0 попаданий.
         let mut inactive = rec("zvuk", OUT_INACTIVE);
         inactive.track_idx = 0;
@@ -1780,7 +2757,7 @@ mod tests {
             4,
         );
         let md = render_markdown(&summary, &records);
-        assert!(md.contains("| hires | 4 (100.0) |"), "md:\n{md}");
+        assert!(md.contains("| hires | 4 (80.0) |"), "md:\n{md}");
         assert!(md.contains("inactive_unconfigured"), "md:\n{md}");
         assert!(md.contains("Пресет «Высокий»"), "md:\n{md}");
         assert!(md.contains("Эксклюзивность и пересечения"), "md:\n{md}");
@@ -1789,6 +2766,24 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
         assert_eq!(parsed["recommendations"]["high_order"][0], "hires");
         assert_eq!(parsed["format"], "flac");
+        assert_eq!(parsed["integrity"]["downloaded"], 6);
+        assert_eq!(parsed["integrity"]["ok_authentic"], 4);
+        assert_eq!(parsed["integrity"]["unverified"], 1);
+        assert_eq!(parsed["integrity"]["historical"], 1);
+        assert_eq!(parsed["integrity"]["reference_unavailable"], 1);
+        let hires = parsed["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["source"] == "hires")
+            .unwrap();
+        assert_eq!(hires["hits"], 4, "unverified must not increase hits/rating");
+        assert_eq!(hires["downloaded"], 5);
+        assert!(
+            md.contains("- Загружено: 6\n- Подтверждено: 4\n- Не проверено: 1"),
+            "Markdown counters diverged from JSON:\n{md}"
+        );
+        assert!(md.contains("- Исторические записи: 1"));
     }
 
     #[test]

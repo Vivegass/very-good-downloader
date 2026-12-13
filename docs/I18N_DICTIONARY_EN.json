@@ -7654,6 +7654,56 @@
     "en": "from Telegram",
     "where": "i18n.rs"
   },
+  "bench.telegram.flood_wait": {
+    "ru": "FLOOD_WAIT: Telegram, подождите {seconds} с",
+    "en": "FLOOD_WAIT: Telegram, wait {seconds}s",
+    "where": "bench.rs"
+  },
+  "bench.telegram.unsupported_format": {
+    "ru": "Telegram в бенчмарке поддерживает только формат flac",
+    "en": "Telegram benchmark supports only the flac format",
+    "where": "bench.rs"
+  },
+  "bench.telegram.cooldown_deferred": {
+    "ru": "Telegram отложен на {seconds} с после FLOOD_WAIT",
+    "en": "Telegram deferred for {seconds}s after FLOOD_WAIT",
+    "where": "bench.rs"
+  },
+  "bench.telegram.rejected_candidate": {
+    "ru": "кандидат не прошёл проверку",
+    "en": "candidate failed verification",
+    "where": "bench.rs"
+  },
+  "bench.telegram.source_error": {
+    "ru": "ошибка источника Telegram",
+    "en": "Telegram source error",
+    "where": "bench.rs"
+  },
+  "bench.telegram.network_error": {
+    "ru": "ошибка сети Telegram",
+    "en": "Telegram network error",
+    "where": "bench.rs"
+  },
+  "bench.telegram.access_error": {
+    "ru": "нет доступа к Telegram",
+    "en": "Telegram access unavailable",
+    "where": "bench.rs"
+  },
+  "bench.telegram.cancelled": {
+    "ru": "отменено",
+    "en": "cancelled",
+    "where": "bench.rs"
+  },
+  "bench.telegram.paused": {
+    "ru": "источник приостановлен",
+    "en": "source paused",
+    "where": "bench.rs"
+  },
+  "bench.telegram.no_match": {
+    "ru": "подходящий трек не найден",
+    "en": "no matching track found",
+    "where": "bench.rs"
+  },
   "casc.dl.location.yandex_music": {
     "ru": "на Яндекс Музыке",
     "en": "on Yandex Music",
@@ -10832,6 +10882,86 @@
   "bench.60": {
     "ru": "- Эффективная разрядность — по младшим битам s32le-декода середины трека; апсэмпл Hi-Res — по энергии выше 23 кГц.\\n",
     "en": "- Effective bit depth — from the low bits of s32le audio decoded mid-track; upsampled Hi-Res — detected by checking for energy above 23 kHz.\\n",
+    "where": "bench.rs"
+  },
+  "bench.61": {
+    "ru": "в «{}» уже есть {}: --no-resume начинает новый прогон. Укажите новый --out (старые файлы не тронуты)",
+    "en": "«{}» already contains {}: --no-resume starts a fresh run. Pass a new --out (old files are untouched)",
+    "where": "bench.rs"
+  },
+  "bench.62": {
+    "ru": "bench_raw.jsonl: трек №{} не совпадает с текущим списком (треков: {}) — другой список или --limit; укажите новый --out",
+    "en": "bench_raw.jsonl: track #{} doesn't match the current list (tracks: {}) — a different list or --limit; pass a new --out",
+    "where": "bench.rs"
+  },
+  "bench.63": {
+    "ru": "bench_raw.jsonl уже существует: укажите новый --out",
+    "en": "bench_raw.jsonl already exists: pass a new --out",
+    "where": "bench.rs"
+  },
+  "bench.64": {
+    "ru": "bench_raw.jsonl: идентификаторы трека №{} противоречат друг другу или текущему списку ({}) — raw смешан или повреждён; укажите новый --out",
+    "en": "bench_raw.jsonl: track #{} identifiers contradict each other or the current list ({}) — the raw is mixed or damaged; pass a new --out",
+    "where": "bench.rs"
+  },
+  "bench.65": {
+    "ru": "эталон недоступен",
+    "en": "reference unavailable",
+    "where": "bench.rs"
+  },
+  "bench.66": {
+    "ru": "не удалось сравнить отпечаток",
+    "en": "fingerprint comparison failed",
+    "where": "bench.rs"
+  },
+  "bench.67": {
+    "ru": "не удалось прочитать файл",
+    "en": "couldn't read the file",
+    "where": "bench.rs"
+  },
+  "bench.68": {
+    "ru": "ошибка FFT-проверки",
+    "en": "FFT check failed",
+    "where": "bench.rs"
+  },
+  "bench.69": {
+    "ru": "фейковый lossless: обнаружен спектральный срез",
+    "en": "fake lossless: spectral cutoff detected",
+    "where": "bench.rs"
+  },
+  "bench.70": {
+    "ru": "историческая запись",
+    "en": "historical record",
+    "where": "bench.rs"
+  },
+  "bench.71": {
+    "ru": "не проверено",
+    "en": "unverified",
+    "where": "bench.rs"
+  },
+  "bench.72": {
+    "ru": "### Проверка целостности\n\n- Загружено: {}\n- Подтверждено: {}\n- Не проверено: {}\n- Файл не прочитан: {}\n- Отклонено как фейк: {}\n- Несовпадение отпечатка: {}\n- Исторические записи: {}\n- Эталон доступен: {}\n- Эталон недоступен: {}\n\n",
+    "en": "### Integrity verification\n\n- Downloaded: {}\n- Confirmed: {}\n- Unverified: {}\n- File unreadable: {}\n- Rejected as fake: {}\n- Fingerprint mismatch: {}\n- Historical records: {}\n- Reference available: {}\n- Reference unavailable: {}\n\n",
+    "where": "bench.rs"
+  },
+  "bench.73": {
+    "ru": "| Источник | Находок (Hit %) | Загружено | Не проверено | Эталон доступен | Эталон недоступен | Честный Lossless (%) | Реальный Hi-Res 24-bit (%) | Фейки спектра / Padding (%) | Промах звука FP (%) | Медиана Search − RTT (мс) | Медиана Download (МБ/с) | Полное время p50 (мс) | p90 (мс) | Ошибки сети/503 (%) |\n",
+    "en": "| Source | Hits (Hit %) | Downloaded | Unverified | Reference available | Reference unavailable | Genuine Lossless (%) | Real Hi-Res 24-bit (%) | Fake spectrum / Padding (%) | Fingerprint mismatch (%) | Median Search − RTT (ms) | Median Download (MB/s) | Total p50 (ms) | p90 (ms) | Network/503 errors (%) |\n",
+    "where": "bench.rs"
+  },
+  "bench.74": {
+    "ru": "\nЗнаменатели: Hit/Lossless/Hi-Res/сеть — от числа попыток источника; скорость и активное время — только подтверждённые находки; фейки/Padding и FP — от числа скачанных файлов.\n\n",
+    "en": "\nDenominators: Hit/Lossless/Hi-Res/network use all source attempts; speed and active time use confirmed hits only; fake/Padding and fingerprint mismatch use downloaded files.\n\n",
+    "where": "bench.rs"
+  },
+  "bench.75": {
+    "ru": "эталон есть",
+    "en": "reference available",
+    "where": "bench.rs"
+  },
+  "bench.76": {
+    "ru": "эталона нет",
+    "en": "no reference",
     "where": "bench.rs"
   },
   "p2p.slsk.01": {

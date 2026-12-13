@@ -1505,6 +1505,7 @@ impl Downloader {
         ledger: &TrackLedger,
         sample: &mut crate::fingerprint::ReferenceCache,
         hires: bool,
+        mut bench_evidence: Option<&mut crate::bench::TelegramBenchEvidence>,
     ) -> R<Got> {
         use crate::telegram_dl::{
             bot::{self, BotTrackOutcome, GrammersBotBackend},
@@ -1521,12 +1522,25 @@ impl Downloader {
         let budget = super::music_step_remaining()
             .unwrap_or(std::time::Duration::from_secs(240));
         let token = CancellationToken::new();
-        let deadline = OperationDeadline::capture(token.clone(), Some(budget))
-            .map_err(|e| DlError::Failed(e.to_string()))?;
+        let deadline = match OperationDeadline::capture(token.clone(), Some(budget)) {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    evidence.set_failure(telegram_transport_bench_failure(&error));
+                }
+                return Err(DlError::Failed(error.to_string()));
+            }
+        };
         let settings = self.s.clone();
-        let api_id = crate::telegram_dl::auth::AuthCredentials::for_settings(&settings)
-            .ok_or_else(|| DlError::Failed(crate::telegram_dl::TelegramError::Configuration.to_string()))?
-            .api_id;
+        let api_id = match crate::telegram_dl::auth::AuthCredentials::for_settings(&settings) {
+            Some(credentials) => credentials.api_id,
+            None => {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    evidence.set_failure(crate::bench::TelegramBenchFailure::Access);
+                }
+                return fail(crate::telegram_dl::TelegramError::Configuration.to_string());
+            }
+        };
         let want = want.clone();
         let directory = dir.to_path_buf();
         let variants = self.allow_variants_on();
@@ -1536,8 +1550,25 @@ impl Downloader {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|value| value.get("authorized_user_id").and_then(Value::as_i64))
-            .ok_or_else(|| DlError::Failed(tr("аккаунт Telegram не авторизован", "Telegram account is not authorized").into()))?;
-        let database = crate::db::Db::global().map_err(|e| DlError::Failed(e.to_string()))?;
+            .ok_or_else(|| DlError::Failed(tr("аккаунт Telegram не авторизован", "Telegram account is not authorized").into()));
+        let account_id = match account_id {
+            Ok(id) => id,
+            Err(error) => {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    evidence.set_failure(crate::bench::TelegramBenchFailure::Access);
+                }
+                return Err(error);
+            }
+        };
+        let database = match crate::db::Db::global() {
+            Ok(database) => database,
+            Err(error) => {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    evidence.set_failure(crate::bench::TelegramBenchFailure::Other);
+                }
+                return Err(DlError::Failed(error.to_string()));
+            }
+        };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1566,7 +1597,12 @@ impl Downloader {
                 deadline.clone(),
             )
             .await
-            .map_err(|e| DlError::Failed(e.to_string()))?;
+            .map_err(|e| {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    evidence.set_failure(telegram_transport_bench_failure(&e));
+                }
+                DlError::Failed(e.to_string())
+            })?;
             let outcome = if settings.telegram_channels_enabled {
                 self.p.message = tr("ищу в каналах telegram…", "searching telegram channels…").into();
                 self.emit();
@@ -1574,7 +1610,12 @@ impl Downloader {
                     &data_dir, &settings, api_id, deadline.clone(),
                 )
                 .await
-                .map_err(|e| DlError::Failed(e.to_string()))?;
+                .map_err(|e| {
+                    if let Some(evidence) = bench_evidence.as_deref_mut() {
+                        evidence.set_failure(telegram_transport_bench_failure(&e));
+                    }
+                    DlError::Failed(e.to_string())
+                })?;
                 let peer_backend = GrammersPeerBackend::new(peer_transport, token.clone())
                     .with_deadline(deadline.clone());
                 let resolver = PeerResolver::new(
@@ -1584,10 +1625,31 @@ impl Downloader {
                     &data_dir, &settings, api_id, deadline.clone(),
                 )
                 .await
-                .map_err(|e| DlError::Failed(e.to_string()))?;
-                let search_backend =
-                    Arc::new(GrammersSearchBackend::new(search_transport, deadline.clone()));
-                search::search_music(
+                .map_err(|e| {
+                    if let Some(evidence) = bench_evidence.as_deref_mut() {
+                        evidence.set_failure(telegram_transport_bench_failure(&e));
+                    }
+                    DlError::Failed(e.to_string())
+                })?;
+                let search_backend: Arc<dyn search::SearchBackend> =
+                    if bench_evidence.is_some() {
+                        Arc::new(BenchSearchBackend {
+                        inner: Arc::new(GrammersSearchBackend::new(
+                            search_transport,
+                            deadline.clone(),
+                        )),
+                        stop_after_flood_wait: tokio_util::sync::CancellationToken::new(),
+                        flood_wait_seen: std::sync::Arc::new(
+                            std::sync::atomic::AtomicBool::new(false),
+                        ),
+                        })
+                    } else {
+                        Arc::new(GrammersSearchBackend::new(
+                            search_transport,
+                            deadline.clone(),
+                        ))
+                    };
+                let outcome = search::search_music(
                     search_backend,
                     &resolver,
                     database,
@@ -1599,13 +1661,46 @@ impl Downloader {
                     uncensored,
                     token.clone(),
                 )
-                .await
+                .await;
+                let search_flood_wait = outcome.failures.iter().any(|failure| {
+                    matches!(
+                        &failure.reason,
+                        SearchError::FloodWait { .. }
+                    )
+                });
+                (outcome, search_flood_wait)
             } else {
-                search::SearchOutcome::default()
+                (search::SearchOutcome::default(), false)
             };
-            self.check_cancel()?;
+            let (outcome, search_flood_wait) = outcome;
+            if self.cancel.is_cancelled() {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    evidence.set_failure(crate::bench::TelegramBenchFailure::Cancelled);
+                }
+                return Err(DlError::Cancelled(String::new()));
+            }
             let track = want.display();
             for failure in &outcome.failures {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    use crate::telegram_dl::search::SearchError;
+                    if matches!(&failure.reason, SearchError::Cancelled)
+                        && !self.cancel.is_cancelled()
+                        && search_flood_wait
+                    {
+                        continue;
+                    }
+                    evidence.set_failure(match &failure.reason {
+                        SearchError::Cancelled => crate::bench::TelegramBenchFailure::Cancelled,
+                        SearchError::Timeout | SearchError::ConnectionLost | SearchError::Unavailable
+                        | SearchError::Proxy => crate::bench::TelegramBenchFailure::Network,
+                        SearchError::FloodWait { seconds } => crate::bench::TelegramBenchFailure::FloodWait {
+                            seconds: *seconds,
+                        },
+                        SearchError::Session | SearchError::Rpc { .. } => {
+                            crate::bench::TelegramBenchFailure::Access
+                        }
+                    });
+                }
                 if failure.reason != SearchError::Cancelled {
                     let source = telegram_source_label(&failure.peer_key);
                     let reason = telegram_search_error(&failure.reason);
@@ -1615,17 +1710,23 @@ impl Downloader {
                     ));
                 }
             }
-            let mut best: Option<(_, Got, _)> = None;
+            let mut best: Option<(_, Got, _, crate::bench::TelegramBenchAnalysis)> = None;
             let mut files = TmpFiles::default();
             let mut verified = 0;
             let had_candidates = !outcome.candidates.is_empty();
             let mut channel_transfer_failed = false;
-            let headers = download::probe_flac_candidates(
-                &transport,
-                &outcome.candidates,
-                deadline.clone(),
-            )
-            .await;
+            let headers = if bench_evidence.is_some() {
+                // This optional metadata probe suppresses download errors. Keep the
+                // bench path typed and avoid further requests after FLOOD_WAIT.
+                vec![None; outcome.candidates.len()]
+            } else {
+                download::probe_flac_candidates(
+                    &transport,
+                    &outcome.candidates,
+                    deadline.clone(),
+                )
+                .await
+            };
             let mut candidates: Vec<_> = outcome
                 .candidates
                 .into_iter()
@@ -1639,6 +1740,12 @@ impl Downloader {
                 .collect();
             candidates.sort_by_key(|(ceiling, _)| std::cmp::Reverse(*ceiling));
             for (ceiling, sourced) in candidates {
+                if bench_evidence
+                    .as_deref()
+                    .is_some_and(|evidence| crate::bench::telegram_attempt_should_stop(evidence.failure))
+                {
+                    break;
+                }
                 self.check_cancel()?;
                 if deadline.ensure_active().is_err() {
                     break;
@@ -1646,7 +1753,7 @@ impl Downloader {
                 // Verification can only lower declared FLAC quality. Never
                 // prune a candidate whose header couldn't establish a ceiling.
                 if ceiling.is_some_and(|ceiling| {
-                    best.as_ref().is_some_and(|(score, _, _)| ceiling <= *score)
+                    best.as_ref().is_some_and(|(score, _, _, _)| ceiling <= *score)
                 }) {
                     continue;
                 }
@@ -1666,10 +1773,21 @@ impl Downloader {
                         return Err(DlError::Cancelled(String::new()));
                     }
                     Err(crate::telegram_dl::download::DownloadError::Cancelled) => {
+                        if let Some(evidence) = bench_evidence.as_deref_mut() {
+                            evidence.set_failure(crate::bench::TelegramBenchFailure::Cancelled);
+                        }
                         continue;
                     }
                     Err(error) => {
                         channel_transfer_failed = true;
+                        if let Some(evidence) = bench_evidence.as_deref_mut() {
+                            evidence.set_failure(telegram_download_bench_failure(&error));
+                        }
+                        if bench_evidence.is_some()
+                            && matches!(&error, crate::telegram_dl::download::DownloadError::FloodWait { .. })
+                        {
+                            break;
+                        }
                         let reason = telegram_download_error(&error);
                         self.log(tr_format!(
                             "«{track}» — {source}: кандидат не скачался ({reason}).",
@@ -1700,31 +1818,65 @@ impl Downloader {
                     files.discard(&path);
                     continue;
                 }
-                if !self.check_source_spectrum(
-                    &path, &want, &source, ledger, "telegram", hires,
-                ) {
-                    files.discard(&path);
-                    continue;
-                }
-                if let Err(reason) = self.sample_check(sample, &want, &path, &source) {
-                    self.log(tr_format!(
-                        "«{track}» — {source}: звук кандидата не совпал ({reason}).",
-                        "«{track}» — {source}: candidate audio did not match ({reason})."
-                    ));
-                    files.discard(&path);
-                    continue;
-                }
+                let analysis = if bench_evidence.is_some() {
+                    match self.bench_telegram_candidate_analysis(sample, &want, &path, &source) {
+                        Ok(analysis)
+                            if analysis.fft != crate::bench::verification::FftVerdict::Fake
+                                && !(analysis.fft
+                                    == crate::bench::verification::FftVerdict::Error
+                                    && hires) =>
+                        {
+                            Some(analysis)
+                        }
+                        Ok(_) => {
+                            files.discard(&path);
+                            continue;
+                        }
+                        Err(error) => {
+                            self.log(tr_format!(
+                                "«{track}» — {source}: звук кандидата не совпал ({error}).",
+                                "«{track}» — {source}: candidate audio did not match ({error})."
+                            ));
+                            files.discard(&path);
+                            continue;
+                        }
+                    }
+                } else {
+                    if !self.check_source_spectrum(&path, &want, &source, ledger, "telegram", hires) {
+                        files.discard(&path);
+                        continue;
+                    }
+                    if let Err(reason) = self.sample_check(sample, &want, &path, &source) {
+                        self.log(tr_format!(
+                            "«{track}» — {source}: звук кандидата не совпал ({reason}).",
+                            "«{track}» — {source}: candidate audio did not match ({reason})."
+                        ));
+                        files.discard(&path);
+                        continue;
+                    }
+                    None
+                };
                 let quality = hires_quality(&path);
                 if hires && quality.is_none() {
                     files.discard(&path);
                     continue;
                 }
+                let analysis = analysis.unwrap_or(crate::bench::TelegramBenchAnalysis {
+                    fft: crate::bench::verification::FftVerdict::NotRun,
+                    similarity: None,
+                    reference_available: sample.frames().is_some(),
+                    fft_ms: 0,
+                    fingerprint_ms: 0,
+                });
                 let score = telegram_quality_score(quality.as_ref(), sourced.candidate.bitrate_bps);
-                if best.as_ref().is_none_or(|(old, _, _)| score > *old) {
-                    if let Some((_, old, _)) = best.take() {
+                if crate::bench::telegram_candidate_should_replace(
+                    score,
+                    best.as_ref().map(|(old, _, _, _)| *old),
+                ) {
+                    if let Some((_, old, _, _)) = best.take() {
                         files.discard(&old.path);
                     }
-                    best = Some((score, got, quality));
+                    best = Some((score, got, quality, analysis));
                 } else {
                     files.discard(&path);
                 }
@@ -1736,17 +1888,36 @@ impl Downloader {
                 }
             }
             self.check_cancel()?;
-            if let Some((_, mut got, quality)) = best {
+            if let Some((_, mut got, quality, analysis)) = best {
                 let converted = self.wav_to_flac(&got.path)?;
                 files.release(&converted);
                 got.path = converted;
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    evidence.set_analysis(analysis);
+                }
                 self.log(telegram_selected(&track, &got, quality.as_ref()));
                 return Ok(got);
             }
+            if let Some(evidence) = bench_evidence.as_deref() {
+                if matches!(
+                    evidence.failure,
+                    Some(crate::bench::TelegramBenchFailure::FloodWait { .. })
+                ) {
+                    return fail(evidence.fail_reason());
+                }
+            }
             if let Err(error) = deadline.ensure_active() {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    evidence.set_failure(telegram_transport_bench_failure(&error));
+                }
                 return fail(error.to_string());
             }
-            if settings.telegram_bot_enabled {
+            let should_stop_attempt = bench_evidence
+                .as_deref()
+                .is_some_and(|evidence| crate::bench::telegram_attempt_should_stop(evidence.failure));
+            if !should_stop_attempt
+                && crate::bench::telegram_should_use_bot(false, settings.telegram_bot_enabled)
+            {
                 let source = telegram_source_label("bot");
                 self.log(tr_format!(
                     "«{track}» — {source}: запрашиваю flac.",
@@ -1761,7 +1932,12 @@ impl Downloader {
                     deadline.clone(),
                 )
                 .await
-                .map_err(|e| DlError::Failed(e.to_string()))?;
+                .map_err(|e| {
+                    if let Some(evidence) = bench_evidence.as_deref_mut() {
+                        evidence.set_failure(telegram_transport_bench_failure(&e));
+                    }
+                    DlError::Failed(e.to_string())
+                })?;
                 let backend = GrammersBotBackend::new_with_deadline(
                     TelegramTransport::open(
                         &data_dir,
@@ -1770,7 +1946,12 @@ impl Downloader {
                         deadline.clone(),
                     )
                     .await
-                    .map_err(|e| DlError::Failed(e.to_string()))?,
+                    .map_err(|e| {
+                        if let Some(evidence) = bench_evidence.as_deref_mut() {
+                            evidence.set_failure(telegram_transport_bench_failure(&e));
+                        }
+                        DlError::Failed(e.to_string())
+                    })?,
                     token.clone(),
                     deadline.clone(),
                 );
@@ -1801,7 +1982,13 @@ impl Downloader {
                         .await
                         .map_err(|error| {
                             if self.cancel.is_cancelled() {
+                                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                                    evidence.set_failure(crate::bench::TelegramBenchFailure::Cancelled);
+                                }
                                 return DlError::Cancelled(String::new());
+                            }
+                            if let Some(evidence) = bench_evidence.as_deref_mut() {
+                                evidence.set_failure(telegram_download_bench_failure(&error));
                             }
                             let reason = telegram_download_error(&error);
                             DlError::Failed(tr_format!(
@@ -1816,6 +2003,9 @@ impl Downloader {
                             &sourced.candidate.extension,
                             &probe.audio_codec,
                         ) {
+                            if let Some(evidence) = bench_evidence.as_deref_mut() {
+                                evidence.set_failure(crate::bench::TelegramBenchFailure::RejectedCandidate);
+                            }
                             return fail(tr_format!(
                                 "«{track}» — {source}: кандидат отклонён (кодек).",
                                 "«{track}» — {source}: candidate rejected (codec)."
@@ -1826,14 +2016,50 @@ impl Downloader {
                             from: source.clone(),
                             url: format!("telegram://bot/{}/{}", sourced.candidate.message_id, sourced.candidate.document_id),
                         };
-                        if !self.check_source_spectrum(&got.path, &want, &source, ledger, "telegram", hires) {
-                            return fail(tr_format!(
+                        let analysis = if bench_evidence.is_some() {
+                            match self.bench_telegram_candidate_analysis(
+                                sample,
+                                &want,
+                                &got.path,
+                                &source,
+                            ) {
+                                Ok(analysis)
+                                    if analysis.fft
+                                        != crate::bench::verification::FftVerdict::Fake
+                                        && !(analysis.fft
+                                            == crate::bench::verification::FftVerdict::Error
+                                            && hires) =>
+                                {
+                                    Some(analysis)
+                                }
+                                Ok(_) => {
+                                    if let Some(evidence) = bench_evidence.as_deref_mut() {
+                                        evidence.set_failure(crate::bench::TelegramBenchFailure::RejectedCandidate);
+                                    }
+                                    return fail(tr(
+                                        "кандидат не прошёл проверку спектра",
+                                        "candidate failed spectrum verification",
+                                    ));
+                                }
+                                Err(error) => {
+                                    if let Some(evidence) = bench_evidence.as_deref_mut() {
+                                        evidence.set_failure(crate::bench::TelegramBenchFailure::RejectedCandidate);
+                                    }
+                                    return fail(error);
+                                }
+                            }
+                        } else {
+                            if !self.check_source_spectrum(&got.path, &want, &source, ledger, "telegram", hires) {
+                                return fail(tr_format!(
                                 "«{track}» — {source}: кандидат отклонён (спектр).",
                                 "«{track}» — {source}: candidate rejected (spectrum)."
-                            ));
-                        }
-                        self.sample_check(sample, &want, &got.path, &source)
-                            .map_err(DlError::Failed)?;
+                                ));
+                            }
+                            if let Err(error) = self.sample_check(sample, &want, &got.path, &source) {
+                                return fail(error);
+                            }
+                            None
+                        };
                         let quality = hires_quality(&got.path);
                         if hires && quality.is_none() {
                             return fail(tr("файл не читается", "audio file is unreadable"));
@@ -1841,6 +2067,11 @@ impl Downloader {
                         let converted = self.wav_to_flac(&got.path)?;
                         files.release(&converted);
                         let got = Got { path: converted, ..got };
+                        if let Some(evidence) = bench_evidence.as_deref_mut() {
+                            if let Some(analysis) = analysis {
+                                evidence.set_analysis(analysis);
+                            }
+                        }
                         self.log(telegram_selected(&track, &got, quality.as_ref()));
                         return Ok(got);
                     }
@@ -1850,9 +2081,15 @@ impl Downloader {
                         return Err(DlError::Cancelled(String::new()));
                     }
                     BotTrackOutcome::UserActionRequired { guidance } => {
+                        if let Some(evidence) = bench_evidence.as_deref_mut() {
+                            evidence.set_failure(crate::bench::TelegramBenchFailure::Access);
+                        }
                         return Err(DlError::Failed(guidance.into()));
                     }
                     BotTrackOutcome::Error(error) => {
+                        if let Some(evidence) = bench_evidence.as_deref_mut() {
+                            evidence.set_failure(telegram_bot_bench_failure(&error));
+                        }
                         return fail(format!("«{track}» — {source}: {error}"));
                     }
                     BotTrackOutcome::Inconclusive => {
@@ -1865,18 +2102,39 @@ impl Downloader {
                 }
             }
             if outcome.inconclusive {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    evidence.set_failure(crate::bench::TelegramBenchFailure::Other);
+                }
                 return fail(tr("поиск в telegram завершился не полностью", "telegram search did not complete"));
             }
             if channel_transfer_failed {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    if evidence.failure.is_none() {
+                        evidence.set_failure(crate::bench::TelegramBenchFailure::Network);
+                    }
+                }
                 return fail(tr("файлы кандидатов не скачались", "candidate files could not be downloaded"));
             }
             if had_candidates {
+                if let Some(evidence) = bench_evidence.as_deref_mut() {
+                    evidence.set_failure(crate::bench::TelegramBenchFailure::RejectedCandidate);
+                }
                 return fail(tr("кандидаты не прошли проверку аудио", "candidates did not pass audio verification"));
+            }
+            if let Some(evidence) = bench_evidence.as_deref_mut() {
+                evidence.set_failure(crate::bench::TelegramBenchFailure::NoMatch);
             }
             Err(DlError::Failed(tr("ничего похожего не нашлось в Telegram", "no Telegram match found").into()))
         });
         token.cancel();
         let _ = watcher.join();
+        if let Some(evidence) = bench_evidence.as_deref_mut() {
+            if self.cancel.is_cancelled() {
+                evidence.set_failure(crate::bench::TelegramBenchFailure::Cancelled);
+            } else if result.is_err() && evidence.analysis.is_none() && evidence.failure.is_none() {
+                evidence.set_failure(crate::bench::TelegramBenchFailure::Other);
+            }
+        }
         result
     }
 
@@ -1890,7 +2148,11 @@ impl Downloader {
         _ledger: &TrackLedger,
         _sample: &mut crate::fingerprint::ReferenceCache,
         _hires: bool,
+        mut evidence: Option<&mut crate::bench::TelegramBenchEvidence>,
     ) -> R<Got> {
+        if let Some(evidence) = evidence.as_deref_mut() {
+            evidence.failure = Some(crate::bench::TelegramBenchFailure::Access);
+        }
         fail(tr("P2P нет в этой сборке", "Telegram unavailable in this build"))
     }
 
@@ -3086,7 +3348,7 @@ impl Downloader {
                 }
                 if kind == "telegram" {
                     match self.music_telegram_track(
-                        want, num, dir, name, ledger, &mut sample, false,
+                        want, num, dir, name, ledger, &mut sample, false, None,
                     ) {
                         Ok(g) => break 'search Ok(g),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
@@ -5041,8 +5303,23 @@ impl Downloader {
         p: &Path,
         label: &str,
     ) -> Result<String, String> {
+        self.sample_check_with_similarity(sample, want, p, label, None)
+    }
+
+    fn sample_check_with_similarity(
+        &mut self,
+        sample: &mut crate::fingerprint::ReferenceCache,
+        want: &Track,
+        p: &Path,
+        label: &str,
+        mut captured_similarity: Option<&mut Option<f32>>,
+    ) -> Result<String, String> {
         let min = self.same_min(&p.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
-        match self.reference_similarity(sample, want, p) {
+        let similarity = self.reference_similarity(sample, want, p);
+        if let Some(captured) = captured_similarity.as_deref_mut() {
+            *captured = similarity;
+        }
+        match similarity {
             Some(sim) if sim < min => {
                 // «…не совпал с оригиналом (сходство 40%, эталон Deezer) — ищу дальше.»
                 // Ярлык читается ПОСЛЕ сверки: на первом кандидате эталон строится
@@ -5077,6 +5354,45 @@ impl Downloader {
                 ))
             }
             None => Ok(String::new()),
+        }
+    }
+
+    #[cfg(feature = "p2p")]
+    fn bench_telegram_candidate_analysis(
+        &mut self,
+        sample: &mut crate::fingerprint::ReferenceCache,
+        want: &Track,
+        path: &Path,
+        source: &str,
+    ) -> Result<crate::bench::TelegramBenchAnalysis, String> {
+        let mut sample_error = None;
+        let mut similarity = None;
+        let analysis = crate::bench::analyze_telegram_candidate(
+            || match crate::media::is_authentic_lossless(
+                &crate::appinfo::tool("ffmpeg"),
+                path,
+            ) {
+                Ok(true) => crate::bench::verification::FftVerdict::Authentic,
+                Ok(false) => crate::bench::verification::FftVerdict::Fake,
+                Err(_) => crate::bench::verification::FftVerdict::Error,
+            },
+            || {
+                match self.sample_check_with_similarity(
+                    sample,
+                    want,
+                    path,
+                    source,
+                    Some(&mut similarity),
+                ) {
+                    Ok(_) => {}
+                    Err(error) => sample_error = Some(error),
+                }
+                (similarity, sample.frames().is_some())
+            },
+        );
+        match sample_error {
+            Some(error) => Err(error),
+            None => Ok(analysis),
         }
     }
 
@@ -6040,6 +6356,9 @@ impl Downloader {
         dir: &Path,
         num: usize,
         phases: &mut crate::bench::PhaseTimings,
+        reference: &mut crate::fingerprint::ReferenceCache,
+        ledger_dir: &Path,
+        telegram_evidence: &mut crate::bench::TelegramBenchEvidence,
     ) -> Result<crate::bench::BenchAttempt, String> {
         let _ = std::fs::create_dir_all(dir);
         match source {
@@ -6079,6 +6398,24 @@ impl Downloader {
                 me.music_hitmoz_track(want, num, dir, None)
                     .map_err(bench_dl_string)
             }),
+            "telegram" => {
+                let _step =
+                    super::MusicStep::new(&self.cancel, std::time::Duration::from_secs(240));
+                let ledger = TrackLedger::open_in(ledger_dir, want);
+                self.bench_direct(dir, phases, |me| {
+                    me.music_telegram_track(
+                        want,
+                        num,
+                        dir,
+                        None,
+                        &ledger,
+                        reference,
+                        false,
+                        Some(telegram_evidence),
+                    )
+                    .map_err(bench_dl_string)
+                })
+            }
             #[cfg(feature = "p2p")]
             "soulseek" | "trackers" => {
                 let query = crate::p2p::SearchQuery {
@@ -6587,7 +6924,7 @@ impl Downloader {
             "bandcamp" => self.music_bandcamp_track(want, num, dir, name, Some(spectrum), bc)?,
             "telegram" => {
                 let got = self.music_telegram_track(
-                    want, num, dir, name, ledger, sample, true,
+                    want, num, dir, name, ledger, sample, true, None,
                 )?;
                 let Some(quality) = hires_quality(&got.path) else {
                     let _ = std::fs::remove_file(&got.path);
@@ -7009,6 +7346,45 @@ fn hires_order_steps(
 /// Один порядок для заявленного потолка FLAC и качества после проверки.
 #[cfg(feature = "p2p")]
 #[cfg(feature = "p2p")]
+struct BenchSearchBackend {
+    inner: std::sync::Arc<dyn crate::telegram_dl::search::SearchBackend>,
+    stop_after_flood_wait: tokio_util::sync::CancellationToken,
+    flood_wait_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "p2p")]
+impl crate::telegram_dl::search::SearchBackend for BenchSearchBackend {
+    fn search_page<'a>(
+        &'a self,
+        peer: &'a grammers_tl_types::enums::InputPeer,
+        query: &'a str,
+        offset_id: i32,
+        filter: grammers_tl_types::enums::MessagesFilter,
+    ) -> crate::telegram_dl::search::SearchFuture<'a, crate::telegram_dl::search::SearchPage> {
+        Box::pin(async move {
+            if self.flood_wait_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::telegram_dl::search::SearchError::Cancelled);
+            }
+            let result = tokio::select! {
+                result = self.inner.search_page(peer, query, offset_id, filter) => result,
+                _ = self.stop_after_flood_wait.cancelled() => {
+                    return Err(crate::telegram_dl::search::SearchError::Cancelled);
+                }
+            };
+            if matches!(
+                &result,
+                Err(crate::telegram_dl::search::SearchError::FloodWait { .. })
+            ) {
+                self.flood_wait_seen
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.stop_after_flood_wait.cancel();
+            }
+            result
+        })
+    }
+}
+
+#[cfg(feature = "p2p")]
 fn telegram_source_label(peer: &str) -> String {
     match peer {
         "bot" => "Telegram (DeezLoad)".into(),
@@ -7063,6 +7439,53 @@ fn telegram_download_error(error: &crate::telegram_dl::download::DownloadError) 
         InvalidResponse => tr("некорректный ответ", "invalid response").into(),
         Io => tr("не удалось сохранить файл", "could not save file").into(),
         InvalidSource => tr("исходный файл недоступен", "source file unavailable").into(),
+    }
+}
+
+#[cfg(feature = "p2p")]
+fn telegram_download_bench_failure(
+    error: &crate::telegram_dl::download::DownloadError,
+) -> crate::bench::TelegramBenchFailure {
+    use crate::telegram_dl::download::DownloadError::*;
+    match error {
+        Cancelled => crate::bench::TelegramBenchFailure::Cancelled,
+        FloodWait { seconds } => crate::bench::TelegramBenchFailure::FloodWait {
+            seconds: *seconds,
+        },
+        Timeout | ConnectionLost | Transport | Io => crate::bench::TelegramBenchFailure::Network,
+        Rpc(_) | InvalidResponse | InvalidSource => crate::bench::TelegramBenchFailure::Access,
+    }
+}
+
+#[cfg(feature = "p2p")]
+fn telegram_transport_bench_failure(
+    error: &crate::telegram_dl::transport::TelegramTransportError,
+) -> crate::bench::TelegramBenchFailure {
+    use crate::telegram_dl::transport::TelegramTransportError::*;
+    match error {
+        Cancelled => crate::bench::TelegramBenchFailure::Cancelled,
+        FloodWait { seconds } => crate::bench::TelegramBenchFailure::FloodWait {
+            seconds: *seconds,
+        },
+        Timeout | ConnectionLost | ProxyConfiguration | ProxyResolution | Network => {
+            crate::bench::TelegramBenchFailure::Network
+        }
+        Session | Rpc { .. } => crate::bench::TelegramBenchFailure::Access,
+    }
+}
+
+#[cfg(feature = "p2p")]
+fn telegram_bot_bench_failure(
+    error: &crate::telegram_dl::bot::BotError,
+) -> crate::bench::TelegramBenchFailure {
+    use crate::telegram_dl::bot::BotError::*;
+    match error {
+        Cancelled => crate::bench::TelegramBenchFailure::Cancelled,
+        FloodWait { seconds } => crate::bench::TelegramBenchFailure::FloodWait {
+            seconds: *seconds,
+        },
+        Timeout | ConnectionLost => crate::bench::TelegramBenchFailure::Network,
+        Cache | Rpc { .. } | Unavailable => crate::bench::TelegramBenchFailure::Access,
     }
 }
 

@@ -1,0 +1,13 @@
+{
+  "name": "C01.R1.4 / Kevin MacLeod (Incompetech) / CC BY 4.0",
+  "service": "isrc",
+  "tracks": [
+    {"artist":"Kevin MacLeod","title":"The Builder","id":"USUAN1400016","isrc":"USUAN1400016","duration":118},
+    {"artist":"Kevin MacLeod","title":"Jaunty Gumption","id":"USUAN1300017","isrc":"USUAN1300017","duration":118},
+    {"artist":"Kevin MacLeod","title":"Hidden Agenda","id":"USUAN1200102","isrc":"USUAN1200102","duration":135},
+    {"artist":"Kevin MacLeod","title":"Cipher","id":"USUAN1100844","isrc":"USUAN1100844","duration":231},
+    {"artist":"Kevin MacLeod","title":"Wallpaper","id":"USUAN1100843","isrc":"USUAN1100843","duration":220},
+    {"artist":"Kevin MacLeod","title":"Fluffing a Duck","id":"USUAN1100768","isrc":"USUAN1100768","duration":67},
+    {"artist":"Kevin MacLeod","title":"Investigations","id":"USUAN1100646","isrc":"USUAN1100646","duration":94}
+  ]
+}

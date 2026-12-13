@@ -553,6 +553,12 @@ fn bench_run(s: &Settings, a: &Args) -> ExitCode {
         None => vgd::bench::BenchFormat::Flac,
     };
     let log = |m: String| println!("{m}");
+    let out_dir = PathBuf::from(a.out.clone().unwrap_or_else(|| "./bench_out".into()));
+    // До разрешения плейлиста: --no-resume не должен писать поверх старого каталога.
+    if let Err(e) = vgd::bench::check_bench_output(&out_dir, a.bench_resume) {
+        eprintln!("vgd bench: {e}");
+        return ExitCode::from(2);
+    }
     let list = match vgd::music::resolve(url, s, &log) {
         Some(Ok(l)) => l,
         Some(Err(e)) => {
@@ -572,7 +578,6 @@ fn bench_run(s: &Settings, a: &Args) -> ExitCode {
         eprintln!("vgd bench: в ссылке нет треков");
         return ExitCode::FAILURE;
     }
-    let out_dir = PathBuf::from(a.out.clone().unwrap_or_else(|| "./bench_out".into()));
     let opts = vgd::bench::BenchOptions {
         out_dir: out_dir.clone(),
         limit: a.limit,

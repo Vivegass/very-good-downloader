@@ -1,0 +1,3 @@
+# Preserve the byte-level SHA-256 values recorded in the pilot report.
+*.json -text
+*.jsonl -text
