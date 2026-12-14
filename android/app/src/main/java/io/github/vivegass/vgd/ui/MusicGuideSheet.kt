@@ -200,8 +200,14 @@ fun MusicGuideSheet(
                             else -> GuideAction(T("Войти", "Sign in"), onYandexLogin)
                         }
                     }
-                    // NetEase — пул публичных шлюзов: бесплатно и без входа
-                    GuideRow("NetEase", T("бесплатный мировой и азиатский FLAC", "Free FLAC from global and Asian catalogs")) { GuideBadge(T("✓ Из коробки", "✓ Ready")) }
+                    // Готовность означает только наличие конфигурации, не доступность конкретного релиза.
+                    GuideRow("NetEase", T("Участвует только в lossless-форматах. Задайте cookie или собственный пул шлюзов в VGD_NETEASE_GATEWAYS; пул применяется после перезапуска.", "Participates only in lossless formats. Set a cookie or your own gateway pool with VGD_NETEASE_GATEWAYS; the pool takes effect after restarting.")) {
+                        if (readiness?.netease == true) {
+                            GuideBadge(T("✓ Настроен", "✓ Configured"))
+                        } else {
+                            GuideBadge(T("Нужна настройка", "Needs setup"), warn = true)
+                        }
+                    }
                     // Hitmoz — русские и поп-треки mp3 за секунды, без входа; в lossless-проходах пропускается
                     GuideRow("Hitmoz (MP3)", T("в «среднем» качает русские и поп-треки за секунды из коробки, даже без аккаунтов — только lossy", "On «Medium» it grabs Russian and pop tracks in seconds out of the box, no account needed — lossy only"), divider = false) { GuideBadge(T("✓ Из коробки", "✓ Ready")) }
                 }

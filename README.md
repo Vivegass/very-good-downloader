@@ -36,7 +36,7 @@ Paste a link or type a title — the app finds the best available copy, verifies
 ## Key Features
 
 - **Video** — YouTube (videos, Shorts, playlists, channels) and any site supported by `yt-dlp`. Up to 4K/60 fps without re-encoding, or edit-ready formats for Premiere Pro and After Effects.
-- **Music** — cascading search across 16 sources (streaming services, P2P, trackers), automatic spectral checks against fake FLACs, and genuine 24-bit master verification.
+- **Music** — cascading search across 17 sources (streaming services, P2P, trackers), automatic spectral checks against fake FLACs, and genuine 24-bit master verification.
 - **Two platforms, one core** — identical logic and settings on Windows (`egui`) and Android (`Jetpack Compose` + `UniFFI`).
 
 ---
@@ -66,8 +66,10 @@ Supports links from Spotify, Apple Music, Yandex Music, VK, YouTube Music, Sound
 - **Acoustic fingerprinting** — compares the downloaded track against a short reference (~0.7 sec) to reject wrong remixes or covers.
 - **Version filter** — filters out unwanted features, radio edits, and censored versions (can be toggled off).
 
-### 16 Sources & P2P
-The cascade covers VK, Yandex Music, YouTube Music, SoundCloud, Deezer, a Hi-Res gateway (Tidal/Qobuz), Bandcamp, Zvuk, NetEase, Soulseek, trackers (including Torznab / Prowlarr / Jackett), and 5 more platforms.
+### 17 Sources & P2P
+The cascade covers VK, Yandex Music, YouTube Music, SoundCloud, Deezer, a Hi-Res gateway (Tidal/Qobuz), Bandcamp, Zvuk, NetEase, Soulseek, trackers (including Torznab / Prowlarr / Jackett), and 6 more sources.
+
+NetEase audio takes part in lossless searches when you set your own `MUSIC_U` cookie or a Meting/NCMA gateway pool via `VGD_NETEASE_GATEWAYS`. Restart the app after changing the gateway variable. Setup does not guarantee that a given track is available in FLAC. Direct metadata search and fallback synced lyrics remain available without configuring NetEase audio.
 
 - **On-the-fly CUE splitting** — when downloading from P2P, only the requested track is pulled from an album image instead of the entire release.
 - **Smart networking** — separate proxy routing for blocked services, direct connections for local ones, plus SOCKS5 support for P2P.

@@ -246,7 +246,9 @@ pub struct Settings {
     /// любая ошибка считается «пусто». По умолчанию выключен.
     #[serde(default)]
     pub dht_fallback_enabled: bool,
-    /// Опциональная VIP-cookie «MUSIC_U» NetEase Cloud Music: резерв после пула публичных шлюзов.
+    /// Необязательная cookie «MUSIC_U» официального API NetEase Cloud Music:
+    /// передаётся только официальному хосту, не шлюзам Meting/NCMA. Пусто при
+    /// заданном пуле шлюзов тоже допустимо.
     #[serde(default)]
     pub netease_music_u: String,
     /// Токен «Звука» (x-auth-token): источник zvuk активен только при непустом значении.

@@ -1266,9 +1266,9 @@ impl App {
                                         && !self.s.slsk_password.is_empty()
                                 }
                                 "trackers" => vgd::accounts::p2p_available(),
-                                // Звук активен только со своим токеном; NetEase работает без входа.
+                                // Звук активен только со своим токеном.
                                 "zvuk" => !self.s.zvuk_token.trim().is_empty(),
-                                "netease" => true,
+                                "netease" => vgd::accounts::netease_ready(&self.s),
                                 // Bandcamp готов и без входа ($0 релизы — FLAC);
                                 // купленные подключаются галочкой bc_acc в аккаунтах.
                                 "bandcamp" => true,
@@ -1287,6 +1287,12 @@ impl App {
                             } else if requires_login && !logged {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Neutral, tr("нет входа", "signed out"))
                                     .clickable()
+                            } else if key == "netease" && !logged {
+                                ui_kit::StatusBadge::new(
+                                    ui_kit::StatusKind::Neutral,
+                                    tr("нужна настройка", "setup needed"),
+                                )
+                                .clickable()
                             } else if logged && requires_login {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, tr("вход выполнен", "signed in"))
                             } else if lossless_only {
@@ -1301,7 +1307,11 @@ impl App {
                                 ui_kit::StatusBadge::new(ui_kit::StatusKind::Ok, tr("готов", "ready"))
                             };
                             let badge_response = badge.show(ui);
-                            if !excluded && (requires_login && !logged || inactive_token) {
+                            if !excluded
+                                && (requires_login && !logged
+                                    || inactive_token
+                                    || key == "netease" && !logged)
+                            {
                                 exclusions.push(badge_response.rect);
                                 if badge_response.clicked() {
                                     go_account = Some(key.clone());
@@ -2142,7 +2152,10 @@ impl App {
         indexed_row(
             ui,
             "netease (music_u)",
-            tr("необязательная vip-cookie netease cloud music: резерв после пула публичных шлюзов — с ней netease отдаёт flac, который шлюзы недодали. Взять: music.163.com → войти → f12 → application → cookies → music_u", "optional vip cookie for netease cloud music: fallback after the public gateway pool — netease may provide FLAC, even when the gateways don't. to get it: music.163.com → sign in → f12 → application → cookies → music_u"),
+            tr(
+                "для аудио netease нужна cookie music_u или собственный пул шлюзов meting/ncma через VGD_NETEASE_GATEWAYS; после смены переменной перезапустите программу. cookie: music.163.com → войти → f12 → application → cookies → music_u. настройка не гарантирует доступность трека или flac.",
+                "netease audio needs a music_u cookie or your own meting/ncma gateway pool via VGD_NETEASE_GATEWAYS; restart the app after changing the variable. cookie: music.163.com → sign in → f12 → application → cookies → music_u. configuration does not guarantee track availability or flac.",
+            ),
             Some(ui_kit::StatusBadge::new(
                 if filled {
                     ui_kit::StatusKind::Ok

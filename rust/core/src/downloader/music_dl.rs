@@ -2666,9 +2666,11 @@ impl Downloader {
                 let order = lossy_order_for(&self.s, region);
                 self.run_cascade(t, want, num, dir, name, &order, false, &mut sample, dead_hosts, ledger, &mut bc)
             }
-            MusicPreset::HiRes => self.run_hires_tournament(t, want, num, dir, name, dead_hosts, ledger, &mut bc),
+            MusicPreset::HiRes => {
+                self.run_hires_tournament(t, want, num, dir, name, dead_hosts, ledger, &mut bc)
+            }
             MusicPreset::Custom => {
-                let order = crate::accounts::source_order(&self.s);
+                let order = crate::accounts::source_order_for_format(&self.s, self.lossless_now());
                 // Строгий порядок не меняем, но коллекцию для права на платную
                 // покупку читаем, если bandcamp вообще участвует и нужен lossless.
                 if order.contains(&"bandcamp") && self.lossless_now() {
@@ -2757,7 +2759,7 @@ impl Downloader {
                 );
                 continue;
             }
-            // Hi-Res шлюз и NetEase отдают только настоящий lossless — в mp3-формате пропускаются.
+            // Hi-Res шлюз отдаёт только настоящий lossless — в lossy-формате пропускается.
             if kind == "hires" && !self.lossless_now() {
                 self.cascade(
                     kind,
@@ -2777,17 +2779,6 @@ impl Downloader {
                     ));
                     lossless_skip_said = true;
                 }
-                self.cascade(
-                    kind,
-                    "skipped",
-                    tr(
-                        "участвует только в flac/«как есть»",
-                        "only used for FLAC/«as is»",
-                    ),
-                );
-                continue;
-            }
-            if kind == "netease" && !self.lossless_now() {
                 self.cascade(
                     kind,
                     "skipped",
@@ -2917,6 +2908,11 @@ impl Downloader {
             for (kind, label, q) in queries {
                 if let Err(c) = self.check_cancel() {
                     break 'search Err(c);
+                }
+                // Защитная проверка конфигурации до pending и ledger. Формат
+                // уже учтён при построении списка шагов.
+                if kind == "netease" && !crate::accounts::netease_ready(&self.s) {
+                    continue;
                 }
                 // Новый источник: попытка предыдущего (если ещё не выгружена) — в каскад.
                 if pending.as_ref().is_some_and(|(pk, _, _)| *pk != kind) {
@@ -5157,9 +5153,18 @@ impl Downloader {
         fail(last)
     }
 
-    /// NetEase: пул публичных шлюзов (Meting/NCMA) качает настоящий FLAC; после пула —
-    /// резерв с пользовательской cookie MUSIC_U. Непригодное (lossy/подмена) отбрасывается внутри.
+    /// NetEase использует только явно настроенный пул и/или пользовательскую cookie.
     fn music_netease_track(&mut self, want: &Track, dir: &Path, name: Option<&str>) -> R<Got> {
+        self.check_cancel()?;
+        if super::music_step_remaining().is_some_and(|left| left.is_zero()) {
+            return fail(tr(
+                "время шага NetEase истекло",
+                "NetEase step budget expired",
+            ));
+        }
+        if !crate::accounts::netease_ready(&self.s) {
+            return fail(tr("нужно настроить NetEase", "NetEase must be configured"));
+        }
         let _ = std::fs::create_dir_all(dir);
         let dst = dir.join(format!("{}.flac", track_stem(want, name)));
         let artist = want.artist.split(',').next().unwrap_or("").trim();
@@ -5175,16 +5180,23 @@ impl Downloader {
         };
         let cookie = self.s.netease_music_u.trim();
         let cookie = (!cookie.is_empty()).then_some(cookie);
-        match crate::netease_gw::download_lossless(&q, &dst, cookie) {
-            Ok(true) => {
+        let result = crate::netease_gw::download_lossless_controlled(&q, &dst, cookie, || {
+            !self.cancel.is_cancelled()
+                && !super::music_step_remaining().is_some_and(|left| left.is_zero())
+        });
+        match result {
+            Ok(Some(route)) => {
                 self.log(tr_format!(
                     "«{}» — взял с NetEase ({}).",
                     "«{}» — downloaded from NetEase ({}).",
                     want.display(),
-                    if cookie.is_some() {
-                        tr("резерв MUSIC_U", "MUSIC_U fallback")
-                    } else {
-                        tr("шлюз", "gateway")
+                    match route {
+                        crate::netease_gw::AudioRoute::Gateway => {
+                            tr("шлюз Meting/NCMA", "Meting/NCMA gateway")
+                        }
+                        crate::netease_gw::AudioRoute::Official => {
+                            tr("официальный API", "official API")
+                        }
                     }
                 ));
                 Ok(Got {
@@ -5193,11 +5205,23 @@ impl Downloader {
                     url: format!("netease:{}", want.display()),
                 })
             }
-            Ok(false) => fail(tr(
-                "на шлюзах NetEase lossless не нашёлся",
-                "lossless not found on NetEase gateways",
-            )),
-            Err(e) => fail(e),
+            no_result => {
+                self.check_cancel()?;
+                if super::music_step_remaining().is_some_and(|left| left.is_zero()) {
+                    return fail(tr(
+                        "время шага NetEase истекло",
+                        "NetEase step budget expired",
+                    ));
+                }
+                match no_result {
+                    Ok(None) => fail(tr(
+                        "в NetEase lossless не нашёлся",
+                        "lossless not found on NetEase",
+                    )),
+                    Err(error) => fail(error),
+                    Ok(Some(_)) => unreachable!("successful NetEase result handled above"),
+                }
+            }
         }
     }
 
@@ -5937,8 +5961,22 @@ impl Downloader {
             if self.lyrics_on() && !want.title.is_empty() && !self.cancel.is_cancelled() {
                 let found = music::lrclib(want);
                 if found.is_none() {
-                    crate::netease_gw::lyrics_lrc(want, Some(&self.s.netease_music_u))
+                    if self.cancel.is_cancelled()
+                        || super::music_step_remaining().is_some_and(|left| left.is_zero())
+                    {
+                        None
+                    } else {
+                        crate::netease_gw::lyrics_lrc_controlled(
+                            want,
+                            Some(&self.s.netease_music_u),
+                            &|| {
+                                !self.cancel.is_cancelled()
+                                    && !super::music_step_remaining()
+                                        .is_some_and(|left| left.is_zero())
+                            },
+                        )
                         .map(|lrc| (Some(lrc.clone()), Some(lrc_to_plain(&lrc))))
+                    }
                 } else {
                     found.map(|(synced, plain)| {
                         let plain = plain.or_else(|| synced.as_deref().map(lrc_to_plain));
@@ -6678,7 +6716,9 @@ impl Downloader {
         // трекеры выше Яндекс/Звук и для кириллицы.
         let region = crate::music::detect_track_region(&want.artist, &want.title);
         let uncensored = self.prefer_uncensored_on();
-        let mut order = high_order_region(hires_order(&self.s), region, uncensored, true);
+        let mut hires_order = hires_order(&self.s);
+        exclude_netease_for_audio_format(&mut hires_order, &self.audio_format());
+        let mut order = high_order_region(hires_order, region, uncensored, true);
         move_after(&mut order, "hires", "telegram");
         // После региональной перестановки: подтверждённый коллекцией купленный
         // трек/альбом поднимает bandcamp на 0, остальной порядок турнира цел.
@@ -7260,9 +7300,7 @@ fn high_order_steps(
     if crate::accounts::active(s, "deezer") {
         out.push("deezer");
     }
-    if crate::accounts::netease_ready(s)
-        && (!s.netease_music_u.trim().is_empty() || !crate::pool_breaker::netease_is_open())
-    {
+    if crate::accounts::netease_ready(s) {
         out.push("netease");
     }
     out.push("bandcamp"); // $0/купленное мгновенно, платное отсекается без трафика
@@ -7317,9 +7355,7 @@ fn hires_order_steps(
     if crate::zvuk_dl::token_of(s).is_some() {
         out.push("zvuk");
     }
-    if crate::accounts::netease_ready(s)
-        && (!s.netease_music_u.trim().is_empty() || !crate::pool_breaker::netease_is_open())
-    {
+    if crate::accounts::netease_ready(s) {
         out.push("netease"); // br=999: Hi-Res там, где он есть
     }
     out.push("bandcamp");
@@ -7341,6 +7377,13 @@ fn hires_order_steps(
     }
     out.push("trackers"); // всегда, включая CUE+образ
     out
+}
+
+/// NetEase отдаёт только lossless; проверить эффективный формат до CJK-перестановки.
+fn exclude_netease_for_audio_format(order: &mut Vec<&'static str>, audio_format: &str) {
+    if !matches!(audio_format, "flac" | "best") {
+        order.retain(|kind| *kind != "netease");
+    }
 }
 
 /// Один порядок для заявленного потолка FLAC и качества после проверки.
@@ -7972,6 +8015,7 @@ mod tests {
         s.slsk_username = "user".into();
         s.slsk_password = "pass".into();
         s.torznab_url = "http://prowlarr/api/v1/search".into();
+        s.netease_music_u = "test-cookie".into();
         let order = high_order_region(
             high_order_steps(&s, true, true),
             crate::music::TrackRegion::Cyrillic,
@@ -8014,6 +8058,7 @@ mod tests {
         assert!(!high_order(&Settings::default()).contains(&"deezer"));
         let s = Settings {
             deezer_arl: "a".into(),
+            netease_music_u: "test-cookie".into(),
             ..Settings::default()
         };
         let order = high_order(&s);
@@ -8086,7 +8131,11 @@ mod tests {
     fn hires_preset_includes_trackers_always() {
         let _g = crate::pool_breaker::test_lock();
         crate::pool_breaker::reset_for_tests();
-        let order = hires_order(&Settings::default());
+        let configured = Settings {
+            netease_music_u: "test-cookie".into(),
+            ..Settings::default()
+        };
+        let order = hires_order(&configured);
         assert!(order.contains(&"trackers"), "{order:?}");
         assert!(order.contains(&"ia"));
         assert!(order.contains(&"netease"));
@@ -8115,6 +8164,7 @@ mod tests {
         let mut s = Settings::default();
         s.slsk_username = "user".into();
         s.slsk_password = "pass".into();
+        s.netease_music_u = "test-cookie".into();
         let order = high_order_steps(&s, true, true);
         let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
         assert!(pos("khinsider") > pos("yandex"), "{order:?}");
@@ -8128,6 +8178,88 @@ mod tests {
         // без готовой проверки khinsider в каскаде нет (как и было)
         assert!(!high_order_steps(&s, true, false).contains(&"khinsider"));
         assert!(!hires_order_steps(&s, false, true, false).contains(&"khinsider"));
+    }
+
+    #[test]
+    fn c02_ready_preset_and_region_steps_require_configuration() {
+        let empty = Settings::default();
+        let configured = Settings {
+            netease_music_u: "test-cookie".into(),
+            ..Settings::default()
+        };
+        let cjk = crate::music::TrackRegion::Cjk;
+        for (order, expected) in [
+            (high_order_steps(&empty, false, false), false),
+            (hires_order_steps(&empty, false, false, false), false),
+            (high_order_steps(&configured, false, false), true),
+            (hires_order_steps(&configured, false, false, false), true),
+        ] {
+            assert_eq!(order.contains(&"netease"), expected, "{order:?}");
+        }
+
+        let no_config = high_order_region(high_order_steps(&empty, false, false), cjk, false, true);
+        assert!(!no_config.contains(&"netease"), "{no_config:?}");
+        let ready = high_order_region(
+            high_order_steps(&configured, false, false),
+            cjk,
+            false,
+            true,
+        );
+        assert_eq!(ready.first(), Some(&"netease"), "{ready:?}");
+
+        // Even configured NetEase is absent from lossy steps and CJK cannot add it.
+        assert!(!lossy_order_for(&configured, cjk).contains(&"netease"));
+        assert!(!lossy_order_for(&empty, cjk).contains(&"netease"));
+
+        // Hi-Res preset itself stays strict, but a lossy output override removes
+        // just NetEase before CJK; the regional pass cannot reintroduce it.
+        let base = vec!["bandcamp", "netease", "soulseek", "trackers"];
+        let regional_base = high_order_region(base.clone(), cjk, false, true);
+        for (format, should_include) in [
+            ("flac", true),
+            ("best", true),
+            ("mp3", false),
+            ("opus", false),
+        ] {
+            let mut selected = base.clone();
+            exclude_netease_for_audio_format(&mut selected, format);
+            let actual = high_order_region(selected, cjk, false, true);
+            let mut expected = regional_base.clone();
+            if !should_include {
+                expected.retain(|kind| *kind != "netease");
+            }
+            assert_eq!(actual, expected, "{format}: {actual:?}");
+        }
+
+        // Per-task format wins over saved settings in both directions. The
+        // strict user list remains authoritative and does not gain omitted sources.
+        let mut saved_mp3 = Settings {
+            custom_source_priority: true,
+            music_order: vec!["youtube".into(), "netease".into()],
+            music_format: "mp3".into(),
+            netease_music_u: "test-cookie".into(),
+            ..Settings::default()
+        };
+        let mut dl = dl_for_test(saved_mp3.clone());
+        dl.opts.music_file_format = Some(MusicFileFormat::Flac);
+        assert!(dl.lossless_now());
+        assert_eq!(
+            crate::accounts::source_order_for_format(&dl.s, dl.lossless_now()),
+            vec!["youtube", "netease"]
+        );
+
+        saved_mp3.music_format = "flac".into();
+        let mut dl = dl_for_test(saved_mp3.clone());
+        dl.opts.music_file_format = Some(MusicFileFormat::Mp3);
+        assert!(!dl.lossless_now());
+        assert_eq!(
+            crate::accounts::source_order_for_format(&dl.s, dl.lossless_now()),
+            vec!["youtube"]
+        );
+
+        saved_mp3.music_order = vec!["youtube".into()];
+        let order = crate::accounts::source_order_for_format(&saved_mp3, true);
+        assert_eq!(order, vec!["youtube"]);
     }
 
     /// Разрешение per-task значений в загрузчике (CONTRACT.md, раздел 1).

@@ -305,7 +305,7 @@ impl MusicSource {
 /// `hires` — Hi-Res шлюз (Tidal/Qobuz), отдаёт только настоящий lossless,
 /// в mp3-формате пропускается; `khinsider` — осты игр с KHInsider (FLAC в lossless, MP3 в lossy),
 /// активен после проверки Cloudflare; `ia` — оригинальные FLAC-раздачи Internet Archive (только lossless);
-/// netease — GD Studio Music API (бесплатный шлюз, lossless только настоящий FLAC), MUSIC_U и VGD_NETEASE_GATEWAYS — резерв/override;
+/// `netease` — NetEase lossless через настроенный Meting/NCMA-пул и/или MUSIC_U;
 /// `zvuk` — прямой FLAC «Звука», активен только при заданном `zvuk_token`;
 /// `bandcamp` — $0 и купленные релизы Bandcamp (настоящий FLAC), активен всегда:
 /// бесплатные отдают FLAC и без входа, платные без входа отсекаются за секунды;
@@ -450,8 +450,7 @@ fn active_in(
         // (VGD_DEEZER_FEEDS). Публичные фиды мертвы — без своего канала источник
         // пропускается сразу, без ожидания таймаутов на каждом треке.
         "deezer" => !s.deezer_arl.trim().is_empty() || crate::deezer_dl::custom_feed_set(),
-        // NetEase активен всегда (GD Studio работает бесплатно): живой шлюз сам решает,
-        // нашёлся ли настоящий lossless.
+        // NetEase активен только при наличии MUSIC_U или настроенного пула.
         "netease" => netease_ready(s),
         // KHInsider работает только с куками пользователя: проверка cloudflare пройдена.
         "khinsider" => khinsider_ready,
@@ -543,21 +542,27 @@ fn telegram_account_in(dir: &Path) -> Option<TelegramAccount> {
     })
 }
 
-/// NetEase (GD Studio) работает бесплатно из коробки: MUSIC_U и свои шлюзы
-/// остались только резервом/override, активность от них больше не зависит.
+/// NetEase готов к запросам только с пользовательской cookie или настроенным пулом.
 pub fn netease_ready(s: &Settings) -> bool {
-    let _ = s;
-    true
+    netease_configured(
+        &s.netease_music_u,
+        crate::netease_gw::NeteaseGatewayPool::global().is_configured(),
+    )
+}
+
+fn netease_configured(cookie: &str, has_gateways: bool) -> bool {
+    !cookie.trim().is_empty() || has_gateways
 }
 
 /// Базовые источники для шпаргалки на главном экране: ключ и подпись.
-pub const BASE_SOURCES: [(&str, &str); 6] = [
+pub const BASE_SOURCES: [(&str, &str); 7] = [
     ("vk", "вк"),
     ("yandex", "яндекс музыка"),
     ("soulseek", "soulseek"),
     ("khinsider", "khinsider"),
     ("bandcamp", "bandcamp"),
     ("telegram", "telegram"),
+    ("netease", "netease"),
 ];
 
 /// Один базовый источник в шпаргалке.
@@ -643,8 +648,22 @@ pub fn custom_order(s: &Settings) -> Vec<&'static str> {
 
 /// Где искать звук. В строгом режиме список пользователя не переставляется и не дополняется.
 /// В обычном — сначала активные аккаунты; при lossless P2P поднимается в начало.
+/// Формат берётся из сохранённых настроек.
 pub fn source_order(s: &Settings) -> Vec<&'static str> {
-    source_order_ready(s, crate::khinsider_dl::state_ready(), telegram_account())
+    source_order_for_format(s, lossless(s))
+}
+
+/// Порядок с эффективным форматом задания; обычные callers сохраняют формат из настроек.
+pub(crate) fn source_order_for_format(
+    s: &Settings,
+    is_lossless: bool,
+) -> Vec<&'static str> {
+    source_order_ready_for_format(
+        s,
+        crate::khinsider_dl::state_ready(),
+        telegram_account(),
+        is_lossless,
+    )
 }
 
 /// [`source_order`] с явным флагом «проверка cloudflare khinsider пройдена» и
@@ -661,6 +680,15 @@ fn source_order_ready(
     khinsider_ready: bool,
     telegram: Option<TelegramAccount>,
 ) -> Vec<&'static str> {
+    source_order_ready_for_format(s, khinsider_ready, telegram, lossless(s))
+}
+
+fn source_order_ready_for_format(
+    s: &Settings,
+    khinsider_ready: bool,
+    telegram: Option<TelegramAccount>,
+    is_lossless: bool,
+) -> Vec<&'static str> {
     let telegram_ok = telegram_source_ready(s, telegram, p2p_available());
     if s.custom_source_priority {
         // Строгий список не переставляется: недоступный Telegram просто выпадает,
@@ -669,6 +697,7 @@ fn source_order_ready(
             .into_iter()
             .filter(|k| match *k {
                 "telegram" => telegram_ok,
+                "netease" => is_lossless && netease_ready(s),
                 "vk" | "yandex" => active_in(s, k, khinsider_ready, telegram),
                 _ => true,
             })
@@ -676,10 +705,16 @@ fn source_order_ready(
     }
     // Telegram не остаётся «пассивным хвостом»: без входа/флагов он не admitted.
     let mut base = user_order(s);
-    base.retain(|k| *k != "telegram" || telegram_ok);
+    base.retain(|k| match *k {
+        "telegram" => telegram_ok,
+        "netease" => is_lossless && netease_ready(s),
+        _ => true,
+    });
     let mut order = order_with(&base, |k| active_in(s, k, khinsider_ready, telegram));
     // khinsider участвует в авто-каскаде только когда проверка cloudflare пройдена
     // (khinsider_state == ready): активность решает accounts::active.
+    // P2P lifting follows the persisted setting as before; the effective
+    // per-task format only controls whether NetEase is admitted above.
     if lossless(s) && cfg!(feature = "p2p") {
         // Вырезаем P2P-источники и ставим их в начало, в порядке soulseek → trackers.
         let mut p2p: Vec<&'static str> = order
@@ -901,13 +936,92 @@ mod tests {
         ));
     }
 
-    /// NetEase активен на дефолтных настройках: GD Studio работает бесплатно,
-    /// MUSIC_U и свои шлюзы — только резерв/override.
+    /// NetEase требует явную конфигурацию.
     #[test]
-    fn netease_active_by_default() {
+    fn netease_inactive_by_default() {
         let s = Settings::default();
-        assert!(netease_ready(&s));
-        assert!(active(&s, "netease"));
+        assert!(!netease_ready(&s));
+        assert!(!active(&s, "netease"));
+    }
+
+    #[test]
+    fn c02_ready_configuration_matrix_and_order_restore() {
+        assert!(!netease_configured("", false));
+        assert!(!netease_configured(" \t ", false));
+        assert!(netease_configured(" cookie ", false));
+        assert!(netease_configured("", true));
+        assert!(netease_configured(" cookie ", true));
+
+        let configured = Settings {
+            netease_music_u: " fake-cookie ".into(),
+            custom_source_priority: true,
+            music_order: vec!["youtube".into(), "netease".into(), "bandcamp".into()],
+            music_format: "flac".into(),
+            ..Settings::default()
+        };
+        let unconfigured_summary = readiness_summary_in(&Settings::default(), false, None);
+        assert_eq!(unconfigured_summary.total, BASE_SOURCES.len());
+        assert_eq!(
+            unconfigured_summary
+                .items
+                .iter()
+                .find(|item| item.key == "netease")
+                .map(|item| item.ready),
+            Some(false)
+        );
+
+        let configured_summary = readiness_summary_in(&configured, false, None);
+        assert_eq!(configured_summary.total, unconfigured_summary.total);
+        assert_eq!(
+            configured_summary
+                .items
+                .iter()
+                .find(|item| item.key == "netease")
+                .map(|item| item.ready),
+            Some(true)
+        );
+        assert_eq!(configured_summary.ready, unconfigured_summary.ready + 1);
+        let lossy_summary = readiness_summary_in(
+            &Settings {
+                music_format: "mp3".into(),
+                ..configured.clone()
+            },
+            false,
+            None,
+        );
+        assert_eq!(lossy_summary.total, configured_summary.total);
+        assert_eq!(
+            lossy_summary
+                .items
+                .iter()
+                .find(|item| item.key == "netease")
+                .map(|item| item.ready),
+            Some(true)
+        );
+        assert_eq!(lossy_summary.ready, configured_summary.ready);
+
+        assert_eq!(
+            source_order_in(&configured, false),
+            vec!["youtube", "netease", "bandcamp"]
+        );
+        let mut disabled = configured.clone();
+        disabled.netease_music_u.clear();
+        // Позиция не удаляется из сохранённых настроек, только исключается из шага.
+        assert_eq!(disabled.music_order, configured.music_order);
+        assert_eq!(
+            source_order_in(&disabled, false),
+            vec!["youtube", "bandcamp"]
+        );
+        disabled.netease_music_u = "returned".into();
+        assert_eq!(
+            source_order_in(&disabled, false),
+            vec!["youtube", "netease", "bandcamp"]
+        );
+        disabled.music_format = "mp3".into();
+        assert_eq!(
+            source_order_in(&disabled, false),
+            vec!["youtube", "bandcamp"]
+        );
     }
 
     #[cfg(feature = "p2p")]
@@ -921,12 +1035,12 @@ mod tests {
                 "trackers".into(),
             ],
             music_format: "flac".into(),
+            netease_music_u: "test-cookie".into(),
             ..Settings::default()
         };
         assert_eq!(source_order_in(&s, false)[0], "soulseek");
         assert_eq!(source_order_in(&s, false)[1], "trackers");
-        // NetEase и Bandcamp активны по умолчанию (GD Studio и $0 Bandcamp) —
-        // идут сразу после P2P, Hitmoz (тоже без входа) рядом с ними,
+        // Настроенный NetEase и Bandcamp идут сразу после P2P; Hitmoz рядом,
         // перед пассивными источниками.
         assert_eq!(source_order_in(&s, false)[2], "netease");
         assert_eq!(source_order_in(&s, false)[3], "bandcamp");
@@ -937,12 +1051,12 @@ mod tests {
         let s = Settings {
             music_order: vec!["ytmusic".into(), "soulseek".into(), "youtube".into()],
             music_format: "mp3".into(),
+            netease_music_u: "test-cookie".into(),
             ..Settings::default()
         };
         let order = source_order_in(&s, false);
         assert_eq!(order[0], "trackers");
-        assert_eq!(order[1], "netease");
-        assert_eq!(order[2], "bandcamp");
+        assert_eq!(order[1], "bandcamp");
         let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
         assert_eq!(pos("soulseek"), pos("ytmusic") + 1);
     }
@@ -1016,17 +1130,16 @@ mod tests {
         // в порядке SOURCES; KHInsider участвует в авто-каскаде (активность решает
         // пройденная проверка cloudflare — в тестах она не пройдена, поэтому
         // источник остаётся на своей позиции), явный строгий список его уважает.
-        // NetEase активен по умолчанию (GD Studio работает бесплатно) и потому
-        // поднимается наверх авто-каскада как активный источник.
+        // NetEase без настройки не участвует; позиция источника сохраняется.
         let s = Settings {
             music_order: vec!["youtube".into(), "deezer".into()],
             music_format: "flac".into(),
+            netease_music_u: "test-cookie".into(),
             ..Settings::default()
         };
         let order = source_order_in(&s, false);
-        // NetEase активен по умолчанию (GD Studio работает бесплатно) и в
-        // авто-каскаде идёт раньше пассивных новых источников (сборки с p2p
-        // ставят ещё и Soulseek/трекеры вперёд).
+        // Настроенный NetEase в авто-каскаде идёт раньше пассивных новых
+        // источников (сборки с p2p ставят ещё и Soulseek/трекеры вперёд).
         assert!(order.contains(&"netease"));
         let pos = |k: &str| order.iter().position(|x| *x == k).unwrap();
         assert!(pos("netease") < pos("ia"));

@@ -386,7 +386,7 @@ fun SettingsContent(
                 Group(T("Музыка и источники", "Music and sources"), footer = footer) {
                     nav(T("Формат", "Format"), value = MUSIC.firstOrNull { it.first == o.optString("music_format", "best") }?.second ?: T("Как есть", "As is"), icon = Icons.Rounded.MusicNote, tint = Tint.PINK) { sheet = "music" }
                     custom("Свой порядок источников порядок источник отключение deezer arl токен flac netease music_u звук zvuk " + SOURCES.joinToString(" ") { "${it.first} ${it.second}" }) {
-                        SourcePriorityCard(o, env, ::save)
+                        SourcePriorityCard(o, env, readiness, ::save)
                     }
                     toggle(T("Номер трека в имени файла", "Track number in filename"), o.optBoolean("music_numbers", true), icon = Icons.Rounded.FormatListNumbered, tint = Tint.BLUE) { v -> save { it.put("music_numbers", v) } }
                     toggle(T("Тексты песен", "Lyrics"), o.optBoolean("lyrics"), T("LRCLIB, с таймингом — .lrc рядом", "LRCLIB, synced lyrics — save a .lrc alongside the file"), Icons.Rounded.Lyrics, Tint.TEAL) { v -> save { it.put("lyrics", v) } }
@@ -472,7 +472,7 @@ fun SettingsContent(
                     nav(
                         "NetEase (MUSIC_U)",
                         value = if (o.optString("netease_music_u").isNotBlank()) T("Задана", "Set") else T("Не задана", "Not set"),
-                        subtitle = T("Необязательная VIP-cookie: резерв после пула публичных шлюзов", "Optional VIP cookie: fallback after the public gateway pool"),
+                        subtitle = T("Cookie используется только в официальном API NetEase; готовность также зависит от настроенного пула шлюзов", "The cookie is used only with the official NetEase API; readiness can also come from a configured gateway pool"),
                         icon = Icons.Rounded.Key,
                         tint = Tint.RED,
                     ) { sheet = "netease_music_u" }
@@ -721,7 +721,7 @@ fun SettingsContent(
         )
         "netease_music_u" -> TokenDialog(
             title = "NetEase (MUSIC_U)",
-            hint = T("необязательная VIP-cookie NetEase Cloud Music: резерв после пула публичных шлюзов — с ней NetEase отдаёт FLAC, который шлюзы недодали", "Optional VIP cookie for NetEase Cloud Music: fallback after the public gateway pool — NetEase may provide FLAC, even when the gateways don't"),
+            hint = T("Cookie используется только в официальном API NetEase и не гарантирует доступ к треку или формату. Источник готов, если задана cookie или пул шлюзов. Свой пул задаётся через VGD_NETEASE_GATEWAYS и применяется после перезапуска.", "The cookie is used only with the official NetEase API and does not guarantee access to a track or format. The source is configured when a cookie or gateway pool is set. Set your own pool with VGD_NETEASE_GATEWAYS; it takes effect after restarting."),
             initial = obj.optString("netease_music_u"),
             onSave = { value ->
                 save { it.put("netease_music_u", value.trim()) }
@@ -875,6 +875,7 @@ fun SettingsContent(
 private fun SourcePriorityCard(
     o: JSONObject,
     env: SettingsEnv,
+    readiness: io.github.vivegass.vgd.core.ReadinessInfo?,
     save: ((JSONObject) -> Unit) -> Unit,
 ) {
     val custom = o.optBoolean("custom_source_priority")
@@ -923,8 +924,8 @@ private fun SourcePriorityCard(
         "khinsider" to true,
         // Internet Archive отдаёт только FLAC — работает только в lossless.
         "ia" to lossless,
-        // NetEase — пул публичных шлюзов, тоже только настоящий FLAC.
-        "netease" to lossless,
+        // Настройка (cookie или пул) и формат — независимые условия участия.
+        "netease" to (readiness?.netease == true),
         // Звук качает FLAC напрямую только по своему токену (x-auth-token).
         "zvuk" to (zvukToken && lossless),
         // Bandcamp: $0 релизы отдают FLAC и без входа, купленные — с bc_acc;
@@ -975,6 +976,7 @@ private fun SourcePriorityCard(
                             !sourceEnabled -> T("Отключён", "Off")
                             key == "soulseek" && !soulseek -> T("Без логина пропускается", "Sign-in needed")
                             p2p && !lossless -> T("Только «Как есть» и FLAC", "«As is» and FLAC only")
+                            key == "netease" && readiness?.netease != true -> T("Нужна настройка", "Needs setup")
                             (key == "hires" || key == "ia" || key == "netease" || key == "bandcamp") && !lossless -> T("Только lossless", "Lossless only")
                             key == "zvuk" && !lossless -> T("Только lossless", "Lossless only")
                             key == "zvuk" && !zvukToken -> T("Нужен токен", "Token needed")
@@ -1514,6 +1516,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
             try {
                 saveSettingsJson(o.toString())
                 Vgd.coreOrNull()?.reloadSettings()
+                readiness = runCatching { io.github.vivegass.vgd.core.sourcesReadiness() }.getOrNull()
             } catch (e: Throwable) {
                 Vgd.addLog(T("Ошибка: настройки: ", "Error: settings: ") + e.text())
             }

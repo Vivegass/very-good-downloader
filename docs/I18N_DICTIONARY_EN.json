@@ -1764,6 +1764,11 @@
     "en": "lossless only",
     "where": "settings_ui.rs"
   },
+  "settings.badge.setup_needed": {
+    "ru": "нужна настройка",
+    "en": "setup needed",
+    "where": "settings_ui.rs, music_guide.rs"
+  },
   "settings.badge.need_token": {
     "ru": "нужен токен",
     "en": "token needed",
@@ -2105,9 +2110,9 @@
     "where": "settings_ui.rs"
   },
   "settings.row.netease.keywords": {
-    "ru": "необязательная vip-cookie netease cloud music: резерв после пула публичных шлюзов — с ней netease отдаёт flac, который шлюзы недодали. Взять: music.163.com → войти → f12 → application → cookies → music_u",
-    "en": "optional vip cookie for netease cloud music: fallback after the public gateway pool — netease may provide FLAC, even when the gateways don't. to get it: music.163.com → sign in → f12 → application → cookies → music_u",
-    "where": "settings_ui.rs"
+    "ru": "для аудио netease нужна cookie music_u или собственный пул шлюзов meting/ncma через VGD_NETEASE_GATEWAYS; после смены переменной перезапустите программу. cookie: music.163.com → войти → f12 → application → cookies → music_u. настройка не гарантирует доступность трека или flac.",
+    "en": "netease audio needs a music_u cookie or your own meting/ncma gateway pool via VGD_NETEASE_GATEWAYS; restart the app after changing the variable. cookie: music.163.com → sign in → f12 → application → cookies → music_u. configuration does not guarantee track availability or flac.",
+    "where": "settings_ui.rs, music_guide.rs"
   },
   "settings.badge.filled_f": {
     "ru": "задана",
@@ -3025,8 +3030,8 @@
     "where": "music_guide.rs"
   },
   "guide.netease.desc": {
-    "ru": "работает сразу из коробки без входа: бесплатно тянет мировой и азиатский flac.",
-    "en": "works without signing in: free FLAC from global and asian catalogs.",
+    "ru": "для аудио нужна cookie music_u или собственный пул шлюзов meting/ncma через VGD_NETEASE_GATEWAYS; после смены переменной перезапустите программу. настройка не гарантирует доступность трека или flac.",
+    "en": "audio needs a music_u cookie or your own meting/ncma gateway pool via VGD_NETEASE_GATEWAYS; restart the app after changing the variable. configuration does not guarantee track availability or flac.",
     "where": "music_guide.rs"
   },
   "guide.status.oob": {
@@ -4955,8 +4960,8 @@
     "where": "Settings.kt"
   },
   "android.settings.netease.subtitle": {
-    "ru": "Необязательная VIP-cookie: резерв после пула публичных шлюзов",
-    "en": "Optional VIP cookie: fallback after the public gateway pool",
+    "ru": "Cookie используется только в официальном API NetEase; готовность также зависит от настроенного пула шлюзов",
+    "en": "The cookie is used only with the official NetEase API; readiness can also come from a configured gateway pool",
     "where": "Settings.kt"
   },
   "android.settings.khi.state.ready": {
@@ -5260,8 +5265,13 @@
     "where": "Settings.kt"
   },
   "android.settings.netease.hint": {
-    "ru": "необязательная VIP-cookie NetEase Cloud Music: резерв после пула публичных шлюзов — с ней NetEase отдаёт FLAC, который шлюзы недодали",
-    "en": "Optional VIP cookie for NetEase Cloud Music: fallback after the public gateway pool — NetEase may provide FLAC, even when the gateways don't",
+    "ru": "Cookie используется только в официальном API NetEase и не гарантирует доступ к треку или формату. Источник готов, если задана cookie или пул шлюзов. Свой пул задаётся через VGD_NETEASE_GATEWAYS и применяется после перезапуска.",
+    "en": "The cookie is used only with the official NetEase API and does not guarantee access to a track or format. The source is configured when a cookie or gateway pool is set. Set your own pool with VGD_NETEASE_GATEWAYS; it takes effect after restarting.",
+    "where": "Settings.kt"
+  },
+  "android.settings.netease.setup_needed": {
+    "ru": "Нужна настройка",
+    "en": "Needs setup",
     "where": "Settings.kt"
   },
   "android.settings.zvuk.hint": {
@@ -6200,8 +6210,18 @@
     "where": "MusicGuideSheet.kt"
   },
   "android.guide.netease.sub": {
-    "ru": "бесплатный мировой и азиатский FLAC",
-    "en": "Free FLAC from global and Asian catalogs",
+    "ru": "Участвует только в lossless-форматах. Задайте cookie или собственный пул шлюзов в VGD_NETEASE_GATEWAYS; пул применяется после перезапуска.",
+    "en": "Participates only in lossless formats. Set a cookie or your own gateway pool with VGD_NETEASE_GATEWAYS; the pool takes effect after restarting.",
+    "where": "MusicGuideSheet.kt"
+  },
+  "android.guide.netease.configured": {
+    "ru": "✓ Настроен",
+    "en": "✓ Configured",
+    "where": "MusicGuideSheet.kt"
+  },
+  "android.guide.netease.setup_needed": {
+    "ru": "Нужна настройка",
+    "en": "Needs setup",
     "where": "MusicGuideSheet.kt"
   },
   "android.guide.hitmoz.sub": {
@@ -6835,13 +6855,8 @@
     "where": "music_dl.rs"
   },
   "casc.dl.log.netease_gateway": {
-    "ru": "шлюз",
-    "en": "gateway",
-    "where": "music_dl.rs"
-  },
-  "casc.dl.log.netease_reserve": {
-    "ru": "резерв MUSIC_U",
-    "en": "MUSIC_U fallback",
+    "ru": "шлюз Meting/NCMA",
+    "en": "Meting/NCMA gateway",
     "where": "music_dl.rs"
   },
   "casc.dl.log.took_zvuk": {
@@ -7010,8 +7025,23 @@
     "where": "music_dl.rs"
   },
   "casc.dl.fail.netease_nothing": {
-    "ru": "на шлюзах NetEase lossless не нашёлся",
-    "en": "lossless not found on NetEase gateways",
+    "ru": "в NetEase lossless не нашёлся",
+    "en": "lossless not found on NetEase",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.fail.netease_unconfigured": {
+    "ru": "нужно настроить NetEase",
+    "en": "NetEase must be configured",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.fail.netease_budget": {
+    "ru": "время шага NetEase истекло",
+    "en": "NetEase step budget expired",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.log.netease_official": {
+    "ru": "официальный API",
+    "en": "official API",
     "where": "music_dl.rs"
   },
   "casc.dl.fail.zvuk_token_missing": {
@@ -7702,6 +7732,11 @@
   "bench.telegram.no_match": {
     "ru": "подходящий трек не найден",
     "en": "no matching track found",
+    "where": "bench.rs"
+  },
+  "bench.netease.inactive": {
+    "ru": "нужна настройка cookie NetEase или пула шлюзов",
+    "en": "NetEase cookie or gateway pool configuration required",
     "where": "bench.rs"
   },
   "casc.dl.location.yandex_music": {
@@ -10334,19 +10369,9 @@
     "en": "none of the gateways responded",
     "where": "netease_gw.rs"
   },
-  "src.netease.04": {
-    "ru": "публичный NetEase (gdstudio) недоступен — пропускаю источник",
-    "en": "public NetEase (gdstudio) is unavailable — skipping this source",
-    "where": "netease_gw.rs"
-  },
-  "src.netease.05": {
-    "ru": "gdstudio ответил кодом {}",
-    "en": "gdstudio returned {}",
-    "where": "netease_gw.rs"
-  },
-  "src.netease.06": {
-    "ru": "gdstudio отдал html вместо json",
-    "en": "gdstudio returned HTML instead of JSON",
+  "src.netease.official_url": {
+    "ru": "недопустимый адрес официального API NetEase",
+    "en": "invalid NetEase official API URL",
     "where": "netease_gw.rs"
   },
   "src.netease.07": {

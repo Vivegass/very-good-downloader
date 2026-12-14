@@ -564,7 +564,7 @@
 | ID ключа | RU | EN | Файл/Контекст |
 |---|---|---|---|
 | settings.row.deezer.keywords | токен своего аккаунта: с ним Deezer отдаёт flac; без него — общедоступные токены, обычно mp3 320. Проверяется при первом скачивании, перезапуск не нужен | your account token: deezer serves flac with it; without one — public tokens are used, usually mp3 320. checked on the first download, no restart needed | settings_ui.rs:1711 — HelpTip/ключевые слова строки «deezer (arl)»<br>lowercase, без ограничений<br>Подсказка ARL-токена Deezer |
-| settings.row.netease.keywords | необязательная vip-cookie netease cloud music: резерв после пула публичных шлюзов — с ней netease отдаёт flac, который шлюзы недодали. Взять: music.163.com → войти → f12 → application → cookies → music_u | optional vip cookie for netease cloud music: fallback after the public gateway pool — netease may provide flac, even when the gateways don't. to get it: music.163.com → sign in → f12 → application → cookies → music_u | settings_ui.rs:1740 — HelpTip/ключевые слова строки «netease (music_u)»<br>lowercase, без ограничений<br>Подсказка cookie music_u |
+| settings.row.netease.keywords | для аудио netease нужна cookie music_u или собственный пул шлюзов meting/ncma через VGD_NETEASE_GATEWAYS; после смены переменной перезапустите программу. cookie: music.163.com → войти → f12 → application → cookies → music_u. настройка не гарантирует доступность трека или flac. | netease audio needs a music_u cookie or your own meting/ncma gateway pool via VGD_NETEASE_GATEWAYS; restart the app after changing the variable. cookie: music.163.com → sign in → f12 → application → cookies → music_u. configuration does not guarantee track availability or flac. | `settings_ui.rs`, `ui_netease_row` |
 | settings.badge.filled_f | задана | set | settings_ui.rs:1748 — бейдж (netease music_u)<br>lowercase, ≤1–2 коротких слова<br>Cookie задана (женский род) |
 | settings.badge.empty_f | не задана | not set | settings_ui.rs:1750 — бейдж (netease music_u)<br>lowercase, ≤1–2 коротких слова<br>Cookie пуста |
 | settings.badge.khinsider.ready | активен | active | settings_ui.rs:1767 — бейдж<br>lowercase, ≤1–2 коротких слова<br>Проверка Cloudflare khinsider пройдена |
@@ -785,7 +785,7 @@
 | guide.yandex.name | яндекс музыка | yandex music | music_guide.rs:209<br>lowercase<br>название источника |
 | guide.yandex.desc | с подпиской плюс мгновенно отдаёт официальный cd-flac за 5–8 сек. | with plus you get official cd-quality flac in 5–8 sec. | music_guide.rs:210<br>lowercase; аббр. FLAC — капс<br>описание Яндекс Музыки; «плюс» — подписка Яндекс Плюс |
 | guide.netease.name | netease (шлюз) | netease (gateway) | music_guide.rs:224<br>lowercase<br>название источника |
-| guide.netease.desc | работает сразу из коробки без входа: бесплатно тянет мировой и азиатский flac. | works without signing in: free flac from global and asian catalogs. | music_guide.rs:225<br>lowercase; аббр. FLAC — капс<br>описание netease |
+| guide.netease.desc | для аудио нужна cookie music_u или собственный пул шлюзов meting/ncma через VGD_NETEASE_GATEWAYS; после смены переменной перезапустите программу. настройка не гарантирует доступность трека или flac. | audio needs a music_u cookie or your own meting/ncma gateway pool via VGD_NETEASE_GATEWAYS; restart the app after changing the variable. configuration does not guarantee track availability or flac. | `music_guide.rs`, описание NetEase |
 | guide.status.oob | ✓ из коробки | ✓ ready | music_guide.rs:226, 235<br>бейдж: lowercase, ≤1–2 слова<br>netease и hitmoz работают без входа |
 | guide.hitmoz.name | hitmoz | hitmoz | music_guide.rs:233<br>lowercase<br>название источника |
 | guide.hitmoz.desc | в «среднем» качает русские и поп-треки за секунды из коробки, даже без аккаунтов; только lossy (mp3). | on «medium» it grabs russian and pop tracks in seconds out of the box, no account needed; lossy only (mp3). | music_guide.rs:234<br>lowercase; аббр. MP3 — капс<br>описание hitmoz; «среднем» — имя пресета |
@@ -1288,7 +1288,7 @@
 | android.settings.arl.subtitle | Токен своего аккаунта: FLAC вместо MP3 320 | Your account token: FLAC instead of MP3 320 | Settings.kt:461 (подпись пункта)<br>Sentence case, без ограничений<br>Что даёт ARL Deezer |
 | android.settings.state.set_f | Задана | Set | Settings.kt:467 (значение пункта)<br>Sentence case, коротко<br>Cookie NetEase задана |
 | android.settings.state.unset_f | Не задана | Not set | Settings.kt:467 (значение пункта)<br>Sentence case, коротко<br>Cookie NetEase не задана |
-| android.settings.netease.subtitle | Необязательная VIP-cookie: резерв после пула публичных шлюзов | Optional VIP cookie: fallback after the public gateway pool | Settings.kt:468 (подпись пункта)<br>Sentence case, без ограничений<br>Что даёт MUSIC_U NetEase |
+| android.settings.netease.subtitle | Cookie используется только в официальном API NetEase; готовность также зависит от настроенного пула шлюзов | The cookie is used only with the official NetEase API; readiness can also come from a configured gateway pool | `Settings.kt`, подпись поля |
 | android.settings.khi.state.ready | Активен | Active | Settings.kt:475 (значение пункта)<br>Sentence case, коротко<br>Проверка Cloudflare khinsider пройдена |
 | android.settings.khi.state.expired | Нужно обновить | Update needed | Settings.kt:476 (значение пункта)<br>Sentence case, коротко<br>Проверка Cloudflare устарела |
 | android.settings.khi.state.none | Не пройдена | Unverified | Settings.kt:477 (значение пункта)<br>Sentence case, коротко<br>Проверка Cloudflare не проходилась |
@@ -1364,7 +1364,8 @@
 | android.settings.music.sheet.title | Формат музыки | Audio format | Settings.kt:651 (заголовок листа)<br>Sentence case, коротко<br>Лист выбора формата аудио |
 | android.settings.music.best.note | Без перекодирования (обычно Opus или M4A) | No re-encoding (usually Opus or M4A) | Settings.kt:654 (подпись варианта)<br>Sentence case, без ограничений<br>Пояснение к формату «Как есть» |
 | android.settings.music.flac.note | Только из lossless-источников; lossy остаётся в исходном формате без пережатия | Lossless sources only; lossy files keep their original format without re-encoding | Settings.kt:655 (подпись варианта)<br>Sentence case, без ограничений<br>Пояснение к формату FLAC |
-| android.settings.netease.hint | необязательная VIP-cookie NetEase Cloud Music: резерв после пула публичных шлюзов — с ней NetEase отдаёт FLAC, который шлюзы недодали | Optional VIP cookie for NetEase Cloud Music: fallback after the public gateway pool — NetEase may provide FLAC, even when the gateways don't | Settings.kt:691 (подсказка диалога токена)<br>Sentence case, без ограничений<br>Пояснение к полю MUSIC_U (текст с маленькой буквы сохранён как в исходнике) |
+| android.settings.netease.hint | Cookie используется только в официальном API NetEase и не гарантирует доступ к треку или формату. Источник готов, если задана cookie или пул шлюзов. Свой пул задаётся через VGD_NETEASE_GATEWAYS и применяется после перезапуска. | The cookie is used only with the official NetEase API and does not guarantee access to a track or format. The source is configured when a cookie or gateway pool is set. Set your own pool with VGD_NETEASE_GATEWAYS; it takes effect after restarting. | `Settings.kt`, подсказка поля MUSIC_U |
+| android.settings.netease.setup_needed | Нужна настройка | Needs setup | `Settings.kt`, порядок источников |
 | android.settings.zvuk.hint | x-auth-token своего аккаунта: без него источник «Звук» пропускается, с ним — прямой FLAC без DRM и свои плейлисты по ссылке. Взять: zvuk.com → войти → F12 → Network → любой запрос → заголовок x-auth-token | Your account's x-auth-token: without it «Zvuk» is skipped, with it — download FLAC without DRM or access your playlist links. To get it: zvuk.com → sign in → F12 → Network → any request → x-auth-token header | Settings.kt:705 (подсказка диалога токена)<br>Sentence case, без ограничений<br>Инструкция, где взять токен «Звука» |
 | android.settings.style.brand | По марке телефона | Match phone brand | Settings.kt:758 (вариант листа стиля)<br>Sentence case, коротко<br>Автоматический выбор стиля под марку (подпись — марка и её стиль) |
 | android.settings.colors.material_note | Material You — из обоев, у марок — фирменные | Material You — colors from your wallpaper, brand styles — their own palettes | Settings.kt:767 (подпись варианта «Как в стиле»)<br>Sentence case, без ограничений<br>Как работает палитра «Как в стиле» |
@@ -1599,7 +1600,9 @@
 | android.guide.action.login | Войти | Sign in | MusicGuideSheet.kt:183 (также MusicGuideSheet.kt:190)<br>Кнопка — Sentence case, ≤1–2 слова<br>Кнопка входа VK / Яндекс Музыка |
 | android.guide.yandex.sub | официальный CD-FLAC с Плюсом за 5–8 сек | Official CD-quality FLAC with Plus in 5–8 sec | MusicGuideSheet.kt:186<br>Подпись — Sentence case<br>Описание источника Яндекс Музыка |
 | android.guide.badge.out_of_box | ✓ Из коробки | ✓ Ready | MusicGuideSheet.kt:194 (также MusicGuideSheet.kt:196)<br>Бейдж — Sentence case, ≤1–2 слова<br>NetEase и Hitmoz работают без настройки |
-| android.guide.netease.sub | бесплатный мировой и азиатский FLAC | Free FLAC from global and Asian catalogs | MusicGuideSheet.kt:194<br>Подпись — Sentence case<br>Описание источника NetEase |
+| android.guide.netease.sub | Участвует только в lossless-форматах. Задайте cookie или собственный пул шлюзов в VGD_NETEASE_GATEWAYS; пул применяется после перезапуска. | Participates only in lossless formats. Set a cookie or your own gateway pool with VGD_NETEASE_GATEWAYS; the pool takes effect after restarting. | `MusicGuideSheet.kt`, описание источника NetEase |
+| android.guide.netease.configured | ✓ Настроен | ✓ Configured | `MusicGuideSheet.kt`, статус |
+| android.guide.netease.setup_needed | Нужна настройка | Needs setup | `MusicGuideSheet.kt`, статус |
 | android.guide.hitmoz.sub | в «среднем» качает русские и поп-треки за секунды из коробки, даже без аккаунтов — только lossy | On «Medium» it grabs Russian and pop tracks in seconds out of the box, no account needed — lossy only | MusicGuideSheet.kt:196<br>Подпись — Sentence case<br>Описание источника Hitmoz (MP3) |
 | android.guide.card.flac | Охота за FLAC, Hi-Res 24-bit и редкостями | Find FLAC, 24-bit Hi-Res and rarities | MusicGuideSheet.kt:200<br>Заголовок раздела — Sentence case<br>Раздел lossless-источников шпаргалки |
 | android.guide.soulseek.sub | главная P2P-сеть аудиофилов 24/192; впиши любой придуманный логин/пароль | The go-to P2P network for 24/192 audio; pick any username/password | MusicGuideSheet.kt:201<br>Подпись — Sentence case<br>Описание источника Soulseek |
@@ -2780,27 +2783,20 @@
 
 ### rust/core/src/netease_gw.rs — источник каскада `netease` (ID: src.netease.*)
 
-#### Пул шлюзов и перебор точек (`try_each`, breaker)
+#### Пул шлюзов и перебор точек (cooldown отдельных шлюзов)
 
 | ID ключа | RU | EN | Файл/Контекст |
 |---|---|---|---|
 | src.netease.01 | шлюзы netease не заданы | NetEase gateways not configured | netease_gw.rs:209 (причина отказа)<br>lowercase, без ограничений<br>Пул `VGD_NETEASE_GATEWAYS` пуст — перебор шлюзов сразу возвращает ошибку |
 | src.netease.02 | все шлюзы netease на кулдауне — позже попробую снова | all NetEase gateways are on cooldown — will retry later | netease_gw.rs:220 (причина отказа)<br>lowercase, без ограничений<br>Все экземпляры пула на кулдауне, попыток нет |
 | src.netease.03 | ни один шлюз не ответил | none of the gateways responded | netease_gw.rs:222 (причина отказа)<br>lowercase, без ограничений<br>Финальный `Err` перебора: ни один шлюз не дал результата |
-| src.netease.04 | публичный NetEase (gdstudio) недоступен — пропускаю источник | public NetEase (gdstudio) is unavailable — skipping this source | netease_gw.rs:305 (причина отказа)<br>lowercase, без ограничений<br>Breaker держит шлюз GD открытым после серии 503/429/таймаутов — мгновенный пропуск без сети |
+| src.netease.07 | не json: {e} | not json: {e} | `netease_gw.rs`, ошибка разбора JSON |
 
-#### GD Studio — основной бэкенд (gd_json и ниже)
-
-| ID ключа | RU | EN | Файл/Контекст |
-|---|---|---|---|
-| src.netease.05 | gdstudio ответил кодом {} | gdstudio returned {} | netease_gw.rs:410 (причина отказа)<br>lowercase, без ограничений<br>GD Studio вернул HTTP-код вне 2xx на поиск/поток/текст |
-| src.netease.06 | gdstudio отдал html вместо json | gdstudio returned HTML instead of JSON | netease_gw.rs:414 (причина отказа)<br>lowercase, без ограничений<br>Тело ответа начинается с «<» — html-заглушка шлюза |
-| src.netease.07 | не json: {e} | not json: {e} | netease_gw.rs:416, 672, 1123, 1154 (причина отказа)<br>lowercase, без ограничений<br>Тело не разбирается как JSON (ошибка serde; gd_json, fetch_json_public, fetch_json, fetch_json_cookie) |
-
-#### Официальный API music.163.com (открытый поиск / резерв с cookie MUSIC_U)
+#### Официальный API music.163.com (поиск, аудио с MUSIC_U, тексты)
 
 | ID ключа | RU | EN | Файл/Контекст |
 |---|---|---|---|
+| src.netease.official_url | недопустимый адрес официального API NetEase | invalid NetEase official API URL | `netease_gw.rs`, проверка адреса запроса с cookie |
 | src.netease.08 | поиск NetEase: {last_err} | NetEase search: {last_err} | netease_gw.rs:632 (причина отказа)<br>lowercase, без ограничений<br>Основной запрос и все псевдонимы исполнителя кончились ошибкой поиска, кандидатов нет |
 | src.netease.09 | music.163.com ответил кодом {} | music.163.com returned {} | netease_gw.rs:666, 1148 (причина отказа)<br>lowercase, без ограничений<br>Открытый JSON-поиск (fetch_json_public) или резерв с cookie (fetch_json_cookie) вернул не-2xx |
 | src.netease.10 | music.163.com отдал html вместо json | music.163.com returned HTML instead of JSON | netease_gw.rs:670, 1152 (причина отказа)<br>lowercase, без ограничений<br>Ответ 163.com — html-страница вместо JSON |
@@ -2825,7 +2821,7 @@
 
 | ID ключа | RU | EN | Файл/Контекст |
 |---|---|---|---|
-| src.netease.17 | код {c} | code {c} | netease_gw.rs:457 (как {code}), 1092 (как {c}) (причина отказа)<br>lowercase, без ограничений<br>Скачивание файла потока GD вернуло код вне 2xx (457); прочие коды в classify_status (1092) |
+| src.netease.17 | код {c} | code {c} | `netease_gw.rs`, `classify_status`: прочие HTTP-коды |
 | src.netease.18 | шлюз отказал ({code}) | gateway rejected the request ({code}) | netease_gw.rs:1089 (причина отказа, кулдаун)<br>lowercase, без ограничений<br>HTTP 403/429 — шлюз кладётся на кулдаун, запрос идёт к следующему |
 | src.netease.19 | ошибка шлюза ({c}) | gateway error ({c}) | netease_gw.rs:1090 (причина отказа, кулдаун)<br>lowercase, без ограничений<br>HTTP 5xx — шлюз болен |
 | src.netease.20 | нет данных ({code}) | no data ({code}) | netease_gw.rs:1091 (причина отказа)<br>lowercase, без ограничений<br>HTTP 404/410 — переход к следующему шлюзу без кулдауна |

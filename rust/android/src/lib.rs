@@ -397,7 +397,7 @@ pub fn detect_music_input(text: String) -> bool {
 }
 
 /// Готовность источников для шпаргалки: базовые («vk», «yandex», «soulseek»,
-/// «khinsider», «bandcamp», «telegram») плюс входы и сопутствующие флаги.
+/// «khinsider», «bandcamp», «telegram», «netease») плюс входы и сопутствующие флаги.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ReadinessInfo {
     pub ready_count: u32,
@@ -408,6 +408,7 @@ pub struct ReadinessInfo {
     pub khinsider: bool,
     pub bandcamp: bool,
     pub telegram: bool,
+    pub netease: bool,
     pub lan_paired: bool,
     pub vk_logged_in: bool,
     pub yandex_logged_in: bool,
@@ -430,6 +431,7 @@ pub fn sources_readiness() -> ReadinessInfo {
         khinsider: ready("khinsider"),
         bandcamp: ready("bandcamp"),
         telegram: ready("telegram"),
+        netease: ready("netease"),
         // как `Lan.paired` на ПК: и адрес, и токен пары непустые
         lan_paired: !s.lan_pc_url.trim().is_empty() && !s.lan_paired_token.trim().is_empty(),
         vk_logged_in: vgd_core::vk::logged_in(),

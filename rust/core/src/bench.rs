@@ -439,15 +439,6 @@ impl RatePolicy {
 
 pub fn default_policy_for(source: &str) -> RatePolicy {
     match source {
-        // GD Studio: лимит публичного API ~50 запросов / 5 мин; поиск + URL потока = 2 запроса.
-        // Скользящее окно ≤45 за 300 с (запас) + старт попытки не чаще ~12 с:
-        // 22 попытки укладываются в окно без упирания в стену, дальше — редкие паузы.
-        "netease" => RatePolicy {
-            window_secs: 300,
-            max_requests: 45,
-            cost: 2,
-            min_start_interval_ms: 12_000,
-        },
         // Вежливые интервалы к чужим хостам (1–2 с между стартами к одному хосту).
         "ia" | "soulseek" => RatePolicy {
             window_secs: 0,
@@ -578,10 +569,9 @@ impl SourceRateLimiter {
 /// Хост для RTT-замера источника (TCP-connect к 443 ×3, медиана).
 pub fn baseline_host(source: &str) -> &'static str {
     match source {
-        "telegram" => "N/A",
+        "telegram" | "netease" => "N/A",
         "hires" => "monochrome-api.samidy.com",
         "deezer" => "api.deezer.com",
-        "netease" => "music-api.gdstudio.xyz",
         "ia" => "archive.org",
         "bandcamp" => "bandcamp.com",
         "hitmoz" => "hitmoz.org",
@@ -598,10 +588,10 @@ pub fn baseline_host(source: &str) -> &'static str {
 }
 
 pub fn measure_baseline_rtt_ms(source: &str) -> Option<u64> {
-    if source == "telegram" {
+    let host = baseline_host(source);
+    if host == "N/A" {
         return None;
     }
-    let host = baseline_host(source);
     let addr = format!("{host}:443");
     let mut samples: Vec<u64> = Vec::new();
     for _ in 0..3 {
@@ -630,6 +620,7 @@ pub fn source_available(s: &Settings, key: &str) -> bool {
     match key {
         // Аккаунтные: вход + настройка поиска (как в каскаде).
         "vk" | "yandex" => accounts::active(s, key),
+        "netease" => accounts::netease_ready(s),
         "soulseek" => {
             cfg!(feature = "p2p")
                 && !s.slsk_username.trim().is_empty()
@@ -683,8 +674,24 @@ fn source_available_for_bench(
     }
 }
 
+fn partition_bench_sources(
+    s: &Settings,
+    requested: &[String],
+    format: BenchFormat,
+) -> (Vec<String>, Vec<String>) {
+    requested
+        .iter()
+        .cloned()
+        .partition(|key| source_available_for_bench(s, key, format, None))
+}
+
 pub fn inactive_reason(s: &Settings, key: &str) -> String {
     match key {
+        "netease" => tr(
+            "нужна настройка cookie NetEase или пула шлюзов",
+            "NetEase cookie or gateway pool configuration required",
+        )
+        .to_string(),
         "telegram" => tr("Telegram не настроен для этого пресета, сборки или формата", "Telegram is unavailable for this preset, build, or format").to_string(),
         "vk" => tr("не выполнен вход VK или поиск VK выключен", "not signed in to VK or VK search is off").to_string(),
         "yandex" => tr("не выполнен вход Яндекс Музыки или источник выключен", "not signed in to Yandex Music or source is off").to_string(),
@@ -1808,10 +1815,8 @@ pub fn run_bench(
     bench_settings.music_order = requested.clone();
 
     // Источники: запрос или все; неактивные — по одной служебной записи.
-    let (active_sources, inactive_sources): (Vec<String>, Vec<String>) = requested
-        .iter()
-        .cloned()
-        .partition(|k| source_available_for_bench(&bench_settings, k, opts.format, None));
+    let (active_sources, inactive_sources) =
+        partition_bench_sources(&bench_settings, &requested, opts.format);
 
     // Дописывание сырого файла; каждая запись — сразу на диск (resume после обрыва).
     // Ошибка записи останавливает прогон: успешной сводки из памяти быть не должно.
@@ -1858,9 +1863,12 @@ pub fn run_bench(
     // Базовые RTT по активным источникам (3 TCP-подключения, медиана).
     let mut baselines: HashMap<String, Option<u64>> = HashMap::new();
     for key in &active_sources {
-        if key == "telegram" {
+        if baseline_host(key) == "N/A" {
             baselines.insert(key.clone(), None);
-            log(tr("[bench] baseline RTT telegram: N/A", "[bench] baseline RTT telegram: N/A").to_string());
+            log(tr_format!(
+                "[bench] baseline RTT {key}: N/A",
+                "[bench] baseline RTT {key}: N/A"
+            ));
             continue;
         }
         let rtt = measure_baseline_rtt_ms(key);
@@ -1970,11 +1978,7 @@ pub fn run_bench(
             rec.t_ref_build_ms = t_ref_build_ms;
             rec.ref_source = ref_source.to_string();
             rec.reference_available = Some(reference.frames().is_some());
-            rec.baseline_rtt_ms = if source == "telegram" {
-                None
-            } else {
-                baselines.get(&source).copied().flatten()
-            };
+            rec.baseline_rtt_ms = baselines.get(&source).copied().flatten();
             rec.t_throttle_wait_ms = throttle_acc.remove(&source).unwrap_or(0);
 
             let mut phases = crate::bench::PhaseTimings::default();
@@ -2281,6 +2285,129 @@ mod tests {
     }
 
     #[test]
+    fn c02_bench_inactive_run_resumes_once_and_no_resume_preserves_raw() {
+        let dir = TestDir::new("c02-inactive-run");
+        let options = |out_dir: PathBuf, resume| BenchOptions {
+            out_dir,
+            limit: None,
+            sources: vec!["netease".into()],
+            format: BenchFormat::Flac,
+            keep_files: false,
+            resume,
+            label: "fixture".into(),
+        };
+        let settings = Settings::default();
+        let tracks = [track()];
+        let logs = std::cell::RefCell::new(Vec::new());
+
+        let first = run_bench(
+            &settings,
+            &tracks,
+            &options(dir.0.clone(), true),
+            &|line| logs.borrow_mut().push(line),
+        )
+        .unwrap();
+        assert_eq!(first["inactive_unconfigured"].as_array().unwrap().len(), 1);
+        assert!(logs.borrow().iter().all(|line| {
+            let line = line.to_ascii_lowercase();
+            !line.contains("baseline") && !line.contains("reference") && !line.contains("эталон")
+        }));
+        let raw_path = dir.0.join("bench_raw.jsonl");
+        let loaded = load_existing(&raw_path, &tracks).unwrap();
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].track_idx, 0);
+        assert_eq!(loaded.records[0].source, "netease");
+        assert_eq!(loaded.records[0].outcome, OUT_INACTIVE);
+        assert_eq!(loaded.records[0].t_search_ms, 0);
+        assert_eq!(loaded.records[0].t_download_ms, 0);
+        assert!(loaded.done.contains(&(0, "netease".into())));
+        assert!(loaded.records.iter().all(|record| record.track_idx == 0));
+
+        run_bench(&settings, &tracks, &options(dir.0.clone(), true), &|_| {}).unwrap();
+        assert_eq!(load_existing(&raw_path, &tracks).unwrap().records.len(), 1);
+
+        let protected_files = [
+            "bench_raw.jsonl",
+            "bench_summary.md",
+            "bench_summary.json",
+        ]
+        .map(|name| (name, std::fs::read(dir.0.join(name)).unwrap()));
+        let err =
+            run_bench(&settings, &tracks, &options(dir.0.clone(), false), &|_| {}).unwrap_err();
+        assert!(err.contains("--out"));
+        for (name, before) in protected_files {
+            assert_eq!(std::fs::read(dir.0.join(name)).unwrap(), before, "{name}");
+        }
+    }
+
+    #[test]
+    fn c02_bench_netease_readiness_formats_mixed_split_and_default_policy() {
+        let settings = Settings::default();
+        for format in [BenchFormat::Flac, BenchFormat::AsIs] {
+            assert!(!source_available_for_bench(&settings, "netease", format, None));
+            assert_eq!(parse_sources("netease").unwrap(), ["netease"]);
+            let (active, inactive) =
+                partition_bench_sources(&settings, &["deezer".into(), "netease".into()], format);
+            assert_eq!(active, vec!["deezer".to_string()]);
+            assert_eq!(inactive, vec!["netease".to_string()]);
+
+            let configured = Settings {
+                netease_music_u: "fixture-cookie".into(),
+                ..Settings::default()
+            };
+            assert!(source_available_for_bench(
+                &configured,
+                "netease",
+                format,
+                None
+            ));
+            let (active, inactive) = partition_bench_sources(
+                &configured,
+                &["deezer".into(), "netease".into()],
+                format,
+            );
+            assert_eq!(active, vec!["deezer".to_string(), "netease".to_string()]);
+            assert!(inactive.is_empty());
+        }
+        assert!(!source_available(&settings, "netease"));
+        let policy = default_policy_for("netease");
+        assert_eq!(policy.window_secs, 0);
+        assert_eq!(policy.max_requests, 0);
+        assert_eq!(policy.min_start_interval_ms, 0);
+        // Other direct sources keep their normal pacing policy.
+        assert_eq!(default_policy_for("ia").min_start_interval_ms, 2_000);
+    }
+
+    #[test]
+    fn c02_bench_netease_rtt_is_none_and_rendered_without_foreign_adjustment() {
+        assert_eq!(baseline_host("netease"), "N/A");
+        assert_eq!(measure_baseline_rtt_ms("netease"), None);
+        let mut row = rec("netease", OUT_OK);
+        row.t_search_ms = 500;
+        row.t_search_net_adjusted_ms = adjusted_search_ms(row.t_search_ms, None);
+        row.baseline_rtt_ms = None;
+        let baselines = HashMap::from([
+            ("netease".to_string(), None),
+            ("deezer".to_string(), Some(80)),
+        ]);
+        let summary = summarize(&[row.clone()], &baselines, "fixture", BenchFormat::Flac, 1);
+        assert_eq!(summary["baselines_rtt_ms"]["netease"], Value::Null);
+        let netease = summary["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| source["source"] == "netease")
+            .unwrap();
+        assert_eq!(netease["median_search_net_adj_ms"], 500.0);
+        let markdown = render_markdown(&summary, &[row]);
+        assert!(markdown.contains("| netease | N/A | N/A |"), "{markdown}");
+        assert!(
+            markdown.contains("| deezer | api.deezer.com | 80 |"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
     fn bench_integrity_telegram_readiness_uses_bench_mode_and_injected_session() {
         let settings = Settings {
             telegram_channels_enabled: true,
@@ -2471,7 +2598,7 @@ mod tests {
     fn limiter_window_and_min_interval() {
         let t0 = Instant::now();
         let lim = SourceRateLimiter::new().with_policy(
-            "netease",
+            "limited",
             RatePolicy {
                 window_secs: 300,
                 max_requests: 45,
@@ -2479,12 +2606,12 @@ mod tests {
                 min_start_interval_ms: 12_000,
             },
         );
-        assert_eq!(lim.wait_for("netease", t0), Duration::ZERO);
+        assert_eq!(lim.wait_for("limited", t0), Duration::ZERO);
         let mut lim = lim;
-        lim.acquire("netease", t0);
+        lim.acquire("limited", t0);
         // Минимальный интервал стартов: +12 с.
         assert_eq!(
-            lim.wait_for("netease", t0 + Duration::from_secs(1)),
+            lim.wait_for("limited", t0 + Duration::from_secs(1)),
             Duration::from_secs(11)
         );
 

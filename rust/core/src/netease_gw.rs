@@ -2,21 +2,13 @@
 //! `netease` (см. `downloader/music_dl.rs`).
 //!
 //! Как это работает:
-//! 1. Основной бэкенд — GD Studio Music API (`https://music-api.gdstudio.xyz/api.php`):
-//!    поиск и поток идут
-//!    через один бесплатный шлюз (`source=netease`, фоллбэк — `source=joox`).
-//!    Кандидаты жёстко фильтруются по совпадению названия/исполнителя и
-//!    длительности (±4 с), поток принимается только настоящим FLAC: ответ
-//!    обязан заявить br ≥ 740, а скачанный файл — начаться магией `fLaC`.
-//!    Все запросы к GD короткие (8 с, без повторов): ответ или ошибка мгновенно
-//!    уводит источник вниз каскада.
-//! 2. Override: переменная окружения `VGD_NETEASE_GATEWAYS` (через запятую, она —
-//!    истина, списки не трогаем) включает старый пул шлюзов, совместимых с Meting API
+//! 1. Настроенный пул шлюзов Meting/NCMA выполняет поиск и загрузку.
+//!    `VGD_NETEASE_GATEWAYS` (через запятую) поддерживает совместимые с Meting API
 //!    (metowolf/Meting v1/v2) и NeteaseCloudMusicApi (NCMA). Поиск song_id тогда идёт
 //!    через открытый JSON-поиск NetEase (`music.163.com/api/search/get`), а поток и
 //!    .lrc отдаёт `NeteaseGatewayPool`. Больной шлюз (403/429/5xx, сетевой сбой или
 //!    таймаут) уходит на кулдаун с ростом при повторах, запрос мгновенно идёт к следующему.
-//! 3. Поддержаны реальные диалекты обоих поколений, без выдуманных полей:
+//! 2. Поддержаны реальные диалекты обоих поколений, без выдуманных полей:
 //!    * NCMA: `search?keywords=…` / `cloudsearch?keywords=…` (ответ `{result:{songs:[…]}}`),
 //!      `song/url/v1?id=…&level=…` (ответ `{data:[{url,type,level,encodeType,…}]}`),
 //!      `lyric?id=…` (ответ `{lrc:{lyric}}`);
@@ -24,17 +16,17 @@
 //!      `?types=url&source=netease&id=…&br=999000` (объект `{url,br,size,md5,codec?}`);
 //!      старые инстанты принимают и единственное число `type=`.
 //!    Неизвестный диалект — «здесь нет», без кулдауна.
-//! 4. Поиск начинается с «исполнитель + название»; у трека часто есть несколько написаний
+//! 3. Поиск начинается с «исполнитель + название»; у трека часто есть несколько написаний
 //!    исполнителя («ヨルシカ / Yorushika», «LUKE (卢克)») — из строки исполнителя собираются
 //!    псевдонимы, и ими поиск повторяется. Кандидаты жёстко фильтруются по совпадению
 //!    имени/названия и длительности (±4 с), чтобы не взять ремикс, кавер или sped-up.
 //!    Поиск делает открытый JSON NetEase; без cookie тоже работает, cookie лишь расширяет доступ.
-//! 5. Поток запрашивается по убыванию качества: `jymaster` → `sky` → `hires` → `lossless`.
+//! 4. Поток запрашивается по убыванию качества: `jymaster` → `sky` → `hires` → `lossless`.
 //!    Говорящий «mp3/aac» ответ отбрасывается сразу (подмена lossless MP3 не принимается),
 //!    после скачивания до `Ok` проверяется магия `fLaC` — html-страница шлюза, mp4 или
 //!    MP3, подменённый на FLAC-ссылку, не пройдут.
-//! 6. Резерв после GD/пула: опциональная VIP-cookie `MUSIC_U` из Settings — прямые запросы
-//!    к `music.163.com/api/…` с этой кукой. Пусто — резерва нет.
+//! 5. При настроенном пуле `MUSIC_U` — официальный резерв на промах, сбой или cooldown.
+//!    Без пула cookie используется только официальным аудиомаршрутом.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -42,8 +34,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::http;
-use crate::net::is_network_error;
 use crate::i18n::tr;
+use crate::net::is_network_error;
 
 /// Переменная окружения со списком шлюзов (override старого пула Meting/NCMA):
 /// через запятую или с новой строки.
@@ -71,27 +63,7 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
 /// Прямые запросы с MUSIC_U — резерв после пула шлюзов.
 const OFFICIAL: &str = "https://music.163.com";
 /// Метка кода FLAC в ответах Meting-пула (bitrate 999000) и NCMA (`encodeType`/`type`).
-/// У GD Studio свои «килобиты» (999/740) — см. `GD_MIN_BR`.
 pub const FLAC_BR: f64 = 999_000.0;
-
-// ---------- GD Studio Music API (основной бэкенд) ----------
-
-/// Основной бесплатный шлюз: поиск и поток на одном хосте.
-pub const GD_BASE: &str = "https://music-api.gdstudio.xyz/api.php";
-/// Все запросы к GD — короткие (8 с, соединение 5 с, без повторов): ответ или
-/// ошибка мгновенно уводит источник netease вниз каскада, каскад не подвисает.
-pub const GD_SECS: u64 = 8;
-/// Минимальный битрейт lossless у GD (пересчёт в «килобитах»): 740 — 16-битный
-/// FLAC, 999 — 24-битный. Меньше (128/192/320) — mp3, подмена не принимается.
-pub const GD_MIN_BR: f64 = 740.0;
-/// Запрашиваемые ступени GD по убыванию: сначала 24-битный, повтор — 16-битный.
-pub const GD_BR_STEPS: [&str; 2] = ["999", "740"];
-/// Источники GD по порядку: netease — основной, joox — фоллбэк на том же шлюзе.
-pub const GD_SOURCES: [&str; 2] = ["netease", "joox"];
-/// Сколько кандидатов запрашивается у поиска GD.
-pub const GD_SEARCH_COUNT: usize = 5;
-/// Псевдонимов исполнителя в поиске GD (CJK/ромадзи — как у официального поиска).
-const GD_SEARCH_TRIES: usize = 3;
 
 // ---------- шлюзы ----------
 
@@ -121,8 +93,7 @@ pub struct NeteaseGatewayPool {
 }
 
 impl NeteaseGatewayPool {
-    /// Пул из переменной окружения; без неё пул пустой — основной бэкенд GD Studio
-    /// работает без пула, а переменная включают старый Meting/NCMA-пул (override).
+    /// Пул из переменной окружения; без неё пул пустой.
     pub fn from_env() -> Self {
         let bases = std::env::var(ENV_GATEWAYS)
             .ok()
@@ -135,10 +106,12 @@ impl NeteaseGatewayPool {
     pub fn new(bases: Vec<String>) -> Self {
         let gateways = bases
             .into_iter()
-            .map(|b| Gateway {
-                base: normalize_base(&b),
-                cool_until: None,
-                fails: 0,
+            .filter_map(|b| {
+                valid_gateway_base(&b).then(|| Gateway {
+                    base: normalize_base(&b),
+                    cool_until: None,
+                    fails: 0,
+                })
             })
             .take(MAX_GATEWAYS)
             .collect();
@@ -161,6 +134,11 @@ impl NeteaseGatewayPool {
     /// Адреса шлюзов по порядку (для журнала и тестов).
     pub fn bases(&self) -> Vec<String> {
         self.lock().iter().map(|g| g.base.clone()).collect()
+    }
+
+    /// Конфигурация пула не зависит от временного cooldown его шлюзов.
+    pub fn is_configured(&self) -> bool {
+        !self.lock().is_empty()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Gateway>> {
@@ -218,7 +196,11 @@ impl NeteaseGatewayPool {
                 .collect()
         };
         if snap.is_empty() {
-            return Err(tr("все шлюзы netease на кулдауне — позже попробую снова", "all NetEase gateways are on cooldown — will retry later").into());
+            return Err(tr(
+                "все шлюзы netease на кулдауне — позже попробую снова",
+                "all NetEase gateways are on cooldown — will retry later",
+            )
+            .into());
         }
         let mut last = tr("ни один шлюз не ответил", "none of the gateways responded").to_string();
         for (idx, base) in snap {
@@ -237,6 +219,65 @@ impl NeteaseGatewayPool {
         Err(last)
     }
 
+    fn try_each_optional<T>(
+        &self,
+        should_continue: &dyn Fn() -> bool,
+        mut op: impl FnMut(&str) -> Result<Option<T>, TryError>,
+    ) -> Result<Option<T>, String> {
+        let now = Instant::now();
+        let gateways = self.lock();
+        if gateways.is_empty() {
+            return Err(tr("шлюзы netease не заданы", "NetEase gateways not configured").into());
+        }
+        let snap: Vec<_> = gateways
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.cool_until.is_none_or(|until| now >= until))
+            .map(|(i, g)| (i, g.base.clone()))
+            .collect();
+        drop(gateways);
+        if snap.is_empty() {
+            return Err(tr(
+                "все шлюзы netease на кулдауне — позже попробую снова",
+                "all NetEase gateways are on cooldown — will retry later",
+            )
+            .into());
+        }
+        let mut last_network_error = None;
+        for (idx, base) in snap {
+            if !should_continue() {
+                return Ok(None);
+            }
+            let result = op(&base);
+            if !should_continue() {
+                return Ok(None);
+            }
+            match result {
+                Ok(Some(value)) => {
+                    self.heal(idx);
+                    return Ok(Some(value));
+                }
+                Ok(None) => self.heal(idx),
+                Err(TryError::Cooldown(error)) => {
+                    self.cool(idx, now);
+                    last_network_error = Some(format!("{base}: {error}"));
+                }
+                Err(TryError::Skip(_)) => {}
+            }
+        }
+        match last_network_error {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
+    }
+
+    fn has_available_gateway(&self) -> bool {
+        let now = Instant::now();
+        self.lock()
+            .iter()
+            .any(|gateway| gateway.cool_until.is_none_or(|until| now >= until))
+    }
+
     fn global_cell() -> &'static OnceLock<NeteaseGatewayPool> {
         static POOL: OnceLock<NeteaseGatewayPool> = OnceLock::new();
         &POOL
@@ -252,9 +293,53 @@ impl NeteaseGatewayPool {
 pub fn parse_gateways(s: &str) -> Vec<String> {
     s.split([',', ';', '\n'])
         .map(|p| p.trim().trim_matches('"').trim())
-        .filter(|p| !p.is_empty())
+        .filter(|p| valid_gateway_base(p))
         .map(String::from)
         .collect()
+}
+
+fn valid_gateway_base(base: &str) -> bool {
+    let base = base.trim();
+    if base.is_empty() || base.contains(['"', '\'']) {
+        return false;
+    }
+    let candidate = if base.contains("://") {
+        base.to_string()
+    } else {
+        format!("https://{base}")
+    };
+    let Ok(uri) = ureq::http::Uri::try_from(candidate.as_str()) else {
+        return false;
+    };
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    let host = authority.host();
+    if host.is_empty() {
+        return false;
+    }
+    if host.starts_with('[')
+        && !host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .is_some_and(|host| host.parse::<std::net::Ipv6Addr>().is_ok())
+    {
+        return false;
+    }
+    // `Uri` rejects malformed ports during parsing; verify any explicit port
+    // also fits the TCP u16 range.
+    let authority_text = authority.as_str();
+    let has_port = if host.starts_with('[') {
+        authority_text
+            .strip_prefix(host)
+            .is_some_and(|tail| tail.starts_with(':'))
+    } else {
+        authority_text[host.len()..].starts_with(':')
+    };
+    !has_port || authority.port_u16().is_some()
 }
 
 /// Адрес без лишнего: схема добавлена, хвостовой «/» убран.
@@ -283,11 +368,15 @@ pub struct Candidate {
     pub duration: Option<f64>,
 }
 
-/// Найти и скачать настоящий FLAC трека. Порядок попыток:
-/// 1. `VGD_NETEASE_GATEWAYS` (override): старый пул шлюзов Meting/NCMA с открытым
-///    поиском NetEase — вся прежняя логика пула/диалектов сохранена;
-/// 2. GD Studio Music API: `source=netease`, фоллбэк `source=joox` на том же шлюзе;
-/// 3. резерв — прямые запросы с пользовательской cookie `MUSIC_U` (если задана).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AudioRoute {
+    Gateway,
+    Official,
+}
+
+/// Найти и скачать настоящий FLAC трека. Пул Meting/NCMA пробуется первым,
+/// официальный маршрут с MUSIC_U — только резерв; при cookie-only используется
+/// только официальный маршрут.
 /// `Ok(true)` — файл готов и проверен; `Ok(false)` — lossless не нашёлся;
 /// `Err` — сеть/шлюзы недоступны (каскад уходит ниже).
 pub fn download_lossless(
@@ -295,232 +384,239 @@ pub fn download_lossless(
     dst: &Path,
     music_u: Option<&str>,
 ) -> Result<bool, String> {
+    download_lossless_controlled(q, dst, music_u, || true).map(|route| route.is_some())
+}
+
+pub(crate) fn download_lossless_controlled(
+    q: &TrackQuery,
+    dst: &Path,
+    music_u: Option<&str>,
+    continue_route: impl Fn() -> bool,
+) -> Result<Option<AudioRoute>, String> {
     let cookie = music_u.map(str::trim).filter(|c| !c.is_empty());
-    let override_gw = std::env::var(ENV_GATEWAYS)
-        .map(|g| !g.trim().is_empty())
-        .unwrap_or(false);
-    // Личная конфигурация (своя cookie или свой список шлюзов) breaker не открывает.
-    let personal = cookie.is_some() || override_gw;
-    // Публичный GD мёртв (серия 5xx (в т.ч. Cloudflare 520–526)/429/таймаутов):
-    // мгновенный пропуск без сети.
-    if !personal && crate::pool_breaker::netease_is_open() {
-        return Err("публичный NetEase (gdstudio) недоступен — пропускаю источник".into());
+    let pool = NeteaseGatewayPool::global();
+    if !pool.is_configured() && cookie.is_none() {
+        return Ok(None);
     }
-    let result = if override_gw {
-        // Свой список — истина: поиск song_id через открытый JSON NetEase (163.com),
-        // поток отдаёт пул шлюзов с кулдаунами.
-        let cands = resolve_candidates(q, cookie)?;
-        if cands.is_empty() {
-            Ok(false)
-        } else {
-            NeteaseGatewayPool::global()
-                .try_each(|base| attempt(base, &cands, dst))
-                .map(|f| f.is_some())
+    let partial = create_partial_path(dst).map_err(|error| error.to_string())?;
+    let result = run_audio_routes_checked(
+        pool.is_configured(),
+        cookie.is_some(),
+        &continue_route,
+        || {
+            if !continue_route() || !pool.has_available_gateway() {
+                return Err(tr(
+                    "все шлюзы netease на кулдауне — позже попробую снова",
+                    "all NetEase gateways are on cooldown — will retry later",
+                )
+                .into());
+            }
+            let candidates = resolve_candidates_controlled(q, None, &continue_route)?;
+            if candidates.is_empty() {
+                return Ok(None);
+            }
+            pool.try_each_optional(&continue_route, |base| {
+                attempt_controlled(base, &candidates, &partial, &continue_route)
+            })
+        },
+        || {
+            let _ = std::fs::remove_file(&partial);
+            attempt_music_u(cookie.unwrap_or_default(), q, &partial, &continue_route)
+        },
+    );
+    match result {
+        Ok(Some((route, _))) => match publish_staged_file(&partial, dst, &continue_route) {
+            Ok(true) => Ok(Some(route)),
+            Ok(false) => {
+                let _ = std::fs::remove_file(&partial);
+                Ok(None)
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&partial);
+                Err(error)
+            }
+        },
+        Ok(None) => {
+            let _ = std::fs::remove_file(&partial);
+            Ok(None)
         }
-    } else {
-        // GD Studio: основной бесплатный бэкенд (netease → joox).
-        gd_download(q, dst)
+        Err(error) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(error)
+        }
+    }
+}
+
+fn publish_staged_file(
+    staged: &Path,
+    dst: &Path,
+    continue_route: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    if !continue_route() {
+        return Ok(false);
+    }
+    std::fs::rename(staged, dst)
+        .map(|()| true)
+        .map_err(|error| error.to_string())
+}
+
+/// Пул-first с official fallback. Сохраняет ошибку сети, если ни один путь не удался.
+#[cfg(test)]
+fn run_audio_routes<T>(
+    has_pool: bool,
+    has_cookie: bool,
+    pool: impl FnMut() -> Result<Option<T>, String>,
+    official: impl FnMut() -> Result<Option<T>, String>,
+) -> Result<Option<(AudioRoute, T)>, String> {
+    run_audio_routes_checked(has_pool, has_cookie, &|| true, pool, official)
+}
+
+fn run_audio_routes_checked<T>(
+    has_pool: bool,
+    has_cookie: bool,
+    continue_route: &dyn Fn() -> bool,
+    mut pool: impl FnMut() -> Result<Option<T>, String>,
+    mut official: impl FnMut() -> Result<Option<T>, String>,
+) -> Result<Option<(AudioRoute, T)>, String> {
+    if !has_pool && !has_cookie {
+        return Ok(None);
+    }
+    if !continue_route() {
+        return Ok(None);
+    }
+    let mut pool_result = if has_pool { Some(pool()) } else { None };
+    pool_result = match pool_result {
+        Some(Ok(Some(value))) => return Ok(Some((AudioRoute::Gateway, value))),
+        other => other,
     };
-    match &result {
-        Ok(true) => crate::pool_breaker::record_netease_success(),
-        Err(e) => crate::pool_breaker::record_netease_failure(e, personal),
-        Ok(false) => {}
-    }
-    // Резерв: VIP-cookie даёт прямой доступ к официальному API без шлюзов —
-    // и когда GD/пул ничего не нашёл, и когда всё упало/на кулдауне.
-    if result != Ok(true) {
-        if let Some(cookie) = cookie {
-            if attempt_music_u(cookie, q, dst)? == Some(dst.to_path_buf()) {
-                return Ok(true);
+    if has_cookie {
+        if !continue_route() {
+            return Ok(None);
+        }
+        match official() {
+            Ok(Some(value)) => return Ok(Some((AudioRoute::Official, value))),
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(Err(pool_error)) = pool_result.take() {
+                    return Err(pool_error);
+                }
+                return Err(error);
             }
         }
     }
-    result
-}
-
-// ---------- GD Studio: основной бэкенд ----------
-
-/// GD Studio: `source=netease`, joox — фоллбэк, выбирается только после неудачи
-/// netease. `Err` (сеть/шлюз) не ретраится и мгновенно уводит источник вниз каскада.
-fn gd_download(q: &TrackQuery, dst: &Path) -> Result<bool, String> {
-    Ok(try_gd_sources(|source| gd_source_stream(source, q, dst))?.is_some())
-}
-
-/// Пройти источники GD по порядку: `Ok(Some)` — готово, `Ok(None)` — источник не
-/// дал lossless (следующий — joox-фоллбэк), `Err` — сеть/шлюз, сразу вниз каскада.
-fn try_gd_sources<T>(
-    mut op: impl FnMut(&str) -> Result<Option<T>, String>,
-) -> Result<Option<T>, String> {
-    for source in GD_SOURCES {
-        match op(source)? {
-            Some(v) => return Ok(Some(v)),
-            None => continue,
-        }
+    match pool_result.take() {
+        Some(Err(error)) => Err(error),
+        _ => Ok(None),
     }
-    Ok(None)
-}
-
-/// Один источник GD: поиск «исполнитель + название» (псевдонимами, как у
-/// официального поиска) и поток первого подходящего кандидата.
-fn gd_source_stream(source: &str, q: &TrackQuery, dst: &Path) -> Result<Option<PathBuf>, String> {
-    for query in alias_queries(q.artist, q.title)
-        .into_iter()
-        .take(GD_SEARCH_TRIES)
-    {
-        let v = gd_json(&gd_search_url(source, &query))?;
-        let cands = collect_candidates(&v, q);
-        for cand in cands.iter().take(GD_SEARCH_COUNT) {
-            if let Some(p) = gd_fetch_stream(source, &cand.id, dst)? {
-                return Ok(Some(p));
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// Адрес поиска GD (чистая функция для тестов).
-fn gd_search_url(source: &str, query: &str) -> String {
-    format!(
-        "{GD_BASE}?types=search&source={source}&name={}&count={GD_SEARCH_COUNT}&pages=1",
-        urlencode(query)
-    )
-}
-
-/// Адрес потока GD (чистая функция для тестов).
-fn gd_stream_url(source: &str, id: &str, br: &str) -> String {
-    format!(
-        "{GD_BASE}?types=url&source={source}&id={}&br={br}",
-        safe_id(id)
-    )
-}
-
-/// Адрес синхронного текста GD.
-fn gd_lyric_url(id: &str) -> String {
-    format!("{GD_BASE}?types=lyric&source=netease&id={}", safe_id(id))
-}
-
-/// GET JSON у GD: короткий таймаут, без повторов; html вместо json — ошибка шлюза.
-fn gd_json(url: &str) -> Result<Value, String> {
-    let r = http::get(url)
-        .ua(UA)
-        .header("Accept", "application/json, text/json, */*")
-        .timeout(GD_SECS)
-        .connect_timeout(CONNECT_SECS)
-        .retries(0)
-        .send()?;
-    if !(200..300).contains(&r.status) {
-        return Err(format!("gdstudio ответил кодом {}", r.status));
-    }
-    let text = r.text();
-    if text.trim_start().starts_with('<') {
-        return Err("gdstudio отдал html вместо json".into());
-    }
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("не json: {e}"))
-}
-
-/// Ответ GD обещает lossless: br не ниже 740 («килобиты» GD, не метки Meting).
-fn gd_br_is_lossless(v: &Value) -> bool {
-    f_of(v, &["br"]).unwrap_or(0.0) >= GD_MIN_BR
-}
-
-/// Поток кандидата у GD: `br=999` (24-бит), при `br < 740` или без ссылки —
-/// повтор с `br=740` (16-бит). br в ответе GD — «килобиты» (999/740/320), не
-/// метки Meting (999000). Файл валиден только с magic `fLaC` до `Ok`.
-fn gd_fetch_stream(source: &str, id: &str, dst: &Path) -> Result<Option<PathBuf>, String> {
-    let id = safe_id(id);
-    for br in GD_BR_STEPS {
-        let v = gd_json(&gd_stream_url(source, &id, br))?;
-        let url = s_of(&v, &["url"]).filter(|u| u.starts_with("http"));
-        let Some(url) = url else {
-            continue; // нет ссылки — повтор со следующей ступенью
-        };
-        if !gd_br_is_lossless(&v) {
-            continue; // заявили mp3 (br < 740) — повтор с br=740
-        }
-        if gd_download_file(&url, dst).is_ok() {
-            return Ok(Some(dst.to_path_buf()));
-        }
-    }
-    // ни 999, ни 740 не дали настоящего FLAC — netease/joox-ветка не удалась
-    Ok(None)
-}
-
-/// Скачивание файла потока GD (обычно CDN-ссылка, не сам gdstudio): без повторов,
-/// до `Ok` — строгая проверка magic `fLaC` (validate_file). Частичный файл убирается.
-fn gd_download_file(url: &str, dst: &Path) -> Result<(), String> {
-    let result = (|| -> Result<(), String> {
-        let code = http::get(url)
-            .ua(UA)
-            .timeout(READ_SECS)
-            .connect_timeout(CONNECT_SECS)
-            .retries(0)
-            .download(dst)?;
-        if !(200..300).contains(&code) {
-            return Err(format!("код {code}"));
-        }
-        validate_file(dst).map_err(|e| match e {
-            TryError::Cooldown(m) | TryError::Skip(m) => m,
-        })
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(dst);
-    }
-    result
-}
-
-/// Синхронный текст GD: `?types=lyric&source=netease&id={id}` (поле `lyric`).
-fn gd_lyric(id: &str) -> Option<String> {
-    let v = gd_json(&gd_lyric_url(id)).ok()?;
-    let text = s_of(&v, &["lyric"]).or_else(|| {
-        v.get("lrc")
-            .and_then(|l| l.get("lyric"))
-            .and_then(Value::as_str)
-            .map(String::from)
-    })?;
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// Один шлюз: скачать первый подходящий поток для уже найденных кандидатов.
 /// `Ok(None)` — здесь подходящего lossless нет, пробовать следующий шлюз.
-fn attempt(base: &str, cands: &[Candidate], dst: &Path) -> Result<Option<PathBuf>, TryError> {
+fn attempt_controlled(
+    base: &str,
+    cands: &[Candidate],
+    dst: &Path,
+    continue_route: &dyn Fn() -> bool,
+) -> Result<Option<PathBuf>, TryError> {
     for cand in cands.iter().take(6) {
         for level in LEVELS {
             let urls = playback_urls(base, &cand.id, level);
             for u in urls {
-                match fetch_playback(&u, dst) {
+                if !continue_route() {
+                    let _ = std::fs::remove_file(dst);
+                    return Ok(None);
+                }
+                let fetched = fetch_playback(&u, dst);
+                if !continue_route() {
+                    let _ = std::fs::remove_file(dst);
+                    return Ok(None);
+                }
+                match fetched {
                     // Метинг v1 отдал сразу аудио настоящим FLAC.
-                    Ok(Fetched::Flac) => return Ok(Some(dst.to_path_buf())),
+                    Ok(Fetched::Flac) if continue_route() => {
+                        return Ok(Some(dst.to_path_buf()));
+                    }
+                    Ok(Fetched::Flac) => {
+                        let _ = std::fs::remove_file(dst);
+                        return Ok(None);
+                    }
                     Ok(Fetched::Json) => {
+                        if !continue_route() {
+                            let _ = std::fs::remove_file(dst);
+                            return Ok(None);
+                        }
                         let text = std::fs::read_to_string(dst).unwrap_or_default();
                         let Ok(v) =
                             serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
                         else {
+                            let _ = std::fs::remove_file(dst);
                             continue;
                         };
                         if response_is_lossy(&v) {
+                            let _ = std::fs::remove_file(dst);
                             continue; // заявили mp3/aac — подмену не принимаем
                         }
                         let urls = match extract_stream_urls(&v) {
                             Ok(u) => u,
-                            Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
-                            Err(TryError::Skip(_)) => continue,
+                            Err(TryError::Cooldown(m)) => {
+                                let _ = std::fs::remove_file(dst);
+                                return Err(TryError::Cooldown(m));
+                            }
+                            Err(TryError::Skip(_)) => {
+                                let _ = std::fs::remove_file(dst);
+                                continue;
+                            }
                         };
+                        let _ = std::fs::remove_file(dst);
                         for u in urls.iter().take(2) {
+                            if !continue_route() {
+                                return Ok(None);
+                            }
                             match download_stream(u, dst) {
-                                Ok(()) => return Ok(Some(dst.to_path_buf())),
+                                Ok(()) if continue_route() => {
+                                    return Ok(Some(dst.to_path_buf()));
+                                }
+                                Ok(()) => {
+                                    let _ = std::fs::remove_file(dst);
+                                    return Ok(None);
+                                }
                                 Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
                                 Err(TryError::Skip(_)) => continue,
                             }
                         }
                     }
-                    Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
-                    Err(TryError::Skip(_)) => continue, // этой ступени/диалекта у шлюза нет
+                    Err(TryError::Cooldown(m)) => {
+                        let _ = std::fs::remove_file(dst);
+                        return Err(TryError::Cooldown(m));
+                    }
+                    Err(TryError::Skip(_)) => {
+                        let _ = std::fs::remove_file(dst);
+                        continue; // этой ступени/диалекта у шлюза нет
+                    }
                 }
             }
         }
     }
+    let _ = std::fs::remove_file(dst);
     Ok(None)
+}
+
+fn create_partial_path(dst: &Path) -> std::io::Result<PathBuf> {
+    static NEXT_PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    loop {
+        let id = NEXT_PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dst.with_file_name(format!("{name}.netease-part-{}-{id}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Что скачал шлюз по адресу потока: готовый FLAC или JSON со ссылкой.
@@ -573,26 +669,49 @@ fn fetch_playback(url: &str, dst: &Path) -> Result<Fetched, TryError> {
 
 /// Резерв с пользовательской cookie: официальный API `music.163.com`.
 /// Неготовый ответ (не тот трек, нет FLAC-ссылки) — `Ok(None)` без ошибки.
-fn attempt_music_u(cookie: &str, q: &TrackQuery, dst: &Path) -> Result<Option<PathBuf>, String> {
-    let search = |query: &str| -> Result<Vec<Candidate>, String> {
-        let url = official_search_url(query);
-        let v = fetch_json_cookie(&url, cookie)?;
-        Ok(collect_candidates(&v, q))
-    };
+fn attempt_music_u(
+    cookie: &str,
+    q: &TrackQuery,
+    dst: &Path,
+    continue_route: &dyn Fn() -> bool,
+) -> Result<Option<PathBuf>, String> {
     let mut cands = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut last_error = None;
     for query in alias_queries(q.artist, q.title).into_iter().take(2) {
-        cands = search(&query)?;
+        if !continue_route() {
+            let _ = std::fs::remove_file(dst);
+            return Ok(None);
+        }
+        match fetch_json_cookie(&official_search_url(&query), cookie) {
+            Ok(value) => {
+                for candidate in collect_candidates(&value, q) {
+                    if seen.insert(candidate.id.clone()) {
+                        cands.push(candidate);
+                    }
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
         if !cands.is_empty() {
             break;
         }
     }
     for cand in cands.iter().take(6) {
+        if !continue_route() {
+            let _ = std::fs::remove_file(dst);
+            return Ok(None);
+        }
         let url = format!(
             "{OFFICIAL}/api/song/enhance/player/url?id={}&br=999000&os=pc",
             safe_id(&cand.id)
         );
-        let Ok(v) = fetch_json_cookie(&url, cookie) else {
-            continue;
+        let v = match fetch_json_cookie(&url, cookie) {
+            Ok(v) => v,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
         };
         if response_is_lossy(&v) {
             continue;
@@ -601,21 +720,47 @@ fn attempt_music_u(cookie: &str, q: &TrackQuery, dst: &Path) -> Result<Option<Pa
             continue;
         };
         for u in urls.iter().take(2) {
-            if download_stream(u, dst).is_ok() {
-                return Ok(Some(dst.to_path_buf()));
+            if !continue_route() {
+                let _ = std::fs::remove_file(dst);
+                return Ok(None);
+            }
+            match download_stream(u, dst) {
+                Ok(()) if continue_route() => return Ok(Some(dst.to_path_buf())),
+                Ok(()) => {
+                    let _ = std::fs::remove_file(dst);
+                    return Ok(None);
+                }
+                Err(TryError::Cooldown(error)) => last_error = Some(error),
+                Err(TryError::Skip(_)) => {}
             }
         }
     }
-    Ok(None)
+    if let Some(error) = last_error {
+        Err(error)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Кандидаты трека: открытый JSON-поиск NetEase (163.com) по «исполнитель + название»,
 /// затем псевдонимами (CJK/ромадзи). Шлюзы в поиске не участвуют.
+#[allow(dead_code)]
 fn resolve_candidates(q: &TrackQuery, cookie: Option<&str>) -> Result<Vec<Candidate>, String> {
+    resolve_candidates_controlled(q, cookie, &|| true)
+}
+
+fn resolve_candidates_controlled(
+    q: &TrackQuery,
+    cookie: Option<&str>,
+    should_continue: &dyn Fn() -> bool,
+) -> Result<Vec<Candidate>, String> {
     let mut out: Vec<Candidate> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut last_err = String::new();
     for query in alias_queries(q.artist, q.title).iter().take(3) {
+        if !should_continue() {
+            break;
+        }
         match official_search(query, cookie) {
             Ok(v) => {
                 for c in collect_candidates(&v, q) {
@@ -1138,28 +1283,58 @@ fn fetch_json(url: &str) -> Result<Value, TryError> {
 
 /// То же с пользовательской cookie (резерв MUSIC_U).
 fn fetch_json_cookie(url: &str, cookie: &str) -> Result<Value, String> {
-    let r = http::get(url)
-        .ua(UA)
-        .header("Cookie", &format!("MUSIC_U={cookie}"))
-        .header("Referer", "https://music.163.com/")
-        .header("Accept", "application/json, text/json, */*")
-        .timeout(READ_SECS)
-        .connect_timeout(CONNECT_SECS)
-        .send()?;
-    if !(200..300).contains(&r.status) {
-        return Err(format!("music.163.com ответил кодом {}", r.status));
+    let response = cookie_json_request_with(url, cookie, is_official_https_url)?.send()?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("music.163.com ответил кодом {}", response.status));
     }
-    let text = r.text();
+    let text = response.text();
     if text.trim_start().starts_with('<') {
         return Err("music.163.com отдал html вместо json".into());
     }
     serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("не json: {e}"))
 }
 
+fn cookie_json_request_with(
+    url: &str,
+    cookie: &str,
+    allowed_host: impl FnOnce(&str) -> bool,
+) -> Result<http::Request, String> {
+    if !allowed_host(url) {
+        return Err(tr(
+            "недопустимый адрес официального API NetEase",
+            "invalid NetEase official API URL",
+        )
+        .into());
+    }
+    Ok(http::get(url)
+        .ua(UA)
+        .header("Cookie", &format!("MUSIC_U={cookie}"))
+        .header("Referer", "https://music.163.com/")
+        .header("Accept", "application/json, text/json, */*")
+        .timeout(READ_SECS)
+        .connect_timeout(CONNECT_SECS)
+        .no_follow())
+}
+
+fn is_official_https_url(url: &str) -> bool {
+    ureq::http::Uri::try_from(url).ok().is_some_and(|uri| {
+        uri.scheme_str() == Some("https")
+            && uri
+                .host()
+                .is_some_and(|host| host.eq_ignore_ascii_case("music.163.com"))
+    })
+}
+
 /// Первый удачный JSON из вариантов адреса; 404 у варианта — пробуем следующий.
-fn fetch_json_any(urls: &[String]) -> Result<Value, TryError> {
+fn fetch_json_any_controlled(
+    urls: &[String],
+    should_continue: &dyn Fn() -> bool,
+) -> Result<Value, TryError> {
     let mut last = TryError::Skip("нет адресов запроса".into());
     for u in urls {
+        if !should_continue() {
+            return Err(TryError::Skip("маршрут остановлен".into()));
+        }
         match fetch_json(u) {
             Ok(v) => return Ok(v),
             Err(TryError::Cooldown(m)) => return Err(TryError::Cooldown(m)),
@@ -1229,12 +1404,18 @@ fn safe_id(id: &str) -> String {
 
 // ---------- текст песни (запасной .lrc) ----------
 
-/// Синхронный текст песни NetEase — запасной источник `.lrc` (метки времени в
-/// миллисекундах), когда LRCLIB ничего не нашёл. Идёт поиском по исполнителю и
-/// названию; порядок текста: GD → шлюзы (если заданы `VGD_NETEASE_GATEWAYS`) →
-/// cookie `MUSIC_U` как резерв.
+/// Синхронный текст песни NetEase — независимый запасной источник `.lrc`, когда
+/// LRCLIB ничего не нашёл. Порядок: поиск ID, настроенные шлюзы, официальный API.
 /// `Ok(None)`-случай — «не нашлось»: у вызывающего просто нет .lrc.
 pub fn lyrics_lrc(t: &crate::music::Track, music_u: Option<&str>) -> Option<String> {
+    lyrics_lrc_controlled(t, music_u, &|| true)
+}
+
+pub(crate) fn lyrics_lrc_controlled(
+    t: &crate::music::Track,
+    music_u: Option<&str>,
+    should_continue: &dyn Fn() -> bool,
+) -> Option<String> {
     let q = TrackQuery {
         artist: t.artist.split(',').next().unwrap_or("").trim(),
         title: t.title.as_str(),
@@ -1242,46 +1423,73 @@ pub fn lyrics_lrc(t: &crate::music::Track, music_u: Option<&str>) -> Option<Stri
         isrc: None,
     };
     let cookie = music_u.map(str::trim).filter(|c| !c.is_empty());
-    // song_id ищется тем же открытым JSON-поиском NetEase; текст отдаёт GD,
-    // затем шлюзы (если заданы), затем официальный API с cookie.
-    let id = resolve_candidates(&q, cookie).ok()?.first()?.id.clone();
-    fetch_lyric(&id, music_u)
+    // LRC всегда начинает с открытого поиска; cookie не требуется для текста.
+    let id = resolve_candidates_controlled(&q, None, should_continue)
+        .ok()?
+        .first()?
+        .id
+        .clone();
+    let pool = NeteaseGatewayPool::global();
+    fetch_lyric_with(
+        pool.is_configured(),
+        should_continue,
+        || {
+            pool.try_each_optional(should_continue, |base| {
+                let urls = lyric_urls(base, &id);
+                let v = fetch_json_any_controlled(&urls, should_continue)?;
+                let text = lyric_text(&v).unwrap_or_default();
+                if text.trim().is_empty() {
+                    Err(TryError::Skip("в ответе нет текста".into()))
+                } else {
+                    Ok(Some(text))
+                }
+            })
+            .ok()
+            .flatten()
+        },
+        || official_lyric(&id, cookie),
+    )
 }
 
-/// Текст по id: сначала GD (быстрый бесплатный шлюз), затем шлюзы (если заданы),
-/// потом официальный API с cookie MUSIC_U.
-fn fetch_lyric(id: &str, music_u: Option<&str>) -> Option<String> {
-    if let Some(text) = gd_lyric(id) {
-        return Some(text);
-    }
-    let pool = NeteaseGatewayPool::global();
-    if let Ok(text) = pool.try_each(|base| {
-        let urls = lyric_urls(base, id);
-        let v = fetch_json_any(&urls)?;
-        let text = s_of(&v, &["lyric"])
-            .or_else(|| {
-                v.get("lrc")
-                    .and_then(|l| l.get("lyric"))
-                    .and_then(Value::as_str)
-                    .map(String::from)
-            })
-            .unwrap_or_default();
-        if text.trim().is_empty() {
-            Err(TryError::Skip("в ответе нет текста".into()))
-        } else {
-            Ok(text)
+fn lyric_text(v: &Value) -> Option<String> {
+    s_of(v, &["lyric"])
+        .or_else(|| {
+            v.get("lrc")
+                .and_then(|l| l.get("lyric"))
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn official_lyric(id: &str, cookie: Option<&str>) -> Option<String> {
+    let url = official_lyric_url(id);
+    let v = match cookie {
+        Some(cookie) => fetch_json_cookie(&url, cookie).ok()?,
+        None => fetch_json_public(&url).ok()?,
+    };
+    lyric_text(&v)
+}
+
+fn official_lyric_url(id: &str) -> String {
+    format!("{OFFICIAL}/api/song/lyric?id={}&lv=-1&tv=-1", safe_id(id))
+}
+
+fn fetch_lyric_with(
+    has_pool: bool,
+    should_continue: &dyn Fn() -> bool,
+    mut pool: impl FnMut() -> Option<String>,
+    official: impl FnMut() -> Option<String>,
+) -> Option<String> {
+    if has_pool && should_continue() {
+        if let Some(text) = pool().filter(|text| !text.trim().is_empty()) {
+            return Some(text);
         }
-    }) {
-        return Some(text);
     }
-    let cookie = music_u.map(str::trim).filter(|c| !c.is_empty())?;
-    let url = format!("{OFFICIAL}/api/song/lyric?id={}&lv=-1&tv=-1", safe_id(id));
-    let v = fetch_json_cookie(&url, cookie).ok()?;
-    v.get("lrc")
-        .and_then(|l| l.get("lyric"))
-        .and_then(Value::as_str)
-        .map(String::from)
-        .filter(|t| !t.trim().is_empty())
+    should_continue()
+        .then(official)
+        .flatten()
+        .filter(|text| !text.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -1334,147 +1542,6 @@ mod tests {
         // длительности нет — фильтр не судит, но ремикс отсекается по названию
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].id, "976924");
-    }
-
-    // ---------- GD Studio: ответы поиска ----------
-
-    const GD_Q: TrackQuery<'static> = TrackQuery {
-        artist: "Chanmina",
-        title: "TEST ME",
-        duration: None,
-        isrc: None,
-    };
-
-    #[test]
-    fn gd_search_shapes_url_id_and_id() {
-        // GD: `url_id` строкой и `id` числом, исполнитель массивом строк
-        let v = json!([
-            {"url_id":"3336542475","id":3336542475i64,"name":"TEST ME","artist":["ちゃんみな"],"album":"TEST ME"},
-            {"id":"2","name":"TEST ME (sped up)","artist":["ちゃんみな"]}
-        ]);
-        let c = collect_candidates(&v, &GD_Q);
-        // письменность исполнителя разная с запросом — длительности у GD нет,
-        // но вариант записи (sped up) отсекается по слову-метке
-        assert_eq!(c.len(), 1, "спед-ап отсекается по названию");
-        assert_eq!(c[0].id, "3336542475");
-        assert_eq!(c[0].artist, "ちゃんみな");
-        // `id` без `url_id` (другой источник GD) — берётся id
-        let v = json!([{"id":"777","name":"TEST ME","artist":"Chanmina"}]);
-        let c = collect_candidates(&v, &GD_Q);
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].id, "777");
-        // несколько артистов массивом — все попадают в строку исполнителя
-        let v = json!([{"url_id":"9","name":"TEST ME","artist":["Chanmina","AKLO"]}]);
-        let c = collect_candidates(&v, &GD_Q);
-        assert_eq!(c[0].artist, "Chanmina, AKLO");
-        // запись без id — мимо
-        let v = json!([{"name":"TEST ME","artist":"Chanmina"}]);
-        assert!(collect_candidates(&v, &GD_Q).is_empty());
-    }
-
-    // ---------- GD Studio: gate по br и источники ----------
-
-    #[test]
-    fn gd_br_gate_rejects_mp3_and_accepts_flac() {
-        // «килобиты» GD: 999 (24-бит) и 740 (16-бит) — lossless; 320/128 — mp3
-        assert!(gd_br_is_lossless(
-            &json!({"url":"https://cdn/x.flac","br":999,"size":1})
-        ));
-        assert!(gd_br_is_lossless(
-            &json!({"url":"https://cdn/x.flac","br":740,"size":1})
-        ));
-        assert!(!gd_br_is_lossless(
-            &json!({"url":"https://cdn/x.mp3","br":320,"size":1})
-        ));
-        assert!(!gd_br_is_lossless(
-            &json!({"url":"https://cdn/x.mp3","br":128})
-        ));
-        // нет br в ответе — не lossless
-        assert!(!gd_br_is_lossless(&json!({"url":"https://cdn/x","size":1})));
-    }
-
-    #[test]
-    fn gd_stream_url_missing_means_no() {
-        // url есть — годится; нет url (или не http) — «здесь нет», повтор с br=740
-        assert_eq!(
-            urls_from_value(&json!({"url":"https://cdn/x.flac","br":999})),
-            ["https://cdn/x.flac"]
-        );
-        assert!(urls_from_value(&json!({"br":999,"size":100})).is_empty());
-    }
-
-    #[test]
-    fn gd_joox_fallback_only_after_netease_fails() {
-        // netease удался — joox не трогается
-        let mut seen: Vec<String> = Vec::new();
-        let r = try_gd_sources(|source| {
-            seen.push(source.to_string());
-            if source == "netease" {
-                Ok(Some(1u32))
-            } else {
-                Ok(None)
-            }
-        });
-        assert_eq!(r, Ok(Some(1)));
-        assert_eq!(seen, ["netease"]);
-        // netease не дал lossless — идёт joox-фоллбэк на том же шлюзе
-        seen.clear();
-        let r = try_gd_sources(|source| {
-            seen.push(source.to_string());
-            Ok::<Option<u32>, String>(None)
-        });
-        assert_eq!(r, Ok(None));
-        assert_eq!(seen, ["netease", "joox"]);
-        // сеть/шлюз упали — сразу Err вниз каскада, joox не трогается
-        seen.clear();
-        let r = try_gd_sources(|source| {
-            seen.push(source.to_string());
-            if source == "netease" {
-                Err("сеть".into())
-            } else {
-                Ok::<Option<u32>, String>(None)
-            }
-        });
-        assert_eq!(r, Err("сеть".to_string()));
-        assert_eq!(seen, ["netease"]);
-        assert_eq!(GD_SOURCES, ["netease", "joox"]);
-    }
-
-    /// Запросы к GD короткие: 8 с на ответ, 5 с на соединение, без повторов —
-    /// каскад не подвисает, источник мгновенно уводится вниз.
-    #[test]
-    fn gd_timeout_constants() {
-        assert_eq!(GD_SECS, 8);
-        assert_eq!(CONNECT_SECS, 5);
-        assert_eq!(GD_BR_STEPS, ["999", "740"]);
-        assert!((GD_MIN_BR - 740.0).abs() < f64::EPSILON);
-        assert_eq!(GD_SEARCH_COUNT, 5);
-    }
-
-    #[test]
-    fn gd_urls_shapes() {
-        let u = gd_search_url("netease", "Yorushika 花に亡霊");
-        assert!(
-            u.starts_with(
-                "https://music-api.gdstudio.xyz/api.php?types=search&source=netease&name="
-            ),
-            "{u}"
-        );
-        assert!(u.contains("count=5") && u.contains("pages=1"), "{u}");
-        assert!(u.contains("%E8%8A%B1"), "CJK кодируется: {u}");
-        // joox — тот же шлюз, другой source
-        let u = gd_search_url("joox", "test");
-        assert!(u.contains("source=joox"), "{u}");
-        let u = gd_stream_url("netease", "3336542475", "999");
-        assert_eq!(
-            u,
-            "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=3336542475&br=999"
-        );
-        let u = gd_lyric_url("123");
-        assert_eq!(
-            u,
-            "https://music-api.gdstudio.xyz/api.php?types=lyric&source=netease&id=123"
-        );
     }
 
     #[test]
@@ -1715,18 +1782,39 @@ mod tests {
             ["https://a.x", "https://b.y", "https://c.z"]
         );
         assert!(parse_gateways("  ,  ").is_empty());
+        assert!(parse_gateways("\"\"; https://; ftp://gateway.example; /path").is_empty());
+        assert!(parse_gateways("https://[not-ipv6]/, http://host:99999").is_empty());
+        assert_eq!(
+            parse_gateways("localhost:1234/api, http://127.0.0.1:8080"),
+            ["localhost:1234/api", "http://127.0.0.1:8080"]
+        );
         assert_eq!(
             normalize_base("api.example.com/"),
             "https://api.example.com"
         );
-        // Встроенного списка больше нет: без VGD_NETEASE_GATEWAYS пул пустой,
-        // основной бэкенд — GD Studio, а переменная включают старый Meting/NCMA-пул.
+        // Пустой и явно непригодный пул не считается конфигурацией.
         assert!(NeteaseGatewayPool::new(Vec::new()).bases().is_empty());
+        assert!(!NeteaseGatewayPool::new(vec!["".into(), "ftp://invalid".into()]).is_configured());
         let r: Result<u32, String> = NeteaseGatewayPool::new(Vec::new()).try_each(|_| Ok(1));
         assert_eq!(
             r,
             Err(tr("шлюзы netease не заданы", "NetEase gateways not configured").to_string())
         );
+    }
+
+    #[test]
+    fn c02_ready_pool_ignores_cooldown_but_rejects_empty_or_invalid() {
+        let empty = NeteaseGatewayPool::new(vec!["".into(), "https://".into()]);
+        assert!(!empty.is_configured());
+
+        let pool = NeteaseGatewayPool::with_cooldown(
+            ["http://localhost:1234/api"],
+            Duration::from_secs(60),
+        );
+        assert!(pool.is_configured());
+        pool.cool(0, Instant::now());
+        assert!(pool.cool_for(0).is_some());
+        assert!(pool.is_configured());
     }
 
     /// Поиск song_id идёт через открытый JSON NetEase (163.com), а не через шлюзы.
@@ -1740,6 +1828,271 @@ mod tests {
         assert!(u.contains("type=1") && u.contains("limit=16"), "{u}");
         assert!(!u.contains("/web"), "шифрованный /web не используется: {u}");
         assert!(u.contains("%E8%8A%B1"), "CJK кодируется: {u}");
+    }
+
+    #[test]
+    fn c02_route_audio_matrix_fallback_and_errors() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let no_config: Result<Option<(AudioRoute, u8)>, String> = run_audio_routes(
+            false,
+            false,
+            || {
+                calls.borrow_mut().push("pool");
+                Ok(Some(1))
+            },
+            || {
+                calls.borrow_mut().push("official");
+                Ok(Some(2))
+            },
+        );
+        assert_eq!(no_config, Ok(None));
+        assert!(calls.borrow().is_empty());
+
+        calls.borrow_mut().clear();
+        let cookie_only = run_audio_routes(
+            false,
+            true,
+            || {
+                calls.borrow_mut().push("pool");
+                Ok::<_, String>(None)
+            },
+            || {
+                calls.borrow_mut().push("official");
+                Ok(Some(2u8))
+            },
+        );
+        assert_eq!(cookie_only, Ok(Some((AudioRoute::Official, 2))));
+        assert_eq!(*calls.borrow(), ["official"]);
+
+        calls.borrow_mut().clear();
+        let pool_wins = run_audio_routes(
+            true,
+            true,
+            || {
+                calls.borrow_mut().push("pool");
+                Ok::<_, String>(Some(1u8))
+            },
+            || {
+                calls.borrow_mut().push("official");
+                Ok(Some(2))
+            },
+        );
+        assert_eq!(pool_wins, Ok(Some((AudioRoute::Gateway, 1))));
+        assert_eq!(*calls.borrow(), ["pool"]);
+
+        calls.borrow_mut().clear();
+        let fallback = run_audio_routes(
+            true,
+            true,
+            || {
+                calls.borrow_mut().push("pool");
+                Err::<Option<u8>, _>("pool network".into())
+            },
+            || {
+                calls.borrow_mut().push("official");
+                Ok(Some(2))
+            },
+        );
+        assert_eq!(fallback, Ok(Some((AudioRoute::Official, 2))));
+        assert_eq!(*calls.borrow(), ["pool", "official"]);
+
+        let failed: Result<Option<(AudioRoute, u8)>, String> =
+            run_audio_routes(true, true, || Err("pool network".into()), || Ok(None));
+        assert_eq!(failed, Err("pool network".into()));
+
+        let pool = NeteaseGatewayPool::new(vec![
+            "http://first.local".into(),
+            "http://second.local".into(),
+            "http://third.local".into(),
+        ]);
+        let mut order = Vec::new();
+        let transitioned = pool.try_each_optional(&|| true, |base| {
+            order.push(base.to_owned());
+            match base {
+                "http://first.local" => Err(TryError::Cooldown("network".into())),
+                "http://second.local" => Ok(None),
+                _ => Ok(Some(7)),
+            }
+        });
+        assert_eq!(transitioned, Ok(Some(7)));
+        assert_eq!(
+            order,
+            [
+                "http://first.local",
+                "http://second.local",
+                "http://third.local"
+            ]
+        );
+        assert!(pool.cool_for(0).is_some());
+
+        let pool = NeteaseGatewayPool::new(vec![
+            "http://failed.local".into(),
+            "http://missed.local".into(),
+        ]);
+        let preserved: Result<Option<u8>, String> = pool.try_each_optional(&|| true, |base| {
+            if base == "http://failed.local" {
+                Err(TryError::Cooldown("network".into()))
+            } else {
+                Ok(None)
+            }
+        });
+        assert_eq!(preserved, Err("http://failed.local: network".into()));
+
+        let cancelled_pool = NeteaseGatewayPool::new(vec!["http://cancelled.local".into()]);
+        let cancelled_calls = std::cell::Cell::new(0);
+        assert_eq!(
+            cancelled_pool.try_each_optional(&|| false, |_| {
+                cancelled_calls.set(cancelled_calls.get() + 1);
+                Err::<Option<u8>, _>(TryError::Cooldown("must not be reached".into()))
+            }),
+            Ok(None)
+        );
+        assert_eq!(cancelled_calls.get(), 0);
+        assert!(cancelled_pool.cool_for(0).is_none());
+
+        calls.borrow_mut().clear();
+        let cancelled = run_audio_routes_checked(
+            true,
+            true,
+            &|| false,
+            || {
+                calls.borrow_mut().push("pool");
+                Ok(Some(1u8))
+            },
+            || {
+                calls.borrow_mut().push("official");
+                Ok(Some(2u8))
+            },
+        );
+        assert_eq!(cancelled, Ok(None));
+        assert!(
+            calls.borrow().is_empty(),
+            "cancelled route performs no requests"
+        );
+
+        let exhausted = run_audio_routes_checked(
+            true,
+            true,
+            &{
+                let checks = std::cell::Cell::new(0);
+                move || {
+                    checks.get() == 0 && {
+                        checks.set(1);
+                        true
+                    }
+                }
+            },
+            || Ok::<_, String>(None),
+            || Ok(Some(2u8)),
+        );
+        assert_eq!(
+            exhausted,
+            Ok(None),
+            "budget expiry stops before official fallback"
+        );
+
+        static NEXT_FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let fixture = std::env::temp_dir().join(format!(
+            "vgd-netease-commit-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&fixture).unwrap();
+        let dst = fixture.join("track.flac");
+        let staged = fixture.join("track.flac.partial");
+        std::fs::write(&dst, b"old published file").unwrap();
+        std::fs::write(&staged, b"new staged file").unwrap();
+        assert_eq!(publish_staged_file(&staged, &dst, &|| true), Ok(true));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new staged file");
+
+        std::fs::write(&dst, b"keep existing file").unwrap();
+        std::fs::write(&staged, b"uncommitted file").unwrap();
+        assert_eq!(publish_staged_file(&staged, &dst, &|| false), Ok(false));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"keep existing file");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"uncommitted file");
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn c02_route_lrc_pool_then_single_official_and_soft_miss() {
+        assert_eq!(
+            official_lyric_url("42?redirect=evil"),
+            "https://music.163.com/api/song/lyric?id=42redirectevil&lv=-1&tv=-1"
+        );
+        let calls = std::cell::RefCell::new(Vec::new());
+        let found = fetch_lyric_with(
+            true,
+            &|| true,
+            || {
+                calls.borrow_mut().push("pool");
+                None
+            },
+            || {
+                calls.borrow_mut().push("official");
+                Some("[00:01.000]line".into())
+            },
+        );
+        assert_eq!(found, Some("[00:01.000]line".into()));
+        assert_eq!(*calls.borrow(), ["pool", "official"]);
+
+        calls.borrow_mut().clear();
+        let anonymous = fetch_lyric_with(
+            false,
+            &|| true,
+            || {
+                calls.borrow_mut().push("pool");
+                Some("unused".into())
+            },
+            || {
+                calls.borrow_mut().push("official");
+                Some(" ".into())
+            },
+        );
+        assert_eq!(anonymous, None);
+        assert_eq!(*calls.borrow(), ["official"]);
+    }
+
+    #[test]
+    fn c02_route_cookie_is_limited_to_exact_official_https_host() {
+        for allowed in [
+            "https://music.163.com/api/search/get",
+            "https://MUSIC.163.com/api/song/lyric",
+        ] {
+            assert!(is_official_https_url(allowed), "{allowed}");
+        }
+        for denied in [
+            "http://music.163.com/api/search/get",
+            "https://music.163.com.evil.example/api",
+            "https://evil.example/music.163.com/api",
+            "https://cdn.example/audio.flac",
+            "//music.163.com/api",
+        ] {
+            assert!(!is_official_https_url(denied), "{denied}");
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let n = stream.read(&mut request).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        let request =
+            cookie_json_request_with(&format!("http://{addr}/start"), "fixture-cookie", |_| true)
+                .unwrap();
+        let response = request.send().unwrap();
+        assert_eq!(
+            response.status, 302,
+            "the cookie request must not follow redirects"
+        );
+        assert!(server.join().unwrap().contains("MUSIC_U=fixture-cookie"));
     }
 
     // ---------- текст песни ----------

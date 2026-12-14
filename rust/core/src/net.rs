@@ -251,7 +251,6 @@ pub const DIRECT_HOSTS: &[&str] = &[
     "hitmox.net",
     "hitmotop.com",
     "hitmos.fm",
-    "music-api.gdstudio.xyz",
 ];
 
 /// Хост из ссылки: lowercase, без схемы, пути и порта (`https://a.b:8443/x?c` → `a.b`).
@@ -575,9 +574,21 @@ mod tests {
             &hosts,
             "https://example.com/x"
         ));
-        // DIRECT_HOSTS: полный список из контракта.
-        assert_eq!(DIRECT_HOSTS.len(), 10);
-        assert!(DIRECT_HOSTS.contains(&"music-api.gdstudio.xyz"));
+        // DIRECT_HOSTS: остальные прямые домены не изменились.
+        assert_eq!(
+            DIRECT_HOSTS,
+            &[
+                "yandex.ru",
+                "yandex.net",
+                "vk.com",
+                "vkuseraudio.net",
+                "zvuk.com",
+                "hitmoz.org",
+                "hitmox.net",
+                "hitmotop.com",
+                "hitmos.fm",
+            ]
+        );
     }
 
     #[test]

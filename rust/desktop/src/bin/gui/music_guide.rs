@@ -223,12 +223,19 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                             &mut target,
                         );
                         ui_kit::SettingCard::divider(ui);
-                        // netease работает бесплатно и без входа
+                        let netease_ready = vgd::accounts::netease_ready(s);
                         source_row(
                             ui,
                             tr("netease (шлюз)", "netease (gateway)"),
-                            tr("работает сразу из коробки без входа: бесплатно тянет мировой и азиатский flac.", "works without signing in: free FLAC from global and asian catalogs."),
-                            SourceStatus::Ready(tr("✓ из коробки", "✓ ready")),
+                            tr(
+                                "для аудио нужна cookie music_u или собственный пул шлюзов meting/ncma через VGD_NETEASE_GATEWAYS; после смены переменной перезапустите программу. настройка не гарантирует доступность трека или flac.",
+                                "audio needs a music_u cookie or your own meting/ncma gateway pool via VGD_NETEASE_GATEWAYS; restart the app after changing the variable. configuration does not guarantee track availability or flac.",
+                            ),
+                            if netease_ready {
+                                SourceStatus::Ready(tr("✓ настроен", "✓ set up"))
+                            } else {
+                                SourceStatus::Action(tr("настроить", "set up"), "netease")
+                            },
                             &mut target,
                         );
                         ui_kit::SettingCard::divider(ui);
