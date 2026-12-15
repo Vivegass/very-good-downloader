@@ -28,6 +28,7 @@ use crate::tr_format;
 
 mod mix;
 mod music_dl;
+pub mod preview;
 
 pub const MIN_FREE_GB: f64 = 15.0;
 const VIDEO_TMPL: &str = "%(title).150B [%(id)s].%(ext)s";

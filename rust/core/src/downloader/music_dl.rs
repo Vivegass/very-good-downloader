@@ -1386,7 +1386,7 @@ impl Downloader {
 
     /// SoundCloud и YouTube Music: список разворачивает yt-dlp, звук берётся прямо оттуда.
     fn music_list_ytdlp(&mut self, url: &str) -> R<MusicList> {
-        let args = vec!["-J".to_string(), "--flat-playlist".to_string()];
+        let args = super::preview::LIST_ARGS.map(str::to_owned);
         let info = self.json_with_login_retry(&args, url)?;
         let kind = info.get("_type").and_then(Value::as_str).unwrap_or("video");
         let service = if url.contains("soundcloud") {
