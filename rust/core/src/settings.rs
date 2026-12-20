@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 use crate::appinfo::data_dir;
+mod store;
 
 pub const HEIGHTS: [u32; 6] = [0, 2160, 1440, 1080, 720, 480];
 pub const FPS_LIMITS: [u32; 5] = [0, 60, 30, 25, 24];
@@ -135,6 +136,10 @@ pub enum ProxyMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip)]
+    pub baseline: Option<std::sync::Arc<Value>>,
+    #[serde(default)]
+    pub lan_cert_pin: String,
     pub out_dir: String,
     pub playlist: bool,
     pub subs: bool,
@@ -495,6 +500,8 @@ impl JobOpts {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            baseline: None,
+            lan_cert_pin: String::new(),
             out_dir: default_out(),
             playlist: true,
             subs: false,
@@ -588,20 +595,15 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        // Блокнот и PowerShell 5 пишут UTF-8 с BOM — serde_json его не принимает.
-        let saved: Option<Self> = std::fs::read_to_string(Self::file())
-            .ok()
-            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok());
-        let mut s = match saved {
-            Some(mut s) => {
-                // Старый music_order не знает новых источников: дописать их в конец.
-                if s.migrate_music_order() {
-                    s.save();
-                }
-                s
+        let mut s = Self::load_in(&Self::file()).unwrap_or_else(|e| {
+            eprintln!("settings.json: {e}");
+            Self::default()
+        });
+        if s.migrate_music_order() {
+            if let Err(e) = s.save() {
+                eprintln!("settings.json: {e}");
             }
-            None => Self::default(),
-        };
+        }
         // 1.4: папка по умолчанию «Видео\YouTube» → «Видео\Very Good Downloader» (переезжает вместе с содержимым).
         // Процессная политика прокси (net.rs): актуальна сразу после загрузки настроек.
         crate::net::set_proxy_policy(s.proxy_mode, s.effective_proxy_hosts());
@@ -613,20 +615,16 @@ impl Settings {
             }
             if Path::new(&new).exists() || !Path::new(&s.out_dir).exists() {
                 s.out_dir = new;
-                s.save();
+                if let Err(e) = s.save() {
+                    eprintln!("settings.json: {e}");
+                }
             }
         }
         s
     }
 
-    pub fn save(&self) {
-        let f = Self::file();
-        if let Some(p) = f.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        if let Ok(t) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(f, t);
-        }
+    pub fn save(&mut self) -> std::io::Result<()> {
+        self.save_in(&Self::file())
     }
 
     /// Дописать в сохранённый music_order источники, которых там нет (новые версии
@@ -679,7 +677,9 @@ impl Settings {
                 all.insert(k.clone(), v.clone());
             }
         }
-        serde_json::from_value(Value::Object(all)).unwrap_or_else(|_| self.clone())
+        let mut next: Self = serde_json::from_value(Value::Object(all)).unwrap_or_else(|_| self.clone());
+        next.baseline = self.baseline.clone();
+        next
     }
 
     /// Настройки для одной ссылки: общие → пресет → свои значения ссылки.

@@ -51,6 +51,49 @@ pub struct TorrentFile {
     pub absolute_path: PathBuf,
 }
 
+struct PartialDownload {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl PartialDownload {
+    fn open(target: &Path, hash: &str, index: usize) -> std::io::Result<Self> {
+        let dir = target.with_file_name(".vgd-torrent");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{hash}-{index}.part"));
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        lock.try_lock().map_err(std::io::Error::from)?;
+        Ok(Self { path, _lock: lock })
+    }
+
+    async fn output(&self, size: u64) -> std::io::Result<(tokio::fs::File, u64)> {
+        let mut output = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.path)
+            .await?;
+        let have = output.seek(std::io::SeekFrom::End(0)).await?;
+        if have > size {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok((output, have))
+    }
+
+    fn publish(self, target: &Path, size: u64) -> std::io::Result<()> {
+        let file = std::fs::File::open(&self.path)?;
+        if size == 0 || file.metadata()?.len() != size {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        crate::downloader::staged::publish_new(&self.path, target, file, size)?;
+        std::fs::remove_file(self.path)
+    }
+}
+
 impl TorrentProvider {
     pub async fn new(settings: &Settings, output: PathBuf) -> Result<Self, P2pError> {
         tokio::fs::create_dir_all(&output).await?;
@@ -443,16 +486,10 @@ impl TorrentProvider {
         let (handle, file) = self.select_flac(&request.locator, &request.cancel).await?;
         self.choose_only(&handle, file.index, &request.cancel)
             .await?;
-        if let Some(parent) = request.destination.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let mut output = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&request.destination)
-            .await?;
-        let have = output.metadata().await?.len().min(file.size);
+        let part = PartialDownload::open(
+            &request.destination, &handle.info_hash().as_string(), file.index,
+        )?;
+        let (mut output, have) = part.output(file.size).await?;
         if have < file.size {
             let mut input =
                 handle.clone().stream(file.index).await.map_err(|e| {
@@ -504,12 +541,20 @@ impl TorrentProvider {
             }
             output.flush().await?;
         }
+        output.sync_all().await?;
+        drop(output);
+        if request.cancel.is_cancelled() {
+            return Err(P2pError::Cancelled);
+        }
         let copied = request.destination.clone();
+        let size = file.size;
+        tokio::task::spawn_blocking(move || part.publish(&copied, size))
+            .await
+            .map_err(std::io::Error::other)??;
         // Теги/обложку добавит общий music_download, поэтому результат — временная
         // копия в назначенной пользователю папке, а torrent-cache остаётся для сидирования
         // последующих Range-запросов (upload в этой сборке отключён).
-        drop(output);
-        debug!(path = %copied.display(), "selected FLAC downloaded");
+        debug!(path = %request.destination.display(), "selected FLAC downloaded");
         Ok((handle, file))
     }
 }
@@ -718,11 +763,11 @@ async fn fetch_torrent_bytes(
 ) -> Result<bytes::Bytes, P2pError> {
     let url = url.to_string();
     let fetch_url = url.clone();
-    let fetch = tokio::task::spawn_blocking(move || {
+    let fetch = tokio::task::spawn_blocking(crate::net::inherit_proxy(move || {
         crate::http::get(&fetch_url)
             .timeout(TORRENT_URL_TIMEOUT.as_secs().max(1))
             .send()
-    });
+    }));
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(P2pError::Cancelled),
@@ -742,6 +787,49 @@ async fn fetch_torrent_bytes(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[tokio::test]
+    async fn torrent_resume_preserves_prefix_and_isolates_writers() {
+        let dir = std::env::temp_dir().join(format!("vgd-resume-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("a.flac");
+        let part = PartialDownload::open(&target, "abc", 1).unwrap();
+        assert!(PartialDownload::open(&dir.join("b.flac"), "abc", 1).is_err());
+        let (mut out, _) = part.output(10).await.unwrap();
+        out.write_all(b"ABCD").await.unwrap();
+        out.flush().await.unwrap();
+        drop(out);
+        drop(part);
+        for (hash, index) in [("abc", 2), ("def", 1)] {
+            let other = PartialDownload::open(&target, hash, index).unwrap();
+            assert_eq!(other.output(10).await.unwrap().1, 0);
+        }
+        let part = PartialDownload::open(&target, "abc", 1).unwrap();
+        let (mut out, have) = part.output(10).await.unwrap();
+        assert_eq!(have, 4);
+        out.write_all(b"EFGHIJ").await.unwrap();
+        out.flush().await.unwrap();
+        drop(out);
+        part.publish(&target, 10).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"ABCDEFGHIJ");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn torrent_existing_file_never_becomes_a_partial() {
+        let dir = std::env::temp_dir().join(format!("vgd-existing-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("a.flac");
+        for (index, bytes) in [b"old".as_slice(), b"unrelated!"].iter().enumerate() {
+            let part = PartialDownload::open(&target, "abc", index).unwrap();
+            std::fs::write(&target, bytes).unwrap();
+            assert_eq!(part.output(10).await.unwrap().1, 0);
+            std::fs::write(&part.path, b"ABCDEFGHIJ").unwrap();
+            assert!(part.publish(&target, 10).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), *bytes);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn output_join_keeps_relative_torrent_path() {

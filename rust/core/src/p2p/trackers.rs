@@ -519,14 +519,14 @@ pub async fn search_torznab(
     let endpoint = endpoint_url.to_string();
     let key = api_key.to_string();
     let query = query.to_string();
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(crate::net::inherit_proxy(move || {
         Ok(search_torznab_blocking(
             &endpoint,
             &key,
             &query,
             TORZNAB_BUDGET,
         ))
-    })
+    }))
     .await
     .map_err(|e| P2pError::Other(tr_format!("Torznab: поток поиска: {e}", "Torznab: search thread: {e}")))?
 }

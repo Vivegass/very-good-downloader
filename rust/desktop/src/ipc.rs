@@ -56,17 +56,24 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// paired token готов (генерируется, если включён bridge, а токена ещё нет —
-/// слушать сеть без токена небезопасно). Возвращает текущий токен.
+/// Only credentials paired with the current TLS identity survive a restart.
 pub fn ensure_lan_token() -> String {
-    let mut s = crate::settings::Settings::load();
-    if s.lan_paired_token.trim().is_empty() {
-        s.lan_paired_token = lan::new_token();
-        s.save();
-    }
-    let t = s.lan_paired_token;
+    let s = crate::settings::Settings::load();
+    let t = if !s.lan_cert_pin.is_empty() && lan::tls_cert_pin().is_ok_and(|pin| pin == s.lan_cert_pin) {
+        s.lan_paired_token
+    } else {
+        String::new()
+    };
     set_lan_token(t.clone());
     t
+}
+
+pub fn revoke_pair() -> std::io::Result<()> {
+    let save = PAIR_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    PAIR_CODES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    save("")?;
+    set_lan_token(String::new());
+    Ok(())
 }
 
 /// Свежий одноразовый код для QR (старые просроченные сгорают).
@@ -79,12 +86,14 @@ pub fn new_pair_code() -> String {
 }
 
 /// Сохранить paired token в settings.json (одна точка — тесты подменяют на «никуда»).
-static PAIR_SAVE: std::sync::Mutex<fn(&str)> = std::sync::Mutex::new(save_lan_token);
+type PairSave = fn(&str) -> std::io::Result<()>;
+static PAIR_SAVE: std::sync::Mutex<PairSave> = std::sync::Mutex::new(save_lan_token);
 
-fn save_lan_token(token: &str) {
+fn save_lan_token(token: &str) -> std::io::Result<()> {
     let mut s = crate::settings::Settings::load();
     s.lan_paired_token = token.to_string();
-    s.save();
+    s.lan_cert_pin = lan::tls_cert_pin()?;
+    s.save()
 }
 
 /// Загрузка настроек для эндпоинта `/cookies` (одна точка): в проде — реальный
@@ -112,6 +121,7 @@ fn load_settings() -> crate::settings::Settings {
 /// Телефон прислал код из QR: проверить, сжечь, выдать новый paired token (одноразовый код
 /// больше нельзя использовать). `device_name` — имя телефона для журнала.
 pub fn pair_with_code(one_time_code: &str, device_name: &str) -> Result<String, &'static str> {
+    let save = PAIR_SAVE.lock().unwrap_or_else(|e| e.into_inner());
     let ok = lan::take_pair_code(
         &mut PAIR_CODES.lock().unwrap_or_else(|e| e.into_inner()),
         one_time_code,
@@ -121,7 +131,7 @@ pub fn pair_with_code(one_time_code: &str, device_name: &str) -> Result<String, 
         return Err(tr("код не найден, просрочен или уже использован", "code not found, expired or already used"));
     }
     let token = lan::new_token();
-    PAIR_SAVE.lock().unwrap_or_else(|e| e.into_inner())(&token);
+    save(&token).map_err(|_| tr("не удалось сохранить пару", "could not save pairing"))?;
     set_lan_token(token.clone());
     let _ = lan::short_device(device_name); // имя телефона попадает в журнал у вызывающего
     Ok(token)
@@ -136,12 +146,11 @@ fn authorized(peer: IpAddr, req: &Request, token: &str) -> bool {
 
 /// `Authorization: Bearer …` → содержимое после схемы (регистр схемы не важен).
 fn bearer_token(req: &Request) -> Option<&str> {
-    let h = req.header("authorization")?.trim();
-    if h.len() < 6 || !h[..6].eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let t = h[6..].trim();
-    (!t.is_empty()).then_some(t)
+    let mut parts = single_header(req, "authorization")?.split_ascii_whitespace();
+    let scheme = parts.next()?;
+    let token = parts.next()?;
+    (scheme.eq_ignore_ascii_case("bearer") && token.is_ascii() && parts.next().is_none())
+        .then_some(token)
 }
 
 /// Что пришло извне: ссылки (с номером заявки, если пришли по сети) или «покажи окно».
@@ -316,13 +325,61 @@ pub fn forward(urls: &[String], show: bool) -> bool {
 /// Слушатель перестраивается на ходу: loopback (как всегда) или все интерфейсы при
 /// `lan_bridge_enabled` — переключается из настроек без перезапуска программы.
 /// Без сохранённого токена он генерируется: открытый bind без Bearer-авторизации недопустим.
-pub fn serve(on_urls: impl Fn(Incoming) + Send + Sync + 'static) -> bool {
+pub struct Server {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                eprintln!("IPC: listener");
+            }
+        }
+    }
+}
+
+const WORKERS: usize = 6;
+const BACKLOG: usize = 12;
+
+struct Deadline(TcpStream, std::time::Instant);
+
+impl Deadline {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.1.checked_duration_since(std::time::Instant::now())
+            .filter(|t| !t.is_zero())
+            .map(|t| t.min(Duration::from_secs(3)))
+            .ok_or(std::io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.set_read_timeout(Some(self.remaining()?))?;
+        self.0.read(buf)
+    }
+}
+
+impl Write for Deadline {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.set_write_timeout(Some(self.remaining()?))?;
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+pub fn serve(on_urls: impl Fn(Incoming) -> bool + Send + Sync + 'static) -> Server {
     let saved = crate::settings::Settings::load();
     LAN_ON.store(
         saved.lan_bridge_enabled,
         std::sync::atomic::Ordering::Relaxed,
     );
-    set_lan_token(saved.lan_paired_token.clone());
+    set_lan_token(String::new());
     if saved.lan_bridge_enabled {
         ensure_lan_token();
         // Правило брандмауэра для порта — в фоне: старт окна не задерживаем.
@@ -331,28 +388,59 @@ pub fn serve(on_urls: impl Fn(Incoming) + Send + Sync + 'static) -> bool {
         });
     }
     let on_urls = std::sync::Arc::new(on_urls);
-    let cb = on_urls.clone();
-    std::thread::spawn(move || {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Deadline, IpAddr)>(BACKLOG);
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let mut workers = Vec::new();
+        for _ in 0..WORKERS {
+            let rx = rx.clone();
+            let cb = on_urls.clone();
+            let stop = stopping.clone();
+            workers.push(std::thread::spawn(move || loop {
+                let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((conn, peer)) = next else { break };
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                if peer.is_loopback() {
+                    dispatch(conn, peer, &*cb);
+                } else if LAN_ON.load(std::sync::atomic::Ordering::Acquire) {
+                    if let Ok(tls) = lan::tls_config().and_then(|cfg| {
+                        rustls::ServerConnection::new(cfg).map_err(std::io::Error::other)
+                    }) {
+                        let mut stream = rustls::StreamOwned::new(tls, conn);
+                        dispatch(&mut stream, peer, &*cb);
+                        stream.conn.send_close_notify();
+                        if let Err(e) = stream.flush() {
+                            eprintln!("IPC TLS: {}", e.kind());
+                        }
+                    }
+                }
+            }));
+        }
         let mut current: Option<(SocketAddr, TcpListener)> = None;
-        loop {
+        while !stopping.load(std::sync::atomic::Ordering::Acquire) {
             let want = if LAN_ON.load(std::sync::atomic::Ordering::Relaxed) {
                 SocketAddr::from(([0, 0, 0, 0], PORT))
             } else {
                 addr()
             };
             if current.as_ref().map(|(a, _)| *a != want).unwrap_or(true) {
-                current = TcpListener::bind(want).ok().map(|l| {
-                    let _ = l.set_nonblocking(true); // accept не блокирует — настройку опрашиваем сами
-                    (want, l)
+                drop(current.take());
+                current = TcpListener::bind(want).ok().and_then(|l| {
+                    l.set_nonblocking(true).ok()?;
+                    Some((want, l))
                 });
             }
             match current.as_mut() {
                 Some((_, l)) => match l.accept() {
                     Ok((conn, peer)) => {
-                        let cb = cb.clone();
-                        std::thread::spawn(move || {
-                            let _ = handle(conn, peer.ip(), &*cb);
-                        });
+                        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                        if tx.try_send((Deadline(conn, deadline), peer.ip())).is_err() {
+                            std::thread::yield_now();
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(200));
@@ -365,8 +453,14 @@ pub fn serve(on_urls: impl Fn(Incoming) + Send + Sync + 'static) -> bool {
                 None => std::thread::sleep(Duration::from_millis(500)),
             }
         }
+        drop(tx);
+        for worker in workers {
+            if worker.join().is_err() {
+                eprintln!("IPC: worker");
+            }
+        }
     });
-    true
+    Server { stop, thread: Some(thread) }
 }
 
 /// Текущее состояние LAN listener'а (его знает поток `serve`).
@@ -377,11 +471,14 @@ static LAN_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// При включении также проверяем правило брандмауэра Windows для порта 38517:
 /// без него телефон пару не увидит, даже если QR верный.
 pub fn set_lan_enabled(on: bool) {
-    LAN_ON.store(on, std::sync::atomic::Ordering::Relaxed);
     if on {
         ensure_lan_token();
         let _ = ensure_lan_firewall();
+    } else {
+        PAIR_CODES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        set_lan_token(String::new());
     }
+    LAN_ON.store(on, std::sync::atomic::Ordering::Release);
 }
 
 /// Имя правила входящего порта LAN-моста в брандмауэре Windows.
@@ -475,8 +572,7 @@ impl Request {
     }
 }
 
-fn read_request(conn: &mut TcpStream) -> Option<Request> {
-    conn.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+fn read_request(conn: &mut impl Read) -> Option<Request> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
@@ -492,7 +588,10 @@ fn read_request(conn: &mut TcpStream) -> Option<Request> {
             return None;
         }
     };
-    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    if head_end > 64 * 1024 {
+        return None;
+    }
+    let head = std::str::from_utf8(&buf[..head_end]).ok()?;
     let mut lines = head.split("\r\n");
     let mut first = lines.next()?.split_whitespace();
     let method = first.next()?.to_string();
@@ -501,17 +600,20 @@ fn read_request(conn: &mut TcpStream) -> Option<Request> {
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
-    let len: usize = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(0)
-        .min(256 * 1024);
+    let mut lengths = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    let len = match lengths.next() {
+        Some((_, v)) => v.parse::<usize>().ok()?,
+        None => 0,
+    };
+    if len > 256 * 1024 || lengths.next().is_some()
+        || headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")) {
+        return None;
+    }
     let mut body = buf[head_end..].to_vec();
     while body.len() < len {
         let n = conn.read(&mut chunk).ok()?;
         if n == 0 {
-            break;
+            return None;
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -527,7 +629,7 @@ fn read_request(conn: &mut TcpStream) -> Option<Request> {
 /// Ответ; для приложения Spotify и для расширения браузера (`cors`) — с заголовками
 /// CORS, иначе их запросы с нестандартными заголовками (X-VGD/Content-Type) упираются
 /// в префлайт OPTIONS, а локальная сеть без `Allow-Private-Network` режется Chrome (PNA).
-fn respond_to(conn: &mut TcpStream, cors: Option<&str>, status: &str, body: &str) {
+fn respond_to(conn: &mut impl Write, cors: Option<&str>, status: &str, body: &str) {
     let cors = cors
         .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: X-VGD, Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n"))
         .unwrap_or_default();
@@ -535,11 +637,130 @@ fn respond_to(conn: &mut TcpStream, cors: Option<&str>, status: &str, body: &str
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = conn.write_all(resp.as_bytes());
+    if conn.write_all(resp.as_bytes()).is_ok() {
+        if let Err(e) = conn.flush() {
+            eprintln!("IPC: {e}");
+        }
+    }
 }
 
 /// Страница приложения Spotify (расширение Spicetify `vgd.js`).
 const SPOTIFY_ORIGIN: &str = "https://xpui.app.spotify.com";
+
+const SPOTIFY_PLAYER_LAUNCH: &str = "/spotify/player-preview";
+const LOCAL_VGD_HOST: &str = "127.0.0.1:38517";
+
+fn single_header<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
+    let mut values = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
+    let (_, value) = values.next()?;
+    if values.next().is_some() { return None; }
+    Some(value.as_str())
+}
+
+fn spotify_player_context(req: &Request, peer: IpAddr, enabled: bool) -> bool {
+    enabled && peer.is_loopback()
+        && req.path == SPOTIFY_PLAYER_LAUNCH
+        && single_header(req, "Host") == Some(LOCAL_VGD_HOST)
+        && single_header(req, "Origin") == Some(SPOTIFY_ORIGIN)
+}
+
+fn spotify_player_uri(req: &Request, peer: IpAddr, enabled: bool) -> Option<String> {
+    if !spotify_player_context(req, peer, enabled) || req.method != "POST"
+        || single_header(req, "X-VGD") != Some("1")
+        || single_header(req, "Content-Type") != Some("application/json")
+        || req.body.len() != 38
+        || single_header(req, "Content-Length") != Some("38")
+    {
+        return None;
+    }
+    let id: &str = serde_json::from_slice(&req.body).ok()?;
+    let b = id.as_bytes();
+    if b.len() != 36 || b[14] != b'4' || !matches!(b[19], b'8' | b'9' | b'a' | b'b')
+        || !b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_digit() || matches!(c, b'a'..=b'f'),
+        })
+    {
+        return None;
+    }
+    Some(format!("krutoy-player://import/{id}"))
+}
+
+#[derive(Default)]
+struct SpotifyPlayerLaunches {
+    last: Option<std::time::Instant>,
+    recent: Vec<(std::time::Instant, String)>,
+}
+
+impl SpotifyPlayerLaunches {
+    fn claim(&mut self, uri: &str, now: std::time::Instant) -> bool {
+        self.recent.retain(|(at, _)| now.saturating_duration_since(*at) < Duration::from_secs(240));
+        if self.last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(3))
+            || self.recent.len() >= 96 || self.recent.iter().any(|(_, sent)| sent == uri)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        self.recent.push((now, uri.to_owned()));
+        true
+    }
+}
+
+fn spotify_player_bridge_enabled() -> bool {
+    // Explicit, per-process pilot. Never enable via a network request or persist it.
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(windows) &&
+        std::env::args_os().skip(1).any(|arg| arg == "--spotify-player-bridge"))
+}
+
+#[cfg(windows)]
+fn shell_open_player_preview(uri: &str) -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(hwnd: isize, operation: *const u16, file: *const u16,
+            params: *const u16, directory: *const u16, show: i32) -> isize;
+    }
+    // Called only with a URI built by spotify_player_uri; there are no arguments.
+    let uri: Vec<u16> = uri.encode_utf16().chain([0]).collect();
+    let open = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+    unsafe { ShellExecuteW(0, open.as_ptr(), uri.as_ptr(), std::ptr::null(), std::ptr::null(), 1) > 32 }
+}
+
+#[cfg(not(windows))]
+fn shell_open_player_preview(_uri: &str) -> bool { false }
+
+fn handle_spotify_player_preview(conn: &mut impl Write, req: &Request, peer: IpAddr) {
+    static LAUNCHES: std::sync::Mutex<SpotifyPlayerLaunches> = std::sync::Mutex::new(
+        SpotifyPlayerLaunches { last: None, recent: Vec::new() });
+    serve_spotify_player_preview(conn, req, peer, spotify_player_bridge_enabled(),
+        &LAUNCHES, shell_open_player_preview);
+}
+
+fn serve_spotify_player_preview(
+    conn: &mut impl Write,
+    req: &Request,
+    peer: IpAddr,
+    enabled: bool,
+    launches: &std::sync::Mutex<SpotifyPlayerLaunches>,
+    launch: impl FnOnce(&str) -> bool,
+) {
+    if !spotify_player_context(req, peer, enabled) {
+        respond_to(conn, None, "403 Forbidden", "{}");
+    } else if req.method == "OPTIONS" && single_header(req, "Access-Control-Request-Method") == Some("POST") {
+        respond_to(conn, Some(SPOTIFY_ORIGIN), "204 No Content", "");
+    } else if let Some(uri) = spotify_player_uri(req, peer, enabled) {
+        let queued = launches.lock().is_ok_and(|mut state| state.claim(&uri, std::time::Instant::now()));
+        let status = if !queued { "409 Conflict" } else if launch(&uri) {
+            "202 Accepted"
+        } else {
+            "503 Service Unavailable"
+        };
+        respond_to(conn, Some(SPOTIFY_ORIGIN), status, "{}");
+    } else {
+        respond_to(conn, Some(SPOTIFY_ORIGIN), "400 Bad Request", "{}");
+    }
+}
+
 
 /// Запросы только от расширения браузера или второго запуска программы:
 /// обычная веб-страница не может добавить заголовок `X-VGD` без разрешения (CORS),
@@ -599,8 +820,16 @@ fn urls_from_body(body: &[u8]) -> Vec<String> {
 
 /// Обработать один запрос. `peer` — адрес клиента: с loopback работают расширения и Spotify
 /// (как раньше), с чужих адресов — только с `Bearer <paired token>` (403 без него).
-fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Option<()> {
+#[cfg(test)]
+fn handle(conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Option<()> {
+    dispatch(conn, peer, &|msg| { on_urls(msg); true })
+}
+
+fn dispatch(mut conn: impl Read + Write, peer: IpAddr, on_urls: &dyn Fn(Incoming) -> bool) -> Option<()> {
     let req = read_request(&mut conn)?;
+    if !peer.is_loopback() && !LAN_ON.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     let path = req.path.split('?').next().unwrap_or("");
     // CORS — Spotify и расширению браузера: у расширения запросы с X-VGD/Content-Type
     // идут через префлайт, без ответа на OPTIONS Chrome fetch вообще не отправляет
@@ -612,6 +841,10 @@ fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Opti
             || o.starts_with("extension://")
     });
     let loopback = peer.is_loopback();
+    if path == SPOTIFY_PLAYER_LAUNCH {
+        handle_spotify_player_preview(&mut conn, &req, peer);
+        return Some(());
+    }
     let token = lan_token();
     // Чужой адрес: проверка Bearer (пустой токен никого не пускает).
     let bearer_ok = !loopback && authorized(peer, &req, &token);
@@ -665,7 +898,7 @@ fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Opti
         }
         // Парование телефона: одноразовый код из QR (без X-VGD — это телефон, не расширение).
         // Другой адрес тоже допустим: правильный код = авторизация.
-        ("POST", "/pair") => match pair_request(&req.body) {
+        ("POST", "/pair") if !loopback => match pair_request(&req.body) {
             Ok((token, device)) => {
                 let name = lan::device_name();
                 respond_to(
@@ -738,29 +971,49 @@ fn handle(mut conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Opti
         }
         // Вход ссылок с чужого адреса — только paired token.
         ("POST", "/add") | ("POST", "/lan/add") if legacy_ok || bearer_ok => {
+            let value: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let id = value.get("requestId").and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && s.len() <= 64 && s.is_ascii());
+            static RECEIPTS: std::sync::Mutex<std::collections::VecDeque<(String, String)>> =
+                std::sync::Mutex::new(std::collections::VecDeque::new());
+            let mut receipts = id.map(|_| RECEIPTS.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Some((_, body)) = receipts.as_ref().and_then(|r| r.iter().find(|(k, _)| Some(k.as_str()) == id)) {
+                let body = body.clone();
+                drop(receipts);
+                respond_to(&mut conn, cors, "200 OK", &body);
+                return Some(());
+            }
             let urls = urls_from_body(&req.body);
             let n = urls.len();
             if n == 0 {
                 respond_to(&mut conn, cors, "200 OK", "{\"ok\":true,\"added\":0}");
             } else {
                 let t = new_ticket();
-                on_urls(Incoming::Add {
+                if !on_urls(Incoming::Add {
                     urls,
                     ticket: Some(t),
-                });
-                respond_to(
-                    &mut conn,
-                    cors,
-                    "200 OK",
-                    &format!("{{\"ok\":true,\"added\":{n},\"ticket\":{t}}}"),
-                );
+                }) {
+                    respond_to(&mut conn, cors, "503 Service Unavailable", "{\"ok\":false}");
+                    return Some(());
+                }
+                let body = serde_json::json!({"ok":true,"added":n,"ticket":t,"accepted":true,"requestId":id}).to_string();
+                if let (Some(id), Some(cache)) = (id, receipts.as_mut()) {
+                    if cache.len() >= 4096 { cache.pop_front(); }
+                    cache.push_back((id.to_string(), body.clone()));
+                }
+                drop(receipts);
+                respond_to(&mut conn, cors, "200 OK", &body);
             }
         }
         // Куки и секреты аккаунтов → телефон: тоже только paired token (loopback — для тестов и локальных клиентов).
-        ("GET", "/lan/sync-bundle") if legacy_ok || bearer_ok => {
+        ("GET", "/lan/sync-bundle") if bearer_ok => {
+            #[cfg(test)]
+            let bundle = serde_json::json!({"settings": {}, "files": {}});
+            #[cfg(not(test))]
+            let bundle = crate::lan::bundle_plaintext(&crate::appinfo::data_dir());
             let body = crate::lan::seal(
                 &token,
-                &serde_json::to_vec(&crate::lan::bundle_plaintext(&crate::appinfo::data_dir()))
+                &serde_json::to_vec(&bundle)
                     .unwrap_or_default(),
             )
             .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
@@ -832,6 +1085,105 @@ pub fn register_protocol(_exe: &Path) {}
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn spotify_player_bridge_accepts_only_opted_in_local_fixed_launch() {
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.1".parse().unwrap();
+        let id = "01234567-89ab-4def-8123-456789abcdef";
+        let mut req = Request {
+            method: "POST".into(),
+            path: SPOTIFY_PLAYER_LAUNCH.into(),
+            headers: vec![
+                ("Host".into(), "127.0.0.1:38517".into()),
+                ("Origin".into(), SPOTIFY_ORIGIN.into()),
+                ("X-VGD".into(), "1".into()),
+                ("Content-Type".into(), "application/json".into()),
+                ("Content-Length".into(), "38".into()),
+            ],
+            body: format!("\"{id}\"").into_bytes(),
+        };
+        assert_eq!(spotify_player_uri(&req, local, true).as_deref(),
+            Some("krutoy-player://import/01234567-89ab-4def-8123-456789abcdef"));
+        assert!(spotify_player_uri(&req, local, false).is_none());
+        assert!(spotify_player_uri(&req, other, true).is_none());
+
+        req.path.push_str("?unused=1");
+        assert!(spotify_player_uri(&req, local, true).is_none());
+        req.path = SPOTIFY_PLAYER_LAUNCH.into();
+        let origin = req.headers.remove(1);
+        assert!(spotify_player_uri(&req, local, true).is_none());
+        req.headers.push(("Origin".into(), "https://open.spotify.com".into()));
+        assert!(spotify_player_uri(&req, local, true).is_none());
+        req.headers.pop();
+        req.headers.push(origin.clone());
+        req.headers.push(origin);
+        assert!(spotify_player_uri(&req, local, true).is_none());
+        req.headers.pop();
+        req.headers[0].1 = "somewhere.example".into();
+        assert!(spotify_player_uri(&req, local, true).is_none());
+        req.headers[0].1 = "127.0.0.1:38517".into();
+        for body in ["{}",
+            "\"https://example.test/\"",
+            "\"01234567-89ab-4def-8123-456789abcdef?x=1\"",
+            "\"01234567-89ab-5def-8123-456789abcdef\"",
+            "\"01234567-89ab-4def-7123-456789abcdef\"",
+        ] {
+            req.body = body.as_bytes().into();
+            assert!(spotify_player_uri(&req, local, true).is_none(), "{body}");
+        }
+    }
+
+    #[test]
+    fn spotify_player_bridge_throttles_and_rejects_reused_launch() {
+        let mut state = SpotifyPlayerLaunches::default();
+        let now = std::time::Instant::now();
+        assert!(state.claim("one", now));
+        assert!(!state.claim("two", now));
+        assert!(!state.claim("one", now + Duration::from_secs(5)));
+        assert!(state.claim("two", now + Duration::from_secs(5)));
+        assert!(state.claim("one", now + Duration::from_secs(300)));
+
+        // The real HTTP reader/writer runs on an ephemeral socket, with the
+        // operating-system launch replaced by a recorder.
+        let launches = std::sync::Mutex::new(SpotifyPlayerLaunches::default());
+        let id = "01234567-89ab-4def-8123-456789abcdef";
+        let ask = |enabled, origin: &str, method: &str, expected: &str, expected_calls| {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = socket.local_addr().unwrap();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let (mut client, peer) = socket.accept().unwrap();
+                    let req = read_request(&mut client).unwrap();
+                    let mut calls = 0;
+                    serve_spotify_player_preview(&mut client, &req, peer.ip(), enabled, &launches, |uri| {
+                        assert_eq!(uri, format!("krutoy-player://import/{id}"));
+                        calls += 1;
+                        true
+                    });
+                    calls
+                });
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let body = format!("\"{id}\"");
+                write!(client,
+                    "{method} {SPOTIFY_PLAYER_LAUNCH} HTTP/1.1\r\nHost: {LOCAL_VGD_HOST}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nX-VGD: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()).unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                assert!(response.starts_with(expected), "{response}");
+                assert_eq!(worker.join().unwrap(), expected_calls);
+                if expected.contains("403") {
+                    assert!(!response.contains("Access-Control-Allow-Origin:"));
+                }
+            });
+        };
+        ask(false, SPOTIFY_ORIGIN, "POST", "HTTP/1.1 403", 0);
+        ask(true, "https://open.spotify.com", "POST", "HTTP/1.1 403", 0);
+        ask(true, SPOTIFY_ORIGIN, "OPTIONS", "HTTP/1.1 204", 0);
+        ask(true, SPOTIFY_ORIGIN, "POST", "HTTP/1.1 202", 1);
+        ask(true, SPOTIFY_ORIGIN, "POST", "HTTP/1.1 409", 0);
+    }
     #[test]
     fn vgd_links() {
         assert_eq!(
@@ -1018,7 +1370,62 @@ mod tests {
 
     /// Тесты не пишут settings.json пользователя (pair только вращает токен в памяти).
     fn pair_saves_nothing() {
-        *PAIR_SAVE.lock().unwrap_or_else(|e| e.into_inner()) = |_: &str| {};
+        *PAIR_SAVE.lock().unwrap_or_else(|e| e.into_inner()) = |_: &str| Ok(());
+    }
+
+    #[test]
+    fn ipc_bearer_and_framing() {
+        for (h, expected) in [
+            ("", None), ("B", None), ("Beareя", None), ("Bearer", None),
+            ("BearerX", None), ("Bearer a b", None), ("bEaReR  abc", Some("abc")),
+        ] {
+            let r = Request {
+                method: "GET".into(), path: "/".into(), body: Vec::new(),
+                headers: vec![("Authorization".into(), h.into())],
+            };
+            assert_eq!(bearer_token(&r), expected);
+        }
+        for length in ["2", "262145", "1\r\nContent-Length: 1", "abc"] {
+            let input = format!("POST / HTTP/1.1\r\nContent-Length: {length}\r\n\r\nx");
+            assert!(read_request(&mut input.as_bytes()).is_none());
+        }
+        let input = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(65536));
+        assert!(read_request(&mut input.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn ipc_failed_pair_save_keeps_token() {
+        let _guard = PAIR_TESTS.lock().unwrap();
+        let before = lan_token();
+        *PAIR_SAVE.lock().unwrap() = |_| Err(std::io::ErrorKind::PermissionDenied.into());
+        assert!(pair_with_code(&new_pair_code(), "test").is_err());
+        assert_eq!(lan_token(), before);
+        pair_saves_nothing();
+    }
+
+    #[test]
+    fn ipc_retry_reuses_receipt() {
+        struct Mock(std::io::Cursor<Vec<u8>>, Vec<u8>);
+        impl Read for Mock {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.0.read(buf) }
+        }
+        impl Write for Mock {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.1.write(buf) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let calls = std::cell::Cell::new(0);
+        let body = r#"{"url":"https://vimeo.com/2","requestId":"mock-retry"}"#;
+        let raw = format!("POST /add HTTP/1.1\r\nX-VGD: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        for attempt in 0..3 {
+            let mut stream = Mock(std::io::Cursor::new(raw.clone().into_bytes()), Vec::new());
+            dispatch(&mut stream, IpAddr::from([127,0,0,1]), &|_| {
+                calls.set(calls.get() + 1);
+                attempt > 0
+            }).unwrap();
+            let response = String::from_utf8(stream.1).unwrap();
+            assert_eq!(response.contains("\"accepted\":true"), attempt > 0);
+        }
+        assert_eq!(calls.get(), 2);
     }
 
     /// Запрос с чужого адреса: без Bearer или с неверным токеном — 403 на legacy и /lan/*;
@@ -1219,23 +1626,40 @@ mod tests {
         );
     }
 
-    /// HTTP-поток пары: с loopback можно спариться и попасть на /lan/sync-bundle без токена,
-    /// как реальный телефон делает через токен (проверяется через `authorized`).
+    /// Local TLS fixture with the same authorization path as an external phone.
     #[test]
-    fn pair_and_sync_bundle_over_http() {
+    fn pair_and_sync_bundle_over_tls() {
         let _g = PAIR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         pair_saves_nothing();
+        let dir = std::env::temp_dir().join(lan::new_token());
+        let (config, cert) = lan::tls_config_at(&dir).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls::pki_types::CertificateDer::from(cert)).unwrap();
+        let client = std::sync::Arc::new(rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        ).with_safe_default_protocol_versions().unwrap()
+            .with_root_certificates(roots).with_no_client_auth());
+        LAN_ON.store(true, std::sync::atomic::Ordering::Release);
         let ask = |req: String| -> String {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let a = l.local_addr().unwrap();
+            let server = config.clone();
             let t = std::thread::spawn(move || {
                 let (c, _) = l.accept().unwrap();
-                let _ = handle(c, IpAddr::from([127, 0, 0, 1]), &|_| {});
+                let tls = rustls::ServerConnection::new(server).unwrap();
+                let conn = Deadline(c, std::time::Instant::now() + Duration::from_secs(5));
+                let mut stream = rustls::StreamOwned::new(tls, conn);
+                dispatch(&mut stream, IpAddr::from([192, 168, 1, 2]), &|_| true).unwrap();
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
             });
-            let mut s = TcpStream::connect(a).unwrap();
+            let socket = TcpStream::connect(a).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let tls = rustls::ClientConnection::new(client.clone(), "localhost".try_into().unwrap()).unwrap();
+            let mut s = rustls::StreamOwned::new(tls, socket);
             s.write_all(req.as_bytes()).unwrap();
             let mut out = String::new();
-            let _ = s.read_to_string(&mut out);
+            s.read_to_string(&mut out).unwrap();
             t.join().unwrap();
             out
         };
@@ -1275,5 +1699,10 @@ mod tests {
             r#"{"url":"https://vimeo.com/2"}"#.len()
         ));
         assert!(add.contains("\"added\":1"), "{add}");
+        revoke_pair().unwrap();
+        assert!(ask(format!("GET /lan/sync-bundle HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"))
+            .starts_with("HTTP/1.1 403"));
+        LAN_ON.store(false, std::sync::atomic::Ordering::Release);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -844,7 +844,7 @@ async fn deezer_metadata(
     if cancel.is_cancelled() {
         return Err(BotError::Cancelled);
     }
-    let request = tokio::task::spawn_blocking(move || {
+    let request = tokio::task::spawn_blocking(crate::net::inherit_proxy(move || {
         let response = crate::http::get(&url)
             .timeout(timeout)
             .connect_timeout(timeout.min(4))
@@ -855,7 +855,7 @@ async fn deezer_metadata(
             .contains(&response.status)
             .then(|| serde_json::from_slice(&response.body).ok())
             .flatten()
-    });
+    }));
     let timeout = Duration::from_secs(timeout);
     let timeout = if let Some(deadline) = deadline {
         timeout.min(deadline.remaining().map_err(BotError::from)?)

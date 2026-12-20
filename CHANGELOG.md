@@ -8,6 +8,10 @@ Versions `1.18` and `1.19` were never shipped as separate releases: everything p
 landed in the anniversary **`2.0.0`**. The full release note for GitHub Releases (and the in-app
 "what's new" window) lives in [docs/RELEASE_2.0.0.md](docs/RELEASE_2.0.0.md).
 
+## [2.3.3] - 2026-12-21
+
+- [RU / EN](docs/RELEASE_2.3.3.md) — HTTPS pairing (scan the QR code again), Android sharing, queue recovery, safer file replacement, BitTorrent resume, subscription history and per-job proxy routing.
+
 ## [2.3.1] - 2026-12-13
 
 ### Русский

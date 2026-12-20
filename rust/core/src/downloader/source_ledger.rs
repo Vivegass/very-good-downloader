@@ -162,7 +162,8 @@ pub(super) fn recording_key(track: &Track) -> Option<String> {
             "spotify" if id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric()) => {
                 return Some(track.key.clone());
             }
-            "apple" | "yandex" | "deezer" | "tidal" | "qobuz" | "netease" | "zvuk" | "soundcloud"
+            "apple" | "yandex" | "deezer" | "tidal" | "qobuz" | "netease" | "zvuk"
+            | "soundcloud"
                 if digits =>
             {
                 return Some(track.key.clone());
@@ -345,7 +346,12 @@ mod tests {
         query(&dir.open("1"), "yandex", &calls, [hit]);
         assert_eq!(calls.get(), 0);
         query(&dir.open("2"), "yandex", &calls, [hit]);
-        query(&dir.open("1"), "youtube", &calls, [CatalogReply::HasResults]);
+        query(
+            &dir.open("1"),
+            "youtube",
+            &calls,
+            [CatalogReply::HasResults],
+        );
         assert_eq!(calls.replace(0), 2);
         query(&dir.open("3"), "yandex", &calls, [empty, hit]);
         assert_eq!(calls.replace(0), 2);
@@ -432,7 +438,12 @@ mod tests {
             let calls = Cell::new(0);
             let failed = Err(DlError::Failed(error.into()));
             let reply = CatalogSearch::reply(&failed);
-            query(&dir.open(id), "ytmusic", &calls, [CatalogReply::Empty, reply]);
+            query(
+                &dir.open(id),
+                "ytmusic",
+                &calls,
+                [CatalogReply::Empty, reply],
+            );
             assert_eq!(calls.replace(0), 2);
             query(&dir.open(id), "ytmusic", &calls, [CatalogReply::HasResults]);
             assert_eq!(calls.get(), 1, "{error}");
@@ -450,7 +461,12 @@ mod tests {
         query(&dir.open("2"), "ytmusic", &calls, [CatalogReply::Empty]);
         calls.set(0);
         dir.open("1").reset_if_forced(effective_force(true, true));
-        query(&dir.open("1"), "ytmusic", &calls, [CatalogReply::HasResults]);
+        query(
+            &dir.open("1"),
+            "ytmusic",
+            &calls,
+            [CatalogReply::HasResults],
+        );
         assert_eq!(calls.get(), 0);
         assert_eq!(
             dir.open("1").skip("yandex", true, None),
@@ -460,8 +476,18 @@ mod tests {
         dir.open("1").reset_if_forced(effective_force(true, false));
         assert_eq!(dir.open("1").skip("yandex", true, None), None);
         assert_eq!(dir.open("1").skip("zvuk", true, Some(2)), None);
-        query(&dir.open("1"), "ytmusic", &calls, [CatalogReply::HasResults]);
-        query(&dir.open("2"), "ytmusic", &calls, [CatalogReply::HasResults]);
+        query(
+            &dir.open("1"),
+            "ytmusic",
+            &calls,
+            [CatalogReply::HasResults],
+        );
+        query(
+            &dir.open("2"),
+            "ytmusic",
+            &calls,
+            [CatalogReply::HasResults],
+        );
         assert_eq!(calls.get(), 1);
         dir.open("1").record_quality("ytmusic", 3);
         assert_eq!(

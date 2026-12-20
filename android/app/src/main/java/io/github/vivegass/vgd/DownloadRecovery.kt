@@ -19,7 +19,7 @@ import androidx.work.WorkerParameters
  *
  * Работник:
  * - поднимает ядро ([Vgd.core] — при смерти процесса очередь восстанавливается из сохранения);
- * - продолжает сохранённые paused-задачи (`resumeAll`);
+ * - продолжает только задачи, прерванные системой;
  * - заново запускает службу переднего плана, если по очереди ещё есть работа.
  *
  * Задача уникальная (`KEEP`), с сетевым constraint и expedited (при нехватке квоты — обычный
@@ -41,14 +41,19 @@ class DownloadRecovery(ctx: Context, params: WorkerParameters) : CoroutineWorker
             // fallback (квота кончилась). Если система не даёт FGS — не страшно: продолжаем без него.
             try {
                 setForeground(getForegroundInfo())
-            } catch (_: Throwable) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: IllegalStateException) {
+                // Foreground service start restricted by the OS.
             }
             val core = Vgd.core()
-            core.resumeAll()
+            core.resumeSystem()
             val active = core.active()
             Vgd.addLog(if (active) T("Восстановление загрузок: очередь продолжена.", "Download recovery: Queue resumed.") else T("Восстановление загрузок: очередь пуста.", "Download recovery: Queue is empty."))
             if (active) DownloadService.start(applicationContext)
             Result.success()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Throwable) {
             Vgd.addLog(T("Ошибка: восстановление загрузок: ${e.text()}", "Error: Download recovery: ${e.text()}"))
             Result.failure()

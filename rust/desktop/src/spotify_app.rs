@@ -433,5 +433,9 @@ mod tests {
         assert_eq!(ini_value(ini, "version").as_deref(), Some("1.1.96"));
         assert_eq!(strip_ansi("\u{1b}[32mok\u{1b}[0m done"), "ok done");
         assert!(EXTENSION_JS.contains("ContextMenu"));
+        assert_eq!(
+            EXTENSION_JS.as_bytes(),
+            include_bytes!("../../../spicetify/vgd.js")
+        );
     }
 }

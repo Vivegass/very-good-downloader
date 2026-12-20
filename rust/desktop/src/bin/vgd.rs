@@ -260,7 +260,10 @@ fn main() -> ExitCode {
             Ok(()) => {
                 let mut s2 = s.clone();
                 s2.yandex_acc = true;
-                s2.save();
+                if let Err(e) = s2.save() {
+                    eprintln!("settings.json: {e}");
+                    return ExitCode::FAILURE;
+                }
                 println!(
                     "{}",
                     tr("Вход в Яндекс Музыку выполнен.", "signed in to yandex music.")
@@ -278,7 +281,10 @@ fn main() -> ExitCode {
         return match vgd::spotify_app::install(true, &|m| println!("{m}")) {
             Ok(()) => {
                 s2.spotify_app = true;
-                s2.save();
+                if let Err(e) = s2.save() {
+                    eprintln!("settings.json: {e}");
+                    return ExitCode::FAILURE;
+                }
                 if let Ok(gui) =
                     std::env::current_exe().map(|e| e.with_file_name("Very Good Downloader.exe"))
                 {
@@ -469,6 +475,7 @@ fn main() -> ExitCode {
     for url in &a.urls {
         println!("\n▶ {url}");
         let mut dl = Downloader::new(s.clone(), show.clone(), log.clone());
+        dl.set_subscription_run(false);
         dl.limit = a.limit;
         if let Some(sec) = &a.section {
             let (f, t) = sec.split_once('-').unwrap_or((sec.as_str(), ""));
@@ -633,6 +640,7 @@ fn sync(s: &mut Settings) -> ExitCode {
             }
         );
         let mut dl = Downloader::new(s.clone(), show.clone(), log.clone());
+        dl.set_subscription_run(true);
         dl.opts.audio_only = sub.audio_only;
         dl.opts.max_age_days = sub.max_age_days;
         dl.opts.seed_only = !sub.seeded;
@@ -650,7 +658,10 @@ fn sync(s: &mut Settings) -> ExitCode {
             }
         }
     }
-    s.save();
+    if let Err(e) = s.save() {
+        eprintln!("settings.json: {e}");
+        return ExitCode::FAILURE;
+    }
     if failed > 0 {
         ExitCode::FAILURE
     } else {

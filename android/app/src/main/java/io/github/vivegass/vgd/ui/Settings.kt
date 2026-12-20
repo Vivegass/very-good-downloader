@@ -535,7 +535,7 @@ fun SettingsContent(
                     nav(
                         T("Компьютер по сети", "PC bridge"),
                         value = when {
-                            o.optString("lan_pc_url").isNotBlank() && o.optString("lan_paired_token").isNotEmpty() ->
+                            io.github.vivegass.vgd.Lan.paired(o) ->
                                 o.optString("lan_device_name").ifBlank { T("пк", "PC") }
                             else -> T("Подключить", "Connect")
                         },
@@ -1440,7 +1440,7 @@ private fun LanSheet(
                     KitTextField(base, { base = it }, T("Адрес пк (192.168.1.5:38517)", "PC address (192.168.1.5:38517)"), singleLine = true)
                     KitTextField(code, { code = it }, T("Одноразовый код с пк", "One-time PC code"), singleLine = true)
                     Text(
-                        T("Ручной ввод — вместо камеры: адрес и код те же, что в QR.", "Manual entry — instead of the camera: Use the PC address and pairing code, as shown in the QR code."),
+                        T("На ПК нажмите «копировать код» и вставьте ссылку целиком.", "On the PC, select «copy code» and paste the full link."),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -1509,16 +1509,25 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
         onPauseOrDispose { }
     }
     val cookies = LoginActivity.cookiesFile(ctx)
+    val settingsWrites = remember { kotlinx.coroutines.sync.Mutex() }
     fun saveNow(change: (JSONObject) -> Unit) {
         val o = json ?: return
         change(o)
-        scope.launch(Dispatchers.IO) {
+        val snapshot = o.toString()
+        scope.launch {
+            settingsWrites.lock()
             try {
-                saveSettingsJson(o.toString())
-                Vgd.coreOrNull()?.reloadSettings()
-                readiness = runCatching { io.github.vivegass.vgd.core.sourcesReadiness() }.getOrNull()
+                withContext(Dispatchers.IO) {
+                    saveSettingsJson(snapshot)
+                    Vgd.coreOrNull()?.reloadSettings()
+                    readiness = io.github.vivegass.vgd.core.sourcesReadiness()
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 Vgd.addLog(T("Ошибка: настройки: ", "Error: settings: ") + e.text())
+            } finally {
+                settingsWrites.unlock()
             }
         }
     }
@@ -1595,10 +1604,9 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
     }
     // QR с пк (или ручной ввод): pair → тут же sync-bundle → применить настройки и файлы,
     // затем мгновенно перечитать ядро в Compose state и показать результат тостом.
-    fun lanPairNow(base: String, code: String) {
-        if (base.isBlank() || code.isBlank()) return
+    fun pairQr(qr: io.github.vivegass.vgd.Lan.Qr) {
         scope.launch(Dispatchers.IO) {
-            io.github.vivegass.vgd.Lan.pairAndSync(ctx, base, code)
+            io.github.vivegass.vgd.Lan.pairAndSyncCancellable(ctx, qr, qr.deviceName)
                 .onSuccess { out ->
                     refreshSettingsFromCore()
                     val msg = T("Подключено к ${out.deviceName} · синхронизировано аккаунтов: ${out.accountFiles}", "Connected to ${out.deviceName} · accounts synced: ${out.accountFiles}")
@@ -1614,11 +1622,23 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
                 }
         }
     }
+    fun lanPairNow(base: String, code: String) {
+        val qr = io.github.vivegass.vgd.Lan.parseQr(code)
+        val address = base.trim().removePrefix("https://").removeSuffix("/")
+        val ip = qr?.ips?.firstOrNull { "$it:${qr.port}" == address }
+        if (qr == null || ip == null) {
+            scope.launch {
+                showLanToast(T("Проверьте адрес и скопируйте новый код с ПК.", "Check the address and copy a new code from your PC."))
+            }
+            return
+        }
+        pairQr(qr.copy(ips = listOf(ip)))
+    }
     val lanScan = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         val text = r.data?.getStringExtra(io.github.vivegass.vgd.ScanActivity.RESULT_QR) ?: return@rememberLauncherForActivityResult
         val qr = io.github.vivegass.vgd.Lan.parseQr(text)
         if (qr != null) {
-            lanPairNow(qr.baseUrl, qr.oneTimeCode)
+            pairQr(qr)
         } else {
             // Ручной ввод из окна камеры: {"manual_base":…,"manual_code":…}
             runCatching { JSONObject(text) }.getOrNull()?.let { m ->
@@ -1754,6 +1774,7 @@ internal fun SettingsScreen(nav: @Composable () -> Unit, style: String, colors: 
         override fun lanUnpair() = saveNow {
             it.put("lan_pc_url", "")
             it.put("lan_paired_token", "")
+            it.put("lan_cert_pin", "")
         }
 
         override fun lanSync() {

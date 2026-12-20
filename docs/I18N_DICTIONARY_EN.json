@@ -1,4 +1,99 @@
 {
+  "music.subscription.no_new_tracks": {
+    "ru": "Новых треков нет.",
+    "en": "no new tracks.",
+    "where": "music_dl.rs"
+  },
+  "lan.verify.title": {
+    "ru": "Подключить ПК?",
+    "en": "Connect a PC?",
+    "where": "MainActivity.kt"
+  },
+  "lan.verify.warning": {
+    "ru": "Сопряжение заменит текущий ПК и импортирует настройки и аккаунты. Для подтверждения отсканируйте QR-код с экрана своего ПК.",
+    "en": "Pairing will replace your current PC and import settings and accounts. To confirm, scan the QR code on your own PC.",
+    "where": "MainActivity.kt"
+  },
+  "lan.verify.scan": {
+    "ru": "Сверить QR-код",
+    "en": "Verify QR code",
+    "where": "MainActivity.kt"
+  },
+  "lan.verify.mismatch": {
+    "ru": "QR-код не совпадает. Сопряжение отменено.",
+    "en": "QR code mismatch. Pairing cancelled.",
+    "where": "MainActivity.kt"
+  },
+  "lan.add.unsupported": {
+    "ru": "На ПК можно отправить только ссылки HTTP и HTTPS.",
+    "en": "Only HTTP and HTTPS links can be sent to the PC.",
+    "where": "Lan.kt"
+  },
+  "lan.add.unconfirmed": {
+    "ru": "ПК не подтвердил добавление. Проверьте очередь на ПК.",
+    "en": "No confirmation received. Check the PC queue.",
+    "where": "Lan.kt"
+  },
+  "lan.add.local": {
+    "ru": "Скачать на телефоне",
+    "en": "Download on phone",
+    "where": "ShareActivity.kt"
+  },
+  "lan.revoke": {
+    "ru": "отозвать доступ",
+    "en": "revoke access",
+    "where": "settings_ui.rs"
+  },
+  "lan.persist": {
+    "ru": "не удалось сохранить пару",
+    "en": "could not save pairing",
+    "where": "ipc.rs"
+  },
+  "lan.persist.android": {
+    "ru": "Не удалось сохранить сопряжение.",
+    "en": "Could not save pairing.",
+    "where": "Lan.kt"
+  },
+  "lan.rescan": {
+    "ru": "повторно отсканируйте QR-код",
+    "en": "Rescan the QR code",
+    "where": "Lan.kt"
+  },
+  "lan.certificate": {
+    "ru": "Не удалось проверить сертификат ПК. Повторно отсканируйте QR-код.",
+    "en": "Could not verify the PC certificate. Rescan the QR code.",
+    "where": "Lan.kt"
+  },
+  "lan.update": {
+    "ru": "Обновите приложение на ПК и отсканируйте новый QR-код.",
+    "en": "Update the desktop app and scan a new QR code.",
+    "where": "MainActivity.kt"
+  },
+  "lan.manual.copy": {
+    "ru": "На ПК нажмите «копировать код» и вставьте ссылку целиком.",
+    "en": "On the PC, select «copy code» and paste the full link.",
+    "where": "Settings.kt"
+  },
+  "lan.manual.check": {
+    "ru": "Проверьте адрес и скопируйте новый код с ПК.",
+    "en": "Check the address and copy a new code from your PC.",
+    "where": "Settings.kt"
+  },
+  "settings.persistence_error": {
+    "ru": "ошибка сохранения настроек: {e}",
+    "en": "could not save settings: {e}",
+    "where": "vgd-gui.rs"
+  },
+  "media.output_missing": {
+    "ru": "нет готового файла: {}",
+    "en": "missing output file: {}",
+    "where": "downloader.rs"
+  },
+  "media.output_invalid": {
+    "ru": "неверный результат ffmpeg",
+    "en": "invalid ffmpeg output",
+    "where": "downloader.rs"
+  },
   "theme.section.audio_file": {
     "ru": "аудиофайл",
     "en": "audio file",
@@ -4395,13 +4490,13 @@
     "where": "App.kt"
   },
   "android.ui.update.dialog.text": {
-    "ru": "Телефон сейчас в лимитной сети — мобильный интернет или точка доступа. Чтобы не потратить мобильный трафик, скачивание можно отложить до Wi-Fi.",
-    "en": "You're on a metered network — mobile data or a hotspot. To save mobile data, wait for Wi-Fi.",
+    "ru": "Сеть лимитная. Чтобы сэкономить трафик, подключитесь к Wi-Fi и снова запустите скачивание вручную.",
+    "en": "This network is metered. To save data, connect to Wi-Fi and start the download again manually.",
     "where": "App.kt"
   },
   "android.ui.update.wifi": {
-    "ru": "Дождаться Wi-Fi",
-    "en": "Wait for Wi-Fi",
+    "ru": "Не сейчас",
+    "en": "Not now",
     "where": "App.kt"
   },
   "android.ui.update.now": {
@@ -5894,9 +5989,14 @@
     "en": "Code $status",
     "where": "Updater.kt"
   },
-  "android.updater.error.key_mismatch": {
-    "ru": "Не установилось: APK подписан другим ключом — удалите старую версию и поставьте новую вручную",
-    "en": "Installation failed: APK signed with a different key — uninstall the old version and install the new one manually",
+  "android.updater.error.conflict": {
+    "ru": "Конфликт с установленным приложением: $msg. При удалении можно потерять настройки, аккаунты и очередь.",
+    "en": "Conflict with an installed app: $msg. Uninstalling may erase settings, accounts and the queue.",
+    "where": "Updater.kt"
+  },
+  "android.updater.error.incompatible": {
+    "ru": "APK несовместим с устройством: $msg",
+    "en": "APK incompatible with this device: $msg",
     "where": "Updater.kt"
   },
   "android.updater.error.install_msg": {

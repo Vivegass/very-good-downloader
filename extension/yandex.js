@@ -6,6 +6,26 @@
   const MENU = 'button[aria-label="Контекстное меню"], button[aria-label="Context menu"]';
   const TRACK_LINK = "a[href*='trackId='], a[href*='/track/']";
 
+  // Yandex handles pointer-generated clicks before they reach buttons in some layouts.
+  // Capture only our own buttons here; native keyboard activation still produces a click.
+  const buttonActions = new WeakMap();
+  function yandexButton(cls, title, action) {
+    const button = VGD.button(cls, title, action);
+    buttonActions.set(button, action);
+    return button;
+  }
+
+  document.addEventListener("click", (event) => {
+    for (const node of event.composedPath()) {
+      const action = buttonActions.get(node);
+      if (!action) continue;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      action(node);
+      return;
+    }
+  }, true);
+
   const clean = (href) => {
     try {
       const u = new URL(href, location.origin);
@@ -28,7 +48,7 @@
 
   /** Кнопка в стиле соседней кнопки сайта (копируем её классы и размер значка). */
   function like(ref, cls, title, onClick) {
-    const b = VGD.button(cls, title, onClick);
+    const b = yandexButton(cls, title, onClick);
     b.className = `${ref.className} vgd-icon vgd-ym ${cls}`;
     const svg = ref.querySelector("svg");
     const size = svg ? parseFloat(getComputedStyle(svg).width) || 24 : 24;
@@ -89,7 +109,7 @@
     const need = pageKind() && !ok;
     if (need && !f) {
       const kind = pageKind();
-      f = VGD.button("vgd-floating-icon", VGD.t("Скачать в Very Good Downloader", "Download with Very Good Downloader"), (btn) => VGD.sendUrl(clean(location.href), btn, kind || VGD.t("ссылка", "link")));
+      f = yandexButton("vgd-floating-icon", VGD.t("Скачать в Very Good Downloader", "Download with Very Good Downloader"), (btn) => VGD.sendUrl(clean(location.href), btn, kind || VGD.t("ссылка", "link")));
       f.id = "vgd-ym-float";
       document.body.appendChild(f);
     } else if (!need && f) {

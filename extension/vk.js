@@ -80,7 +80,7 @@
     return document;
   }
 
-  function collect(scope) {
+  function collect(scope, keepRepeats = false) {
     const out = [];
     const seen = new Set();
     const rows = topRows(scope);
@@ -88,7 +88,7 @@
       const t = rowTrack(el);
       if (!t) return;
       const k = (t.id || t.artist + "|" + t.title).toLowerCase();
-      if (!seen.has(k)) {
+      if (keepRepeats || !seen.has(k)) {
         seen.add(k);
         out.push(t);
       }
@@ -118,8 +118,8 @@
       const rows = topRows(scope);
       if (rows.length) rows[rows.length - 1].scrollIntoView({ block: "end" });
       await new Promise((r) => setTimeout(r, 700));
-      const n = collect(scope).length;
-      VGD.toast(`собираю треки: ${n}…`, "wait");
+      const n = topRows(scope).length;
+      VGD.toast(VGD.t(`собираю треки: ${n}…`, `collecting tracks: ${n}…`), "wait");
       stable = n === last ? stable + 1 : 0;
       last = n;
     }
@@ -170,13 +170,40 @@
     });
     const n = out.filter((t) => t.url).length;
     if (n < out.length) console.info(`[Very Good Downloader] VK: ссылки на звук для ${n} из ${out.length}, остальные программа найдёт сама`);
-    VGD.sendTracks(name, "VK", out, btn, { ...diag, resolve: d2, withUrl: n, total: out.length, page: location.pathname + location.search });
+    VGD.sendTracks(name, "VK", out, btn, { ...diag, resolve: d2, withUrl: n, total: out.length, page: location.pathname + location.search }, { target: "vgd" });
   }
 
-  async function downloadPlaylist(btn, head) {
+  function sendMetadata(name, tracks, btn, reportedTotal) {
+    const items = tracks.map(({ id, title, artist, duration }) => ({
+      id: /^-?\d+[_:]\d+$/.test(id) ? id.replace("_", ":") : undefined,
+      title, artist, duration,
+    }));
+    // The visible VK rows cannot prove playlist dates, reactions or total size.
+    VGD.sendTracks(name, "VK", items, btn, undefined, { target: "player", reportedTotal, observedAt: new Date().toISOString() });
+  }
+
+  async function downloadPlaylist(btn, head, target) {
+    if (target === "player") {
+      const scope = listScope(head);
+      if (scope === document || scope === document.body || !topRows(scope).length)
+        return VGD.toast(VGD.t("открой плейлист с треками", "open a playlist with tracks"), "err");
+      const name = playlistName(head);
+      const y = window.scrollY;
+      btn.classList.add("vgd-busy");
+      try {
+        await loadAll(scope);
+      } finally {
+        btn.classList.remove("vgd-busy");
+        window.scrollTo(0, y);
+      }
+      if (!scope.isConnected || !head.isConnected || name !== playlistName(head)) return;
+      const tracks = collect(scope, true);
+      if (!tracks.length) return VGD.toast(VGD.t("не нашёл треков на странице", "no tracks found on the page"), "err");
+      return sendMetadata(name, tracks, btn);
+    }
     // Сначала весь плейлист через API VK (все треки сразу, с ссылками на звук).
     btn.classList.add("vgd-busy");
-    VGD.toast("получаю плейлист из VK…", "wait");
+    VGD.toast(VGD.t("получаю плейлист из VK…", "getting playlist from VK…"), "wait");
     const req = Math.random().toString(36).slice(2);
     head.setAttribute("data-vgd-req", req);
     const r = await ask("vk-playlist", "vk-playlist-done", { req }, 60000);
@@ -194,7 +221,7 @@
     window.scrollTo(0, y);
     btn.classList.remove("vgd-busy");
     const tracks = collect(scope);
-    if (!tracks.length) return VGD.toast("не нашёл треков на странице", "err");
+    if (!tracks.length) return VGD.toast(VGD.t("не нашёл треков на странице", "no tracks found on the page"), "err");
     sendVk(playlistName(head), tracks, btn, diag);
   }
 
@@ -263,9 +290,11 @@
     if (b && group && b.parentElement === group) return;
     if (b && !group) return;
     if (!b) {
-      b = vkButton("vgd-vk-row", VGD.t("Скачать трек в Very Good Downloader", "Download track with Very Good Downloader"), (btn) => {
+      b = vkButton("vgd-vk-row", VGD.t("Передать трек в Player или VGD", "Send track to Player or VGD"), (btn) => {
         const t = rowTrack(row);
-        if (t) sendVk(t.title, [t], btn, { row: row.dataset.vgdAudio ? "react" : row.getAttribute("data-audio") ? "data-audio" : "text" });
+        if (t) VGD.chooseTarget(btn, target => target === "player"
+          ? sendMetadata(t.title, [t], btn, 1)
+          : sendVk(t.title, [t], btn, { row: row.dataset.vgdAudio ? "react" : row.getAttribute("data-audio") ? "data-audio" : "text" }));
         else VGD.toast(VGD.t("не понял, что это за трек", "couldn't identify the track"), "err");
       });
     }
@@ -294,7 +323,7 @@
       });
       m.appendChild(it);
     };
-    item(VGD.t("Скачать плейлист", "Download playlist"), () => downloadPlaylist(btn, head));
+    item(VGD.t("Передать плейлист", "Send playlist"), () => VGD.chooseTarget(btn, target => downloadPlaylist(btn, head, target)));
     item(VGD.t("Скачать обложку", "Download cover"), () => {
       const root = head.closest('[class*="AudioListHeader"], [class*="AudioListBoxHeader"], [class*="AudioListModalHeader"], [data-testid*="Header"]') || head.parentElement;
       const img = root && [...root.querySelectorAll("img")].sort((x, y) => y.naturalWidth - x.naturalWidth)[0];
@@ -334,7 +363,7 @@
     const row = headRow(head);
     const siblings = [...row.querySelectorAll(":scope > button, :scope > [role='button'], :scope > a")];
     const ref = siblings[siblings.length - 1];
-    const b = vkButton("vgd-vk-head vgd-vk-hb", VGD.t("Скачать в Very Good Downloader", "Download with Very Good Downloader"), (btn) => headMenu(btn, head));
+    const b = vkButton("vgd-vk-head vgd-vk-hb", VGD.t("Передать в Player или VGD", "Send to Player or VGD"), (btn) => headMenu(btn, head));
     if (ref) {
       // Та же белая круглая кнопка, что и соседние: берём их классы, внутри — наша стрелка.
       b.className = `${ref.className} vgd-vk-hb vgd-vk-native`;

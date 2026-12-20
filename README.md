@@ -79,15 +79,22 @@ NetEase audio takes part in lossless searches when you set your own `MUSIC_U` co
 
 ## PC ↔ Android Sync (Phone Bridge)
 
-Enable **Phone Bridge** in desktop settings and scan the QR code with your phone's default camera.
-- All settings, tokens, and cookies are transferred with `AES-256-GCM` encryption using a one-time code.
-- Adds a **"Send to PC"** option to the Android Share menu — links go straight into your desktop queue (or download locally if the PC is offline).
+Enable **Phone Bridge** in desktop settings and scan the QR code from VGD settings on your phone. If you open a pairing link through another app, confirm the import and scan the QR on your PC again to verify it.
+- Update both devices and scan a fresh QR code to replace a legacy HTTP pairing. For manual pairing, use **copy code** on the PC and paste the full link alongside an address shown on that PC.
+- The phone tries the advertised addresses in order over HTTPS and checks the PC certificate fingerprint from the QR before sending the one-time code. Pairing again revokes the previous phone. The sync bundle additionally uses AES-256-GCM.
+- **Send to PC** accepts HTTP and HTTPS links. If the PC does not confirm the addition, check its queue before choosing a local download. Magnet links and text searches stay on the phone.
 
 ---
 
 ## Browser Extension & Spicetify
 
 Adds a native download button directly to YouTube, Spotify, VK, TikTok, SoundCloud, Yandex Music, and other platforms. For desktop Spotify, one-click Spicetify integration is built in.
+
+Playlist submissions stay in extension storage until the desktop confirms the same request ID. Update the desktop app before the extension. The desktop remembers the last 4,096 receipts during the current session.
+
+### File recovery
+
+Conversions prepare a temporary file before replacing the source. If a separate target already exists, the conversion reports a conflict and leaves the source in place. Settings are written via a temporary file; `settings.bak` holds the previous valid version. If neither copy is readable, preserve both files and restore a valid `settings.json` before saving again.
 
 ---
 

@@ -431,10 +431,10 @@ fn strip_track_number(title: &str) -> String {
     }
     // После номера — пробелы и разделитель «-» или «.»: «01. Song», «01 - Song», «01-Song».
     let sep = t[i..].trim_start_matches(' ');
-    if !sep.starts_with(['-', '.', '\u{2013}']) {
+    let Some(rest) = sep.strip_prefix(['-', '.', '\u{2013}']) else {
         return t.to_string();
-    }
-    let rest = sep[1..].trim();
+    };
+    let rest = rest.trim();
     if rest.is_empty() {
         t.to_string()
     } else {
@@ -721,16 +721,19 @@ pub fn item_list(item: &IaItem) -> Result<crate::music::MusicList, String> {
 /// Скачать FLAC/WAV-файл раздачи и проверить магию формата (по расширению адресата:
 /// у .wav это «RIFF», у остальных — «fLaC»).
 pub fn download(url: &str, dst: &Path) -> Result<(), String> {
+    let expect_wav = dst.to_string_lossy().to_ascii_lowercase().ends_with(".wav");
     let status = crate::http::get(url)
         .ua(UA)
         .timeout(1800)
         .retries(2)
-        .download(dst)?;
+        .download_checked(dst, |part| check_magic(part, expect_wav))?;
     if status != 200 {
-        let _ = std::fs::remove_file(dst);
         return Err(tr_format!("Internet Archive: файл отдал код {status}", "Internet Archive: file request returned {status}"));
     }
-    let expect_wav = dst.to_string_lossy().to_ascii_lowercase().ends_with(".wav");
+    Ok(())
+}
+
+fn check_magic(dst: &Path, expect_wav: bool) -> Result<(), String> {
     let magic: &[u8; 4] = if expect_wav { b"RIFF" } else { b"fLaC" };
     let mut head = [0u8; 4];
     let n = std::fs::File::open(dst)
@@ -739,7 +742,6 @@ pub fn download(url: &str, dst: &Path) -> Result<(), String> {
     if n >= 4 && &head[..4] == magic {
         Ok(())
     } else {
-        let _ = std::fs::remove_file(dst);
         Err(tr_format!("Internet Archive: файл не похож на {}", "Internet Archive: file doesn't look like {}",
             if expect_wav { "WAV" } else { "FLAC" }
         ))
@@ -750,6 +752,14 @@ pub fn download(url: &str, dst: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn track_number_utf8() {
+        for title in ["01 – Песня", "01-Песня", "01. Песня", "Песня"] {
+            assert_eq!(strip_track_number(title), "Песня");
+        }
+        assert_eq!(strip_track_number("01 –"), "01 –");
+    }
 
     /// Реальный образец ответа metadata (фрагмент lp_journey-thru-an-electric-tube_mike-mainieri):
     /// оригиналы 24bit Flac с длиной в секундах и производные MP3.

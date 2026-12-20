@@ -123,11 +123,9 @@ object Updater {
         startDownload(app, info)
     }
 
-    /** «Дождаться Wi-Fi»: не качаем и помечаем версию отложенной — в нелимитной сети скачается как обычно. */
-    fun deferForWifi(ctx: Context, info: UpdateInfo) {
+    /** Повторное скачивание запускается вручную. */
+    fun dismissMeteredPrompt() {
         _meteredAsk.value = null
-        val app = ctx.applicationContext
-        prefs(app).edit().putString("deferred_version", info.version).apply()
         _state.value = State.Idle
     }
 
@@ -251,9 +249,16 @@ object Updater {
                 val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: T("код $status", "Code $status")
                 val info = (_state.value as? State.Installing)?.info
                 _state.value = State.Error(
-                    if (status == PackageInstaller.STATUS_FAILURE_CONFLICT || status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE)
-                        T("Не установилось: APK подписан другим ключом — удалите старую версию и поставьте новую вручную", "Installation failed: APK signed with a different key — uninstall the old version and install the new one manually")
-                    else T("Не установилось: $msg", "Installation failed: $msg"),
+                    when (status) {
+                        PackageInstaller.STATUS_FAILURE_CONFLICT -> T(
+                            "Конфликт с установленным приложением: $msg. При удалении можно потерять настройки, аккаунты и очередь.",
+                            "Conflict with an installed app: $msg. Uninstalling may erase settings, accounts and the queue."
+                        )
+                        PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> T(
+                            "APK несовместим с устройством: $msg", "APK incompatible with this device: $msg"
+                        )
+                        else -> T("Не установилось: $msg", "Installation failed: $msg")
+                    },
                     info,
                 )
                 Vgd.addLog(T("Ошибка: установка обновления: $msg", "Error: Update installation: $msg"))

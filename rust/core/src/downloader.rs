@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::appinfo::{command, data_dir, tool, vtuple};
 use crate::media::{fmt_bytes, fmt_eta, probe};
-use crate::net::{current_proxy, is_network_error, is_proxy_error};
+use crate::net::{is_network_error, is_proxy_error};
 use crate::settings::{edit_name, JobOpts, Settings};
 use crate::sort::Sorter;
 use crate::i18n::tr;
@@ -28,6 +28,8 @@ use crate::tr_format;
 
 mod mix;
 mod music_dl;
+pub(crate) mod staged;
+pub mod track_result;
 pub mod preview;
 
 pub const MIN_FREE_GB: f64 = 15.0;
@@ -96,8 +98,12 @@ pub struct CancelHandle {
 }
 
 impl CancelHandle {
-    pub fn cancel(&self) {
+    pub(crate) fn request_cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancel(&self) {
+        self.request_cancel();
         for agent in std::mem::take(&mut *self.http.lock().unwrap()) {
             if let Some(agent) = agent.upgrade() {
                 agent.as_ref().clone().shutdown();
@@ -255,7 +261,15 @@ struct Run {
     errors: Vec<String>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct PlayerSources {
+    pub telegram: bool,
+    pub soulseek: bool,
+    pub trackers: bool,
+}
+
 pub struct Downloader {
+    player_sources: Option<PlayerSources>,
     s: Settings,
     on_progress: ProgressFn,
     log: LogFn,
@@ -271,15 +285,42 @@ pub struct Downloader {
     pub limit: Option<usize>,
     /// фрагмент, только звук, подписка
     pub opts: JobOpts,
+    pub(crate) queued_subscription: Option<bool>,
     /// ссылка TikTok — предпочитаем H.264 (HEVC многие программы не открывают)
     tiktok: bool,
     /// ссылка, которую просили скачать (для «_откуда скачано.txt»)
     asked: String,
 }
 
+// A cascade can resolve a different service from the original playlist.
+// Route --load-info-json by that service, not by the temporary CDN URL.
+fn media_page(info: &Value) -> Option<&str> {
+    ["webpage_url", "original_url"]
+        .iter()
+        .filter_map(|key| info.get(*key)?.as_str())
+        .find(|url| url.starts_with("https://") || url.starts_with("http://"))
+}
+
 impl Downloader {
+    pub fn set_player_sources(&mut self, sources: PlayerSources) {
+        #[cfg(feature="p2p")]
+        crate::p2p::block_on(crate::p2p::restrict_player(sources.soulseek, sources.trackers));
+        self.player_sources = Some(sources);
+    }
+
+    fn source_allowed(&self, source:&str)->bool {
+        let Some(policy)=self.player_sources else {return true};
+        match source {
+            "telegram"=>policy.telegram,
+            "soulseek"=>policy.soulseek,
+            "trackers"=>policy.trackers,
+            _=>true,
+        }
+    }
+
     pub fn new(settings: Settings, on_progress: ProgressFn, log: LogFn) -> Self {
         Self {
+            player_sources: None,
             s: settings,
             on_progress,
             log,
@@ -291,6 +332,7 @@ impl Downloader {
             cookies_broken: false,
             limit: None,
             opts: JobOpts::default(),
+            queued_subscription: None,
             tiktok: false,
             asked: String::new(),
         }
@@ -320,11 +362,16 @@ impl Downloader {
         PathBuf::from(&self.s.out_dir)
     }
 
-    /// Это фоновая проверка подписки (`seed_only`, «vgd sync», GUI-подписки):
-    /// ссылка задачи совпадает с подпиской из настроек. Старое в подписках
-    /// не перекачивается — даже если пользователь удалил файлы с диска.
+    /// Явный тип запуска для CLI: ручная загрузка или проверка подписки.
+    pub fn set_subscription_run(&mut self, subscription: bool) {
+        self.queued_subscription = Some(subscription);
+    }
+
+    /// Сравнение URL — только для старых вызовов без явного типа запуска.
     fn subscription_run(&self) -> bool {
-        self.s.subscriptions.iter().any(|sub| sub.url == self.asked)
+        self.opts.seed_only || self.queued_subscription.unwrap_or_else(|| {
+            self.s.subscriptions.iter().any(|sub| sub.url == self.asked)
+        })
     }
 
     /// Решение по архиву для одного видео: `true` — качаем, `false` — «уже скачано».
@@ -624,6 +671,16 @@ impl Downloader {
 
     /// Возвращает список итоговых файлов (оригиналы и копии для монтажа).
     pub fn run(&mut self, url: &str) -> R<Vec<String>> {
+        crate::net::with_job_proxy(
+            self.opts.proxy_mode.unwrap_or(self.s.proxy_mode),
+            self.s.effective_proxy_hosts(),
+            &self.s.p2p_socks.clone(),
+            || self.run_with_route(url),
+        )
+    }
+
+    fn run_with_route(&mut self, url: &str) -> R<Vec<String>> {
+        self.check_cancel()?;
         self.p = Progress {
             stage: "info".into(),
             title: url.into(),
@@ -638,13 +695,9 @@ impl Downloader {
         std::fs::create_dir_all(self.out())
             .map_err(|e| DlError::Failed(tr_format!("Не удалось создать папку: {e}", "couldn't create folder: {e}")))?;
         check_disk(&self.s.out_dir)?;
+        self.asked = url.to_string();
         self.wait_proxy()?;
         self.tiktok = url.contains("tiktok.com");
-        self.asked = url.to_string();
-        // Процессная политика прокси (net.rs): per-job режим из JobOpts, иначе из настроек.
-        let mode = self.opts.proxy_mode.unwrap_or(self.s.proxy_mode);
-        crate::net::set_proxy_policy(mode, self.s.effective_proxy_hosts());
-        crate::net::set_configured_proxy(&self.s.p2p_socks);
         // Своя папка музыки на эту задачу (карточка «параметры»): общие настройки не меняются.
         if let Some(dir) = self.opts.music_out_dir.clone() {
             self.s.music_out_dir = dir;
@@ -890,14 +943,29 @@ impl Downloader {
         }
     }
 
+    fn uses_proxy(&self, url: &str) -> bool {
+        crate::net::should_use_proxy(
+            &self.opts.proxy_mode.unwrap_or(self.s.proxy_mode),
+            &self.s.effective_proxy_hosts(),
+            url,
+        )
+    }
+
+    fn job_proxy(&self) -> Option<crate::net::Proxy> {
+        if !self.uses_proxy(&self.asked) {
+            return None;
+        }
+        crate::net::proxy_endpoint(&self.s)
+    }
+
     /// Прокси указан, но не отвечает.
     fn proxy_down(&self) -> bool {
-        current_proxy().is_some_and(|p| !p.alive())
+        self.job_proxy().is_some_and(|p| !p.alive())
     }
 
     /// Если прокси/VPN не отвечает — понятное сообщение и пауза до его возвращения (с отменой).
     fn wait_proxy(&mut self) -> R<()> {
-        let Some(proxy) = current_proxy() else {
+        let Some(proxy) = self.job_proxy() else {
             return Ok(());
         };
         if proxy.alive() {
@@ -915,7 +983,7 @@ impl Downloader {
         self.emit();
         loop {
             self.sleep(Duration::from_secs(3))?;
-            if current_proxy().map_or(true, |p| p.alive()) {
+            if self.job_proxy().map_or(true, |p| p.alive()) {
                 break;
             }
         }
@@ -1263,7 +1331,7 @@ impl Downloader {
         self.emit();
         let mut final_path: Option<String> = None;
         let mut finished = 0;
-        let r = self.ytdlp(&args, |me, line| {
+        let r = self.ytdlp(&args, media_page(info), |me, line| {
             if let Some(rest) = line.strip_prefix("VGDF|") {
                 final_path = Some(rest.trim().to_string());
             } else if let Some(rest) = line.strip_prefix("VGDP|") {
@@ -1340,6 +1408,13 @@ impl Downloader {
 
     /// Сразу после скачивания: пересчёт fps, субтитры, копия для монтажа.
     fn finish_video(&mut self, info: &Value, json_path: &Path, path: &Path) -> R<()> {
+        let validate = |p: &Path| -> R<()> {
+            if !std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                return fail(tr_format!("нет готового файла: {}", "missing output file: {}", p.display()));
+            }
+            Ok(())
+        };
+        validate(path)?;
         let desc = describe(info);
         self.log(if desc.is_empty() {
             tr_format!("Скачано: {}", "downloaded: {}", path.display())
@@ -1361,11 +1436,6 @@ impl Downloader {
         if replace {
             let ext = if edit == "prores" { "mov" } else { "mp4" };
             let new = path.with_extension(ext);
-            let tmp = if new == path {
-                path.with_extension(format!("vgdtmp.{ext}"))
-            } else {
-                new.clone()
-            };
             let label = if too_fast {
                 format!("{} -> {} fps", edit_name(&edit), self.s.max_fps)
             } else {
@@ -1376,16 +1446,10 @@ impl Downloader {
                 info,
                 &edit,
                 too_fast.then_some(self.s.max_fps),
-                Some(tmp.clone()),
+                Some(new),
                 &label,
             ) {
-                Ok(_) => {
-                    let _ = std::fs::remove_file(&path);
-                    if tmp != new {
-                        let _ = std::fs::rename(&tmp, &new);
-                    }
-                    path = new;
-                }
+                Ok(published) => path = published,
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => {
                     self.errors += 1;
@@ -1402,26 +1466,17 @@ impl Downloader {
             let new = path.with_extension("mp4");
             // Pinterest, VK и др. отдают сразу MP4: ffmpeg не может писать в свой же входной файл —
             // сначала во временный, потом подменяем.
-            let tmp = if new == path {
-                path.with_extension("vgdfps.mp4")
-            } else {
-                new.clone()
-            };
             let label = format!("{} -> {} fps", trim_float(fps), self.s.max_fps);
             match self.make_edit_copy(
                 &path,
                 info,
                 "h264",
                 Some(self.s.max_fps),
-                Some(tmp.clone()),
+                Some(new),
                 &label,
             ) {
-                Ok(_) => {
-                    let _ = std::fs::remove_file(&path);
-                    if tmp != new {
-                        let _ = std::fs::rename(&tmp, &new);
-                    }
-                    path = new;
+                Ok(published) => {
+                    path = published;
                     if edit == "h264" {
                         edit = "none".into();
                     }
@@ -1434,6 +1489,7 @@ impl Downloader {
                 }
             }
         }
+        validate(&path)?;
         self.results.push(path.to_string_lossy().into_owned());
         self.note_video_source(info, &path);
         if self.s.subs {
@@ -1525,7 +1581,7 @@ impl Downloader {
         if self.use_cookies {
             args.extend(self.cookie_args());
         }
-        let r = self.ytdlp(&args, |_, _| {})?;
+        let r = self.ytdlp(&args, media_page(info), |_, _| {})?;
         for e in &r.errors {
             if e.contains("429") {
                 self.log(tr("Субтитры: YouTube временно ограничил запросы (429), видео сохранено.", "subtitles: YouTube temporarily rate-limited requests (429), video saved."));
@@ -1598,6 +1654,7 @@ impl Downloader {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let replace = dst.is_some();
         let (dst, codec, acodec): (PathBuf, Vec<&str>, Vec<&str>) = if fmt == "prores" {
             vf.push("format=yuv422p10le".into());
             (
@@ -1624,6 +1681,7 @@ impl Downloader {
                 vec!["-c:a", "aac", "-b:a", "320k"],
             )
         };
+        let output = staged::Staged::new(&dst).map_err(|e| DlError::Failed(e.to_string()))?;
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
             "-nostdin".into(),
@@ -1660,7 +1718,7 @@ impl Downloader {
             "-progress".into(),
             "pipe:1".into(),
             "-nostats".into(),
-            dst.to_string_lossy().into_owned(),
+            output.0.to_string_lossy().into_owned(),
         ]);
 
         let label = format!(
@@ -1718,18 +1776,24 @@ impl Downloader {
                 }
             }
         })?;
-        if self.cancel.is_cancelled() {
-            let _ = std::fs::remove_file(&dst);
-            return Err(DlError::Cancelled(String::new()));
-        }
+        self.check_cancel()?;
         if !ok {
-            let _ = std::fs::remove_file(&dst);
             let err = tail.join("\n");
             let start = err.len().saturating_sub(1500);
             let start = (start..err.len())
                 .find(|i| err.is_char_boundary(*i))
                 .unwrap_or(err.len());
             return fail(tr_format!("ffmpeg завершился с ошибкой:\\n{}", "ffmpeg exited with an error:\\n{}", &err[start..]));
+        }
+        let result = probe(&output.0);
+        self.check_cancel()?;
+        if !result.has_video || (m.has_audio && !result.has_audio) || result.duration <= 0.0 {
+            return fail(tr("неверный результат ffmpeg", "invalid ffmpeg output"));
+        }
+        output.publish(&dst, replace && dst == src)
+            .map_err(|e| DlError::Failed(format!("{}: {e}", dst.display())))?;
+        if replace && dst != src {
+            std::fs::remove_file(src).map_err(|e| DlError::Failed(e.to_string()))?;
         }
         Ok(dst)
     }
@@ -1784,7 +1848,7 @@ impl Downloader {
         }
         a.push("--".into());
         a.push(url.into());
-        let r = self.ytdlp(&a, |_, _| {})?;
+        let r = self.ytdlp(&a, Some(url), |_, _| {})?;
         if r.ok {
             return parse_json(&r.stdout);
         }
@@ -1823,7 +1887,7 @@ impl Downloader {
     }
 
     /// Запускает yt-dlp; `on_line` получает строки stdout и stderr.
-    fn ytdlp(&mut self, args: &[String], mut on_line: impl FnMut(&mut Self, &str)) -> R<Run> {
+    fn ytdlp(&mut self, args: &[String], page: Option<&str>, mut on_line: impl FnMut(&mut Self, &str)) -> R<Run> {
         let mut stdout = String::new();
         let mut errors = Vec::new();
         let mut last_other = String::new();
@@ -1835,6 +1899,10 @@ impl Downloader {
         let mut full: Vec<String> = ["--encoding", "utf-8", "--no-warnings", "--socket-timeout", "15"]
             .map(String::from)
             .to_vec();
+        if !self.uses_proxy(page.unwrap_or(&self.asked)) {
+            // yt-dlp interprets an explicit empty proxy as direct, even on Windows.
+            full.extend(["--proxy".into(), String::new()]);
+        }
         full.extend_from_slice(args);
         let (ok, _) = self.spawn_lines(tool("yt-dlp"), &full, false, |me, line, is_err| {
             if line.starts_with("VGDP|") || line.starts_with("VGDF|") {
@@ -1896,7 +1964,19 @@ impl Downloader {
         if music_step_remaining().is_some_and(|remaining| remaining.is_zero()) {
             return fail(tr("сеть: истекло время операции", "network: operation timed out"));
         }
-        let mut child: Child = command(&program)
+        let mut cmd = command(&program);
+        if program == tool("yt-dlp") && !self.s.p2p_socks.trim().is_empty()
+            && !args.iter().any(|arg| arg == "--proxy")
+        {
+            // Keep credentials out of the command line and process-wide environment.
+            if let Some(proxy) = crate::net::detected_proxy_url(&self.s) {
+                for key in ["http_proxy", "https_proxy", "all_proxy"] {
+                    cmd.env(key, &proxy);
+                }
+                cmd.env("no_proxy", "").env("NO_PROXY", "");
+            }
+        }
+        let mut child: Child = cmd
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2725,6 +2805,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn staged_video_ffmpeg_replacement_failure_and_cancel() {
+        let ffmpeg = tool("ffmpeg");
+        if !ffmpeg.is_file() {
+            return;
+        }
+        let mut t = T::new("safe-video");
+        let src = t.dir.join("клип 1.mp4");
+        let mut cmd = command(&ffmpeg);
+        cmd.args(["-nostdin", "-f", "lavfi", "-i", "color=s=64x64:r=30:d=1", "-c:v", "mpeg4"])
+            .arg(&src);
+        assert!(crate::media::command_output(&mut cmd, Duration::from_secs(15), None).unwrap().status.success());
+        let original = std::fs::read(&src).unwrap();
+        let collision = t.dir.join("other.mp4");
+        std::fs::write(&collision, b"existing").unwrap();
+        let convert = |dl: &mut Downloader, dst: &Path| {
+            dl.make_edit_copy(&src, &Value::Null, "h264", Some(15), Some(dst.to_owned()), "")
+        };
+        assert!(convert(&mut t.dl, &collision).is_err());
+        assert_eq!(std::fs::read(&collision).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+        convert(&mut t.dl, &src).unwrap();
+        assert!((probe(&src).fps - 15.0).abs() < 0.1);
+        std::fs::write(&src, b"invalid").unwrap();
+        assert!(convert(&mut t.dl, &src).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"invalid");
+        t.dl.cancel.cancel();
+        assert!(matches!(convert(&mut t.dl, &src), Err(DlError::Cancelled(_))));
+        assert_eq!(std::fs::read(&src).unwrap(), b"invalid");
+        assert_eq!(std::fs::read_dir(&t.dir).unwrap().count(), 2);
     }
 
     fn entry() -> Entry {

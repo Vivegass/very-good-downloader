@@ -39,12 +39,15 @@ object I18n {
 
     /** Сохранить выбор и применить его сразу. */
     fun set(context: Context, value: String) {
-        choice = value
-        runCatching {
+        try {
             val o = JSONObject(settingsJson())
             o.put("language", value)
             saveSettingsJson(o.toString())
+        } catch (e: Exception) {
+            Vgd.addLog(T("Ошибка: настройки: ", "Error: settings: ") + e.text())
+            return
         }
+        choice = value
         apply(context, value)
     }
 

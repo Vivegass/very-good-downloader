@@ -17,6 +17,24 @@ import javax.crypto.spec.SecretKeySpec
  * (AES-256-GCM, тот же формат, что шифрует desktop/src/lan.rs).
  */
 class LanTest {
+    @Test
+    fun external_pair_requires_independent_matching_scan() {
+        val qr = Lan.parseQr(qrJson().toString())!!
+        assertNull(Lan.verifiedScan(qr, ""))
+        for (key in listOf("pin", "one_time_code")) {
+            assertNull(Lan.verifiedScan(qr, qrJson().put(key, "c".repeat(64)).toString()))
+        }
+        assertEquals(qr, Lan.verifiedScan(qr, qrJson().toString()))
+    }
+
+    @Test
+    fun add_requires_positive_integer_acknowledgement() {
+        for (body in listOf("", "{}", """{"ok":true,"added":0}""", """{"ok":false,"added":1}""",
+            """{"ok":true,"added":"1"}""", """{"ok":true,"added":-1}""")) {
+            assertFalse(Lan.acceptedAdd(body))
+        }
+        assertTrue(Lan.acceptedAdd("""{"ok":true,"added":1}"""))
+    }
 
     private fun qrJson() = JSONObject()
         .put("type", "vgd-lan-v1")
@@ -24,6 +42,7 @@ class LanTest {
         .put("port", 38517)
         .put("one_time_code", "a".repeat(64))
         .put("device_name", "ПК-гостинная")
+        .put("pin", "b".repeat(64))
 
     @Test
     fun parses_qr_from_pc() {
@@ -32,7 +51,8 @@ class LanTest {
         assertEquals(38517, qr.port)
         assertEquals("a".repeat(64), qr.oneTimeCode)
         assertEquals("ПК-гостинная", qr.deviceName)
-        assertEquals("http://192.168.1.5:38517", qr.baseUrl)
+        assertEquals("b".repeat(64), qr.pin)
+        assertEquals("https://192.168.1.5:38517", qr.baseUrl)
     }
 
     @Test
@@ -46,7 +66,7 @@ class LanTest {
         assertEquals(38517, qr.port)
         assertEquals("a".repeat(64), qr.oneTimeCode)
         assertEquals("ПК-гостинная", qr.deviceName)
-        assertEquals("http://192.168.1.5:38517", qr.baseUrl)
+        assertEquals("https://192.168.1.5:38517", qr.baseUrl)
         // Регистр схемы/host и хвост после d= терпимы; чужой host — нет.
         assertEquals(qr, Lan.parseQr("VGD://PAIR?d=$d&x=1"))
         assertNull(Lan.parseQr("vgd://other?d=$d"))
@@ -82,17 +102,47 @@ class LanTest {
         assertNull(Lan.parseQr(qrJson().put("one_time_code", "").toString()))
         assertNull(Lan.parseQr("не json"))
         assertNull(Lan.parseQr(""))
+        assertNull(Lan.parseQr(qrJson().put("pin", "A".repeat(64)).toString()))
+        assertNull(Lan.parseQr(qrJson().put("pin", "").toString()))
+    }
+
+    @Test
+    fun lan_qr_requires_lowercase_sha256_pin_and_keeps_all_ipv4_candidates() {
+        val qr = Lan.parseQr(qrJson().toString())!!
+        assertEquals(listOf("192.168.1.5", "10.0.0.2"), qr.ips)
+        assertEquals("b".repeat(64), qr.pin)
+        assertTrue(qr.baseUrl.startsWith("https://"))
+    }
+
+    @Test
+    fun legacy_http_pairing_is_rejected_without_network_access() {
+        val result = Lan.pairFull("http://192.168.1.5:38517", "x", "test", pin = "b".repeat(64))
+        assertTrue(result.isFailure)
+    }
+
+    @Test
+    fun lan_pin_is_required_for_requests() {
+        val result = Lan.syncBundle("https://192.168.1.5:38517", "token", "")
+        assertTrue(result.isFailure)
     }
 
     @Test
     fun paired_needs_url_and_token() {
         assertFalse(Lan.paired(JSONObject()))
         assertFalse(Lan.paired(JSONObject().put("lan_pc_url", "http://192.168.1.5:38517")))
-        assertTrue(
+        assertFalse(
             Lan.paired(
                 JSONObject()
                     .put("lan_pc_url", "http://192.168.1.5:38517")
                     .put("lan_paired_token", "t".repeat(64))
+            )
+        )
+        assertTrue(
+            Lan.paired(
+                JSONObject()
+                    .put("lan_pc_url", "https://192.168.1.5:38517")
+                    .put("lan_paired_token", "t".repeat(64))
+                    .put("lan_cert_pin", "b".repeat(64))
             )
         )
         assertFalse(Lan.paired(null))
@@ -101,10 +151,55 @@ class LanTest {
     @Test
     fun base_normalizes_address() {
         val o = JSONObject().put("lan_pc_url", "192.168.1.5:38517/")
-        assertEquals("http://192.168.1.5:38517", Lan.base(o))
-        assertEquals("http://x.y:80", Lan.base(JSONObject().put("lan_pc_url", "http://x.y:80")))
+        assertEquals("", Lan.base(o))
+        assertEquals("", Lan.base(JSONObject().put("lan_pc_url", "http://x.y:80")))
+        assertEquals("https://192.168.1.5:38517", Lan.base(o.put("lan_pc_url", "https://192.168.1.5:38517/")))
         assertEquals("", Lan.base(JSONObject()))
         assertEquals("", Lan.base(null))
+    }
+
+    @Test
+    fun select_only_verified_qr_address_in_order() {
+        val qr = Lan.parseQr(qrJson().toString())!!
+        for (winner in 0..2) {
+            val attempts = mutableListOf<String>()
+            val result = runCatching {
+                Lan.selectPc(qr) { url, pin, timeout ->
+                    assertEquals(qr.pin, pin)
+                    assertTrue(timeout in 1..3000)
+                    attempts.add(url)
+                    if (attempts.size == winner + 1) Result.success(Lan.PairOutcome("token", "PC"))
+                    else Result.failure(javax.net.ssl.SSLHandshakeException("mismatch"))
+                }
+            }
+            assertEquals(qr.ips.take(winner + 1).map { "https://$it:38517" }, attempts)
+            assertEquals(winner < 2, result.isSuccess)
+            if (winner < 2) assertEquals(attempts.last(), result.getOrThrow().first)
+        }
+        var calls = 0
+        val cancelled = runCatching {
+            Lan.selectPc(qr) { _, _, _ ->
+                calls++
+                Result.failure(java.util.concurrent.CancellationException())
+            }
+        }
+        assertTrue(cancelled.exceptionOrNull() is java.util.concurrent.CancellationException)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun pairing_save_is_required_and_errors_are_sanitized() {
+        val qr = Lan.parseQr(qrJson().toString())!!
+        Lan.persistPair(JSONObject(), qr.baseUrl, "secret", qr.pin, "test") {
+            assertTrue(Lan.paired(JSONObject(it)))
+        }
+        val error = runCatching {
+            Lan.persistPair(JSONObject(), qr.baseUrl, "secret", qr.pin, "test") {
+                throw java.io.IOException("secret")
+            }
+        }.exceptionOrNull()
+        assertTrue(error is IllegalStateException)
+        assertFalse(error.toString().contains("secret"))
     }
 
     /** Зашифровать как desktop/src/lan.rs: AES-256-GCM, ключ = SHA256(токен), AAD vgd-lan-sync-v1. */

@@ -1613,7 +1613,54 @@ fn apple_playlist(url: &str) -> Result<MusicList, String> {
 
 // ---------- Яндекс Музыка (открытый API: только списки, без звука) ----------
 
-fn yandex_track(t: &Value) -> Option<Track> {
+const YANDEX_API: &str = "https://api.music.yandex.net";
+
+#[derive(Clone, Copy)]
+pub(crate) enum YandexCollection<'a> {
+    Track(&'a str),
+    Album(&'a str),
+    UserPlaylist(&'a str, &'a str),
+    Playlist(&'a str),
+}
+
+impl YandexCollection<'_> {
+    pub(crate) fn endpoint(self) -> String {
+        match self {
+            Self::Track(id) => format!("{YANDEX_API}/tracks/{id}"),
+            Self::Album(id) => format!("{YANDEX_API}/albums/{id}/with-tracks"),
+            Self::UserPlaylist(user, kind) => {
+                format!("{YANDEX_API}/users/{user}/playlists/{kind}?rich-tracks=true")
+            }
+            Self::Playlist(id) => format!("{YANDEX_API}/playlist/{id}?rich-tracks=true"),
+        }
+    }
+
+    pub(crate) fn rows(self, result: &Value) -> Option<Vec<&Value>> {
+        match self {
+            Self::Track(_) => Some(result.as_array()?.iter().collect()),
+            Self::Album(_) => Some(
+                result["volumes"].as_array()?.iter()
+                    .flat_map(|volume| volume.as_array().into_iter().flatten())
+                    .collect(),
+            ),
+            Self::UserPlaylist(..) | Self::Playlist(_) => Some(
+                result["tracks"].as_array()?.iter()
+                    .map(|row| row.get("track").unwrap_or(row))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+pub(crate) fn yandex_artists(t: &Value) -> Vec<String> {
+    t["artists"].as_array().into_iter().flatten()
+        .filter_map(|artist| artist["name"].as_str())
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn yandex_track(t: &Value) -> Option<Track> {
     let id = t["id"]
         .as_str()
         .map(String::from)
@@ -1628,15 +1675,7 @@ fn yandex_track(t: &Value) -> Option<Track> {
         .filter(|c| !c.is_empty())
         .map(|c| format!("https://{}", c.replace("%%", "600x600")));
     Some(Track {
-        artist: t["artists"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|x| s(x, "name"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default(),
+        artist: yandex_artists(t).join(", "),
         title,
         album: t["albums"]
             .as_array()
@@ -1655,7 +1694,7 @@ fn yandex_track(t: &Value) -> Option<Track> {
 }
 
 fn yandex(url: &str) -> Result<MusicList, String> {
-    let api = "https://api.music.yandex.net";
+    let api = YANDEX_API;
     let path = url
         .split("music.yandex.")
         .nth(1)
@@ -1669,37 +1708,9 @@ fn yandex(url: &str) -> Result<MusicList, String> {
         .map(|t| vec![format!("Authorization: OAuth {t}")])
         .unwrap_or_default();
     let arr = |v: &Value| -> Vec<Value> { v.as_array().cloned().unwrap_or_default() };
-    match p.as_slice() {
-        ["album", _, "track", tid, ..] | ["track", tid, ..] => {
-            let v = get_json(&format!("{api}/tracks/{tid}"), &none)?;
-            let tracks: Vec<Track> = arr(&v["result"]).iter().filter_map(yandex_track).collect();
-            let name = tracks.first().map(|t| t.display()).unwrap_or_default();
-            Ok(MusicList {
-                name,
-                service: "Яндекс Музыка".into(),
-                tracks,
-                note: None,
-                by_album: false,
-                single: true,
-            })
-        }
-        ["album", aid, ..] => {
-            let v = get_json(&format!("{api}/albums/{aid}/with-tracks"), &none)?;
-            let r = &v["result"];
-            let tracks = arr(&r["volumes"])
-                .iter()
-                .flat_map(|vol| arr(vol))
-                .filter_map(|t| yandex_track(&t))
-                .collect();
-            Ok(MusicList {
-                name: s(r, "title"),
-                service: "Яндекс Музыка".into(),
-                tracks,
-                note: None,
-                by_album: false,
-                single: false,
-            })
-        }
+    let target = match p.as_slice() {
+        ["album", _, "track", tid, ..] | ["track", tid, ..] => YandexCollection::Track(tid),
+        ["album", aid, ..] => YandexCollection::Album(aid),
         ["artist", aid, ..] => {
             let info = get_json(&format!("{api}/artists/{aid}/brief-info"), &none)?;
             let name = s(&info["result"]["artist"], "name");
@@ -1721,53 +1732,39 @@ fn yandex(url: &str) -> Result<MusicList, String> {
                     break;
                 }
             }
-            Ok(MusicList {
+            return Ok(MusicList {
                 name,
                 service: "Яндекс Музыка".into(),
                 tracks,
                 note: None,
                 by_album: false,
                 single: false,
-            })
+            });
         }
-        ["users", user, "playlists", kind, ..] => {
-            let v = get_json(
-                &format!("{api}/users/{user}/playlists/{kind}?rich-tracks=true"),
-                &none,
-            )?;
-            yandex_playlist(&v["result"])
+        ["users", user, "playlists", kind, ..] => YandexCollection::UserPlaylist(user, kind),
+        ["playlists" | "playlist", uuid, ..] => YandexCollection::Playlist(uuid),
+        _ => {
+            return Err(tr(
+                "не понял ссылку Яндекс Музыки (нужен трек, альбом, артист или плейлист)",
+                "unrecognized Yandex Music link (expected a track, album, artist or playlist)",
+            ).into());
         }
-        ["playlists", uuid, ..] => {
-            let v = get_json(&format!("{api}/playlist/{uuid}?rich-tracks=true"), &none)?;
-            yandex_playlist(&v["result"])
-        }
-        _ => Err("не понял ссылку Яндекс Музыки (нужен трек, альбом, артист или плейлист)".into()),
-    }
-}
-
-fn yandex_playlist(r: &Value) -> Result<MusicList, String> {
-    if r.is_null() {
-        return Err("Яндекс Музыка: плейлист не найден или закрыт".into());
-    }
-    let tracks = r["tracks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|it| {
-            yandex_track(if it["track"].is_object() {
-                &it["track"]
-            } else {
-                it
-            })
-        })
-        .collect();
+    };
+    let value = get_json(&target.endpoint(), &none)?;
+    let result = &value["result"];
+    let rows = target.rows(result).ok_or_else(|| tr(
+        "Яндекс Музыка: подборка не найдена или закрыта",
+        "Yandex Music: the collection was not found or is private",
+    ).to_owned())?;
+    let tracks: Vec<_> = rows.into_iter().filter_map(yandex_track).collect();
+    let single = matches!(target, YandexCollection::Track(_));
     Ok(MusicList {
-        name: s(r, "title"),
+        name: if single { tracks.first().map(Track::display).unwrap_or_default() } else { s(result, "title") },
         service: "Яндекс Музыка".into(),
         tracks,
         note: None,
         by_album: false,
-        single: false,
+        single,
     })
 }
 
@@ -2267,8 +2264,13 @@ pub fn preview_url_for(t: &Track) -> Option<String> {
 
 /// Скачать файл по ссылке.
 pub fn download_to(url: &str, path: &Path) -> Result<(), String> {
-    req(url).download(path)?;
-    if path.metadata().map(|m| m.len()).unwrap_or(0) < 1000 {
+    let status = req(url).download_checked(path, |part| {
+        if part.metadata().map(|m| m.len()).unwrap_or(0) < 1000 {
+            return Err(tr("файл не скачался", "file download failed").into());
+        }
+        Ok(())
+    })?;
+    if status != 200 {
         return Err(tr("файл не скачался", "file download failed").into());
     }
     Ok(())

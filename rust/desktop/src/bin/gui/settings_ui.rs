@@ -76,7 +76,6 @@ pub(crate) struct SettingsUi {
 
 struct LanPairingQr {
     ips: Vec<String>,
-    code: String,
     uri: String,
     created: std::time::Instant,
     texture: Option<egui::TextureHandle>,
@@ -1677,7 +1676,7 @@ impl App {
 
     /// Мост с телефоном (W5): включение LAN listener, QR пары и токен.
     fn ui_lan(&mut self, ui: &mut egui::Ui) {
-        let paired = !self.s.lan_paired_token.trim().is_empty();
+        let paired = !ipc::lan_token().is_empty();
         setting_group(ui, SettingsTab::Accounts, "phone_bridge", tr("мост с телефоном", "phone bridge"), |ui| {
             indexed_row(
                 ui,
@@ -1735,12 +1734,12 @@ impl App {
                         },
                     )),
                     |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.s.lan_paired_token)
-                                .password(true)
-                                .hint_text(tr("создаётся автоматически", "auto-generated"))
-                                .desired_width(160.0),
-                        );
+                        if paired && small_button(tr("отозвать доступ", "revoke access")).show(ui).clicked() {
+                            match ipc::revoke_pair() {
+                                Ok(()) => self.settings_ui.lan_qr = None,
+                                Err(e) => self.status = format!("settings.json: {e}"),
+                            }
+                        }
                     },
                 );
                 ui_kit::SettingCard::divider(ui);
@@ -1812,7 +1811,7 @@ impl App {
                 let code = ipc::new_pair_code();
                 let uri = vgd::lan::qr_uri(&ips, &code);
                 let _ = tx.send(LanPairingQr {
-                    ips, code, uri, created: std::time::Instant::now(), texture: None,
+                    ips, uri, created: std::time::Instant::now(), texture: None,
                 });
                 ctx.request_repaint();
             });
@@ -1898,7 +1897,9 @@ impl App {
         left_ui.add_space(spacing.xs);
         if small_button(tr("копировать код", "copy code")).show(&mut left_ui).clicked() {
             if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                let _ = clipboard.set_text(qr.code.clone());
+                if let Err(e) = clipboard.set_text(qr.uri.clone()) {
+                    self.status = e.to_string();
+                }
             }
         }
 
@@ -2929,7 +2930,6 @@ mod telegram_ui_tests {
         let ctx = egui::Context::default();
         let mut qr = LanPairingQr {
             ips: vec!["192.0.2.1".into()],
-            code: "fixture".into(),
             uri: "vgd://pair?d=fixture".into(),
             created: std::time::Instant::now(),
             texture: None,

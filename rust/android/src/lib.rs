@@ -115,13 +115,16 @@ fn to_paths(p: &ToolPaths) -> Paths {
 pub fn init(paths: ToolPaths) -> bool {
     let first = appinfo::init(to_paths(&paths));
     let _ = std::fs::create_dir_all(&paths.data_dir);
-    if !Settings::file().exists() {
-        let s = Settings {
+    if !Settings::file().exists() && !Settings::file().with_extension("bak").exists() {
+        let mut s = Settings {
             cookies: "none".into(),
             sort: true,
             ..Settings::default()
         };
-        s.save();
+        if let Err(e) = s.save() {
+            eprintln!("settings.json: {e}");
+            return false;
+        }
     }
     // Язык из settings.json; язык ОС Kotlin прокидывает отдельно (set_system_locale).
     vgd_core::i18n::set(Settings::load().language);
@@ -135,17 +138,55 @@ pub fn version() -> String {
 
 // ---------- настройки ----------
 
-/// Настройки целиком (JSON, как `settings.json` на ПК).
+// A Kotlin JSONObject may outlive concurrent subscription or pairing updates.
+// Keep its original snapshot in memory only, never duplicate secrets in JSON.
+static SNAPSHOTS: std::sync::Mutex<std::collections::VecDeque<(u64, Arc<serde_json::Value>)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Настройки целиком, с временным идентификатором снимка для обратной записи.
 #[uniffi::export]
 pub fn settings_json() -> String {
-    serde_json::to_string(&Settings::load()).unwrap_or_else(|_| "{}".into())
+    settings_snapshot(Settings::load())
+}
+
+/// Share routing must not interpret a failed read as an unpaired device.
+#[uniffi::export]
+pub fn share_settings_json() -> Result<String, VgdError> {
+    Settings::load_in(&Settings::file())
+        .map(settings_snapshot)
+        .map_err(|e| fail(e.to_string()))
+}
+
+fn settings_snapshot(settings: Settings) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut value = serde_json::json!(settings);
+    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    if snapshots.len() == 128 {
+        snapshots.pop_front();
+    }
+    snapshots.push_back((id, Arc::new(value.clone())));
+    value["_snapshot"] = id.into();
+    value.to_string()
 }
 
 /// Сохранить настройки (JSON; неизвестные поля игнорируются, недостающие — по умолчанию).
 #[uniffi::export]
 pub fn save_settings_json(json: String) -> Result<(), VgdError> {
-    let s: Settings = serde_json::from_str(&json).map_err(|e| fail(format!("настройки: {e}")))?;
-    s.save();
+    let error = || fail(vgd_core::i18n::tr("не удалось сохранить настройки", "could not save settings"));
+    let mut value: serde_json::Value = serde_json::from_str(&json).map_err(|_| error())?;
+    let id = value.as_object_mut().ok_or_else(error)?.remove("_snapshot");
+    let mut s: Settings = serde_json::from_value(value.clone()).map_err(|_| error())?;
+    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = match id {
+        Some(id) => Some(snapshots.iter_mut().find(|(key, _)| Some(*key) == id.as_u64()).ok_or_else(error)?),
+        None => None,
+    };
+    s.baseline = snapshot.as_ref().map(|item| item.1.clone());
+    s.save().map_err(|_| error())?;
+    if let Some(item) = snapshot {
+        item.1 = Arc::new(value);
+    }
     Ok(())
 }
 
@@ -745,6 +786,7 @@ pub struct Core {
     /// false после неудачного/отсутствующего восстановления: фоновые no-op
     /// события не должны инициализировать снимок пустой очередью.
     queue_loaded: AtomicBool,
+    queue_write: Result<(), String>,
 }
 
 fn jobs_of(q: &vgd_core::queue::Queue) -> Vec<JobInfo> {
@@ -756,6 +798,9 @@ impl Core {
     #[uniffi::constructor]
     pub fn new(listener: Arc<dyn QueueListener>) -> Arc<Self> {
         let l = listener.clone();
+        let initial = load_queue();
+        let queue_write = initial.write_permission();
+        let finish_write = queue_write.clone();
         let runner = Runner::new(
             Settings::load(),
             Arc::new(move |out: &Outcome, q: &vgd_core::queue::Queue| match out {
@@ -776,7 +821,7 @@ impl Core {
                         }
                         l.on_finished(JobInfo::from(j));
                     }
-                    if let Err(error) = save_queue(q) {
+                    if let Err(error) = save_queue(q, &finish_write) {
                         l.on_log(error);
                     }
                     l.on_jobs(jobs_of(q));
@@ -786,7 +831,7 @@ impl Core {
             }),
         );
         // Очередь прошлого запуска (процесс могли закрыть посреди загрузки) — на паузе, «продолжить всё» докачает.
-        let (restored, loaded, load_error) = runner.with(|q| match load_queue() {
+        let (restored, loaded, load_error) = runner.with(|q| match initial {
             QueueLoad::Loaded(saved) => (restore_saved(q, &saved), true, None),
             QueueLoad::Uninitialized => (0, false, None),
             QueueLoad::Failed(message) => (0, false, Some(message)),
@@ -803,6 +848,7 @@ impl Core {
             runner,
             listener,
             queue_loaded: AtomicBool::new(loaded),
+            queue_write,
         });
         // Восстановление ничего не меняет в сохранённом снимке: только показать карточки.
         core.listener.on_jobs(core.runner.with(|q| jobs_of(q)));
@@ -863,7 +909,7 @@ impl Core {
             }
             if n > 0 {
                 // Сначала сохранить активный URL: фоновая orphan-очистка движка читает снимок.
-                match save_queue(q) {
+                match save_queue(q, &self.queue_write) {
                     Ok(()) => {
                         self.queue_loaded.store(true, Ordering::SeqCst);
                         q.start();
@@ -909,7 +955,7 @@ impl Core {
             if q.jobs.is_empty() && !self.queue_loaded.load(Ordering::SeqCst) {
                 return;
             }
-            match save_queue(q) {
+            match save_resuming(q, &[id], &self.queue_write) {
                 Ok(()) => {
                     self.queue_loaded.store(true, Ordering::SeqCst);
                     q.resume(id);
@@ -925,9 +971,17 @@ impl Core {
         self.listener.on_jobs(jobs);
     }
 
-    /// Всё на паузу (служба получила `onTimeout` — лимит фоновой работы Android 15).
+    /// Явная команда пользователя.
     pub fn pause_all(&self) {
         self.runner.with(|q| q.pause_all());
+        self.notify();
+    }
+
+    pub fn resume_system(&self) {
+        if self.queue_write.is_err() {
+            return;
+        }
+        self.runner.with(|q| q.resume_system());
         self.notify();
     }
 
@@ -944,7 +998,7 @@ impl Core {
             if ids.is_empty() {
                 return;
             }
-            match save_queue(q) {
+            match save_resuming(q, &ids, &self.queue_write) {
                 Ok(()) => {
                     self.queue_loaded.store(true, Ordering::SeqCst);
                     for id in ids {
@@ -987,6 +1041,10 @@ impl Core {
     }
 
     pub fn retry(&self, id: u64) {
+        if let Err(error) = &self.queue_write {
+            self.listener.on_log(error.clone());
+            return;
+        }
         self.runner.with(|q| q.retry(id));
         self.notify();
     }
@@ -1023,7 +1081,7 @@ impl Core {
         let id = self.runner.with(|q| {
             let id = q.add(url.trim().to_string(), opts, None, None);
             // Сначала сохранить активный URL: фоновая orphan-очистка движка читает снимок.
-            match save_queue(q) {
+            match save_queue(q, &self.queue_write) {
                 Ok(()) => {
                     self.queue_loaded.store(true, Ordering::SeqCst);
                     q.start();
@@ -1088,7 +1146,7 @@ impl Core {
             // После неудачного восстановления пустые no-op события не должны
             // инициализировать/перезаписывать ещё не прочитанный снимок.
             let error = if self.queue_loaded.load(Ordering::SeqCst) {
-                save_queue(q).err()
+                save_queue(q, &self.queue_write).err()
             } else {
                 None
             };
@@ -1286,6 +1344,8 @@ pub fn set_update_url(url: String) {
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 struct SavedJob {
+    #[serde(default)]
+    recoverable: bool,
     url: String,
     title: String,
     opts: JobOpts,
@@ -1348,18 +1408,45 @@ fn saved_rows(saved: &[SavedJob]) -> Result<Vec<vgd_core::db::AndroidQueueRow>, 
         .collect()
 }
 
-/// Незаконченные карточки — в SQLite-снимок (Android может закрыть процесс в любой момент).
-fn save_queue(q: &vgd_core::queue::Queue) -> Result<(), String> {
-    let db = vgd_core::db::Db::global().map_err(queue_save_error)?;
-    save_queue_to(db, q)
+impl QueueLoad {
+    fn write_permission(&self) -> Result<(), String> {
+        match self {
+            Self::Failed(message) => Err(message.clone()),
+            Self::Loaded(_) | Self::Uninitialized => Ok(()),
+        }
+    }
 }
 
+fn save_queue(q: &vgd_core::queue::Queue, permission: &Result<(), String>) -> Result<(), String> {
+    save_resuming(q, &[], permission)
+}
+
+#[cfg(test)]
 fn save_queue_to(db: &vgd_core::db::Db, q: &vgd_core::queue::Queue) -> Result<(), String> {
+    save_queue_snapshot(db, q, &[], &Ok(()))
+}
+
+fn save_resuming(
+    q: &vgd_core::queue::Queue,
+    ids: &[u64],
+    permission: &Result<(), String>,
+) -> Result<(), String> {
+    save_queue_snapshot(vgd_core::db::Db::global().map_err(queue_save_error)?, q, ids, permission)
+}
+
+fn save_queue_snapshot(
+    db: &vgd_core::db::Db,
+    q: &vgd_core::queue::Queue,
+    resuming: &[u64],
+    permission: &Result<(), String>,
+) -> Result<(), String> {
+    permission.clone()?;
     let saved: Vec<SavedJob> = q
         .jobs
         .iter()
         .filter(|j| j.state.is_active())
         .map(|j| SavedJob {
+            recoverable: resuming.contains(&j.id) || q.recoverable(j.id),
             url: j.url.clone(),
             title: j.title.clone(),
             opts: j.opts.clone(),
@@ -1453,8 +1540,11 @@ fn restore_saved(q: &mut vgd_core::queue::Queue, saved: &[SavedJob]) -> usize {
         if let Some(j) = q.jobs.iter_mut().find(|j| j.id == id) {
             j.thumb = s.thumb.clone();
         }
-        q.pause(id);
+        if !s.recoverable {
+            q.pause(id);
+        }
     }
+    q.pause_system();
     saved.len()
 }
 
@@ -1472,8 +1562,13 @@ fn subscription_checked(url: &str, title: &str) -> bool {
     if sub.name.is_empty() && !title.starts_with("http") {
         sub.name = title.to_string();
     }
-    s.save();
-    true
+    match s.save() {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("settings.json: {e}");
+            false
+        }
+    }
 }
 
 // ---------- «Разложить папку», категории ----------
@@ -2409,6 +2504,7 @@ mod tests {
     #[test]
     fn saved_job_roundtrip() {
         let j = SavedJob {
+            recoverable: true,
             url: "https://a".into(),
             title: "А".into(),
             opts: JobOpts {
@@ -2422,6 +2518,7 @@ mod tests {
         let old: Vec<SavedJob> =
             serde_json::from_str(r#"[{"url":"u","title":"t","opts":{},"sub_url":null}]"#).unwrap();
         assert_eq!(old[0].thumb, "");
+        assert!(!old[0].recoverable);
         let t = serde_json::to_string(&vec![j.clone()]).unwrap();
         let back: Vec<SavedJob> = serde_json::from_str(&t).unwrap();
         assert_eq!(back, vec![j]);
@@ -2440,6 +2537,29 @@ mod tests {
 
     fn queue_sink() -> vgd_core::queue::Sink {
         Arc::new(|_| {})
+    }
+
+    #[test]
+    fn android_queue_recovery_keeps_manual_pause_after_reload() {
+        let dir = queue_temp_dir("recovery");
+        let db = vgd_core::db::Db::open_in(&dir).unwrap();
+        let mut q = vgd_core::queue::Queue::new(Settings::default(), queue_sink());
+        let user = q.add("https://manual.invalid".into(), JobOpts::default(), None, None);
+        q.pause(user);
+        q.add("https://active.invalid".into(), JobOpts::default(), None, None);
+        save_queue_to(&db, &q).unwrap();
+        let saved = load_saved_rows(&db).unwrap();
+        let mut restored = vgd_core::queue::Queue::new(Settings::default(), queue_sink());
+        restore_saved(&mut restored, &saved);
+        assert!(!restored.recoverable(restored.jobs[0].id));
+        assert!(restored.recoverable(restored.jobs[1].id));
+        restored.remove(restored.jobs[1].id);
+        restored.resume_system();
+        restored.resume_system();
+        assert_eq!(restored.jobs.len(), 1);
+        assert_eq!(restored.jobs[0].state, State::Paused);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2498,6 +2618,31 @@ mod tests {
         drop(db);
         let db = vgd_core::db::Db::open_in(&dir).unwrap();
         assert!(matches!(load_queue_from(&db, &legacy), QueueLoad::Loaded(saved) if saved.is_empty()));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn android_queue_corrupt_row_blocks_add_and_resume() {
+        let dir = queue_temp_dir("corrupt-row");
+        let db = vgd_core::db::Db::open_in(&dir).unwrap();
+        let rows = [vgd_core::db::AndroidQueueRow {
+            url: "https://old.invalid".into(),
+            payload_json: "{".into(),
+        }];
+        vgd_core::db::replace_android_queue(&db, &rows).unwrap();
+        let permission = load_queue_from(&db, &dir.join("legacy.json")).write_permission();
+        let mut q = vgd_core::queue::Queue::new(Settings::default(), queue_sink());
+        let id = q.add("https://new.invalid".into(), JobOpts::default(), None, None);
+        assert!(save_queue_snapshot(&db, &q, &[], &permission).is_err());
+        q.pause(id);
+        assert!(save_queue_snapshot(&db, &q, &[id], &permission).is_err());
+        drop(db);
+        let db = vgd_core::db::Db::open_in(&dir).unwrap();
+        let saved = vgd_core::db::load_android_queue(&db).unwrap().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].url, rows[0].url);
+        assert_eq!(saved[0].payload_json, "{");
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

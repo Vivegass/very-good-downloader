@@ -247,7 +247,7 @@ impl Downloader {
         self.emit();
         let mut audio: Option<String> = None;
         let mut finished = 0;
-        let r = self.ytdlp(&args, |me, line| {
+        let r = self.ytdlp(&args, super::media_page(info), |me, line| {
             if let Some(rest) = line.strip_prefix("VGDF|") {
                 audio = Some(rest.trim().to_string());
             } else if let Some(rest) = line.strip_prefix("VGDP|") {

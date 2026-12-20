@@ -79,7 +79,14 @@ internal fun SubsScreen(nav: @Composable () -> Unit) {
             val a = o.optJSONArray("subscriptions") ?: JSONArray()
             f(a)
             o.put("subscriptions", a)
-            saveSettingsJson(o.toString())
+            try {
+                saveSettingsJson(o.toString())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Vgd.addLog(T("Ошибка: настройки: ", "Error: settings: ") + e.message.orEmpty())
+                return@launch
+            }
             Vgd.coreOrNull()?.reloadSettings()
             reload()
         }

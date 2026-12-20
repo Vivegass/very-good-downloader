@@ -5,6 +5,7 @@
 
 (() => {
   const isList = () => /^\/(intl-[a-z-]+\/)?(playlist|album)\//.test(location.pathname);
+  const isAlbum = () => /^\/(intl-[a-z-]+\/)?album\//.test(location.pathname);
   const isTrack = () => /^\/(intl-[a-z-]+\/)?track\//.test(location.pathname);
   const isArtist = () => /^\/(intl-[a-z-]+\/)?artist\//.test(location.pathname);
   const ROW_SELECTOR = '[data-testid="tracklist-row"], [role="row"][aria-rowindex], .main-trackList-trackListRow';
@@ -13,9 +14,9 @@
   const BADGES = /^(клипы?|видео|shorts?|clips?|videos?)$/i;
 
   /** Сколько треков по заголовку («201 трек», «45 songs»). Без \b: он не работает с кириллицей. */
-  function totalFromHeader() {
-    for (const el of document.querySelectorAll("span, div")) {
-      if (el.children.length) continue;
+  function totalFromHeader(main) {
+    for (const el of main.querySelectorAll("span, div")) {
+      if (el.children.length || el.closest('[role="grid"],aside,[data-testid="playlist-recommendations"]')) continue;
       const m = /^(\d[\d\s,.]*)\s*(трек|песн|song|track|item)/i.exec(el.textContent.trim());
       if (m) return parseInt(m[1].replace(/[\s,.]/g, ""), 10);
     }
@@ -138,7 +139,7 @@
     const albumText = album?.textContent.trim() || (cells.length >= 4 ? cells[2]?.textContent.trim() : "") || (isAlbum() ? listName() : "");
     const image = r.querySelector('img[alt], img[src]');
     const cover = image?.currentSrc || image?.src || "";
-    return {
+    const item = {
       idx: row ? +row.getAttribute("aria-rowindex") : 0,
       id,
       title,
@@ -147,6 +148,13 @@
       cover: cover.startsWith("https://i.scdn.co/image/") ? cover : undefined,
       duration: VGD.toSeconds(rowDuration(r)?.textContent),
     };
+    // Use only machine-readable position dates, and never an album release date.
+    if (/^\/(intl-[a-z-]+\/)?playlist\//.test(location.pathname)) {
+      const addedAt = r.getAttribute("data-added-at") ||
+        r.querySelector('[data-testid="tracklist-row-date-added"] time[datetime]')?.getAttribute("datetime");
+      if (addedAt) Object.defineProperty(item, "_playerAddedAt", { value: addedAt });
+    }
+    return item;
   }
 
   function listPosition(row) {
@@ -181,9 +189,9 @@
   /** Прокрутить список до конца и собрать все треки (список виртуальный — видны только ~25 строк). */
   async function collectAll() {
     const seen = new Map();
-    const total = totalFromHeader();
     const main = document.querySelector("main") || document.querySelector(".Root__main-view");
-    if (!main) return { tracks: [], total };
+    if (!main) return { tracks: [], total: 0 };
+    const total = totalFromHeader(main);
     const markers = recommendationMarkers(main);
     const inMainList = (row) => listPosition(row) > 0 && !isRecommendation(row, markers);
     // Только основное содержимое: боковая медиатека и очередь не участвуют в выборке.
@@ -206,9 +214,11 @@
       });
     let last = -1;
     let stable = 0;
+    sc.scrollTop = 0;
     for (let i = 0; i < 1500 && stable < 8; i++) {
       grab();
-      VGD.toast(total ? `собираю треки: ${seen.size} из ${total}…` : `собираю треки: ${seen.size}…`, "wait");
+      VGD.toast(total ? VGD.t(`собираю треки: ${seen.size} из ${total}…`, `collecting tracks: ${seen.size} of ${total}…`)
+        : VGD.t(`собираю треки: ${seen.size}…`, `collecting tracks: ${seen.size}…`), "wait");
       if (total && seen.size >= total) break;
       const rows = allRows();
       if (rows.length) rows[rows.length - 1].scrollIntoView({ block: "start" });
@@ -231,12 +241,17 @@
   }
 
   async function downloadList(btn) {
+    const path = location.pathname;
+    const name = listName();
     if (btn) btn.classList.add("vgd-busy");
-    const { tracks, total } = await collectAll();
-    if (btn) btn.classList.remove("vgd-busy");
+    const { tracks, total } = await collectAll().finally(() => btn?.classList.remove("vgd-busy"));
+    if (path !== location.pathname) return;
     if (!tracks.length) return VGD.toast(VGD.t("не нашёл треков на странице", "no tracks found on the page"), "err");
-    if (total && tracks.length < total) VGD.toast(`собрал ${tracks.length} из ${total} — отправляю`, "wait");
-    VGD.sendTracks(listName(), "Spotify", tracks, btn);
+    if (total && tracks.length < total) VGD.toast(VGD.t(`собрал ${tracks.length} из ${total}`, `collected ${tracks.length} of ${total}`), "wait");
+    VGD.sendTracks(name, "Spotify", tracks, btn, undefined, {
+      collectionId: path.match(/\/(?:album|playlist)\/([a-z0-9]+)/i)?.[1],
+      reportedTotal: total, positions: tracks.map(t => t.idx - 1), observedAt: new Date().toISOString(),
+    });
   }
 
   /** Родная кнопка «Скачать» Spotify: перехватываем щелчок (у бесплатных аккаунтов она всё равно не работает). */
@@ -287,7 +302,7 @@
       const id = href.split("/track/")[1]?.split(/[?#]/)[0];
       if (!title) return VGD.toast(VGD.t("не понял, какой трек играет", "couldn't tell which track is playing"), "err");
       const t = await enrich({ id, title, artist });
-      VGD.sendTracks(BADGES.test(title) ? t.artist : title, "Spotify", [t], btn);
+      VGD.sendTracks(BADGES.test(title) ? t.artist : title, "Spotify", [t], btn, undefined, { reportedTotal: 1, observedAt: new Date().toISOString() });
     });
     putAfterAdd(w, b);
   }
@@ -307,8 +322,18 @@
       // Нативный Download продолжает работать через VGD, а отдельная кнопка остаётся рядом с плюсиком.
       if (isList()) hookNative(bar);
       if (!bar.querySelector(".vgd-sp-bar")) {
-        const b = VGD.button("vgd-sp-bar", isTrack() ? VGD.t("Скачать трек в Very Good Downloader", "Download track with Very Good Downloader") : VGD.t("Скачать в Very Good Downloader", "Download with Very Good Downloader"), (btn) => {
-          if (isTrack()) VGD.sendUrl(location.href.split("?")[0], btn, VGD.t("трек", "track"));
+        const b = VGD.button("vgd-sp-bar", VGD.t("Передать в Player или VGD", "Send to Player or VGD"), (btn) => {
+          if (isTrack()) {
+            const url = location.href.split("?")[0];
+            const id = location.pathname.match(/\/track\/([a-z0-9]+)/i)?.[1];
+            const title = listName();
+            const artist = pageArtist();
+            VGD.chooseTarget(btn, async target => {
+              if (target === "vgd") return VGD.sendUrl(url, btn, VGD.t("трек", "track"));
+              const info = await embedMeta(id);
+              VGD.sendTracks(info?.title || title, "Spotify", [{ title, artist, ...info, id }], btn, undefined, { target, reportedTotal: 1, observedAt: new Date().toISOString() });
+            });
+          }
           else downloadList(btn);
         });
         putAfterAdd(bar, b, bar.querySelector("button:not([data-testid='play-button'])"));
@@ -321,7 +346,7 @@
       if (!duration || !rowTrack(r)) return;
       const b = VGD.button("vgd-sp-row", VGD.t("Скачать трек в Very Good Downloader", "Download track with Very Good Downloader"), async (btn) => {
         const t = rowTrack(r);
-        if (t) VGD.sendTracks(t.title, "Spotify", [await enrich(t)], btn);
+        if (t) VGD.sendTracks(t.title, "Spotify", [await enrich(t)], btn, undefined, { reportedTotal: 1, observedAt: new Date().toISOString() });
       });
       b.dataset.vgdBtn = "1";
       b.style.pointerEvents = "auto";

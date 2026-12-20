@@ -213,15 +213,19 @@ pub trait AudioSourceProvider: Send + Sync {
 
 pub struct HybridEngine {
     soulseek: Option<Arc<SoulseekProvider>>,
-    torrent: Arc<TorrentProvider>,
+    torrent: Option<Arc<TorrentProvider>>,
 }
 
 impl HybridEngine {
     /// Soulseek не обязателен: без логина/пароля движок работает только с magnet.
     pub async fn new(settings: &Settings) -> Result<Self, P2pError> {
+        Self::restricted(settings, true, true).await
+    }
+
+    async fn restricted(settings: &Settings, slsk: bool, trackers: bool) -> Result<Self, P2pError> {
         let cache = crate::appinfo::data_dir().join("p2p");
         tokio::fs::create_dir_all(&cache).await?;
-        let soulseek = match SoulseekProvider::new(settings, cache.join("soulseek")).await {
+        let soulseek = if !slsk { None } else { match SoulseekProvider::new(settings, cache.join("soulseek")).await {
             Ok(provider) => {
                 info!("Soulseek provider enabled");
                 Some(Arc::new(provider))
@@ -231,8 +235,10 @@ impl HybridEngine {
                 None
             }
             Err(e) => return Err(e),
-        };
-        let torrent = Arc::new(TorrentProvider::new(settings, cache.join("torrent")).await?);
+        }};
+        let torrent = if trackers {
+            Some(Arc::new(TorrentProvider::new(settings, cache.join("torrent")).await?))
+        } else { None };
         Ok(Self { soulseek, torrent })
     }
 
@@ -243,7 +249,12 @@ impl HybridEngine {
     }
 
     pub fn torrent(&self) -> Arc<dyn AudioSourceProvider> {
-        self.torrent.clone() as Arc<dyn AudioSourceProvider>
+        // Public constructors always provide BitTorrent. Restricted instances stay private.
+        self.torrent.clone().expect("standalone torrent provider")
+    }
+
+    fn tracker(&self) -> Result<&TorrentProvider, P2pError> {
+        self.torrent.as_deref().ok_or(P2pError::Cancelled)
     }
 
     fn provider(&self, kind: &ProviderKind) -> Result<Arc<dyn AudioSourceProvider>, P2pError> {
@@ -257,7 +268,7 @@ impl HybridEngine {
                         "Soulseek не настроен: укажите логин и пароль в настройках музыки".into(),
                     )
                 }),
-            ProviderKind::BitTorrent => Ok(self.torrent.clone() as Arc<dyn AudioSourceProvider>),
+            ProviderKind::BitTorrent => self.torrent.clone().map(|p| p as Arc<dyn AudioSourceProvider>).ok_or(P2pError::Cancelled),
         }
     }
 
@@ -310,7 +321,7 @@ impl HybridEngine {
         torrent_url: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<Vec<TorrentFile>, P2pError> {
-        self.torrent.flac_list(magnet, torrent_url, &cancel).await
+        self.tracker()?.flac_list(magnet, torrent_url, &cancel).await
     }
 
     pub async fn shutdown(&self) {
@@ -319,8 +330,10 @@ impl HybridEngine {
                 warn!(error = %e, "Soulseek shutdown failed");
             }
         }
-        if let Err(e) = self.torrent.shutdown().await {
-            warn!(error = %e, "BitTorrent shutdown failed");
+        if let Some(torrent) = &self.torrent {
+            if let Err(e) = torrent.shutdown().await {
+                warn!(error = %e, "BitTorrent shutdown failed");
+            }
         }
     }
 }
@@ -454,7 +467,10 @@ pub async fn stream_soulseek(
     cancel: CancellationToken,
     owner: &str,
 ) -> Result<StreamedAudio, P2pError> {
-    let engine = engine().await?;
+    stream_slsk_with(engine().await?, query, cancel, owner).await
+}
+
+async fn stream_slsk_with(engine: Arc<HybridEngine>, query: &SearchQuery, cancel: CancellationToken, owner: &str) -> Result<StreamedAudio, P2pError> {
     let mut last_error = P2pError::NotFound(format!("FLAC «{}» не найден", query.text()));
     if let Some(soulseek) = engine.soulseek.clone() {
         match soulseek.search_with_stats(query, cancel.clone()).await {
@@ -637,7 +653,10 @@ pub async fn stream_tracker_track(
     cancel: CancellationToken,
     owner: &str,
 ) -> Result<StreamedAudio, P2pError> {
-    let engine = engine().await?;
+    stream_tracker_with(engine().await?, query, cancel, owner).await
+}
+
+async fn stream_tracker_with(engine: Arc<HybridEngine>, query: &SearchQuery, cancel: CancellationToken, owner: &str) -> Result<StreamedAudio, P2pError> {
     let text = query.text();
     if text.is_empty() {
         return Err(P2pError::NotFound("пустой запрос".into()));
@@ -673,7 +692,7 @@ pub async fn stream_tracker_track(
         let meta = tokio::time::timeout(
             TRACKER_META_TIMEOUT,
             engine
-                .torrent
+                .tracker()?
                 .all_files(&hit.magnet, hit.torrent_url.as_deref(), &cancel),
         );
         let files = match meta.await {
@@ -759,7 +778,7 @@ async fn stream_cue_image(
             torrent_url: torrent_url.map(str::to_string),
         };
         register_cache_async(owner.to_string(), cue_locator.clone(), cancel.clone()).await?;
-        let bytes = match engine.torrent.small_file_bytes(&cue_locator, cancel).await {
+        let bytes = match engine.tracker()?.small_file_bytes(&cue_locator, cancel).await {
             Ok(bytes) => bytes,
             Err(e) => {
                 warn!(file_index = cue_index, error = %e, "CUE download failed");
@@ -859,6 +878,55 @@ fn init_logging() {
 
 /// Общий runtime и сессии на процесс. При смене логина Soulseek в настройках
 /// сессия создаётся заново, а старая закрывается.
+#[derive(Default)]
+struct PlayerSlots<T> {
+    slsk: Option<T>,
+    trackers: Option<T>,
+}
+
+impl<T> PlayerSlots<T> {
+    fn restrict(&mut self, slsk: bool, trackers: bool) -> [Option<T>; 2] {
+        [if slsk {None} else {self.slsk.take()}, if trackers {None} else {self.trackers.take()}]
+    }
+    fn slot(&mut self, slsk: bool) -> &mut Option<T> {
+        if slsk { &mut self.slsk } else { &mut self.trackers }
+    }
+}
+
+static PLAYER: Mutex<PlayerSlots<Arc<HybridEngine>>> = Mutex::const_new(PlayerSlots {slsk:None, trackers:None});
+
+pub async fn restrict_player(slsk: bool, trackers: bool) {
+    let mut slots = PLAYER.lock().await;
+    for engine in slots.restrict(slsk,trackers).into_iter().flatten() {
+        engine.shutdown().await;
+    }
+}
+
+pub(crate) async fn player_stream(settings:&Settings, slsk:bool, query:&SearchQuery, cancel:CancellationToken, owner:&str) -> Result<StreamedAudio,P2pError> {
+    let engine = {
+        let mut slots=PLAYER.lock().await;
+        let slot=slots.slot(slsk);
+        if slot.is_none() {
+            *slot=Some(Arc::new(HybridEngine::restricted(settings,slsk,!slsk).await?));
+        }
+        slot.clone().ok_or(P2pError::Cancelled)?
+    };
+    if slsk {stream_slsk_with(engine,query,cancel,owner).await}
+    else {stream_tracker_with(engine,query,cancel,owner).await}
+}
+
+#[test]
+fn peer_policy_lazy_reuse_and_shutdown() {
+    let mut slots=PlayerSlots::<Arc<()>>::default();
+    for slsk in [true,false] {
+        let instance=slots.slot(slsk).get_or_insert_with(Default::default).clone();
+        assert!(slots.slot(!slsk).is_none());
+        assert!(Arc::ptr_eq(&instance,slots.slot(slsk).get_or_insert_with(Default::default)));
+        drop(slots.restrict(!slsk,slsk));
+        assert_eq!(Arc::strong_count(&instance),1);
+    }
+}
+
 pub async fn engine() -> Result<Arc<HybridEngine>, P2pError> {
     init_logging();
     let lock = ENGINE.get_or_init(|| Mutex::new(None));
@@ -934,7 +1002,7 @@ async fn remove_physical(root: &std::path::Path, locator: &SourceLocator, engine
         }
         SourceLocator::Torrent { magnet, .. } => {
             if let Some(engine) = engine {
-                engine.torrent.cleanup(magnet).await;
+                if let Some(torrent) = &engine.torrent { torrent.cleanup(magnet).await; }
             } else {
                 match tokio::fs::remove_dir_all(&path).await { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e) }
             }

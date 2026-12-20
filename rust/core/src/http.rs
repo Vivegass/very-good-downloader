@@ -205,6 +205,7 @@ impl Request {
         &self,
         sink: &mut dyn FnMut(&mut dyn Read) -> std::io::Result<()>,
         deadline: Instant,
+        retry_after: Option<&mut Option<String>>,
     ) -> Result<(u16, String), String> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || crate::downloader::music_step_cancelled() {
@@ -237,6 +238,19 @@ impl Request {
             result.map_err(|e| crate::tr_format!("сеть: {}", "network: {}", describe(&e)))?;
         let status = resp.status().as_u16();
         let url = resp.get_uri().to_string();
+        if let Some(output) = retry_after {
+            let mut values = resp.headers().get_all("retry-after").iter();
+            let only = values.next().and_then(|value| value.to_str().ok());
+            if values.next().is_none() {
+                *output = only
+                    .filter(|value| !value.is_empty() && value.len() <= 128)
+                    .map(str::to_owned);
+            }
+            // A 429 must hold the feed even if the body is oversized or stalls.
+            if status == 429 {
+                return Ok((status, url));
+            }
+        }
         let mut reader = DeadlineReader {
             inner: resp.body_mut().with_config().limit(u64::MAX).reader(),
             deadline,
@@ -261,7 +275,7 @@ impl Request {
             if Instant::now() >= deadline || crate::downloader::music_step_cancelled() {
                 return Err(crate::tr_format!("сеть: timed out", "network: timed out"));
             }
-            let r = self.once(sink, deadline);
+            let r = self.once(sink, deadline, None);
             let transient = match &r {
                 Ok((code, _)) => is_transient_status(*code),
                 Err(_) => true,
@@ -299,6 +313,36 @@ impl Request {
         Ok(Response { status, body, url })
     }
 
+    /// One metadata poll, even if the request builder configured retries.
+    /// Only a single Retry-After value can leave this transport boundary.
+    #[doc(hidden)]
+    pub fn send_feed_once(
+        &self,
+        max_bytes: u64,
+    ) -> Result<(Response, Option<String>), String> {
+        let start = Instant::now();
+        let mut budget = Duration::from_secs(self.timeout);
+        if let Some(remaining) = crate::downloader::music_step_remaining() {
+            budget = budget.min(remaining);
+        }
+        let mut body = Vec::new();
+        let mut retry_after = None;
+        let (status, url) = self.once(
+            &mut |r| {
+                r.take(max_bytes.saturating_add(1)).read_to_end(&mut body)?;
+                Ok(())
+            },
+            start + budget,
+            Some(&mut retry_after),
+        )?;
+        if body.len() as u64 > max_bytes {
+            return Err(
+                crate::i18n::tr("ответ слишком большой", "response exceeds size limit").into(),
+            );
+        }
+        Ok((Response { status, body, url }, retry_after))
+    }
+
     pub(crate) fn send_limited(&self, max_bytes: u64) -> Result<Response, String> {
         let mut body = Vec::new();
         let (status, url) = self.run(&mut |r| {
@@ -307,7 +351,9 @@ impl Request {
             Ok(())
         })?;
         if body.len() as u64 > max_bytes {
-            return Err(crate::i18n::tr("ответ слишком большой", "response exceeds size limit").into());
+            return Err(
+                crate::i18n::tr("ответ слишком большой", "response exceeds size limit").into(),
+            );
         }
         Ok(Response { status, body, url })
     }
@@ -342,25 +388,28 @@ impl Request {
             .map(|(_, u)| u)
     }
 
-    /// Скачать в файл (`curl -o`). Файл пишется рядом с расширением `.part` и переименовывается в конце.
+    /// Only publish complete HTTP 200 responses. Other statuses remain available to callers.
     pub fn download(&self, path: &Path) -> Result<u16, String> {
-        let part = path.with_extension(format!(
-            "{}.part",
-            path.extension().and_then(|e| e.to_str()).unwrap_or("")
-        ));
-        let result = self.run(&mut |r| {
-            let mut f = std::fs::File::create(&part)?;
+        self.download_checked(path, |_| Ok(()))
+    }
+
+    pub(crate) fn download_checked(
+        &self,
+        path: &Path,
+        validate: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<u16, String> {
+        let part = crate::downloader::staged::Staged::new(path).map_err(|e| e.to_string())?;
+        let (status, _) = self.run(&mut |r| {
+            let mut f = std::fs::File::create(&part.0)?;
             std::io::copy(r, &mut f)?;
             Ok(())
-        });
-        let status = match result {
-            Ok((s, _)) => s,
-            Err(e) => {
-                let _ = std::fs::remove_file(&part);
-                return Err(e);
-            }
-        };
-        std::fs::rename(&part, path).map_err(|e| e.to_string())?;
+        })?;
+        if status == 200 {
+            validate(&part.0)?;
+            part.publish(path, true).map_err(|e| e.to_string())?;
+        } else if (200..300).contains(&status) {
+            return Err(format!("HTTP {status}"));
+        }
         Ok(status)
     }
 }
@@ -581,6 +630,19 @@ mod tests {
     }
 
     #[test]
+    fn feed_retry_after_first_429_with_delta_or_date() {
+        for retry_after in ["120", "Fri, 18 Dec 2026 03:00:00 GMT"] {
+            let line = format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\nX-Private: not-copied\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            let (addr, server) = serve(vec![line]);
+            let (response, received) = get(&addr).retries(2).send_feed_once(1).unwrap();
+            assert_eq!(response.status, 429);
+            assert!(response.body.is_empty());
+            assert_eq!(received.as_deref(), Some(retry_after));
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn retries_on_503_then_ok() {
         let busy =
             "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
@@ -634,6 +696,34 @@ mod tests {
         let u = get(&format!("{addr}/short")).final_url().unwrap();
         assert!(u.ends_with("/final?x=1"), "{u}");
         h.join().unwrap();
+    }
+
+    #[test]
+    fn download_preserves_original_until_validated() {
+        let dir = std::env::temp_dir().join(format!("vgd-ia-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("track.flac");
+        std::fs::write(&path, b"original").unwrap();
+        let (addr, h) = serve(vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: close\r\n\r\n404".into(),
+            ok("<html>error</html>"),
+            ok("fLaCpayload"),
+        ]);
+        for _ in 0..2 {
+            assert!(crate::ia_dl::download(&addr, &path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        crate::ia_dl::download(&addr, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"fLaCpayload");
+        h.join().unwrap();
+        let (addr, h) = serve(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nfLaCshort".into(),
+        ]);
+        assert!(get(&addr).retries(0).download(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"fLaCpayload");
+        h.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

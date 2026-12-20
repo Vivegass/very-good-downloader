@@ -20,6 +20,35 @@ mod source_ledger;
 use source_ledger::{effective_force, CatalogChecks, CatalogReply, Skip, TrackLedger};
 
 const ARCHIVE: &str = ".music_archive.txt";
+
+#[cfg(feature = "p2p")]
+fn torrent_destination(
+    dir: &Path,
+    name: &str,
+    index: usize,
+    used: &mut std::collections::HashSet<String>,
+) -> std::io::Result<PathBuf> {
+    let stem = Path::new(name).file_stem().unwrap_or_default().to_string_lossy();
+    for attempt in 0u64.. {
+        let prefix = match attempt {
+            0 => String::new(),
+            1 => format!("{index}-"),
+            n => format!("{index}-{n}-"),
+        };
+        let base = safe_name(&format!("{prefix}{stem}"), 145);
+        let candidate = format!("{base}.flac");
+        let path = dir.join(&candidate);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if used.insert(candidate.to_lowercase()) {
+            return Ok(path);
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
 /// Подпапка для треков, найденных не там, где их просили (настройка «замены — в отдельную папку»).
 pub const REPLACED_DIR: &str = "_из других мест";
 /// Причина пропуска замороженного YouTube-breaker'ом источника.
@@ -457,13 +486,14 @@ fn is_flac_in_mp4(ext: &str, codec: &str, probed_codec: Option<&str>) -> bool {
 /// у готового файла валидный заголовок `fLaC`. Вшитая в MP4 обложка переносится потоком
 /// с attached_pic. `Ok` — путь к .flac (исходный удалён); `Err` — ничего не вышло,
 /// исходный файл не тронут, временный убран.
-fn flac_mp4_remux_file(ffmpeg: &Path, src: &Path) -> Result<PathBuf, String> {
+fn flac_mp4_remux_file(ffmpeg: &Path, src: &Path, cancel: &super::CancelHandle) -> Result<PathBuf, String> {
     let probe = crate::media::probe(src);
     if probe.audio_codec != "flac" {
         // Не FLAC (aac/без аудио) — пересобирать нечего, файл не тронут.
         return Ok(src.to_path_buf());
     }
     let dst = src.with_extension("flac");
+    let tmp = super::staged::Staged::new(&dst).map_err(|e| e.to_string())?;
     let mut cmd = crate::appinfo::command(ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
         .arg(src)
@@ -476,16 +506,15 @@ fn flac_mp4_remux_file(ffmpeg: &Path, src: &Path) -> Result<PathBuf, String> {
         "copy",
     ]);
     let out = crate::media::command_output(
-        &mut cmd.arg(&dst),
+        cmd.arg(&tmp.0),
         std::time::Duration::from_secs(20),
-        None,
+        Some(&cancel.flag),
     )
     .map_err(|e| e.to_string())?;
-    let head = std::fs::read(&dst)
-        .map(|b| b.len() > 4 && &b[..4] == b"fLaC")
-        .unwrap_or(false);
-    if !out.status.success() || !head {
-        let _ = std::fs::remove_file(&dst);
+    if !out.status.success()
+        || !super::staged::flac_header(&tmp.0).map_err(|e| e.to_string())?
+        || crate::media::probe(&tmp.0).audio_codec != "flac"
+    {
         let err = String::from_utf8_lossy(&out.stderr)
             .lines()
             .rev()
@@ -499,7 +528,11 @@ fn flac_mp4_remux_file(ffmpeg: &Path, src: &Path) -> Result<PathBuf, String> {
             err
         });
     }
-    let _ = std::fs::remove_file(src);
+    if cancel.is_cancelled() {
+        return Err(tr("отменено", "cancelled").into());
+    }
+    tmp.publish(&dst, false).map_err(|e| format!("{}: {e}", dst.display()))?;
+    std::fs::remove_file(src).map_err(|e| e.to_string())?;
     Ok(dst)
 }
 
@@ -787,6 +820,30 @@ fn music_archive_error(message: &str) -> String {
     tr_format!("Архив музыки недоступен: {message}", "music archive unavailable: {message}")
 }
 
+// A canonical directory cannot start with a NUL code unit. These rows are never
+// reconciled against files, including when a subscription changes output folder.
+fn subscription_scope(url: &str) -> Vec<u8> {
+    let mut scope = b"\0\0subscription:".to_vec();
+    scope.extend_from_slice(url.as_bytes());
+    scope
+}
+
+fn subscription_seen(
+    db: &crate::db::Db,
+    scope: &[u8],
+    keys: &[String],
+    legacy: &[(String, i64)],
+) -> crate::db::Result<std::collections::HashSet<String>> {
+    let mut seen: std::collections::HashSet<_> = crate::db::music_archive_keys(db, scope, keys)?
+        .into_iter().map(|(key, _)| key).collect();
+    // Import old seed rows before directory reconciliation removes them.
+    let migrated: Vec<_> = legacy.iter().filter_map(|(key, _)| {
+        seen.insert(key.clone()).then(|| key.clone())
+    }).collect();
+    crate::db::music_archive_insert(db, scope, &migrated)?;
+    Ok(seen)
+}
+
 /// Состояние перебора запросов Internet Archive в каскаде: уже проверенные раздачи
 /// (не проверять повторно в следующем запросе) и последняя причина отказа.
 struct IaSearchState {
@@ -813,8 +870,10 @@ impl Downloader {
             cookies_broken: self.cookies_broken,
             limit: None,
             opts: self.opts.clone(),
+            queued_subscription: self.queued_subscription,
             tiktok: false,
             asked: self.asked.clone(),
+            player_sources: self.player_sources,
         }
     }
 
@@ -999,19 +1058,25 @@ impl Downloader {
             ));
         }
 
-        // Первая проверка подписки на плейлист: запоминаем всё, что уже есть.
-        if self.opts.seed_only {
-            let seeded = match dir_scope.as_ref() {
-                Some((db, scope)) => crate::db::music_archive_insert(
-                    db,
-                    scope,
-                    &list.tracks.iter().map(|t| t.key.clone()).collect::<Vec<_>>(),
-                ),
-                None => return fail(tr(
+        let sub_run = self.subscription_run();
+        let history = if sub_run {
+            let Some(db) = archive_db else {
+                return fail(tr(
                     "Не удалось записать архив подписки: база данных недоступна.",
                     "couldn't write subscription archive: database unavailable.",
-                )),
+                ));
             };
+            Some((db, subscription_scope(&self.asked)))
+        } else {
+            None
+        };
+        // Первая проверка подписки на плейлист: запоминаем всё, что уже есть.
+        if let Some((db, scope)) = history.as_ref().filter(|_| self.opts.seed_only) {
+            let seeded = crate::db::music_archive_insert(
+                db,
+                scope,
+                &list.tracks.iter().map(|t| t.key.clone()).collect::<Vec<_>>(),
+            );
             if let Err(error) = seeded {
                 return fail(tr_format!(
                     "Не удалось записать архив подписки: {error}",
@@ -1058,6 +1123,13 @@ impl Downloader {
                 }
             }
         });
+        let seen = match &history {
+            Some((db, scope)) => subscription_seen(
+                db, scope, &archive_keys,
+                dir_snapshot.as_ref().map_or(&[], |(_, rows)| rows.as_slice()),
+            ).map_err(|e| DlError::Failed(music_archive_error(&e.to_string())))?,
+            None => Default::default(),
+        };
         let have_here = existing_tracks(&dir);
         let have_all = existing_tracks(&root);
         if let Some((db, entries)) = &dir_snapshot {
@@ -1075,7 +1147,6 @@ impl Downloader {
         let numbers = self.s.music_numbers && !list.single;
         // Фоновые прогоны подписок (ссылка — подписка) старое не перекачивают: удалили
         // файл — не заливаем всё заново. «Скачивать заново» — только у ручных задач.
-        let sub_run = self.subscription_run();
         let force = effective_force(self.opts.force_redownload, sub_run);
         if force {
             self.log(tr("«скачивать заново» — скачаю треки заново, даже если они уже в папке.", "«re-download» — downloading tracks again, even if they already exist in the folder."));
@@ -1102,12 +1173,20 @@ impl Downloader {
             } else {
                 i + 1
             };
+            if seen.contains(&t.key) {
+                skipped += 1;
+                continue;
+            }
             let tk = track_key(&t.artist, &t.title);
             // Архив — только журнал: фактически скачанным считается ненулевой аудиофайл.
             if !force {
                 let mut here_wrong = false;
                 if let Some(files) = have_here.get(&tk) {
                     if already_have(Some(files), want_ext.as_deref(), sub_run, force) {
+                        if let Some((db, scope)) = &history {
+                            crate::db::music_archive_insert(db, scope, std::slice::from_ref(&t.key))
+                                .map_err(|e| DlError::Failed(music_archive_error(&e.to_string())))?;
+                        }
                         skipped += 1;
                         continue;
                     }
@@ -1162,7 +1241,7 @@ impl Downloader {
         let mut m3u: Vec<(usize, String)> = Vec::new();
         for (i, p) in &copied {
             let t = &list.tracks[*i];
-            if let Some((db, scope)) = &dir_scope {
+            for (db, scope) in dir_scope.iter().chain(history.iter()) {
                 if let Err(error) = crate::db::music_archive_insert(db, scope, &[t.key.clone()]) {
                     self.log(music_archive_error(&error.to_string()));
                 }
@@ -1198,7 +1277,7 @@ impl Downloader {
             let ledger_dir = ledger_dir.clone();
             // Номер в имени файла — можно выключить в настройках музыки.
             let numbers = w.s.music_numbers && !single;
-            handles.push(std::thread::spawn(move || loop {
+            handles.push(std::thread::spawn(crate::net::inherit_proxy(move || loop {
                 let Some((i, num, t)) = queue.lock().unwrap().pop_front() else {
                     break;
                 };
@@ -1268,7 +1347,7 @@ impl Downloader {
                 if cancelled {
                     break;
                 }
-            }));
+            })));
         }
         drop(tx);
         let mut not_found: Vec<String> = Vec::new();
@@ -1277,7 +1356,7 @@ impl Downloader {
             match result {
                 Ok(Got { path, from, url }) => {
                     // Пустые базовые теги FLAC дописываются из трека (любой источник).
-                    if let Some((db, scope)) = &dir_scope {
+                    for (db, scope) in dir_scope.iter().chain(history.iter()) {
                         if let Err(error) =
                             crate::db::music_archive_insert(db, scope, &[t.key.clone()])
                         {
@@ -1347,7 +1426,9 @@ impl Downloader {
                 not_found.join("; ")
             ));
         }
-        let mut msg = if self.results.is_empty() {
+        let mut msg = if self.results.is_empty() && sub_run {
+            tr("Новых треков нет.", "no new tracks.").to_string()
+        } else if self.results.is_empty() {
             tr(
                 "Новых треков нет — всё уже есть в этой папке.",
                 "no new tracks — they're all in this folder already.",
@@ -1467,6 +1548,14 @@ impl Downloader {
 
     /// Финализация выполняется только после принятия победителя: ни один кандидат
     /// турнира не запускает повторные каталоги текстов/обложек или ffmpeg-теги.
+    pub(super) fn acquire_one(&mut self, track: &Track, dir: &Path) -> R<(PathBuf, String)> {
+        self.check_cancel()?;
+        let mut ledger = TrackLedger::open_in(&crate::appinfo::data_dir().join("source-ledger"), track);
+        ledger.reset_if_forced(self.opts.force_redownload);
+        let got = self.music_track(track, 1, dir, None, &mut Default::default(), &ledger)?;
+        Ok((got.path, got.from))
+    }
+
     fn music_track(
         &mut self,
         t: &Track,
@@ -1507,6 +1596,7 @@ impl Downloader {
         hires: bool,
         mut bench_evidence: Option<&mut crate::bench::TelegramBenchEvidence>,
     ) -> R<Got> {
+        if !self.source_allowed("telegram") { return Err(DlError::Cancelled(String::new())); }
         use crate::telegram_dl::{
             bot::{self, BotTrackOutcome, GrammersBotBackend},
             download,
@@ -2613,10 +2703,9 @@ impl Downloader {
                     self.prefer_uncensored_on(),
                     self.lossless_now(),
                 );
-                // Telegram channels follow the fast Bandcamp path; bot fallback
-                // is handled by the Telegram source after channel candidates.
-                if crate::accounts::active(&self.s, "telegram") {
-                    move_after(&mut order, "bandcamp", "telegram");
+                if region == music::TrackRegion::Global {
+                    prioritize_global_lossless_sources(&mut order);
+                    move_after(&mut order, "ia", "bandcamp");
                 }
                 // Региональная перестановка уже сделана: подтверждённый коллекцией
                 // купленный трек/альбом поднимает bandcamp на 0, остальные не двигаются.
@@ -2637,7 +2726,7 @@ impl Downloader {
                         &mut fetch,
                     );
                 }
-                if crate::accounts::active(&self.s, "telegram") {
+                if region != music::TrackRegion::Global {
                     move_after(&mut order, "bandcamp", "telegram");
                 }
                 match self.run_cascade(t, want, num, dir, name, &order, true, &mut sample, dead_hosts, ledger, &mut bc) {
@@ -2722,6 +2811,7 @@ impl Downloader {
         let lossy_fallback = !yandex_strict
             && matches!(self.music_preset(), MusicPreset::High | MusicPreset::HiRes);
         for kind in order.iter().copied() {
+            if !self.source_allowed(kind) { continue; }
             let label = crate::i18n::music_source_label(kind);
             #[cfg(not(feature = "p2p"))]
             if matches!(kind, "soulseek" | "trackers") {
@@ -2906,6 +2996,7 @@ impl Downloader {
         let mut lossy_only = false;
         let result = 'search: {
             for (kind, label, q) in queries {
+                if !self.source_allowed(kind) { continue; }
                 if let Err(c) = self.check_cancel() {
                     break 'search Err(c);
                 }
@@ -2987,7 +3078,7 @@ impl Downloader {
                         want.display()
                     );
                     self.emit();
-                    match self.music_p2p_track(&p2p_query, &want, dir, name, kind) {
+                    match self.music_p2p_track(&p2p_query, &want, dir, name, kind, None) {
                         Ok(g) => {
                             if !self.check_source_spectrum(&g.path, want, &g.from, ledger, kind, false) {
                                 self.cascade(
@@ -3885,20 +3976,7 @@ impl Downloader {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| format!("track{i}.flac"));
-                let safe = safe_name(&name, 150);
-                let mut destination = dir.join(&safe);
-                if !used_names.insert(safe.to_lowercase()) {
-                    // Одинаковые basename в разных каталогах раздачи не должны перезаписывать
-                    // друг друга. Индекс в начале сохраняется даже после ограничения длины.
-                    destination = dir.join(safe_name(&format!("{}-{safe}", file.index), 150));
-                    used_names.insert(
-                        destination
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_lowercase(),
-                    );
-                }
+                let destination = torrent_destination(&dir, &name, file.index, &mut used_names)?;
                 let request = crate::p2p::DownloadRequest {
                     locator: crate::p2p::SourceLocator::Torrent {
                         magnet: magnet.clone(),
@@ -5429,7 +5507,9 @@ impl Downloader {
         dir: &Path,
         name: Option<&str>,
         kind: &str,
+        cache_owner: Option<&str>,
     ) -> R<Got> {
+        if !self.source_allowed(kind) { return Err(DlError::Cancelled(String::new())); }
         use tokio_util::sync::CancellationToken;
         let _ = std::fs::create_dir_all(dir);
         let destination = dir.join(format!("{}.flac", track_stem(want, name)));
@@ -5445,14 +5525,17 @@ impl Downloader {
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
         });
-        let owner = self.asked.clone();
+        let owner = cache_owner.unwrap_or(&self.asked);
         let search_timeout =
             super::music_step_remaining().unwrap_or(std::time::Duration::from_secs(240));
         let result = crate::p2p::block_on(async {
             tokio::time::timeout(search_timeout, async {
+                if self.player_sources.is_some() {
+                    return crate::p2p::player_stream(&self.s,kind=="soulseek",query,token.clone(),owner).await;
+                }
                 match kind {
-                    "soulseek" => crate::p2p::stream_soulseek(query, token.clone(), &owner).await,
-                    _ => crate::p2p::stream_tracker_track(query, token.clone(), &owner).await,
+                    "soulseek" => crate::p2p::stream_soulseek(query, token.clone(), owner).await,
+                    _ => crate::p2p::stream_tracker_track(query, token.clone(), owner).await,
                 }
             })
             .await
@@ -5742,7 +5825,7 @@ impl Downloader {
             src.display()
         );
         self.emit();
-        match flac_mp4_remux_file(&crate::appinfo::tool("ffmpeg"), src) {
+        match flac_mp4_remux_file(&crate::appinfo::tool("ffmpeg"), src, &self.cancel) {
             Ok(dst) => {
                 self.log(tr_format!(
                     "FLAC из MP4 собран: {}",
@@ -5752,6 +5835,7 @@ impl Downloader {
                 Ok(dst)
             }
             Err(m) => {
+                self.check_cancel()?;
                 self.log(tr_format!(
                     "FLAC из MP4 собрать не удалось ({m}) — файл оставлен как есть.",
                     "couldn't extract FLAC from MP4 ({m}) — kept the original file."
@@ -6124,8 +6208,13 @@ impl Downloader {
             args.extend(yt_extractor_args(&self.s, probe));
         }
         args.push("--".into());
-        args.push(target);
-        let r = self.ytdlp(&args, |_, _| {})?;
+        args.push(target.clone());
+        let page = match kind {
+            "ytmusic" => target.as_str(),
+            "soundcloud" => "https://soundcloud.com/",
+            _ => "https://www.youtube.com/",
+        };
+        let r = self.ytdlp(&args, Some(page), |_, _| {})?;
         if !r.ok {
             return fail(
                 r.errors
@@ -6167,7 +6256,7 @@ impl Downloader {
             "--".to_string(),
             url.to_string(),
         ];
-        let r = self.ytdlp(&args, |_, _| {})?;
+        let r = self.ytdlp(&args, Some(url), |_, _| {})?;
         super::parse_json(&r.stdout)
     }
 
@@ -6187,7 +6276,7 @@ impl Downloader {
             args.extend(yt_extractor_args(&self.s, url));
             args.push("--".to_string());
             args.push(url.to_string());
-            let err = match self.ytdlp(&args, |_, _| {}) {
+            let err = match self.ytdlp(&args, Some(url), |_, _| {}) {
                 Ok(r) if r.ok => match super::parse_json(&r.stdout) {
                     Ok(mut v) => {
                         v["_vgd_account"] = json!(key);
@@ -6317,7 +6406,7 @@ impl Downloader {
         self.emit();
         let mut final_path: Option<String> = None;
         let mut finished = 0;
-        let r = self.ytdlp(&args, |me, line| {
+        let r = self.ytdlp(&args, super::media_page(&info), |me, line| {
             if let Some(rest) = line.strip_prefix("VGDF|") {
                 final_path = Some(rest.trim().to_string());
             } else if let Some(rest) = line.strip_prefix("VGDP|") {
@@ -6469,10 +6558,14 @@ impl Downloader {
                     duration: want.duration.map(std::time::Duration::from_secs_f64),
                     limit: 4,
                 };
-                self.bench_direct(dir, phases, |me| {
-                    me.music_p2p_track(&query, want, dir, None, source)
+                // У бенчмарка нет карточки очереди, которая владела бы кэшем.
+                let owner = format!("bench:p2p:{}:{num}:{source}:{}", std::process::id(), rand_u64());
+                let result = self.bench_direct(dir, phases, |me| {
+                    me.music_p2p_track(&query, want, dir, None, source, Some(&owner))
                         .map_err(bench_dl_string)
-                })
+                });
+                crate::p2p::cleanup_owner_async(owner);
+                result
             }
             #[cfg(not(feature = "p2p"))]
             "soulseek" | "trackers" => {
@@ -6719,7 +6812,9 @@ impl Downloader {
         let mut hires_order = hires_order(&self.s);
         exclude_netease_for_audio_format(&mut hires_order, &self.audio_format());
         let mut order = high_order_region(hires_order, region, uncensored, true);
-        move_after(&mut order, "hires", "telegram");
+        if region == music::TrackRegion::Global {
+            prioritize_global_lossless_sources(&mut order);
+        }
         // После региональной перестановки: подтверждённый коллекцией купленный
         // трек/альбом поднимает bandcamp на 0, остальной порядок турнира цел.
         self.bandcamp_load(bc);
@@ -6737,13 +6832,25 @@ impl Downloader {
                 &mut fetch,
             );
         }
-        move_after(&mut order, "hires", "telegram");
+        if region != music::TrackRegion::Global {
+            move_after(&mut order, "hires", "telegram");
+        }
         for kind in order {
+            if !self.source_allowed(kind) { continue; }
             self.check_cancel()?;
             if best.as_ref().is_some_and(|(r, _, _)| *r >= 4) {
                 break; // ранний выход: честный 24-bit/96 уже есть и верифицирован
             }
             let label = crate::i18n::music_source_label(kind);
+            // За время предыдущих шагов другой трек мог открыть breaker пула.
+            if kind == "hires" && crate::pool_breaker::is_open("hires") {
+                self.cascade(
+                    kind,
+                    "skipped",
+                    tr("шлюзы Hi-Res на кулдауне", "Hi-Res gateways are on cooldown"),
+                );
+                continue;
+            }
             if self.ledger_skips(ledger, kind, true, best.as_ref().map(|(rank, _, _)| *rank)) {
                 continue;
             }
@@ -6950,7 +7057,7 @@ impl Downloader {
                     duration: want.duration.map(std::time::Duration::from_secs_f64),
                     limit: if kind == "soulseek" { 20 } else { 4 },
                 };
-                self.music_p2p_track(&query, want, dir, name, kind)?
+                self.music_p2p_track(&query, want, dir, name, kind, None)?
             }
             #[cfg(not(feature = "p2p"))]
             "soulseek" | "trackers" => {
@@ -7159,11 +7266,8 @@ fn lossy_order(s: &crate::settings::Settings) -> Vec<&'static str> {
         .collect()
 }
 
-/// То же для региона трека: кириллица — локальный каталог после Яндекса
-/// (если источник уже добавлен в каскад; на этой сборке hitmoz в списке ещё
-/// нет — перестановка честный no-op), vk следом за ним; CJK — netease наверх,
-/// если участвует (в lossy его нет — no-op, код остаётся честным на будущее).
-/// `Global` — прежний порядок.
+/// Кириллица сохраняет приоритет локальных каталогов; для Global Hitmoz
+/// идёт после YouTube. NetEase в lossy-список не входит.
 fn lossy_order_for(
     s: &crate::settings::Settings,
     region: crate::music::TrackRegion,
@@ -7175,7 +7279,7 @@ fn lossy_order_for(
             move_after(&mut out, "hitmoz", "vk");
         }
         crate::music::TrackRegion::Cjk => move_front(&mut out, "netease"),
-        crate::music::TrackRegion::Global => {}
+        crate::music::TrackRegion::Global => move_after(&mut out, "youtube", "hitmoz"),
     }
     out
 }
@@ -7242,6 +7346,13 @@ fn move_front(order: &mut Vec<&'static str>, key: &str) {
         let item = order.remove(pos);
         order.insert(0, item);
     }
+}
+
+/// Основные lossless-источники глобального каталога. Купленный Bandcamp
+/// при необходимости поднимается выше после этой перестановки.
+fn prioritize_global_lossless_sources(order: &mut Vec<&'static str>) {
+    move_front(order, "soulseek");
+    move_front(order, "telegram");
 }
 
 /// Поставить `key` последним, если он есть в списке.
@@ -7638,6 +7749,34 @@ impl IfEmptyElse for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn torrent_destination_rechecks_fallback_and_disk() {
+        let dir = TestDir::new("torrent-names");
+        let mut used = std::collections::HashSet::new();
+        for (index, name) in ["a.flac", "2-a.flac", "a.flac"].iter().enumerate() {
+            torrent_destination(&dir.0, name, index, &mut used).unwrap();
+        }
+        assert_eq!(used.len(), 3);
+        assert!(used.contains("2-2-a.flac"));
+        std::fs::write(dir.0.join("3-A.flac"), b"keep").unwrap();
+        let path = torrent_destination(&dir.0, "A.flac", 3, &mut used).unwrap();
+        assert_eq!(path, dir.0.join("3-2-A.flac"));
+    }
+
+    #[test]
+    fn music_p2p_policy_separates_player_and_standalone() {
+        use crate::downloader::PlayerSources;
+        let mut dl=dl_for_test(Default::default());
+        let kinds=["telegram","soulseek","trackers","youtube"];
+        assert_eq!(kinds.map(|k|dl.source_allowed(k)),[true;4]);
+        for mask in 0..8 {
+            dl.set_player_sources(PlayerSources{telegram:mask&1!=0,soulseek:mask&2!=0,trackers:mask&4!=0});
+            let worker=dl.fork();
+            assert_eq!(kinds.map(|k|worker.source_allowed(k)),[mask&1!=0,mask&2!=0,mask&4!=0,true]);
+        }
+    }
     use crate::settings::{JobOpts, MusicFileFormat, Settings};
     use std::sync::Arc;
 
@@ -7969,16 +8108,14 @@ mod tests {
         assert!(pos(&o, "khinsider") < pos(&o, "ia"), "{o:?}");
     }
 
-    /// Перестановки lossy-каскада: hitmoz после Яндекса (когда источник
-    /// появится в списке), vk следом; netease для CJK — наверх (в lossy его
-    /// нет — no-op). Базовый порядок Global не меняет.
+    /// Hitmoz остаётся ранним локальным источником для кириллицы,
+    /// но в глобальном порядке идёт после YouTube.
     #[test]
     fn region_reorders_lossy_cascade() {
         let s = Settings::default();
-        // Global — прежний порядок (старые тесты и вызовы не ломаются).
         assert_eq!(
             lossy_order_for(&s, crate::music::TrackRegion::Global),
-            lossy_order(&s)
+            vec!["soundcloud", "youtube", "hitmoz"]
         );
         // Кириллица: hitmoz (16-й источник) после yandex — без аккаунтов первым.
         let o = lossy_order_for(&s, crate::music::TrackRegion::Cyrillic);
@@ -8034,17 +8171,27 @@ mod tests {
     #[test]
     fn medium_preset_routes_native_lossy_only() {
         let s = Settings::default();
-        // Без аккаунтов остаются источники без входа; hitmoz активен всегда
-        // и стоит до soundcloud/youtube (после vk).
-        assert_eq!(lossy_order(&s), vec!["hitmoz", "soundcloud", "youtube"]);
+        let order = lossy_order_for(&s, music::TrackRegion::Global);
+        assert_eq!(order, vec!["soundcloud", "youtube", "hitmoz"]);
         // Порядок при активных аккаунтах не проверяем (нужен вход в VK/Яндекс) —
         // главное, что heavy-источники в order не попадают никогда.
-        assert!(!lossy_order(&s).iter().any(|k| {
+        assert!(!order.iter().any(|k| {
             matches!(
                 *k,
                 "soulseek" | "trackers" | "deezer" | "hires" | "netease" | "zvuk" | "ia"
             )
         }));
+    }
+
+    #[test]
+    fn global_lossless_prioritizes_telegram_then_soulseek() {
+        let mut high = vec!["yandex", "bandcamp", "telegram", "soulseek", "ia"];
+        prioritize_global_lossless_sources(&mut high);
+        assert_eq!(high, ["telegram", "soulseek", "yandex", "bandcamp", "ia"]);
+
+        let mut hires = vec!["hires", "bandcamp", "yandex", "soulseek", "ia"];
+        prioritize_global_lossless_sources(&mut hires);
+        assert_eq!(hires, ["soulseek", "hires", "bandcamp", "yandex", "ia"]);
     }
 
     /// «Высокий»: эшелоны FLAC, trackers только с Torznab, breaker пропускает
@@ -8317,6 +8464,37 @@ mod tests {
     }
 
     struct TestDir(PathBuf);
+
+    #[test]
+    fn subscription_history_survives_two_checks_without_files() {
+        let dir = TestDir::new("subscription-history");
+        let mut dl = dl_for_test(Settings::default());
+        dl.asked = "https://example.invalid/list".into();
+        dl.s.subscriptions.push(crate::settings::Subscription {
+            url: dl.asked.clone(),
+            ..Default::default()
+        });
+        dl.queued_subscription = Some(false);
+        assert!(!dl.subscription_run());
+        dl.queued_subscription = Some(true);
+        assert!(dl.subscription_run());
+        let scope = subscription_scope("https://example.invalid/list");
+        let keys = vec!["old".to_owned()];
+        let db = crate::db::Db::open_in(&dir.0).unwrap();
+        crate::db::music_archive_insert(&db, &scope, &keys).unwrap();
+        drop(db);
+        let db = crate::db::Db::open_in(&dir.0).unwrap();
+        let pending = |keys: &[String]| {
+            let seen = subscription_seen(&db, &scope, keys, &[]).unwrap();
+            keys.iter().filter(|k| !seen.contains(*k)).cloned().collect::<Vec<_>>()
+        };
+        assert!(pending(&keys).is_empty());
+        let current = vec!["old".to_owned(), "new".to_owned()];
+        assert_eq!(pending(&current), ["new"]);
+        crate::db::music_archive_insert(&db, &scope, &current[1..]).unwrap();
+        assert!(pending(&current).is_empty());
+        assert!(subscription_seen(&db, &subscription_scope("other"), &current, &[]).unwrap().is_empty());
+    }
 
     impl TestDir {
         fn new(name: &str) -> Self {
@@ -8885,7 +9063,16 @@ mod tests {
             return; // сборка flac-in-mp4 не поддержана этой сборкой ffmpeg
         }
         assert!(is_flac_in_mp4("mp4", "", Some("flac")));
-        let flac = flac_mp4_remux_file(&ffmpeg, &mp4).unwrap();
+        let target = mp4.with_extension("flac");
+        std::fs::write(&target, b"existing").unwrap();
+        assert!(flac_mp4_remux_file(&ffmpeg, &mp4, &Default::default()).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing");
+        std::fs::remove_file(target).unwrap();
+        let cancel = crate::downloader::CancelHandle::default();
+        cancel.cancel();
+        assert!(flac_mp4_remux_file(&ffmpeg, &mp4, &cancel).is_err());
+        assert!(mp4.is_file());
+        let flac = flac_mp4_remux_file(&ffmpeg, &mp4, &Default::default()).unwrap();
         assert_eq!(flac.extension().and_then(|e| e.to_str()), Some("flac"));
         let head = std::fs::read(&flac).unwrap();
         assert_eq!(&head[..4], b"fLaC");
@@ -8908,7 +9095,7 @@ mod tests {
         if gen(&m4a, "aac", false) {
             let before = std::fs::read(&m4a).unwrap();
             assert_eq!(
-                flac_mp4_remux_file(&ffmpeg, &m4a).unwrap(),
+                flac_mp4_remux_file(&ffmpeg, &m4a, &Default::default()).unwrap(),
                 m4a,
                 "aac не пересобирается в flac"
             );

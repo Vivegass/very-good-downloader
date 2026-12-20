@@ -212,17 +212,14 @@ pub fn is_network_error(text: &str) -> bool {
 
 /// Есть ли выход в интернет (через тот же прокси/VPN, что и у yt-dlp).
 pub fn online() -> bool {
-    let proxy = current_proxy();
     [
         "https://www.youtube.com/generate_204",
         "https://www.gstatic.com/generate_204",
     ]
     .iter()
     .any(|url| {
-        let mut r = crate::http::get(url).timeout(8).no_follow();
-        if let Some(p) = &proxy {
-            r = r.proxy(&format!("http://{}", p.addr()));
-        }
+        // The HTTP client already applies the job's route for each probe.
+        let r = crate::http::get(url).timeout(8).no_follow();
         r.status().is_ok_and(|code| (200..400).contains(&code))
     })
 }
@@ -297,16 +294,50 @@ pub fn should_use_proxy(mode: &ProxyMode, hosts: &[String], url: &str) -> bool {
     }
 }
 
-// ---------- процессная политика для http.rs ----------
+// A synchronous job owns its route, including an explicitly empty proxy address.
+// Worker boundaries copy the snapshot; pooled threads restore their previous route.
+#[derive(Clone)]
+struct JobRoute {
+    mode: ProxyMode,
+    hosts: Vec<String>,
+    proxy: Option<String>,
+}
+
+thread_local! {
+    static JOB_ROUTE: std::cell::RefCell<Option<JobRoute>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_route<T>(route: Option<JobRoute>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<JobRoute>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            JOB_ROUTE.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(JOB_ROUTE.replace(route));
+    run()
+}
+
+pub(crate) fn with_job_proxy<T>(
+    mode: ProxyMode,
+    hosts: Vec<String>,
+    raw: &str,
+    run: impl FnOnce() -> T,
+) -> T {
+    with_route(Some(JobRoute { mode, hosts, proxy: normalize_proxy(raw) }), run)
+}
+
+pub(crate) fn inherit_proxy<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let route = JOB_ROUTE.with_borrow(Clone::clone);
+    move || with_route(route, run)
+}
 
 fn policy_slot() -> &'static RwLock<Option<(ProxyMode, Vec<String>)>> {
     static SLOT: OnceLock<RwLock<Option<(ProxyMode, Vec<String>)>>> = OnceLock::new();
     SLOT.get_or_init(|| RwLock::new(None))
 }
 
-/// Установить политику «каким доменам ходить через прокси»: [`Settings::load`]
-/// ставит её после разбора настроек, [`crate::downloader::Downloader`] — при
-/// старте задачи (пер-задачный `proxy_mode` из JobOpts).
+/// Default for requests outside a download job.
 pub fn set_proxy_policy(mode: ProxyMode, hosts: Vec<String>) {
     if let Ok(mut slot) = policy_slot().write() {
         *slot = Some((mode, hosts));
@@ -315,6 +346,9 @@ pub fn set_proxy_policy(mode: ProxyMode, hosts: Vec<String>) {
 
 /// Снимок политики: `None` — ещё не установлена (тогда http.rs ведёт себя как раньше).
 pub fn proxy_policy() -> Option<(ProxyMode, Vec<String>)> {
+    if let Some(policy) = JOB_ROUTE.with_borrow(|r| r.as_ref().map(|r| (r.mode, r.hosts.clone()))) {
+        return Some(policy);
+    }
     policy_slot().read().ok().and_then(|slot| slot.clone())
 }
 
@@ -351,28 +385,63 @@ fn configured_proxy_slot() -> &'static RwLock<Option<String>> {
 /// Keep the explicitly configured service proxy available to first-party HTTP
 /// requests without making callers depend on settings storage or AppData.
 pub fn set_configured_proxy(raw: &str) {
+    if let Ok(mut slot) = configured_proxy_slot().write() {
+        *slot = normalize_proxy(raw);
+    }
+}
+
+pub(crate) fn proxy_endpoint(s: &Settings) -> Option<Proxy> {
+    if s.p2p_socks.trim().is_empty() {
+        return current_proxy();
+    }
+    let url = detected_proxy_url(s)?;
+    let (host, port) = parse(&url, if url.starts_with("socks") { 1080 } else { 80 })?;
+    Some(Proxy { host, port, source: "VGD".into() })
+}
+
+fn normalize_proxy(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    let proxy = if raw.is_empty() {
+    if raw.is_empty() {
         None
     } else if raw.contains("://") {
         Some(raw.to_string())
     } else {
         Some(format!("socks5://{raw}"))
-    };
-    if let Ok(mut slot) = configured_proxy_slot().write() {
-        *slot = proxy;
     }
+}
+
+#[cfg(windows)]
+const LOCAL_SOCKS: &str = "socks5h://127.0.0.1:10808";
+
+// Explicit per-profile opt-in for a local tunnel. Never infer consent from
+// an open port for OAuth. Direct and Global keep their existing semantics.
+#[cfg(windows)]
+fn yandex_local_route(root: &std::path::Path, url: &str, mode: Option<&ProxyMode>) -> bool {
+    matches!(mode, None | Some(ProxyMode::AutoSelective))
+        && (url == "https://oauth.yandex.ru/device/code"
+            || url == "https://oauth.yandex.ru/token"
+            || url == "https://login.yandex.ru/info?format=json"
+            || url.starts_with("https://api.music.yandex.net/"))
+        && root.join("yandex-local-socks5-10808").is_file()
 }
 
 /// Proxy routing for an HTTP request. `None` intentionally means direct,
 /// including an explicit Direct/selective-bypass decision.
 pub(crate) fn request_proxy(url: &str, public_read: bool) -> Result<Option<ureq::Proxy>, ureq::Error> {
     let policy = proxy_policy();
+    #[cfg(windows)]
+    if url.contains("yandex.") && yandex_local_route(
+        &crate::appinfo::data_dir(), url, policy.as_ref().map(|(mode, _)| mode),
+    ) {
+        return ureq::Proxy::new(LOCAL_SOCKS).map(Some);
+    }
     if let Some((mode, hosts)) = &policy {
         if !should_use_proxy(mode, hosts, url) {
             return Ok(None);
         }
-        if let Some(proxy) = configured_proxy_slot().read().ok().and_then(|slot| slot.clone()) {
+        let configured = JOB_ROUTE.with_borrow(|r| r.as_ref().map(|r| r.proxy.clone()))
+            .unwrap_or_else(|| configured_proxy_slot().read().ok().and_then(|slot| slot.clone()));
+        if let Some(proxy) = configured {
             return ureq::Proxy::new(&proxy).map(Some);
         }
     }
@@ -425,7 +494,7 @@ fn spotify_local_proxy(url: &str) -> Result<Option<ureq::Proxy>, ureq::Error> {
         && socket.read_exact(&mut reply).is_ok()
         && reply == [5, 0]
     {
-        ureq::Proxy::new("socks5h://127.0.0.1:10808").map(Some)
+        ureq::Proxy::new(LOCAL_SOCKS).map(Some)
     } else {
         Ok(None)
     }
@@ -591,8 +660,38 @@ mod tests {
         );
     }
 
+    static POLICY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn job_proxy_isolated_from_direct_and_settings_defaults() {
+        let _lock = POLICY_TEST.lock().unwrap();
+        let previous = proxy_policy();
+        let barrier = std::sync::Barrier::new(2);
+        let url = "https://example.invalid/";
+        std::thread::scope(|scope| {
+            scope.spawn(|| with_job_proxy(ProxyMode::Direct, vec![], "", || {
+                barrier.wait();
+                let defaults = Settings::default();
+                set_proxy_policy(defaults.proxy_mode, defaults.effective_proxy_hosts());
+                barrier.wait();
+                assert!(request_proxy(url, false).unwrap().is_none());
+            }));
+            with_job_proxy(ProxyMode::Global, vec![], "127.0.0.1:12345", || {
+                barrier.wait();
+                barrier.wait();
+                assert!(request_proxy(url, false).unwrap().is_some());
+                scope.spawn(inherit_proxy(|| {
+                    assert_eq!(proxy_policy().unwrap().0, ProxyMode::Global);
+                    assert!(request_proxy(url, false).unwrap().is_some());
+                })).join().unwrap();
+            });
+        });
+        *policy_slot().write().unwrap() = previous;
+    }
+
     #[test]
     fn proxy_policy_roundtrip() {
+        let _lock = POLICY_TEST.lock().unwrap();
         // Тест меняет глобальную политику — восстанавливаем прежнее значение.
         let saved = proxy_policy();
         set_proxy_policy(ProxyMode::Direct, vec!["vk.com".into()]);
@@ -618,6 +717,30 @@ mod tests {
         if let Ok(mut slot) = configured_proxy_slot().write() {
             *slot = saved;
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn yandex_local_proxy_requires_profile_opt_in() {
+        let root = std::env::temp_dir().join(format!("vgd-yandex-route-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("yandex-local-socks5-10808");
+        let oauth = "https://oauth.yandex.ru/device/code";
+        assert!(!yandex_local_route(&root, oauth, None));
+        std::fs::write(&file, b"").unwrap();
+        let enabled = yandex_local_route(&root, oauth, None);
+        let auto = Some(&ProxyMode::AutoSelective);
+        let token = yandex_local_route(&root, "https://oauth.yandex.ru/token", auto);
+        let identity = yandex_local_route(&root, "https://login.yandex.ru/info?format=json", auto);
+        let music = yandex_local_route(&root, "https://api.music.yandex.net/account/status", auto);
+        let direct = yandex_local_route(&root, oauth, Some(&ProxyMode::Direct));
+        let outside = ["http://oauth.yandex.ru/token", "https://oauth.yandex.ru.example/token",
+            "https://oauth.yandex.ru@wrong.example/token", "https://open.spotify.com/"].iter()
+            .any(|url| yandex_local_route(&root, url, auto));
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert!(enabled && token && identity && music);
+        assert!(!direct && !outside);
     }
 
     #[test]

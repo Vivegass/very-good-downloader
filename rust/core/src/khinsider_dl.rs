@@ -506,10 +506,10 @@ fn strip_track_number(title: &str) -> String {
     }
     // После номера — пробелы и разделитель «-» или «.»: «001 - X», «01. X», «01-X».
     let sep = t[i..].trim_start_matches(' ');
-    if !sep.starts_with(['-', '.', '\u{2013}']) {
+    let Some(rest) = sep.strip_prefix(['-', '.', '\u{2013}']) else {
         return t.to_string();
-    }
-    let rest = sep[1..].trim();
+    };
+    let rest = rest.trim();
     if rest.is_empty() {
         t.to_string()
     } else {
@@ -841,12 +841,11 @@ pub fn download(url: &str, ext: &str, dst: &Path) -> Result<(), String> {
         .ua(UA)
         .timeout(1800)
         .retries(2)
-        .download(dst)?;
+        .download_checked(dst, |part| check_magic(part, ext))?;
     if status != 200 {
-        let _ = std::fs::remove_file(dst);
         return Err(tr_format!("KHInsider: файл отдал код {status}", "KHInsider: file request returned {status}"));
     }
-    check_magic(dst, ext)
+    Ok(())
 }
 
 /// Первые байты должны быть «fLaC» (flac) или ID3/синхробайтом (mp3) — иначе файл мусор.
@@ -865,7 +864,6 @@ fn check_magic(path: &Path, ext: &str) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
-        let _ = std::fs::remove_file(path);
         Err(tr_format!("KHInsider: файл не похож на {ext}", "KHInsider: file doesn't look like {ext}"))
     }
 }
@@ -873,6 +871,14 @@ fn check_magic(path: &Path, ext: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_number_utf8() {
+        for title in ["01 – Песня", "01-Песня", "01. Песня", "Песня"] {
+            assert_eq!(strip_track_number(title), "Песня");
+        }
+        assert_eq!(strip_track_number("01 –"), "01 –");
+    }
 
     /// Реалистичный фрагмент страницы альбома (по образцу downloads.khinsider.com,
     /// таблица `songlist` с заголовком форматов и строками треков).

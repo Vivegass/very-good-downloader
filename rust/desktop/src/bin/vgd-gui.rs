@@ -997,7 +997,10 @@ impl App {
         if self.s.out_dir.is_empty() {
             self.s.out_dir = vgd::settings::default_out();
         }
-        self.s.save();
+        if let Err(e) = self.s.save() {
+            self.add_log(tr_format!("ошибка сохранения настроек: {e}", "could not save settings: {e}"));
+            return;
+        }
         self.q.set_settings(self.s.clone());
     }
 
@@ -5412,12 +5415,10 @@ fn main() -> eframe::Result {
     // Порт — сразу, до окна: расширение и Spotify получают ответ через доли секунды после запуска,
     // а ссылки ждут в канале, пока окно создаётся.
     let (inbox_tx, inbox) = channel();
-    {
+    let _ipc_server = {
         let tx = Mutex::new(inbox_tx.clone());
-        ipc::serve(move |m| {
-            let _ = tx.lock().map(|t| t.send(m));
-        });
-    }
+        ipc::serve(move |m| tx.lock().is_ok_and(|t| t.send(m).is_ok()))
+    };
     if !urls.is_empty() {
         let _ = inbox_tx.send(ipc::Incoming::Add { urls, ticket: None });
     }

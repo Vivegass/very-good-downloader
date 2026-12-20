@@ -152,7 +152,7 @@ fn anchor_start_before(html: &str, pos: usize) -> usize {
 
 /// Индекс закрывающего тега `</a>` после открывающего (для окна длительности).
 fn anchor_close_after(html: &str, tag_close: usize) -> usize {
-    let win_end = (tag_close + 2000).min(html.len());
+    let win_end = html.floor_char_boundary(tag_close + 2000);
     let win = &html[tag_close..win_end];
     let lower = win.to_ascii_lowercase();
     match lower.find("</a") {
@@ -164,7 +164,7 @@ fn anchor_close_after(html: &str, tag_close: usize) -> usize {
 
 /// Текст внутри якоря (между открывающим и `</a>`), без тегов.
 fn anchor_inner_text(html: &str, tag_close: usize) -> String {
-    let win_end = (tag_close + 2000).min(html.len());
+    let win_end = html.floor_char_boundary(tag_close + 2000);
     let win = &html[tag_close..win_end];
     let lower = win.to_ascii_lowercase();
     let inner = match lower.find("</a") {
@@ -536,6 +536,19 @@ mod tests {
         // Ни data-title, ни download, ни текста (только <img>) — берём title=.
         assert_eq!(second.title, "Song Name");
         assert_eq!(second.duration, Some(187.0));
+    }
+
+    #[test]
+    fn parse_hits_handles_multibyte_character_at_anchor_window_end() {
+        let track = r#"<a href="/track.mp3">Песня</a><span>3:07</span>"#;
+        let tag_close = track.find('>').unwrap();
+        let padding = " ".repeat(tag_close + 1999 - track.len());
+        let html = format!("{track}{padding}р");
+
+        let hits = parse_hits(&html, "https://hitmoz.test");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Песня");
+        assert_eq!(hits[0].duration, Some(187.0));
     }
 
     /// Название без data-атрибутов и без title= — из текста якоря и из имени файла.

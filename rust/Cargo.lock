@@ -5606,6 +5606,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7282,7 +7294,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-bindgen"
-version = "2.3.2"
+version = "2.3.3"
 dependencies = [
  "uniffi",
 ]
@@ -7539,7 +7551,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vgd"
-version = "2.3.2"
+version = "2.3.3"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -7550,7 +7562,9 @@ dependencies = [
  "lexopt",
  "qrcode",
  "rand 0.9.5",
+ "rcgen",
  "rfd",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -7564,7 +7578,7 @@ dependencies = [
 
 [[package]]
 name = "vgd-android"
-version = "2.3.2"
+version = "2.3.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -7574,7 +7588,7 @@ dependencies = [
 
 [[package]]
 name = "vgd-core"
-version = "2.3.2"
+version = "2.3.3"
 dependencies = [
  "async-trait",
  "base64",
@@ -8564,6 +8578,15 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
+]
 
 [[package]]
 name = "yoke"

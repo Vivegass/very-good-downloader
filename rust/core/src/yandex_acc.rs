@@ -33,6 +33,19 @@ const CODECS: [&str; 7] = [
 ];
 
 /// Кодек — это FLAC (обычный контейнер или FLAC в MP4/M4A — «flac-mp4»).
+/// Used for explicitly requested account imports; never follows a redirect or retries.
+#[doc(hidden)]
+pub fn owner_identity_response(authorization:&str)->Result<(u16,Vec<u8>),String>{
+    if !authorization.strip_prefix("OAuth ").is_some_and(|token|
+        !token.is_empty() && token.len()<=4096 && token.bytes().all(|b|b.is_ascii_graphic())){
+        return Err("invalid authorization".into());
+    }
+    let (response,_)=crate::http::get("https://login.yandex.ru/info?format=json")
+        .header("Authorization",authorization).connect_timeout(5).timeout(12).no_follow()
+        .send_feed_once(16*1024)?;
+    Ok((response.status,response.body))
+}
+
 pub fn is_flac_codec(codec: &str) -> bool {
     codec.trim().to_ascii_lowercase().starts_with("flac")
 }
@@ -43,6 +56,25 @@ fn token_file() -> PathBuf {
 
 pub fn token() -> Option<String> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(token_file()).ok()?).ok()?;
+    token_at(&v, now_seconds())
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn token_at(v: &Value, now: u64) -> Option<String> {
+    if !v["expires_in"].is_null() {
+        // A copied legacy file has no reliable issue time. Require a new login.
+        let issued = v["issued_at"].as_u64()?;
+        let ttl = v["expires_in"].as_u64().or_else(|| v["expires_in"].as_str()?.parse().ok())?;
+        if now.checked_sub(issued)? >= ttl {
+            return None;
+        }
+    }
     v["access_token"]
         .as_str()
         .filter(|t| !t.is_empty())
@@ -155,6 +187,7 @@ fn save_token_value(path: &std::path::Path, v: &Value) -> Result<(), String> {
     let saved = json!({
         "access_token": v["access_token"].as_str().unwrap_or(""),
         "refresh_token": v["refresh_token"],
+        "issued_at": now_seconds(),
         "expires_in": v["expires_in"],
     });
     std::fs::write(path, saved.to_string()).map_err(|e| e.to_string())
@@ -443,6 +476,11 @@ mod tests {
         assert_eq!(back["access_token"], "tok-1");
         assert_eq!(back["refresh_token"], "ref-1");
         assert_eq!(back["expires_in"], 3600);
+        let issued = back["issued_at"].as_u64().unwrap();
+        assert_eq!(token_at(&back, issued + 3599).as_deref(), Some("tok-1"));
+        assert_eq!(token_at(&back, issued + 3600), None);
+        assert_eq!(token_at(&v, issued), None);
+        assert_eq!(token_at(&json!({"access_token":"legacy"}), issued).as_deref(), Some("legacy"));
         std::fs::remove_file(&path).expect("удалиться");
     }
 }

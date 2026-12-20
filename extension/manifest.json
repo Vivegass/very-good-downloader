@@ -28,6 +28,7 @@
   ],
   "host_permissions": [
     "http://127.0.0.1:38517/*",
+    "http://127.0.0.1:38518/*",
     "https://*.youtube.com/*",
     "https://*.soundcloud.com/*",
     "https://bandcamp.com/*",

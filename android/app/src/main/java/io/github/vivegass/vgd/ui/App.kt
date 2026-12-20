@@ -293,8 +293,13 @@ private fun DownloadScreen(
                     val base = io.github.vivegass.vgd.Lan.base(o)
                     val token = o!!.optString("lan_paired_token")
                     for (u in urls) {
-                        val err = io.github.vivegass.vgd.Lan.addToPc(base, token, u)
+                        val err = io.github.vivegass.vgd.Lan.addToPc(base, token, u, o.optString("lan_cert_pin"))
                         Vgd.addLog(if (err == null) T("Мост с пк: ссылка отправлена на $base", "PC bridge: Link sent to $base") else T("Мост с пк: ", "PC bridge: ") + err)
+                        if (err != null) {
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                android.widget.Toast.makeText(ctx.applicationContext, err, android.widget.Toast.LENGTH_LONG).show()
+                            }
+                        }
                     }
                 }
             }.start()
@@ -540,6 +545,12 @@ fun DownloadContent(
     fun toPcUrls(): List<String>? {
         val urls = text.lines().map { it.trim() }.filter { it.isNotEmpty() }.mapNotNull { io.github.vivegass.vgd.core.extractUrlOrSearch(it) }
         if (urls.isEmpty()) return null
+        if (urls.any { !it.startsWith("https://", true) && !it.startsWith("http://", true) }) {
+            scope.launch {
+                snack.showSnackbar(T("На ПК можно отправить только ссылки HTTP и HTTPS.", "Only HTTP and HTTPS links can be sent to the PC."))
+            }
+            return null
+        }
         text = ""
         return urls
     }
@@ -547,7 +558,7 @@ fun DownloadContent(
     /** Подписка на исполнителя: новые релизы будут качаться сами (как у подписок на каналы). */
     fun subscribe(url: String, name: String) {
         scope.launch {
-            withContext(Dispatchers.IO) {
+            val saved = withContext(Dispatchers.IO) {
                 runCatching {
                     val o = JSONObject(io.github.vivegass.vgd.core.settingsJson())
                     val a = o.optJSONArray("subscriptions") ?: org.json.JSONArray()
@@ -558,6 +569,11 @@ fun DownloadContent(
                     io.github.vivegass.vgd.core.saveSettingsJson(o.toString())
                     Vgd.coreOrNull()?.reloadSettings()
                 }
+            }
+            saved.exceptionOrNull()?.let { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                snack.showSnackbar(T("Ошибка: настройки: ", "Error: settings: ") + e.message.orEmpty())
+                return@launch
             }
             io.github.vivegass.vgd.DownloadService.start(ctx)
             act { it.checkSubscriptions(url) }
@@ -1168,12 +1184,12 @@ fun UpdateBanner(st: Updater.State) {
     meteredAsk?.let { ask ->
         val mb = "%.1f".format(ask.size.toLong() / 1_048_576.0)
         AlertDialog(
-            onDismissRequest = { Updater.deferForWifi(ctx, ask) },
+            onDismissRequest = { Updater.dismissMeteredPrompt() },
             title = { Text(T("Доступна версия ${ask.version} (${mb} МБ)", "Version ${ask.version} available (${mb} MB)")) },
             text = {
-                Text(T("Телефон сейчас в лимитной сети — мобильный интернет или точка доступа. Чтобы не потратить мобильный трафик, скачивание можно отложить до Wi-Fi.", "You're on a metered network — mobile data or a hotspot. To save mobile data, wait for Wi-Fi."))
+                Text(T("Сеть лимитная. Чтобы сэкономить трафик, подключитесь к Wi-Fi и снова запустите скачивание вручную.", "This network is metered. To save data, connect to Wi-Fi and start the download again manually."))
             },
-            confirmButton = { KitButton(T("Дождаться Wi-Fi", "Wait for Wi-Fi"), { Updater.deferForWifi(ctx, ask) }, kind = Btn.PRIMARY) },
+            confirmButton = { KitButton(T("Не сейчас", "Not now"), { Updater.dismissMeteredPrompt() }, kind = Btn.PRIMARY) },
             dismissButton = { KitButton(T("Скачать сейчас ($mb МБ)", "Download now ($mb MB)"), { Updater.downloadNow(ctx, ask) }, kind = Btn.TEXT) },
         )
     }

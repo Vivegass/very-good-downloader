@@ -11,13 +11,14 @@
 //!   `{"type":"vgd-lan-v1","ips":[…],"port":38517,"one_time_code":"…","device_name":"…"}`;
 //!   матрица рисуется egui Painter'ом, без PNG и сети (`gui::lan_qr`).
 
+use crate::i18n::tr;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine as _;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
-use crate::i18n::tr;
+use std::path::Path;
 
 pub const PORT: u16 = crate::ipc::PORT;
 /// Срок жизни одноразового кода пары, секунд.
@@ -26,6 +27,131 @@ pub const PAIR_TTL_SECS: u64 = 120;
 pub const SYNC_AAD: &[u8] = b"vgd-lan-sync-v1";
 /// `type` в QR и в (будущих) версиях формата bundle.
 pub const QR_TYPE: &str = "vgd-lan-v1";
+
+const TLS_IDENTITY_FILE: &str = "lan-tls-identity.bin";
+const TLS_IDENTITY_MAGIC: &[u8; 8] = b"VGDTLS01";
+static TLS_IDENTITY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn tls_identity_at(data_dir: &Path) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let _guard = TLS_IDENTITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(TLS_IDENTITY_FILE);
+    if path.exists() {
+        return read_tls_identity(&path);
+    }
+
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .map_err(|e| std::io::Error::other(format!("TLS certificate generation failed: {e}")))?;
+    let cert = certified.cert.der().as_ref().to_vec();
+    let key = certified.key_pair.serialize_der();
+    let mut bytes = Vec::with_capacity(16 + cert.len() + key.len());
+    bytes.extend_from_slice(TLS_IDENTITY_MAGIC);
+    bytes.extend_from_slice(&(cert.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&(key.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&cert);
+    bytes.extend_from_slice(&key);
+
+    let temp = data_dir.join(format!(".{TLS_IDENTITY_FILE}.{}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    use std::io::Write;
+    let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| std::fs::hard_link(&temp, &path));
+    std::fs::remove_file(&temp)?;
+    if let Err(e) = result {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+    }
+    read_tls_identity(&path)
+}
+
+fn read_tls_identity(path: &Path) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() < 16 || &bytes[..8] != TLS_IDENTITY_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid LAN TLS identity",
+        ));
+    }
+    let cert_len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let key_len = u32::from_be_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let cert_end = 16usize.checked_add(cert_len).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid TLS identity length",
+        )
+    })?;
+    let key_end = cert_end.checked_add(key_len).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid TLS identity length",
+        )
+    })?;
+    if cert_len == 0 || key_len == 0 || key_end != bytes.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid LAN TLS identity lengths",
+        ));
+    }
+    Ok((
+        bytes[16..cert_end].to_vec(),
+        bytes[cert_end..key_end].to_vec(),
+    ))
+}
+
+pub(crate) fn tls_config_at(
+    data_dir: &Path,
+) -> std::io::Result<(std::sync::Arc<rustls::ServerConfig>, Vec<u8>)> {
+    let (cert, key) = tls_identity_at(data_dir)?;
+    let cert_der = rustls::pki_types::CertificateDer::from(cert.clone());
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(key));
+    let config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid LAN TLS identity: {e}"),
+            )
+        })?;
+    Ok((std::sync::Arc::new(config), cert))
+}
+
+/// Persistent self-signed TLS configuration for the desktop LAN listener.
+pub fn tls_config() -> std::io::Result<std::sync::Arc<rustls::ServerConfig>> {
+    let data_dir = crate::settings::Settings::file()
+        .parent()
+        .ok_or_else(|| std::io::Error::other("settings path has no parent"))?
+        .to_path_buf();
+    tls_config_at(&data_dir).map(|(config, _)| config)
+}
+
+/// SHA-256 pin of the persistent certificate's DER encoding, as lowercase hex.
+pub fn tls_cert_pin() -> std::io::Result<String> {
+    let data_dir = crate::settings::Settings::file()
+        .parent()
+        .ok_or_else(|| std::io::Error::other("settings path has no parent"))?
+        .to_path_buf();
+    tls_cert_pin_at(&data_dir)
+}
+
+fn tls_cert_pin_at(data_dir: &Path) -> std::io::Result<String> {
+    let (cert, _) = tls_identity_at(data_dir)?;
+    Ok(hex::encode(Sha256::digest(cert)))
+}
 
 // ---------- токены ----------
 
@@ -236,7 +362,10 @@ pub fn lan_ips() -> Vec<String> {
 
 /// Имя ПК для QR (`device_name`): из настроек или hostname.
 pub fn device_name() -> String {
+    #[cfg(not(test))]
     let s = crate::settings::Settings::load();
+    #[cfg(test)]
+    let s = crate::settings::Settings::default();
     let n = s.lan_device_name.trim();
     if !n.is_empty() {
         return n.to_string();
@@ -263,8 +392,22 @@ pub fn qr_json(ips: &[String], one_time_code: &str) -> String {
         "port": PORT,
         "one_time_code": one_time_code,
         "device_name": device_name(),
+        "pin": qr_pin(),
     })
     .to_string()
+}
+
+#[cfg(not(test))]
+fn qr_pin() -> String {
+    tls_cert_pin().unwrap_or_else(|e| {
+        eprintln!("LAN TLS: {e}");
+        String::new()
+    })
+}
+
+#[cfg(test)]
+fn qr_pin() -> String {
+    "ab".repeat(32)
 }
 
 /// Что реально кодируется в QR: `vgd://pair?d=<base64url_no_pad_json>`.
@@ -299,6 +442,76 @@ pub fn short_device(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_identity_roundtrip_reload_and_wrong_trust() {
+        let dir = std::env::temp_dir().join(format!(
+            "vgd-lan-tls-{}-{}",
+            std::process::id(),
+            new_token()
+        ));
+        let (server_config, cert) = tls_config_at(&dir).unwrap();
+        let pin = tls_cert_pin_at(&dir).unwrap();
+        assert_eq!(pin, hex::encode(Sha256::digest(&cert)));
+        assert!(pin
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        let (_, reloaded_cert) = tls_config_at(&dir).unwrap();
+        assert_eq!(cert, reloaded_cert);
+        assert_eq!(pin, tls_cert_pin_at(&dir).unwrap());
+
+        fn exchange(
+            server_config: std::sync::Arc<rustls::ServerConfig>,
+            roots: rustls::RootCertStore,
+        ) -> std::io::Result<()> {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let server = std::thread::spawn(move || -> std::io::Result<()> {
+                let (socket, _) = listener.accept()?;
+                let conn =
+                    rustls::ServerConnection::new(server_config).map_err(std::io::Error::other)?;
+                let mut stream = rustls::StreamOwned::new(conn, socket);
+                let mut request = [0; 4];
+                stream.read_exact(&mut request)?;
+                stream.write_all(b"pong")?;
+                Ok(())
+            });
+            let client_config = rustls::ClientConfig::builder_with_provider(
+                rustls::crypto::ring::default_provider().into(),
+            )
+                .with_safe_default_protocol_versions()
+                .map_err(std::io::Error::other)?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let name = rustls::pki_types::ServerName::try_from("localhost")
+                .map_err(std::io::Error::other)?;
+            let conn = rustls::ClientConnection::new(std::sync::Arc::new(client_config), name)
+                .map_err(std::io::Error::other)?;
+            let socket = std::net::TcpStream::connect(addr)?;
+            let mut stream = rustls::StreamOwned::new(conn, socket);
+            stream.write_all(b"ping")?;
+            let mut response = [0; 4];
+            stream.read_exact(&mut response)?;
+            server
+                .join()
+                .map_err(|_| std::io::Error::other("TLS server panicked"))??;
+            if &response == b"pong" {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("unexpected TLS response"))
+            }
+        }
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(cert))
+            .unwrap();
+        exchange(server_config.clone(), roots).unwrap();
+        assert!(exchange(server_config, rustls::RootCertStore::empty()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn tokens_are_random_hex() {
@@ -519,9 +732,10 @@ mod tests {
         assert_eq!(v["type"], QR_TYPE);
         assert_eq!(v["port"], PORT as u64);
         assert_eq!(v["one_time_code"], code.as_str());
+        assert_eq!(v["pin"], qr_pin());
         assert_eq!(v["ips"], serde_json::json!(["192.168.1.5"]));
         assert!(v["device_name"].as_str().unwrap().len() > 0);
-        assert!(v.as_object().unwrap().keys().len() == 5);
+        assert_eq!(v.as_object().unwrap().keys().len(), 6);
     }
 
     #[test]

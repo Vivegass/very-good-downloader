@@ -11,8 +11,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import io.github.vivegass.vgd.core.extractUrl
 import io.github.vivegass.vgd.core.settingsJson
+import io.github.vivegass.vgd.core.shareSettingsJson
 import io.github.vivegass.vgd.ui.Btn
 import io.github.vivegass.vgd.ui.KitButton
 import io.github.vivegass.vgd.ui.Style
@@ -25,7 +34,7 @@ import org.json.JSONObject
  * «Поделиться» → «VGD: скачать» / «VGD: звук» (или ярлык Direct Share «Видео» / «Звук»):
  * прозрачный экран берёт ссылку и сразу закрывается (как фоновая загрузка на пк).
  * Если телефон спарен с пком («Компьютер по сети» в настройках), ссылка уходит на пк
- * (`POST /lan/add`); пк не отвечает — локальная загрузка не страдает и ставится как обычно.
+ * (`POST /lan/add`); при потере подтверждения локальную загрузку выбирает пользователь.
  *
  * Музыкальная ссылка (не «VGD: звук») — быстрый выбор пресета: Высокий / Средний / Hi-Res,
  * в один тап — в очередь с `audio_only` и пресетом (выбор сохраняется в settings.json).
@@ -34,6 +43,34 @@ class ShareActivity : ComponentActivity() {
 
     /** один тап — одно действие (повторное нажатие не должно ставить две загрузки) */
     private var handled = false
+    class Delivery : ViewModel() {
+        var pending: Deferred<String?>? = null
+        var music = false
+
+        private val settings = viewModelScope.async(Dispatchers.IO) {
+            runCatching {
+                Vgd.core()
+                JSONObject(shareSettingsJson())
+            }
+        }
+
+        suspend fun readSettings() = settings.await()
+
+        fun start(url: String, isMusic: Boolean): Deferred<String?> {
+            pending?.let { return it }
+            music = isMusic
+            return viewModelScope.async(Dispatchers.IO) {
+                val o = readSettings().getOrElse {
+                    return@async T("Ошибка: настройки: ", "Error: settings: ") + it.text()
+                }
+                if (!Lan.paired(o)) return@async null
+                Lan.addToPc(Lan.base(o), o.optString("lan_paired_token"), url, o.optString("lan_cert_pin"))
+                    ?: ""
+            }.also { pending = it }
+        }
+    }
+
+    private val delivery by lazy { ViewModelProvider(this)[Delivery::class.java] }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -44,60 +81,65 @@ class ShareActivity : ComponentActivity() {
         if (url == null) {
             Toast.makeText(this, R.string.share_no_link, Toast.LENGTH_SHORT).show()
             finish()
-        } else if (audio) {
-            if (!sendToPc(url, true)) {
-                Vgd.add(this, url, true)
-                Shortcuts.used(this, Shortcuts.AUDIO)
-                Toast.makeText(this, R.string.share_added_audio, Toast.LENGTH_SHORT).show()
-            }
+        } else if (savedInstanceState?.getBoolean("handled") == true && delivery.pending == null) {
             finish()
+        } else if (audio || delivery.pending != null) {
+            sendToPc(url, audio, delivery.music)
         } else if (runCatching { io.github.vivegass.vgd.core.detectMusicInput(url) }.getOrDefault(false)) {
             // Музыкальная ссылка — быстрый выбор пресета (в 1 тап, без открытия программы).
-            val paired = runCatching { Lan.paired(JSONObject(settingsJson())) }.getOrDefault(false)
-            setContent {
-                VgdTheme(Style.pref(this), Style.colors(this)) {
-                    AlertDialog(
-                        onDismissRequest = { finish() },
-                        title = { Text(T("Скачать музыку", "Download music")) },
-                        text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf("high" to T("Высокий", "High"), "medium" to T("Средний", "Medium"), "hi_res" to "Hi-Res").forEach { (key, label) ->
-                                    KitButton(label, { addMusic(url, key) }, modifier = Modifier.fillMaxWidth())
-                                }
-                                if (paired) {
-                                    KitButton(T("Отправить на ПК", "To PC"), {
-                                        if (handled) return@KitButton
-                                        handled = true
-                                        if (!sendToPc(url, true)) localMusic(url) else finish()
-                                    }, kind = Btn.TONAL, modifier = Modifier.fillMaxWidth())
-                                }
-                            }
-                        },
-                        confirmButton = { KitButton(T("Отмена", "Cancel"), { finish() }, kind = Btn.TEXT) },
-                    )
+            lifecycleScope.launch {
+                val settings = delivery.readSettings().getOrElse {
+                    Toast.makeText(this@ShareActivity, T("Ошибка: настройки: ", "Error: settings: ") + it.text(), Toast.LENGTH_LONG).show()
+                    finish()
+                    return@launch
                 }
+                if (!isFinishing && !isDestroyed) showMusic(url, settings)
             }
         } else {
-            if (!sendToPc(url, false)) {
-                Vgd.add(this, url, false)
-                Shortcuts.used(this, Shortcuts.VIDEO)
-                Toast.makeText(this, R.string.share_added, Toast.LENGTH_SHORT).show()
-            }
-            finish()
+            sendToPc(url, false, false)
         }
     }
 
+    private fun showMusic(url: String, settings: JSONObject) {
+        val paired = Lan.paired(settings)
+        setContent {
+            VgdTheme(Style.pref(this), Style.colors(this)) {
+                AlertDialog(
+                    onDismissRequest = { finish() },
+                    title = { Text(T("Скачать музыку", "Download music")) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("high" to T("Высокий", "High"), "medium" to T("Средний", "Medium"), "hi_res" to "Hi-Res").forEach { (key, label) ->
+                                KitButton(label, { addMusic(url, key, settings) }, modifier = Modifier.fillMaxWidth())
+                            }
+                            if (paired) {
+                                KitButton(T("Отправить на ПК", "To PC"), {
+                                    sendToPc(url, true, true)
+                                }, kind = Btn.TONAL, modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                    },
+                    confirmButton = { KitButton(T("Отмена", "Cancel"), { finish() }, kind = Btn.TEXT) },
+                )
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("handled", handled)
+        super.onSaveInstanceState(outState)
+    }
+
     /** Тап по пресету: сохранить выбор (`music_preset`, `main_mode="music"`) и поставить в очередь. */
-    private fun addMusic(url: String, key: String) {
+    private fun addMusic(url: String, key: String, o: JSONObject) {
         if (handled) return
         handled = true
         runCatching {
-            val o = JSONObject(settingsJson())
             o.put("music_preset", key)
             o.put("main_mode", "music")
             io.github.vivegass.vgd.core.saveSettingsJson(o.toString())
             Vgd.coreOrNull()?.reloadSettings()
-        }
+        }.onFailure { Vgd.addLog(T("Ошибка: настройки: ", "Error: settings: ") + it.text()) }
         Vgd.addWith(this, url, JSONObject().put("audio_only", true).put("music_preset", key).toString())
         Shortcuts.used(this, Shortcuts.AUDIO)
         Toast.makeText(this, R.string.share_added_audio, Toast.LENGTH_SHORT).show()
@@ -113,24 +155,37 @@ class ShareActivity : ComponentActivity() {
         finish()
     }
 
-    /**
-     * Спарен ли телефон с пком — и если да, отправить ссылку туда (синхронно, короткий таймаут).
-     * true — пк принял (локальная очередь не нужна); false — качаем на телефоне как раньше.
-     */
-    private fun sendToPc(url: String, audio: Boolean): Boolean {
-        val o = runCatching { JSONObject(settingsJson()) }.getOrNull() ?: return false
-        if (!Lan.paired(o)) return false
-        val base = Lan.base(o)
-        val err = Lan.addToPc(base, o.optString("lan_paired_token"), url)
-        if (err == null) {
-            Toast.makeText(this, R.string.lan_sent_to_pc, Toast.LENGTH_SHORT).show()
-            Vgd.addLog(T("Мост с пк: ссылка отправлена на $base", "PC bridge: Link sent to $base"))
-            return true
+    private fun sendToPc(url: String, audio: Boolean, music: Boolean) {
+        if (handled) return
+        handled = true
+        fun local() {
+            if (music) return localMusic(url)
+            Vgd.add(this, url, audio)
+            Shortcuts.used(this, if (audio) Shortcuts.AUDIO else Shortcuts.VIDEO)
+            Toast.makeText(this, if (audio) R.string.share_added_audio else R.string.share_added, Toast.LENGTH_SHORT).show()
+            finish()
         }
-        // Пк недоступен — локальная загрузка не должна страдать.
-        Toast.makeText(this, R.string.lan_pc_unreachable, Toast.LENGTH_LONG).show()
-        Vgd.addLog(T("Мост с пк: $err — скачаю на телефоне", "PC bridge: $err — downloading on this phone"))
-        return false
+        lifecycleScope.launch {
+            val error = delivery.start(url, music).await()
+            if (isFinishing || isDestroyed) return@launch
+            when (error) {
+                null -> local()
+                "" -> {
+                    Toast.makeText(this@ShareActivity, R.string.lan_sent_to_pc, Toast.LENGTH_SHORT).show()
+                    Vgd.addLog(getString(R.string.lan_sent_to_pc))
+                    finish()
+                }
+                else -> {
+                    Vgd.addLog(error)
+                    android.app.AlertDialog.Builder(this@ShareActivity)
+                        .setMessage(error)
+                        .setPositiveButton(T("Скачать на телефоне", "Download on phone")) { _, _ -> local() }
+                        .setNegativeButton(android.R.string.cancel) { _, _ -> finish() }
+                        .setOnCancelListener { finish() }
+                        .show()
+                }
+            }
+        }
     }
 
     companion object {
