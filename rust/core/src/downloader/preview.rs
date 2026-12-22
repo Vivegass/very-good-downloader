@@ -428,13 +428,58 @@ fn yandex_payload(target: YandexCollection<'_>, payload: &Value, allow_unavailab
 }
 
 fn run(mut cmd: Command, url: &str, cancel: &CancelHandle) -> Result<List, Error> {
+    cmd.args(LIST_ARGS);
+    parse(read_metadata(cmd, url, cancel)?)
+}
+
+/// Read-only yt-dlp lookup. Only return public metadata, never signed stream URLs.
+pub fn youtube_metadata(tool: &Path, target: &str, cancel: &CancelHandle) -> Result<Value, Error> {
+    let mut cmd = command(tool);
+    cmd.arg("-J");
+    if target.starts_with("ytsearch") {
+        cmd.arg("--flat-playlist");
+    } else {
+        cmd.arg("--no-playlist");
+    }
+    let info = read_metadata(cmd, target, cancel)?;
+    Ok(public_metadata(&info))
+}
+
+fn public_metadata(info: &Value) -> Value {
+    use serde_json::json;
+    let item = |v: &Value| {
+        let id = v["id"].as_str()?;
+        if id.len()!=11 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+            return None;
+        }
+        Some(json!({"url":format!("https://www.youtube.com/watch?v={id}"),
+            "title":v["title"].as_str(),"channel":v["channel"].as_str().or(v["uploader"].as_str()),
+            "duration":v["duration"].as_f64(),"upload_date":v["upload_date"].as_str(),
+            "thumbnail":format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")}))
+    };
+    if let Some(entries) = info["entries"].as_array() {
+        return json!({"videos":entries.iter().filter_map(item).take(20).collect::<Vec<_>>()});
+    }
+    let formats = info["formats"].as_array().into_iter().flatten().map(|f|
+        json!({"ext":f["ext"].as_str(),"height":f["height"].as_u64(),"fps":f["fps"].as_f64(),
+            "audio":f["acodec"].as_str(),"video":f["vcodec"].as_str()})).take(250).collect::<Vec<_>>();
+    json!({"video":item(info),"formats":formats})
+}
+
+#[test]
+fn mcp_public_metadata() {
+    let result=public_metadata(&serde_json::json!({"id":"abcdefghijk","formats":[{"height":720,"url":"secret"}],"cookies":"secret"}));
+    assert_eq!(result["formats"][0]["height"],720);
+    assert!(!result.to_string().contains("secret"));
+}
+
+fn read_metadata(mut cmd: Command, url: &str, cancel: &CancelHandle) -> Result<Value, Error> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut child = cmd
-        .args(LIST_ARGS)
         .args([
             "--skip-download",
             "--ignore-config",
@@ -484,7 +529,7 @@ fn run(mut cmd: Command, url: &str, cancel: &CancelHandle) -> Result<List, Error
         if let Some(bytes) = &data {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => {
-                    return parse(serde_json::from_slice(bytes).map_err(|_| Error::Unavailable)?);
+                    return serde_json::from_slice(bytes).map_err(|_| Error::Unavailable);
                 }
                 Ok(Some(_)) => return Err(Error::Unavailable),
                 Err(_) => break Error::Unavailable,

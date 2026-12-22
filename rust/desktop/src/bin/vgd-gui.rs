@@ -1951,6 +1951,11 @@ impl App {
                     self.ytdlp = v;
                 }
                 Event::External(ipc::Incoming::Show) => self.show_window(ctx),
+                Event::External(ipc::Incoming::Mcp(request)) => {
+                    if request.apply(&mut self.q) {
+                        self.after_sync();
+                    }
+                }
                 // Ссылки из браузера / Spotify: сразу в очередь, окно не показываем (спрятано — остаётся
                 // в трее, открыто — карточка просто появляется в списке). Об окончании скажет уведомление.
                 Event::External(ipc::Incoming::Add { urls, ticket }) => {

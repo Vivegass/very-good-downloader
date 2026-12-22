@@ -1,0 +1,51 @@
+name: Publish VGD to MCP Registry
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    if: github.repository == 'Vivegass/very-good-downloader' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check published release and prepare registry metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' rust/Cargo.toml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          file="vgd-mcp-$version.mcpb"
+          gh release view "v$version" --json isDraft,isPrerelease --jq '(.isDraft or .isPrerelease)' | grep -qx false
+          gh release download "v$version" -p "$file" -p "$file.sha256"
+          hash=$(sha256sum "$file" | cut -d' ' -f1)
+          test "$hash" = "$(cut -d' ' -f1 "$file.sha256")"
+          repo="https://github.com/$GITHUB_REPOSITORY"
+          jq -n --arg repo "$repo" --arg v "$version" --arg hash "$hash" --arg file "$file" '{
+            "$schema":"https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+            name:"io.github.Vivegass/very-good-downloader",
+            title:"Very Good Downloader",
+            description:"Search YouTube and Deezer and manage the local VGD download queue on Windows.",
+            repository:{url:$repo,source:"github"},
+            websiteUrl:($repo+"/blob/main/docs/MCP.md#english"),
+            version:$v,
+            packages:[{registryType:"mcpb",identifier:($repo+"/releases/download/v"+$v+"/"+$file),
+                       fileSha256:$hash,transport:{type:"stdio"}}]
+          }' > server.json
+          cat server.json
+      - name: Verify publisher and publish with GitHub OIDC
+        run: |
+          set -euo pipefail
+          archive=mcp-publisher_linux_amd64.tar.gz
+          curl --retry 3 -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/$archive" -o "$archive"
+          echo "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821  $archive" | sha256sum -c -
+          tar xzf "$archive" mcp-publisher
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

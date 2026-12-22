@@ -2,11 +2,17 @@
 
 **English** | [Русский](README.ru.md)
 
+[Connect an AI client via local MCP on Windows](docs/MCP.md#english)
+
 A Lossless / Hi-Res music and video downloader for **Windows** and **Android** powered by a shared Rust core. No subscriptions, ads, or sign-ups.
 
 Paste a link or type a title — the app finds the best available copy, verifies its actual quality, and saves it with full tags, cover art, and lyrics.
 
-[**⬇ Download Latest Release**](https://github.com/Vivegass/very-good-downloader/releases) · [What's new in 2.2.0](CHANGELOG.md#220---2026-12-11)
+[**⬇ Download Latest Release**](https://github.com/Vivegass/very-good-downloader/releases) · [What's new in 2.4.0](docs/RELEASE_2.4.0.md#english)
+
+### Local MCP server for Windows
+
+Ask your assistant to find a video, compare available formats or queue an album. VGD provides 14 tools over stdio. Open **Settings → Accounts**, search for **mcp**, enable local MCP and search, then copy the client configuration. Grant downloads separately when ready. [Setup for Codex, JSON clients and MCPB](docs/MCP.md#english)
 ---
 
 ### Screenshots

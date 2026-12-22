@@ -156,6 +156,7 @@ fn bearer_token(req: &Request) -> Option<&str> {
 /// Что пришло извне: ссылки (с номером заявки, если пришли по сети) или «покажи окно».
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
+    Mcp(crate::mcp::Request),
     Add {
         urls: Vec<String>,
         ticket: Option<u64>,
@@ -820,8 +821,8 @@ fn urls_from_body(body: &[u8]) -> Vec<String> {
 
 /// Обработать один запрос. `peer` — адрес клиента: с loopback работают расширения и Spotify
 /// (как раньше), с чужих адресов — только с `Bearer <paired token>` (403 без него).
-#[cfg(test)]
-fn handle(conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Option<()> {
+#[cfg(any(test,debug_assertions))]
+pub fn handle(conn: TcpStream, peer: IpAddr, on_urls: &dyn Fn(Incoming)) -> Option<()> {
     dispatch(conn, peer, &|msg| { on_urls(msg); true })
 }
 
@@ -841,6 +842,16 @@ fn dispatch(mut conn: impl Read + Write, peer: IpAddr, on_urls: &dyn Fn(Incoming
             || o.starts_with("extension://")
     });
     let loopback = peer.is_loopback();
+    if path == "/mcp/queue" {
+        let result = if loopback && req.method == "POST" && req.header("origin").is_none() {
+            crate::mcp::dispatch(single_header(&req,"x-vgd-mcp"), &req.body, on_urls)
+        } else { Err("denied") };
+        match result {
+            Ok(data) => respond_to(&mut conn,None,"200 OK",&data.to_string()),
+            Err(e) => respond_to(&mut conn,None,"403 Forbidden",&serde_json::json!({"error":e}).to_string()),
+        }
+        return Some(());
+    }
     if path == SPOTIFY_PLAYER_LAUNCH {
         handle_spotify_player_preview(&mut conn, &req, peer);
         return Some(());
@@ -1277,6 +1288,12 @@ mod tests {
             let _ = s.read_to_string(&mut out);
             (out, t.join().unwrap())
         };
+        for headers in ["X-VGD: 1", "Origin: https://open.spotify.com\r\nX-VGD-MCP: fake"] {
+            let (out,got)=ask(format!("POST /mcp/queue HTTP/1.1\r\n{headers}\r\nContent-Length: 0\r\n\r\n"));
+            assert!(out.starts_with("HTTP/1.1 403"));
+            assert!(!out.contains("Access-Control-Allow-Origin"));
+            assert!(got.is_empty());
+        }
         let body = r#"{"url":"https://vimeo.com/1"}"#;
         let (out, got) = ask(format!(
             "POST /add HTTP/1.1\r\nX-VGD: 1\r\nContent-Length: {}\r\n\r\n{body}",

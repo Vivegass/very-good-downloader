@@ -64,6 +64,7 @@ impl SettingsTab {
 
 #[derive(Default)]
 pub(crate) struct SettingsUi {
+    mcp: Option<vgd::mcp::Policy>,
     active: Option<SettingsTab>,
     lists_open: bool,
     slsk_edit: bool,
@@ -1663,6 +1664,7 @@ impl App {
             ui_kit::SettingCard::show(ui, content);
         }
         self.ui_lan(ui);
+        self.ui_mcp(ui);
         self.ui_list_accounts(ui, extension);
         // модальное окно шпаргалки, открытое кнопкой вкладки (или раньше):
         // show_modal сам синхронизирует переданный флаг
@@ -1767,6 +1769,42 @@ impl App {
                 );
             }
         });
+    }
+
+    fn ui_mcp(&mut self, ui: &mut egui::Ui) {
+        let p = self.settings_ui.mcp.get_or_insert_with(|| {
+            if cfg!(test) { Default::default() } else { vgd::mcp::Policy::load() }
+        });
+        let mut changed = false;
+        setting_group(ui, SettingsTab::Accounts, "mcp", tr("интеграция с ии", "ai integration"), |ui| {
+            let mut switch = |ui: &mut egui::Ui, label, tip, value: &mut bool| {
+                indexed_row_with_keywords(ui, label, tip, "mcp ии нейросеть ai assistant codex claude", |ui| {
+                    changed |= ui_kit::Switch::show(ui, value);
+                });
+            };
+            switch(ui, tr("локальный mcp", "local mcp"), tr("разрешения общие для всех подключённых клиентов. изменения действуют сразу", "permissions apply to all connected clients immediately"), &mut p.enabled);
+            for (label, tip, value) in [
+                (tr("поиск", "search"), tr("искать видео и музыку, читать метаданные", "search for video and music and read metadata"), &mut p.search),
+                (tr("загрузки", "downloads"), tr("добавлять ссылки и проверять статус по номеру", "enqueue links and check status by id"), &mut p.download),
+                (tr("управление очередью", "queue control"), tr("смотреть очередь, отменять и повторять задания", "list active jobs, cancel and retry jobs"), &mut p.control),
+                (tr("история сеанса", "session history"), tr("показывать завершённые задания до очистки очереди", "show finished jobs until cleared"), &mut p.history),
+                (tr("пакеты без запроса", "automatic batches"), tr("разрешать списки, альбомы и дискографии без подтверждения", "allow lists, albums and discographies without confirmation"), &mut p.auto_batch),
+            ] {
+                ui_kit::SettingCard::divider(ui);
+                switch(ui, label, tip, value);
+            }
+            ui_kit::SettingCard::divider(ui);
+            indexed_row(ui, tr("настройки клиента", "client configuration"), tr("скопировать json для клиента mcp со stdio", "copy json for an stdio mcp client"), None, |ui| {
+                if ui.button(tr("копировать", "copy")).clicked() {
+                    let exe = vgd::appinfo::app_dir().join("vgd-mcp.exe");
+                    ui.ctx().copy_text(serde_json::json!({"mcpServers":{"vgd":{"command":exe}}}).to_string());
+                }
+            });
+        });
+        if changed && !cfg!(test) && p.save().is_err() {
+            *p = vgd::mcp::Policy::load();
+            self.status = tr("не удалось сохранить настройки mcp", "could not save mcp settings").into();
+        }
     }
 
     /// QR пары: свежий одноразовый код и одна текстура на время жизни кода.

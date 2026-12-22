@@ -28,6 +28,7 @@ try {
     New-Item -ItemType Directory -Force (Join-Path $dist 'bin') | Out-Null
     Copy-Item 'target\release\vgd-gui.exe' (Join-Path $dist 'Very Good Downloader.exe')
     Copy-Item 'target\release\vgd.exe' (Join-Path $dist 'vgd.exe')
+    Copy-Item 'target\release\vgd-mcp.exe' (Join-Path $dist 'vgd-mcp.exe') -ErrorAction Stop
     $bin = Join-Path $dist 'bin'
     # Расширение для Chrome / Edge / Яндекс.Браузера — ставится «Загрузить распакованное».
     Copy-Item -Recurse (Join-Path $root 'extension') (Join-Path $dist 'extension')
@@ -78,6 +79,7 @@ try {
     Remove-Item -Force $zip -ErrorAction SilentlyContinue
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($dist, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
+    & (Join-Path $here 'mcp-bundle.ps1') -Dist $dist -Release $release
 
     # Android: APK той же версии (версия берётся из Cargo.toml) — в тот же релиз. Только со своим ключом
     # подписи (android\keystore.properties): APK с debug-ключом этого ПК выкладывать нельзя.
@@ -102,7 +104,7 @@ try {
 
     # SHA-256 рядом с каждым ассетом: «<хэш>  <имя>». Программа сверяет скачанное обновление
     # с полем digest из GitHub API, а если его нет — с этим файлом (без суммы не обновляется).
-    $assets = @("VeryGoodDownloader-Setup-$version.exe", "VeryGoodDownloader-$version-portable.zip", $apk) |
+    $assets = @("VeryGoodDownloader-Setup-$version.exe", "VeryGoodDownloader-$version-portable.zip", "vgd-mcp-$version.mcpb", $apk) |
         ForEach-Object { Join-Path $release $_ } | Where-Object { Test-Path $_ }
     foreach ($a in $assets) {
         $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $a).Hash.ToLower()

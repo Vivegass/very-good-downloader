@@ -9,6 +9,7 @@ pub use vgd_core::tr_format;
 
 pub mod appinfo;
 pub mod ipc;
+pub mod mcp;
 pub mod khinsider_web;
 pub mod lan;
 pub mod opener;

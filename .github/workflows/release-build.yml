@@ -35,7 +35,7 @@ jobs:
           }
           & ./rust/build.ps1
           $version = (Select-String -Path rust/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          foreach ($asset in @("VeryGoodDownloader-Setup-$version.exe", "VeryGoodDownloader-$version-portable.zip")) {
+          foreach ($asset in @("VeryGoodDownloader-Setup-$version.exe", "VeryGoodDownloader-$version-portable.zip", "vgd-mcp-$version.mcpb")) {
             if (!(Test-Path "release/$asset") -or !(Test-Path "release/$asset.sha256")) {
               throw "Missing $asset or its checksum."
             }
@@ -48,6 +48,7 @@ jobs:
           path: |
             release/*.exe
             release/*.zip
+            release/*.mcpb
             release/*.sha256
           if-no-files-found: error
 

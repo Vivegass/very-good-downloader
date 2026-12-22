@@ -1,4 +1,99 @@
 {
+  "desktop.mcp.title": {
+    "ru": "интеграция с ии",
+    "en": "ai integration",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.enabled": {
+    "ru": "локальный mcp",
+    "en": "local mcp",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.enabled_hint": {
+    "ru": "разрешения общие для всех подключённых клиентов. изменения действуют сразу",
+    "en": "permissions apply to all connected clients immediately",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.search": {
+    "ru": "поиск",
+    "en": "search",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.search_hint": {
+    "ru": "искать видео и музыку, читать метаданные",
+    "en": "search for video and music and read metadata",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.downloads": {
+    "ru": "загрузки",
+    "en": "downloads",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.downloads_hint": {
+    "ru": "добавлять ссылки и проверять статус по номеру",
+    "en": "enqueue links and check status by id",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.control": {
+    "ru": "управление очередью",
+    "en": "queue control",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.control_hint": {
+    "ru": "смотреть очередь, отменять и повторять задания",
+    "en": "list active jobs, cancel and retry jobs",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.history": {
+    "ru": "история сеанса",
+    "en": "session history",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.history_hint": {
+    "ru": "показывать завершённые задания до очистки очереди",
+    "en": "show finished jobs until cleared",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.auto_batch": {
+    "ru": "пакеты без запроса",
+    "en": "automatic batches",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.auto_batch_hint": {
+    "ru": "разрешать списки, альбомы и дискографии без подтверждения",
+    "en": "allow lists, albums and discographies without confirmation",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.config": {
+    "ru": "настройки клиента",
+    "en": "client configuration",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.config_hint": {
+    "ru": "скопировать json для клиента mcp со stdio",
+    "en": "copy json for an stdio mcp client",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.copy": {
+    "ru": "копировать",
+    "en": "copy",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.save_error": {
+    "ru": "не удалось сохранить настройки mcp",
+    "en": "could not save mcp settings",
+    "where": "settings_ui.rs"
+  },
+  "desktop.mcp.consent_title": {
+    "ru": "пакетная загрузка vgd",
+    "en": "vgd batch download",
+    "where": "vgd-mcp.rs"
+  },
+  "desktop.mcp.consent_text": {
+    "ru": "добавить в очередь? ссылка на исполнителя включает всю дискографию",
+    "en": "add to queue? an artist link includes the entire discography",
+    "where": "vgd-mcp.rs"
+  },
   "music.subscription.no_new_tracks": {
     "ru": "Новых треков нет.",
     "en": "no new tracks.",
