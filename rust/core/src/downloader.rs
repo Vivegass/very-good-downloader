@@ -707,8 +707,7 @@ impl Downloader {
         if crate::p2p::is_magnet(url) || url.trim_start().starts_with("torrent:") {
             return self.run_p2p_torrent(url);
         }
-        // «Микс → треки» — это видео YouTube, даже если ссылка с music.youtube.com.
-        if crate::music::is_music_url(url) && !self.opts.split_tracks {
+        if use_music_route(url, self.opts.split_tracks) {
             return self.run_music(url);
         }
 
@@ -2197,6 +2196,11 @@ fn trim_float(f: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+fn use_music_route(url: &str, split_tracks: bool) -> bool {
+    // Список из расширения уже разбит на треки. yt-dlp не понимает его внутреннюю схему.
+    url.starts_with("vgdlist:") || (!split_tracks && crate::music::is_music_url(url))
+}
+
 fn archive_key(e: &Entry) -> String {
     format!("{} {}", e.extractor, e.id)
 }
@@ -2701,6 +2705,16 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use std::sync::Arc;
+
+    #[test]
+    fn vgdlist_stays_on_music_route_when_splitting_mixes() {
+        for split in [false, true] {
+            assert!(use_music_route("vgdlist:db:0123456789abcdef0123456789abcdef", split));
+            assert!(use_music_route(r"vgdlist:C:\lists\spotify.json", split));
+            assert_eq!(use_music_route("https://music.youtube.com/watch?v=mix", split), !split);
+            assert!(!use_music_route("https://youtu.be/mix", split));
+        }
+    }
 
     #[test]
     fn music_cancellation_interrupts_a_stalled_http_response() {

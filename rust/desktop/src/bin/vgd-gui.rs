@@ -27,6 +27,9 @@ use vgd::theme::{self, Rgb, Theme};
 
 #[path = "gui/appearance.rs"]
 mod appearance;
+#[path = "gui/autoscroll.rs"]
+mod autoscroll;
+use autoscroll::AutoScroll;
 #[path = "gui/music_guide.rs"]
 mod music_guide;
 #[path = "gui/settings_ui.rs"]
@@ -1470,7 +1473,7 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height(list_h)
                 .auto_shrink([false, true])
-                .show(ui, |ui| {
+                .show_auto(ui, |ui| {
                     for (i, r) in a.releases.iter().enumerate() {
                         ui.horizontal(|ui| {
                             if let Some(p) = d.picked.get_mut(i) {
@@ -2188,7 +2191,7 @@ downloader"
     fn ui_download(&mut self, ui: &mut egui::Ui) {
         ui_kit::paint_home_corner_sprite(ui);
         let ctx = ui.ctx().clone();
-        egui::ScrollArea::vertical().id_salt("download").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("download").auto_shrink([false, false]).show_auto(ui, |ui| {
             centered(ui, |ui| {
                 ui.add_space(ui_kit::Spacing::current().xl);
                 ui_kit::PageHeader::new("very good downloader").show(ui, |_| {});
@@ -2943,7 +2946,7 @@ downloader"
 
     fn ui_subs(&mut self, ui: &mut egui::Ui) {
         let before = self.s.clone();
-        egui::ScrollArea::vertical().id_salt("subs").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("subs").auto_shrink([false, false]).show_auto(ui, |ui| {
             centered(ui, |ui| {
                 ui.add_space(ui_kit::Spacing::current().xl);
                 ui_kit::PageHeader::new(tr("подписки", "subscriptions")).show(ui, |ui| {
@@ -3383,7 +3386,7 @@ downloader"
                                         .id_salt("log")
                                         .auto_shrink([false, false])
                                         .stick_to_bottom(true)
-                                        .show(ui, |ui| {
+                                        .show_auto(ui, |ui| {
                                             ui.label(ui_kit::caption(
                                                 tr("ничего не найдено", "no matches"),
                                                 ui_kit::CaptionTone::Muted,
@@ -3422,7 +3425,7 @@ downloader"
                                         .id_salt("log")
                                         .auto_shrink([false, false])
                                         .stick_to_bottom(stick)
-                                        .show(ui, |ui| {
+                                        .show_auto(ui, |ui| {
                                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                                 ui.set_min_size(ui.available_size());
                                                 ui.set_width(ui.available_width());
@@ -3500,7 +3503,7 @@ downloader"
                     egui::ScrollArea::both()
                         .max_height(360.0)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| {
+                        .show_auto(ui, |ui| {
                             for (src, dst) in plan {
                                 let rel = dst
                                     .parent()
@@ -3562,7 +3565,7 @@ downloader"
                  при равенстве выигрывает категория выше. ничего не подошло — рубрика youtube (игры, музыка…) или «разное».",
             ).size(12.0).color(pal().muted)).wrap());
             ui.add_space(10.0);
-            egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show_auto(ui, |ui| {
                 for (i, (_, name, words)) in rows.iter_mut().enumerate() {
                     egui::Frame::new().fill(pal().surface).corner_radius(rad(10)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -3709,6 +3712,10 @@ fn make_tray(
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        autoscroll::input(ctx, input);
+    }
+
     /// Вызывается и когда окно спрятано в трей — здесь обрабатываем щелчки по значку.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(e) = self.tray_rx.try_recv() {
@@ -3919,6 +3926,7 @@ impl eframe::App for App {
                 self.open_account_source(src);
             }
         }
+        autoscroll::finish(&ctx);
         self.watch_theme_file(&ctx);
         if self.busy() || self.side_task {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -5903,6 +5911,31 @@ mod theme_v2_screen_tests {
         assert_eq!(with_theme_resources(|r| r.source().cloned()), Some(source));
         assert_eq!(with_theme_resources(|r| r.texture("header_mascot").map(|t| t.size())), Some([7, 2]));
         assert_eq!(font_definition(&ctx, "theme_regular"), Some(font_b));
+    }
+
+    #[test]
+    fn theme_v2_help_tip_question_centered() {
+        let ctx = egui::Context::default();
+        let bounds = screen(560.0, 180.0);
+        setup_fonts(&ctx, &theme::dark(), None, None, 1.0);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            ctx.set_pixels_per_point(scale);
+            let output = run_frame(&ctx, bounds, vec![], scale as f64, |ctx| {
+                root_frame(ctx, bounds, |ui| {
+                    ui_kit::HelpTip::new("tip").show(ui);
+                });
+            });
+            let circle = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Circle(c) => Some(c.center),
+                _ => None,
+            }).expect("help circle");
+            let mark = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "?" => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            }).expect("question mark");
+            let offset = (mark - circle) * ctx.pixels_per_point();
+            assert!(offset.length() < 0.01, "{scale}x: {offset:?} px");
+        }
     }
 
     #[test]

@@ -1961,13 +1961,14 @@ impl<'a> HelpTip<'a> {
         }
         ui.painter()
             .circle_stroke(rect.center(), dens(15.0) * 0.5, Stroke::new(1.0, color));
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "?",
+        // Центрируем сам знак, без верхнего и нижнего полей строки шрифта темы.
+        let mark = ui.painter().layout_no_wrap(
+            "?".into(),
             FontId::monospace(dens(10.5)),
             color,
         );
+        let origin = rect.center() - mark.mesh_bounds.center().to_vec2();
+        ui.painter().galley(origin, mark, color);
 
         if active {
             let screen = ui.ctx().content_rect();

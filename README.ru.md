@@ -8,7 +8,7 @@
 
 Вставляешь ссылку или пишешь название — программа находит лучшую доступную копию, проверяет качество и сохраняет с тегами, обложкой и текстом.
 
-[**⬇ Скачать последний релиз**](https://github.com/Vivegass/very-good-downloader/releases) · [Что нового в 2.4.0](docs/RELEASE_2.4.0.md)
+[**⬇ Скачать последний релиз**](https://github.com/Vivegass/very-good-downloader/releases) · [Что нового в 2.4.1](docs/RELEASE_2.4.1.md)
 
 ### Локальный MCP-сервер для Windows
 

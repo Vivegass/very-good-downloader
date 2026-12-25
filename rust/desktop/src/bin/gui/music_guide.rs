@@ -190,7 +190,7 @@ pub(crate) fn show_modal(ctx: &egui::Context, s: &Settings, open: &mut bool) -> 
                 .id_salt("vgd_guide_content")
                 .auto_shrink([false, true])
                 .max_height(scroll_h)
-                .show(ui, |ui| {
+                .show_auto(ui, |ui| {
                     guide_card(ui, tr("база на каждый день — быстро и без заморочек (средний / высокий)", "everyday picks — fast and easy (medium / high)"), |ui| {
                         // вк: вход есть, но галочка может быть выключена
                         let logged = vgd::vk::logged_in();

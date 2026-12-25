@@ -8,7 +8,7 @@ A Lossless / Hi-Res music and video downloader for **Windows** and **Android** p
 
 Paste a link or type a title — the app finds the best available copy, verifies its actual quality, and saves it with full tags, cover art, and lyrics.
 
-[**⬇ Download Latest Release**](https://github.com/Vivegass/very-good-downloader/releases) · [What's new in 2.4.0](docs/RELEASE_2.4.0.md#english)
+[**⬇ Download Latest Release**](https://github.com/Vivegass/very-good-downloader/releases) · [What's new in 2.4.1](docs/RELEASE_2.4.1.md#english)
 
 ### Local MCP server for Windows
 

@@ -8961,7 +8961,7 @@
   },
   "core.acc.44": {
     "ru": "название, bpm и тональность сэмпла по ссылке; сами сэмплы — только в приложении splice",
-    "en": "sample name, bpm and key from the link; audio — only available in the splice app",
+    "en": "sample name, bpm and key from a link; the samples themselves are only in the splice app",
     "where": "accounts.rs"
   },
   "core.settings.01": {

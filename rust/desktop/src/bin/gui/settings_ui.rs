@@ -612,7 +612,7 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("settings")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_auto(ui, |ui| {
                 centered(ui, |ui| {
                     ui.add_space(ui_kit::Spacing::current().xl);
                     ui_kit::PageHeader::new(tr("настройки", "settings")).show(ui, |_| {});
@@ -2610,7 +2610,7 @@ impl App {
                         indexed_row(
                             ui,
                             &label,
-                            account.gives,
+                            acc_gives(account.key),
                             Some(ui_kit::StatusBadge::new(
                                 if extension {
                                     ui_kit::StatusKind::Neutral

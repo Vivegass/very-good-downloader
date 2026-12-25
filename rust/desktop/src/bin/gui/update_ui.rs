@@ -441,7 +441,7 @@ impl App {
                             egui::ScrollArea::vertical()
                                 .id_salt("upd_notes")
                                 .max_height(180.0)
-                                .show(ui, |ui| {
+                                .show_auto(ui, |ui| {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(plain_notes(&rel.notes))
