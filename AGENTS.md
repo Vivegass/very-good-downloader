@@ -11,7 +11,7 @@ Keep context lean: read ONLY files required for the active task.
 
 
 ## 1. Architecture & Workspace Boundaries
-Cross-platform video downloader & 16-source Lossless/Hi-Res music station (Windows + Android, shared Rust core).
+Cross-platform video downloader & 17-source Lossless/Hi-Res music station (Windows + Android, shared Rust core).
 - `rust/core` (`vgd-core`): Platform-independent core. **STRICT:** zero Windows, WebView, or GUI dependencies. Modules: `downloader/` (`mod.rs`, `music_dl.rs`), `music.rs`, `query.rs`, `media.rs`, `fingerprint.rs`, `accounts.rs`, `settings.rs`, `pool_breaker.rs`, `i18n.rs`, `bench.rs`, `p2p/` (`soulseek.rs`, `trackers.rs`, `torrent.rs`, `stream.rs`, `cue.rs`), `*_dl.rs`, `*_gw.rs`.
 - `rust/desktop` (`vgd`): Windows `egui` (`bin/vgd-gui.rs`, `settings_ui.rs`, `ui_kit.rs`, `music_guide.rs`, `update_ui.rs`, `appearance.rs`), CLI (`bin/vgd.rs`), local/LAN IPC (`:38517`, `ipc.rs`, `lan.rs`), `tao/wry` WebView2 agents (`vk_web.rs`, `khinsider_web.rs`), `spotify_app.rs`.
   - **Desktop Theme Engine v2:** `appearance.rs` manages import/export; packages live in `%APPDATA%\VeryGoodDownloader\themes\<id>\theme.json` + `assets/` and are selected as `pack:<id>` (standalone JSON = `file:<id>`); covers 9-slice frames, custom font precedence, `perched` top-edge mascots and `home_corner_sprite`; new fields stay `#[serde(default)]`-compatible and tests use the `theme_v2_` prefix. Details: `ARCHITECTURE.md` → «Desktop Theme Engine v2».
