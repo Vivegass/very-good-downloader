@@ -3,7 +3,7 @@
 Интерфейс — Kotlin + Jetpack Compose (Material 3), ядро — тот же Rust, что у версии для Windows
 (`../rust/core`), собранный в `libvgd.so` (`../rust/android`) и вызываемый через UniFFI.
 yt-dlp (+ Python), ffmpeg и QuickJS — официальные сборки [youtubedl-android](https://github.com/yausername/youtubedl-android)
-0.18.1 с Maven Central (`io.github.junkfood02.youtubedl-android`). План и решения — `PLAN.md`.
+0.18.1 с Maven Central (`io.github.junkfood02.youtubedl-android`).
 
 ## Что нужно для сборки
 
@@ -57,7 +57,7 @@ D:\Android\Sdk\platform-tools\adb.exe install -r -g app\build\outputs\apk\debug\
 Скриншоты экранов во всех стилях без эмулятора: `.\gradlew.bat testDebugUnitTest --tests *ScreensTest* -Pvgd.screens=<папка>`.
 
 Обновление без настоящего релиза: `android/tools/update-mock.py` (описание в начале файла).
-Свой ключ подписи release: `android/keystore.properties` (не в git), см. PLAN.md «Версия 0.5».
+Свой ключ подписи release: `android/keystore.properties` (не в git).
 
 ## Установка на телефон
 
