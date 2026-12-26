@@ -45,7 +45,7 @@ pub(crate) struct TgCandidate {
     pub(crate) extension: String,
     pub(crate) title: String,
     pub(crate) performer: String,
-    /// Seconds; always positive for an accepted candidate.
+    /// Zero for provisional documents awaiting local tag verification.
     pub(crate) duration: u32,
     /// `size * 8 / duration`, overflow-safe. A ranking prefilter, not bit depth.
     pub(crate) bitrate_bps: u64,
@@ -196,6 +196,40 @@ pub(crate) fn candidate_from_document(
     message_id: i32,
     document: &Document,
 ) -> Result<TgCandidate, CandidateReject> {
+    parse_document(message_id, document, Origin::Music)
+}
+
+/// A file sent as a document may have no Telegram Audio attribute. Only
+/// DeezLoad performs mandatory local tag and container checks after transfer.
+pub(crate) fn bot_candidate(
+    message_id: i32,
+    document: &Document,
+) -> Result<TgCandidate, CandidateReject> {
+    parse_document(message_id, document, Origin::Bot)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Music,
+    Bot,
+    Library,
+}
+
+pub(crate) const MAX_DIRECT: i64 = 512 << 20;
+pub(crate) const MAX_ATTACHMENT: i64 = 4000 << 20;
+
+pub(crate) fn library_document(
+    message_id: i32,
+    document: &Document,
+) -> Result<TgCandidate, CandidateReject> {
+    parse_document(message_id, document, Origin::Library)
+}
+
+fn parse_document(
+    message_id: i32,
+    document: &Document,
+    origin: Origin,
+) -> Result<TgCandidate, CandidateReject> {
     if document.attributes.iter().any(|attribute| {
         matches!(
             attribute,
@@ -228,8 +262,15 @@ pub(crate) fn candidate_from_document(
     let name_ext = extension(&file_name);
     let ext_kind = name_ext.as_deref().and_then(extension_kind);
     let type_kind = mime_kind(&document.mime_type);
-    if matches!(ext_kind, Some(FormatKind::Archive))
-        || matches!(type_kind, Some(FormatKind::Archive))
+    let zip = origin == Origin::Library
+        && name_ext.as_deref() == Some("zip")
+        && matches!(
+            normalized_mime(&document.mime_type).as_str(),
+            "application/zip" | "application/x-zip-compressed" | "application/octet-stream" | ""
+        );
+    if !zip
+        && (matches!(ext_kind, Some(FormatKind::Archive))
+            || matches!(type_kind, Some(FormatKind::Archive)))
     {
         return Err(CandidateReject::Archive);
     }
@@ -240,15 +281,27 @@ pub(crate) fn candidate_from_document(
     // at ALAC. Either the extension or the MIME type marking MP4 applies it.
     let mp4 =
         matches!(ext_kind, Some(FormatKind::Mp4)) || matches!(type_kind, Some(FormatKind::Mp4));
-    let extension = name_ext
-        .filter(|ext| {
-            matches!(
-                extension_kind(ext),
-                Some(FormatKind::Native | FormatKind::Mp4)
-            )
-        })
-        .or_else(|| mime_extension(&document.mime_type).map(str::to_owned))
-        .ok_or(CandidateReject::UnsupportedFormat)?;
+    let extension = if zip {
+        Some("zip".to_owned())
+    } else {
+        name_ext
+            .filter(|ext| {
+                matches!(
+                    extension_kind(ext),
+                    Some(FormatKind::Native | FormatKind::Mp4)
+                )
+            })
+            .or_else(|| mime_extension(&document.mime_type).map(str::to_owned))
+            .or_else(|| {
+                (origin != Origin::Music
+                    && matches!(
+                        normalized_mime(&document.mime_type).as_str(),
+                        "application/flac" | "application/x-flac"
+                    ))
+                .then(|| "flac".to_owned())
+            })
+    }
+    .ok_or(CandidateReject::UnsupportedFormat)?;
 
     if document.size <= 0 {
         return Err(CandidateReject::MissingSize);
@@ -257,9 +310,19 @@ pub(crate) fn candidate_from_document(
         .map(|audio| audio.duration)
         .filter(|duration| *duration > 0)
         .map(|duration| duration as u32)
-        .ok_or(CandidateReject::MissingDuration)?;
-    let bitrate_bps = average_bitrate_bps(document.size, duration);
-    if mp4 && bitrate_bps < MIN_MP4_BITRATE_BPS {
+        .unwrap_or_default();
+    let duration = if zip { 0 } else { duration };
+    if duration == 0
+        && !(origin == Origin::Library || (origin == Origin::Bot && extension == "flac"))
+    {
+        return Err(CandidateReject::MissingDuration);
+    }
+    let bitrate_bps = if duration == 0 {
+        0
+    } else {
+        average_bitrate_bps(document.size, duration)
+    };
+    if mp4 && duration != 0 && bitrate_bps < MIN_MP4_BITRATE_BPS {
         return Err(CandidateReject::LowBitrate { bitrate_bps });
     }
 
@@ -320,7 +383,8 @@ pub(crate) fn filter_and_rank(
     let mut candidates: Vec<TgCandidate> = documents
         .into_iter()
         .filter_map(|(message_id, document)| candidate_from_document(message_id, &document).ok())
-        .filter(|candidate| candidate.matches_job(variants, uncensored, want))
+        .filter(|candidate| candidate.matches_job(variants, uncensored, want)
+            || (!variants && super::bot::same_recording(want, &candidate.title, &candidate.performer, f64::from(candidate.duration))))
         .collect();
     rank(&mut candidates);
     candidates

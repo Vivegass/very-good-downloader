@@ -1295,11 +1295,16 @@ fn spotify_oembed_title(id: &str) -> Option<String> {
 }
 
 fn spotify_token(st: &Settings) -> Result<String, String> {
+    spotify_app_token(&st.spotify_id, &st.spotify_secret, 40, 3)
+}
+
+pub(crate) fn spotify_app_token(id: &str, secret: &str, timeout: u64, retries: u32) -> Result<String, String> {
     let text = crate::http::post("https://accounts.spotify.com/api/token")
         .ua(UA)
-        .timeout(40)
-        .retries(3)
-        .basic_auth(st.spotify_id.trim(), st.spotify_secret.trim())
+        .timeout(timeout)
+        .connect_timeout(timeout.min(4))
+        .retries(retries)
+        .basic_auth(id.trim(), secret.trim())
         .form(&[("grant_type", "client_credentials")])
         .text()?;
     let v: Value = serde_json::from_str(&text).map_err(|_| tr("непонятный ответ", "unexpected response"))?;
@@ -1323,7 +1328,7 @@ impl IfEmpty for String {
     }
 }
 
-fn spotify_track(
+pub(crate) fn spotify_track(
     t: &Value,
     album_name: Option<&str>,
     album_cover: Option<&String>,

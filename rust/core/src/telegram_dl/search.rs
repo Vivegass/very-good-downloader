@@ -100,6 +100,7 @@ pub(crate) struct SourcedCandidate {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SearchOutcome {
+    pub(crate) rejected: Vec<(String, &'static str)>,
     pub(crate) candidates: Vec<SourcedCandidate>,
     /// True only when every applicable peer completed and no eligible result
     /// was found. Any resolution/RPC/cache/cancellation/page-chain issue makes
@@ -324,7 +325,7 @@ async fn search_targets(
             }
             let mut docs = Vec::new();
             let mut incomplete = false;
-            let filters = if target.key == "archive" {
+            let filters = if matches!(target.key.as_str(), "archive" | "saved") {
                 &[MessagesFilter::InputMessagesFilterMusic, MessagesFilter::InputMessagesFilterEmpty][..]
             } else {
                 &[MessagesFilter::InputMessagesFilterMusic][..]
@@ -363,6 +364,7 @@ async fn search_targets(
     .await;
 
     let mut candidates = Vec::new();
+    let mut rejected = Vec::new();
     let mut failures = Vec::new();
     let mut seen = HashSet::new();
     let mut inconclusive = false;
@@ -388,7 +390,32 @@ async fn search_targets(
                 reason,
             });
         }
-        for candidate in candidate::filter_and_rank(docs, variants, uncensored, want) {
+        // Only Saved Messages and the already joined archive get an unfiltered
+        // document pass. An archive name or caption is never proof of a match.
+        let mut provisional = Vec::new();
+        if matches!(target.key.as_str(), "archive" | "saved") {
+            for (id, doc) in &docs {
+                use crate::i18n::tr;
+                let reason = match candidate::library_document(*id, doc) {
+                    Ok(c) if c.extension == "zip" && c.size > candidate::MAX_ATTACHMENT =>
+                        tr("zip превышает 4000 МиБ", "zip exceeds 4000 MiB"),
+                    Ok(c) if c.duration == 0 && c.extension != "zip" && c.size > candidate::MAX_DIRECT =>
+                        tr("вложение превышает 512 МиБ", "attachment exceeds 512 MiB"),
+                    Ok(c) if c.duration == 0 => {
+                        provisional.push(c);
+                        continue;
+                    }
+                    Err(candidate::CandidateReject::Archive) =>
+                        tr("поддерживаются только архивы zip", "only zip archives are supported"),
+                    _ => continue,
+                };
+                let notice = (target.key.clone(), reason);
+                if !rejected.contains(&notice) { rejected.push(notice); }
+                inconclusive = true;
+            }
+        }
+        for candidate in candidate::filter_and_rank(docs, variants, uncensored, want)
+            .into_iter().chain(provisional) {
             // Deduplicate only after matcher eligibility; retain one source ref.
             if seen.insert(candidate.dedup_key()) {
                 // Candidate order is normalized below independent of completion order.
@@ -411,6 +438,7 @@ async fn search_targets(
     });
     failures.sort_by(|a, b| a.peer_key.cmp(&b.peer_key));
     SearchOutcome {
+        rejected,
         definitive_empty: !inconclusive && candidates.is_empty(),
         inconclusive,
         candidates,
@@ -695,6 +723,61 @@ mod tests {
             1
         );
         assert!(candidate::filter_and_rank([(11, candidate)], false, false, &want()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn telegram_library_search_scopes_raw_documents() {
+        let file = |id, name: &str, size| {
+            let mut d = doc(id);
+            d.attributes = vec![DocumentAttribute::Filename(DocumentAttributeFilename {
+                file_name: name.into(),
+            })];
+            d.mime_type = "application/octet-stream".into();
+            d.size = size;
+            (id as i32, d)
+        };
+        let page = SearchPage {
+            documents: vec![
+                file(1, "album.zip", 2_861_395_736),
+                file(5, "huge.flac", candidate::MAX_DIRECT + 1),
+                file(2, "track.AIF", 600),
+                file(3, "bad.rar", 1700),
+                file(4, "huge.zip", candidate::MAX_ATTACHMENT + 1),
+            ],
+            incomplete: false,
+            next_offset_id: None,
+        };
+        let backend = Arc::new(Fake {
+            pages: [((1, true), Ok(page.clone())), ((2, false), Ok(page))]
+                .into_iter()
+                .collect(),
+        });
+        let db = Db::in_memory().unwrap();
+        let results = search_targets(
+            backend,
+            vec![
+                Target {
+                    key: "saved".into(),
+                    ..target(1)
+                },
+                target(2),
+            ],
+            &db,
+            1,
+            "The Artist Meaningful Title",
+            &want(),
+            false,
+            false,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(results.candidates.len(), 2);
+        assert!(results
+            .candidates
+            .iter()
+            .all(|c| c.source_peer_key == "saved" && c.candidate.duration == 0));
+        assert_eq!(results.rejected.len(), 3);
+        assert!(!results.definitive_empty);
     }
 
     #[tokio::test]

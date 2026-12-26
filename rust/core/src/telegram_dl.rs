@@ -1,5 +1,6 @@
 //! Telegram client support.
 
+pub(crate) mod archive;
 pub(crate) mod auth;
 pub(crate) mod bot;
 pub(crate) mod cache;

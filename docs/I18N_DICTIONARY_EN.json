@@ -12380,8 +12380,258 @@
     "where": "music_dl.rs"
   },
   "casc.dl.telegram.selected": {
-    "ru": "«{track}» — {from}: выбран вариант {quality} ({url}).",
-    "en": "«{track}» — {from}: selected {quality} ({url}).",
+    "ru": "«{track}» — {from}: выбран вариант {quality}.",
+    "en": "«{track}» — {from}: selected {quality}.",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.setup": {
+    "ru": "бот не подтвердил настройку flac",
+    "en": "bot did not confirm flac setup",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.unavailable": {
+    "ru": "бот сообщил, что трек недоступен",
+    "en": "bot reported track unavailable",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.wrong_recording": {
+    "ru": "другая запись, версия или длительность",
+    "en": "different recording, version or duration",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.inline": {
+    "ru": "другое вложение inline",
+    "en": "different inline attachment",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.start": {
+    "ru": "бот требует /start",
+    "en": "bot requires /start",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.no_attachment": {
+    "ru": "ответ получен, время ожидания аудиовложения истекло",
+    "en": "reply received, audio attachment timed out",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.no_reply": {
+    "ru": "нет ответа на запрос трека",
+    "en": "no reply to track request",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.missing_size": {
+    "ru": "нет длительности или размера вложения",
+    "en": "missing attachment duration or size",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.format": {
+    "ru": "неподходящий формат вложения для flac",
+    "en": "unsuitable attachment format for flac",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.expected_flac": {
+    "ru": "ожидался flac, получен другой формат",
+    "en": "expected flac, received another format",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.missing_title": {
+    "ru": "нет названия или исполнителя вложения",
+    "en": "missing attachment title or artist",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.unreadable": {
+    "ru": "не удалось прочитать аудиоданные или длительность",
+    "en": "could not read audio stream or duration",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.not_flac": {
+    "ru": "вложение не является нативным flac",
+    "en": "attachment is not native flac",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.unverified": {
+    "ru": "не удалось подтвердить запись по тегам файла",
+    "en": "could not verify recording from file tags",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.tag_mismatch": {
+    "ru": "теги или длительность файла не совпадают",
+    "en": "file tags or duration do not match",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.quality": {
+    "ru": "не удалось проверить разрядность, частоту или декодировать flac",
+    "en": "could not verify bit depth, sample rate or decode flac",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.accepted": {
+    "ru": "«{track}» — {from}: файл принят.",
+    "en": "«{track}» — {from}: file accepted.",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.file_rpc": {
+    "ru": "ошибка запроса файла telegram",
+    "en": "telegram file request failed",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.unknown_codec": {
+    "ru": "кодек не определён",
+    "en": "unknown codec",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.spotify_track_link": {
+    "ru": "spotify: ссылка на трек",
+    "en": "spotify: track link",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.deezer_track_link": {
+    "ru": "deezer: ссылка на трек",
+    "en": "deezer: track link",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.deezer_isrc_match": {
+    "ru": "deezer: совпадение по isrc",
+    "en": "deezer: isrc match",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.deezer_incomplete_or_ambiguous_result": {
+    "ru": "deezer: ответ неполный или неоднозначный",
+    "en": "deezer: incomplete or ambiguous result",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.deezer_no_match": {
+    "ru": "deezer: совпадение не найдено",
+    "en": "deezer: no match",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.deezer_metadata_match": {
+    "ru": "deezer: совпадение по метаданным",
+    "en": "deezer: metadata match",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.inline_search_with_recording_verification": {
+    "ru": "поиск inline с проверкой записи",
+    "en": "inline search with recording verification",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.deezer_bot_could_not_find_recording": {
+    "ru": "deezer: бот не нашёл запись",
+    "en": "deezer: bot could not find recording",
+    "where": "bot.rs"
+  },
+  "casc.dl.telegram.spotify_original_track_identifier": {
+    "ru": "spotify: идентификатор исходного трека",
+    "en": "spotify: original track identifier",
+    "where": "catalog.rs"
+  },
+  "casc.dl.telegram.apple_music_recording_confirmed": {
+    "ru": "apple music: запись подтверждена",
+    "en": "apple music: recording confirmed",
+    "where": "catalog.rs"
+  },
+  "casc.dl.telegram.apple_music_no_unambiguous_match": {
+    "ru": "apple music: нет однозначного подтверждения",
+    "en": "apple music: no unambiguous match",
+    "where": "catalog.rs"
+  },
+  "casc.dl.telegram.spotify_search_credentials_not_configured": {
+    "ru": "spotify: ключи поиска не настроены",
+    "en": "spotify: search credentials not configured",
+    "where": "catalog.rs"
+  },
+  "casc.dl.telegram.spotify_recording_confirmed": {
+    "ru": "spotify: запись подтверждена",
+    "en": "spotify: recording confirmed",
+    "where": "catalog.rs"
+  },
+  "casc.dl.telegram.spotify_no_unique_version_isrc_and": {
+    "ru": "spotify: нет однозначного совпадения версии, isrc и длительности",
+    "en": "spotify: no unique version, isrc and duration match",
+    "where": "catalog.rs"
+  },
+  "casc.dl.telegram.spotify_metadata_lookup_unavailable": {
+    "ru": "spotify: поиск метаданных недоступен",
+    "en": "spotify: metadata lookup unavailable",
+    "where": "catalog.rs"
+  },
+  "casc.dl.telegram.corrupt_or_unsupported_zip": {
+    "ru": "zip повреждён или не поддерживается",
+    "en": "corrupt or unsupported zip",
+    "where": "archive.rs"
+  },
+  "casc.dl.telegram.zip_extraction_limits_exceeded": {
+    "ru": "превышены лимиты распаковки zip",
+    "en": "zip extraction limits exceeded",
+    "where": "archive.rs"
+  },
+  "casc.dl.telegram.unsafe_path_link_or_nested_archive": {
+    "ru": "небезопасный путь, ссылка или вложенный архив",
+    "en": "unsafe path, link or nested archive",
+    "where": "archive.rs"
+  },
+  "casc.dl.telegram.extraction_cancelled_or_timed_out": {
+    "ru": "распаковка прервана или истёк таймаут",
+    "en": "extraction cancelled or timed out",
+    "where": "archive.rs"
+  },
+  "casc.dl.telegram.no_supported_audio_in_zip": {
+    "ru": "в zip нет поддерживаемого аудио",
+    "en": "no supported audio in zip",
+    "where": "archive.rs"
+  },
+  "casc.dl.telegram.zip_large": {
+    "ru": "zip превышает 4000 МиБ",
+    "en": "zip exceeds 4000 MiB",
+    "where": "search.rs"
+  },
+  "casc.dl.telegram.zip_many": {
+    "ru": "слишком много совпадений в zip",
+    "en": "too many matches in zip",
+    "where": "archive.rs"
+  },
+  "casc.dl.telegram.zip_miss": {
+    "ru": "в оглавлении zip нет нужного названия",
+    "en": "no matching title in zip directory",
+    "where": "archive.rs"
+  },
+  "casc.dl.telegram.zip_budget": {
+    "ru": "превышен лимит чтения zip",
+    "en": "zip read limit exceeded",
+    "where": "ranges.rs"
+  },
+  "casc.dl.telegram.zip_crc_check_or_file_write": {
+    "ru": "не удалось проверить crc или записать файл zip",
+    "en": "zip crc check or file write failed",
+    "where": "archive.rs"
+  },
+  "casc.dl.telegram.attachment_exceeds_512_mib": {
+    "ru": "вложение превышает 512 МиБ",
+    "en": "attachment exceeds 512 MiB",
+    "where": "search.rs"
+  },
+  "casc.dl.telegram.only_zip_archives_are_supported": {
+    "ru": "поддерживаются только архивы zip",
+    "en": "only zip archives are supported",
+    "where": "search.rs"
+  },
+  "casc.dl.telegram.content_does_not_match_the_container": {
+    "ru": "содержимое не соответствует контейнеру",
+    "en": "content does not match the container",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.codec_does_not_match_lossless_container": {
+    "ru": "кодек не соответствует lossless-контейнеру",
+    "en": "codec does not match lossless container",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.telegram_document_verification_limit": {
+    "ru": "telegram: лимит проверки документов",
+    "en": "telegram: document verification limit",
+    "where": "music_dl.rs"
+  },
+  "casc.dl.telegram.audio_quality_could_not_be_verified": {
+    "ru": "не удалось проверить качество аудио",
+    "en": "audio quality could not be verified",
     "where": "music_dl.rs"
   },
   "casc.dl.telegram.bot_request": {
@@ -12970,8 +13220,8 @@
     "where": "music_dl.rs"
   },
   "casc.dl.fail.telegram_bot_no_match": {
-    "ru": "бот deezload не вернул подходящий flac",
-    "en": "deezload did not return a matching flac",
+    "ru": "«{track}» — {source}: настройка или поиск трека у бота не подтверждены.",
+    "en": "«{track}» — {source}: bot setup or track lookup was not confirmed.",
     "where": "music_dl.rs"
   },
   "casc.dl.fail.telegram_bot_cancelled": {
@@ -12990,8 +13240,8 @@
     "where": "bot.rs"
   },
   "casc.dl.fail.telegram_bot_rpc": {
-    "ru": "ошибка запроса к боту telegram: {name}",
-    "en": "telegram bot rpc error: {name}",
+    "ru": "ошибка запроса к боту telegram",
+    "en": "telegram bot rpc error",
     "where": "bot.rs"
   },
   "casc.dl.fail.telegram_bot_offline": {

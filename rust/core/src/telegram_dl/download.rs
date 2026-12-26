@@ -20,6 +20,8 @@ use grammers_tl_types::{
     types::{InputDocumentFileLocation, InputMessageId},
 };
 
+pub(crate) mod ranges;
+
 const CHUNK_SIZE: usize = 512 * 1024;
 const FLAC_PROBE_SIZE: usize = 4096;
 const FLAC_PROBE_BUDGET: Duration = Duration::from_secs(5);
@@ -337,6 +339,13 @@ fn publish(
             format!(" ({id})")
         };
         let path = directory.join(format!("{stem}{suffix}.{}", candidate.extension));
+        // A later cleanup can remove a sidecar, and explicit WAV conversion
+        // writes a sibling FLAC. Never reserve a conflicting basename.
+        if path.with_extension("lrc").exists()
+            || (candidate.extension == "wav" && path.with_extension("flac").exists())
+            || (candidate.extension == "flac" && path.with_extension("wav").exists()) {
+            continue;
+        }
         match fs::hard_link(part, &path) {
             Ok(()) => {
                 fs::remove_file(part).map_err(|_| {
@@ -349,6 +358,25 @@ fn publish(
             Err(_) => return Err(DownloadError::Io),
         }
     }
+}
+
+/// Use the same exclusive reservation and collision-free publishing as a
+/// transfer. Never materialize the ZIP entry's path, even temporarily.
+pub(super) fn write_member(
+    dir: &Path,
+    candidate: &TgCandidate,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<PathBuf, DownloadError> {
+    let (part_path, file) = reserve_part(dir, &candidate.extension)?;
+    let mut guard = PartReservation {
+        part_path,
+        file: Some(file),
+    };
+    write(guard.file.as_mut().unwrap()).map_err(|_| DownloadError::Io)?;
+    drop(guard.file.take());
+    let path = publish(&guard.part_path, dir, candidate)?;
+    guard.part_path = PathBuf::new();
+    Ok(path)
 }
 
 fn safe_stem(name: &str) -> String {
@@ -506,9 +534,13 @@ impl FileBackend for GrammersFileBackend<'_> {
                         if let Some(grammers_tl_types::enums::Document::Document(document)) =
                             media.document
                         {
-                            let refreshed =
+                            let refreshed = if sourced.source_peer_key == "bot" {
+                                super::candidate::bot_candidate(message.id, &document)
+                            } else if matches!(sourced.source_peer_key.as_str(), "saved" | "archive") {
+                                super::candidate::library_document(message.id, &document)
+                            } else {
                                 super::candidate::candidate_from_document(message.id, &document)
-                                    .map_err(|_| DownloadError::InvalidSource)?;
+                            }.map_err(|_| DownloadError::InvalidSource)?;
                             verify_refreshed(&sourced.candidate, &refreshed)?;
                             return Ok(refreshed);
                         }
@@ -630,6 +662,50 @@ mod tests {
             "vgd-telegram-download-{}",
             PART_ID.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn telegram_zip_selects_only_matching_pages() {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("disc/Test (Radio Edit).flac", opts).unwrap();
+        writer.write_all(b"selected").unwrap();
+        writer.start_file("disc/Test (Original Mix).flac", opts).unwrap();
+        writer.write_all(&vec![1; CHUNK_SIZE * 5]).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let mut src = sourced(bytes.len());
+        src.candidate.extension = "zip".into();
+        let fake = Fake {
+            bytes,
+            refresh_to: Some(src.candidate.clone()),
+            calls: Mutex::new(Vec::new()),
+            attempts: Mutex::new(Vec::new()),
+            cancel: None,
+            stale_once: AtomicBool::new(false),
+            reset_offset: Some(0),
+            resets_remaining: AtomicUsize::new(1),
+        };
+        let dir = temp();
+        fs::create_dir_all(&dir).unwrap();
+        crate::p2p::block_on(async {
+            let cancel = CancellationToken::new();
+            let operation = deadline(cancel.clone());
+            let select = |name| ranges::selected_with(
+                &fake, &src, &dir, &operation, name, |_| {},
+            );
+            assert!(select("missing").unwrap().is_err());
+            assert!(fake.calls.lock().unwrap().iter().all(|(off,_)| *off > 0));
+            let paths = select("Test Radio Edit").unwrap().unwrap();
+            assert_eq!(paths.len(), 1);
+            assert_eq!(fs::read(&paths[0]).unwrap(), b"selected");
+            fs::remove_file(&paths[0]).unwrap();
+            assert!(fake.calls.lock().unwrap().iter().all(|(off,_)|
+                *off == 0 || *off >= (CHUNK_SIZE * 4) as u64));
+            cancel.cancel();
+            assert!(matches!(select("Test"), Err(DownloadError::Cancelled)));
+        });
+        fs::remove_dir(dir).unwrap();
     }
 
     #[tokio::test]

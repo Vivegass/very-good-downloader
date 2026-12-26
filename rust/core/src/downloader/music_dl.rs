@@ -392,17 +392,141 @@ fn telegram_cascade_allowed(preset: MusicPreset, lossless: bool, lossy_fallback:
     lossless && preset != MusicPreset::Medium && !lossy_fallback
 }
 
+#[cfg(feature = "p2p")]
+fn verify_bot_file(
+    path: &Path,
+    want: &Track,
+    file: &crate::telegram_dl::candidate::TgCandidate,
+) -> Result<(), &'static str> {
+    verify_telegram_file(path, want, file, true, false)
+}
+
+#[cfg(feature = "p2p")]
+fn verify_telegram_file(
+    path: &Path,
+    want: &Track,
+    file: &crate::telegram_dl::candidate::TgCandidate,
+    bot: bool,
+    variants: bool,
+) -> Result<(), &'static str> {
+    use std::io::Read;
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // Reject disguised playlists and nested archives before invoking a decoder.
+    let mut head = [0; 12];
+    let native = std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && match ext.as_str() {
+            "flac" => &head[..4] == b"fLaC",
+            "aiff" | "aif" => &head[..4] == b"FORM" && matches!(&head[8..], b"AIFF" | b"AIFC"),
+            "wav" => matches!(&head[..4], b"RIFF" | b"RF64") && &head[8..] == b"WAVE",
+            "m4a" | "mp4" => &head[4..8] == b"ftyp",
+            "ape" => &head[..4] == b"MAC ",
+            "wv" => &head[..4] == b"wvpk",
+            _ => false,
+        };
+    if bot && (!native || ext != "flac") {
+        return Err(tr(
+            "вложение не является нативным flac",
+            "attachment is not native flac",
+        ));
+    }
+    if !native {
+        return Err(tr(
+            "содержимое не соответствует контейнеру",
+            "content does not match the container",
+        ));
+    }
+    let tags = crate::media::probe_tags(path);
+    if !tags.has_audio || tags.audio_codec.is_empty() || tags.duration <= 0.0 {
+        return Err(tr(
+            "не удалось прочитать аудиоданные или длительность",
+            "could not read audio stream or duration",
+        ));
+    }
+    if !telegram_candidate_codec_ok(&ext, &tags.audio_codec) {
+        return Err(tr(
+            "кодек не соответствует lossless-контейнеру",
+            "codec does not match lossless container",
+        ));
+    }
+    if bot && file.duration == 0 && (tags.title.is_empty() || tags.artist.is_empty()) {
+        return Err(tr(
+            "не удалось подтвердить запись по тегам файла",
+            "could not verify recording from file tags",
+        ));
+    }
+    let (_, name_artist, name_title) = crate::media::parse_filename_meta(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default(),
+    );
+    let member = file.extension == "zip";
+    let title = if tags.title.is_empty() {
+        if member {
+            &name_title
+        } else {
+            &file.title
+        }
+    } else {
+        &tags.title
+    };
+    let artist = if tags.artist.is_empty() {
+        if member {
+            &name_artist
+        } else {
+            &file.performer
+        }
+    } else {
+        &tags.artist
+    };
+    let matches = if variants && !bot && file.duration != 0 {
+        crate::music::matches_ex(true, false, want, title, artist, Some(tags.duration))
+    } else {
+        crate::telegram_dl::bot::same_recording(want, title, artist, tags.duration)
+    };
+    if !matches
+        || (file.duration != 0 && (tags.duration - f64::from(file.duration)).abs() > 3.0)
+        || want.isrc.as_deref().is_some_and(|id| {
+            !id.is_empty()
+                && !tags.isrc.is_empty()
+                && !crate::telegram_dl::bot::same_isrc(id, &tags.isrc)
+        })
+    {
+        return Err(tr(
+            "теги или длительность файла не совпадают",
+            "file tags or duration do not match",
+        ));
+    }
+    Ok(())
+}
+
 fn telegram_candidate_codec_ok(extension: &str, codec: &str) -> bool {
-    let extension = extension.trim().trim_start_matches('.').to_ascii_lowercase();
+    let extension = extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
     let codec = codec.trim().to_ascii_lowercase();
+    if extension == "flac" {
+        return codec == "flac";
+    }
     // M4A/MP4 is only a container: a probed AAC stream must never pass as ALAC
     // just because the extension says "m4a".
     if matches!(extension.as_str(), "m4a" | "mp4") {
         return codec == "alac";
     }
-    // Native containers (aiff/aif/ape/wv/wav/flac) are judged by the probed
-    // codec, not the extension: AIFF is big-endian PCM, WAV may hold mp3, etc.
-    crate::media::is_lossless_codec(&codec)
+    match extension.as_str() {
+        "wav" | "aiff" | "aif" => ["pcm_s", "pcm_u", "pcm_f"]
+            .iter()
+            .any(|prefix| codec.starts_with(prefix)),
+        "ape" => codec == "ape",
+        "wv" => matches!(codec.as_str(), "wv" | "wavpack"),
+        _ => false,
+    }
 }
 
 /// VK id из ключа трека: `vk:{owner_id}_{audio_id}` (расширение) или
@@ -1350,11 +1474,17 @@ impl Downloader {
             })));
         }
         drop(tx);
+        let mut final_format = None;
         let mut not_found: Vec<String> = Vec::new();
         let mut cancelled: Option<DlError> = None;
         for (i, t, result) in rx {
             match result {
                 Ok(Got { path, from, url }) => {
+                    if self.music_preset() == MusicPreset::HiRes {
+                        let description = saved_audio_format(&path);
+                        self.log(format!("«{}» — {from}: {description}", t.display()));
+                        final_format = Some(format!("{from} · {description}"));
+                    }
                     // Пустые базовые теги FLAC дописываются из трека (любой источник).
                     for (db, scope) in dir_scope.iter().chain(history.iter()) {
                         if let Err(error) =
@@ -1374,7 +1504,13 @@ impl Downloader {
                 Err(DlError::Cancelled(m)) => cancelled = Some(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => {
                     self.errors += 1;
-                    not_found.push(t.display());
+                    not_found.push(if list.single && self.music_preset() == MusicPreset::HiRes {
+                        // The job title already names the track. Keep the specific cause
+                        // inside the queue's 200-character error preview.
+                        first_line(&m)
+                    } else {
+                        t.display()
+                    });
                     self.log(tr_format!(
                         "Ошибка: не скачался «{}»: {}",
                         "error: couldn't download «{}»: {}",
@@ -1419,6 +1555,18 @@ impl Downloader {
             let _ = std::fs::write(&p, format!("#EXTM3U\n{}\n", lines.join("\n")));
         }
         super::remove_empty_dirs(&root.join(".parts"));
+        self.finish_music(&list.name, &dir, sub_run, skipped, &not_found, final_format)
+    }
+
+    fn finish_music(
+        &mut self,
+        title: &str,
+        dir: &Path,
+        sub_run: bool,
+        skipped: usize,
+        not_found: &[String],
+        final_format: Option<String>,
+    ) -> R<Vec<String>> {
         if self.results.is_empty() && self.errors > 0 {
             return fail(tr_format!(
                 "Ни один трек не скачался: {}",
@@ -1442,6 +1590,16 @@ impl Downloader {
                 dir.display()
             )
         };
+        if self.results.len() == 1 {
+            if let Some(format) = final_format {
+                // Queue::apply_finish replaces the transient message with a file
+                // count. The notice survives and also preserves any playlist warning.
+                if !self.p.notice.is_empty() {
+                    self.p.notice.push('\n');
+                }
+                self.p.notice.push_str(&format);
+            }
+        }
         if skipped > 0 && !self.results.is_empty() {
             msg += &tr_format!(
                 ", скачано раньше: {skipped}",
@@ -1457,7 +1615,7 @@ impl Downloader {
             percent: 100.0,
             files: self.results.clone(),
             message: msg,
-            title: list.name.clone(),
+            title: title.into(),
             notice: self.p.notice.clone(),
             ..Default::default()
         };
@@ -1770,6 +1928,10 @@ impl Downloader {
                 return Err(DlError::Cancelled(String::new()));
             }
             let track = want.display();
+            for (peer, reason) in &outcome.rejected {
+                let source = telegram_source_label(peer);
+                self.log(format!("«{track}» — {source}: {reason}"));
+            }
             for failure in &outcome.failures {
                 if let Some(evidence) = bench_evidence.as_deref_mut() {
                     use crate::telegram_dl::search::SearchError;
@@ -1829,7 +1991,15 @@ impl Downloader {
                 })
                 .collect();
             candidates.sort_by_key(|(ceiling, _)| std::cmp::Reverse(*ceiling));
-            for (ceiling, sourced) in candidates {
+            let mut provisional_count = 0;
+            'sources: for (ceiling, sourced) in candidates {
+                if sourced.candidate.duration == 0 {
+                    provisional_count += 1;
+                    if provisional_count > 3 {
+                        if provisional_count == 4 { self.log(tr("telegram: лимит проверки документов", "telegram: document verification limit")); }
+                        continue;
+                    }
+                }
                 if bench_evidence
                     .as_deref()
                     .is_some_and(|evidence| crate::bench::telegram_attempt_should_stop(evidence.failure))
@@ -1848,15 +2018,33 @@ impl Downloader {
                     continue;
                 }
                 let source = telegram_source_label(&sourced.source_peer_key);
-                let path = match download::download_candidate(
-                    &transport,
-                    &sourced,
-                    &directory,
-                    deadline.clone(),
-                )
-                .await
+                let transfer = if sourced.candidate.extension == "zip"
+                    && sourced.candidate.size > crate::telegram_dl::candidate::MAX_DIRECT
                 {
-                    Ok(path) => path,
+                    download::ranges::selected_zip(
+                        &transport, &sourced, &directory, &deadline, &want.title, |p| files.track(p),
+                    )
+                } else {
+                    download::download_candidate(&transport, &sourced, &directory, deadline.clone())
+                        .await
+                        .map(|path| {
+                            files.track(&path);
+                            if sourced.candidate.extension != "zip" {
+                                return Ok(vec![path]);
+                            }
+                            let result = crate::telegram_dl::archive::extract(
+                                &path, &sourced.candidate, &deadline, |p| files.track(p),
+                            );
+                            files.discard(&path);
+                            result
+                        })
+                };
+                let paths = match transfer {
+                    Ok(Ok(paths)) => paths,
+                    Ok(Err(reason)) => {
+                        self.log(format!("«{track}» — {source}: {reason}"));
+                        continue;
+                    }
                     Err(crate::telegram_dl::download::DownloadError::Cancelled)
                         if self.cancel.is_cancelled() =>
                     {
@@ -1886,95 +2074,94 @@ impl Downloader {
                         continue;
                     }
                 };
-                files.track(&path);
-                let probe = crate::media::probe(&path);
-                let ext = sourced.candidate.extension.as_str();
-                let codec_ok = telegram_candidate_codec_ok(ext, &probe.audio_codec);
-                let got = Got {
-                    path: path.clone(),
-                    from: source.clone(),
-                    url: format!(
-                        "telegram://{}/{}/{}",
-                        sourced.source_peer_key,
-                        sourced.candidate.message_id,
-                        sourced.candidate.document_id
-                    ),
-                };
-                if !codec_ok {
-                    self.log(tr_format!(
-                        "«{track}» — {source}: кандидат отклонён (кодек).",
-                        "«{track}» — {source}: candidate rejected (codec)."
-                    ));
-                    files.discard(&path);
-                    continue;
-                }
-                let analysis = if bench_evidence.is_some() {
-                    match self.bench_telegram_candidate_analysis(sample, &want, &path, &source) {
-                        Ok(analysis)
-                            if analysis.fft != crate::bench::verification::FftVerdict::Fake
-                                && !(analysis.fft
-                                    == crate::bench::verification::FftVerdict::Error
-                                    && hires) =>
-                        {
-                            Some(analysis)
+                for path in paths {
+                    self.check_cancel()?;
+                    if deadline.ensure_active().is_err() { break 'sources; }
+                    if let Err(reason) = verify_telegram_file(&path, &want, &sourced.candidate, false, variants) {
+                        self.log(format!("«{track}» — {source}: {reason}"));
+                        files.discard(&path);
+                        continue;
+                    }
+                    let got = Got {
+                        path: path.clone(),
+                        from: source.clone(),
+                        url: format!(
+                            "telegram://{}/{}/{}",
+                            sourced.source_peer_key,
+                            sourced.candidate.message_id,
+                            sourced.candidate.document_id
+                        ),
+                    };
+                    let analysis = if bench_evidence.is_some() {
+                        match self.bench_telegram_candidate_analysis(sample, &want, &path, &source) {
+                            Ok(analysis)
+                                if analysis.fft != crate::bench::verification::FftVerdict::Fake
+                                    && !(analysis.fft
+                                        == crate::bench::verification::FftVerdict::Error
+                                        && hires) =>
+                            {
+                                Some(analysis)
+                            }
+                            Ok(_) => {
+                                files.discard(&path);
+                                continue;
+                            }
+                            Err(error) => {
+                                self.log(tr_format!(
+                                    "«{track}» — {source}: звук кандидата не совпал ({error}).",
+                                    "«{track}» — {source}: candidate audio did not match ({error})."
+                                ));
+                                files.discard(&path);
+                                continue;
+                            }
                         }
-                        Ok(_) => {
+                    } else {
+                        if !self.check_source_spectrum(&path, &want, &source, ledger, "telegram", hires) {
                             files.discard(&path);
                             continue;
                         }
-                        Err(error) => {
+                        if let Err(reason) = self.sample_check(sample, &want, &path, &source) {
                             self.log(tr_format!(
-                                "«{track}» — {source}: звук кандидата не совпал ({error}).",
-                                "«{track}» — {source}: candidate audio did not match ({error})."
+                                "«{track}» — {source}: звук кандидата не совпал ({reason}).",
+                                "«{track}» — {source}: candidate audio did not match ({reason})."
                             ));
                             files.discard(&path);
                             continue;
                         }
-                    }
-                } else {
-                    if !self.check_source_spectrum(&path, &want, &source, ledger, "telegram", hires) {
+                        None
+                    };
+                    let quality = hires_quality(&path);
+                    if quality.is_none() {
+                        let reason = tr("не удалось проверить качество аудио", "audio quality could not be verified");
+                        self.log(format!("«{track}» — {source}: {reason}"));
                         files.discard(&path);
                         continue;
                     }
-                    if let Err(reason) = self.sample_check(sample, &want, &path, &source) {
-                        self.log(tr_format!(
-                            "«{track}» — {source}: звук кандидата не совпал ({reason}).",
-                            "«{track}» — {source}: candidate audio did not match ({reason})."
-                        ));
+                    let analysis = analysis.unwrap_or(crate::bench::TelegramBenchAnalysis {
+                        fft: crate::bench::verification::FftVerdict::NotRun,
+                        similarity: None,
+                        reference_available: sample.frames().is_some(),
+                        fft_ms: 0,
+                        fingerprint_ms: 0,
+                    });
+                    let score = telegram_quality_score(quality.as_ref(), sourced.candidate.bitrate_bps);
+                    if crate::bench::telegram_candidate_should_replace(
+                        score,
+                        best.as_ref().map(|(old, _, _, _)| *old),
+                    ) {
+                        if let Some((_, old, _, _)) = best.take() {
+                            files.discard(&old.path);
+                        }
+                        best = Some((score, got, quality, analysis));
+                    } else {
                         files.discard(&path);
-                        continue;
                     }
-                    None
-                };
-                let quality = hires_quality(&path);
-                if hires && quality.is_none() {
-                    files.discard(&path);
-                    continue;
-                }
-                let analysis = analysis.unwrap_or(crate::bench::TelegramBenchAnalysis {
-                    fft: crate::bench::verification::FftVerdict::NotRun,
-                    similarity: None,
-                    reference_available: sample.frames().is_some(),
-                    fft_ms: 0,
-                    fingerprint_ms: 0,
-                });
-                let score = telegram_quality_score(quality.as_ref(), sourced.candidate.bitrate_bps);
-                if crate::bench::telegram_candidate_should_replace(
-                    score,
-                    best.as_ref().map(|(old, _, _, _)| *old),
-                ) {
-                    if let Some((_, old, _, _)) = best.take() {
-                        files.discard(&old.path);
+                    verified += 1;
+                    // High remains a speed-oriented preset; the Hi-Res tournament
+                    // can compare every matching version within its existing deadline.
+                    if !hires && verified == 3 {
+                        break 'sources;
                     }
-                    best = Some((score, got, quality, analysis));
-                } else {
-                    files.discard(&path);
-                }
-                verified += 1;
-                // High remains a speed-oriented preset; the Hi-Res tournament
-                // can compare every matching version within its existing deadline.
-                if !hires && verified == 3 {
-                    break;
                 }
             }
             self.check_cancel()?;
@@ -2044,7 +2231,7 @@ impl Downloader {
                     })?,
                     token.clone(),
                     deadline.clone(),
-                );
+                ).with_catalog(&settings, self.log.clone());
                 let mut bot_track = want.clone();
                 if let Some(key) = source_ledger::recording_key(&bot_track) {
                     bot_track.key = key;
@@ -2088,18 +2275,11 @@ impl Downloader {
                         })?;
                         files.track(&path);
                         self.check_cancel()?;
-                        let probe = crate::media::probe(&path);
-                        if !telegram_candidate_codec_ok(
-                            &sourced.candidate.extension,
-                            &probe.audio_codec,
-                        ) {
+                        if let Err(reason) = verify_bot_file(&path, backend.confirmed.get().unwrap_or(&want), &sourced.candidate) {
                             if let Some(evidence) = bench_evidence.as_deref_mut() {
                                 evidence.set_failure(crate::bench::TelegramBenchFailure::RejectedCandidate);
                             }
-                            return fail(tr_format!(
-                                "«{track}» — {source}: кандидат отклонён (кодек).",
-                                "«{track}» — {source}: candidate rejected (codec)."
-                            ));
+                            return fail(format!("«{track}» — {source}: {reason}"));
                         }
                         let got = Got {
                             path,
@@ -2152,7 +2332,7 @@ impl Downloader {
                         };
                         let quality = hires_quality(&got.path);
                         if hires && quality.is_none() {
-                            return fail(tr("файл не читается", "audio file is unreadable"));
+                            return fail(tr("не удалось проверить разрядность, частоту или декодировать flac", "could not verify bit depth, sample rate or decode flac"));
                         }
                         let converted = self.wav_to_flac(&got.path)?;
                         files.release(&converted);
@@ -2182,13 +2362,22 @@ impl Downloader {
                         }
                         return fail(format!("«{track}» — {source}: {error}"));
                     }
+                    BotTrackOutcome::Unconfirmed(reason) => {
+                        return fail(format!("«{track}» — {source}: {reason}"));
+                    }
                     BotTrackOutcome::Inconclusive => {
                         return fail(tr_format!(
-                            "«{track}» — {source}: бот не вернул подходящий flac.",
-                            "«{track}» — {source}: the bot did not return a matching flac."
+                            "«{track}» — {source}: настройка или поиск трека у бота не подтверждены.",
+                            "«{track}» — {source}: bot setup or track lookup was not confirmed."
                         ));
                     }
-                    BotTrackOutcome::HardMiss | BotTrackOutcome::SkippedHardMiss => {}
+                    BotTrackOutcome::HardMiss | BotTrackOutcome::SkippedHardMiss => {
+                        if let Some(evidence) = bench_evidence.as_deref_mut() {
+                            evidence.set_failure(crate::bench::TelegramBenchFailure::NoMatch);
+                        }
+                        let reason = tr("бот сообщил, что трек недоступен", "bot reported track unavailable");
+                        return fail(format!("«{track}» — {source}: {reason}"));
+                    }
                 }
             }
             if outcome.inconclusive {
@@ -6790,20 +6979,6 @@ impl Downloader {
         } else {
             crate::fingerprint::ReferenceCache::disabled()
         };
-        let mut best: Option<(u8, Got, String)> = None;
-        // Все кандидаты турнира — под RAII-guard: любой ранний выход (отмена, ошибка
-        // сети, паника) убирает скачанное и не оставляет полугигабайтный мусор.
-        let mut tmps = TmpFiles::default();
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            return fail(tr_format!(
-                "не удалось создать папку загрузки: {e}",
-                "couldn't create download directory: {e}"
-            ));
-        }
-        let drop_candidate = |g: &Got| {
-            let _ = std::fs::remove_file(&g.path);
-            let _ = std::fs::remove_file(g.path.with_extension("lrc"));
-        };
         // Регион трека двигает порядок турнира так же, как «высокого»
         // (турнир всегда lossless); «оригинал без цензуры» — Soulseek и
         // трекеры выше Яндекс/Звук и для кириллицы.
@@ -6835,6 +7010,40 @@ impl Downloader {
         if region != music::TrackRegion::Global {
             move_after(&mut order, "hires", "telegram");
         }
+        let winner = self.rank_hires_sources(want, dir, order, ledger, |dl, kind, stage| {
+            dl.try_hires_source(kind, want, num, stage, name, &mut sample, dead_hosts, ledger, bc)
+        })?;
+        if let Some(got) = winner {
+            return Ok(got);
+        }
+        let order = lossy_order_for(&self.s, region);
+        self.run_cascade(t, want, num, dir, name, &order, false, &mut sample, dead_hosts, ledger, bc)
+    }
+
+    /// None authorizes the native lossy cascade only after all permitted sources failed.
+    fn rank_hires_sources(
+        &mut self,
+        want: &Track,
+        dir: &Path,
+        order: Vec<&'static str>,
+        ledger: &TrackLedger,
+        mut fetch: impl FnMut(&mut Self, &'static str, &Path) -> R<(Got, crate::media::AudioQuality)>,
+    ) -> R<Option<Got>> {
+        let mut best: Option<(u8, Got, String)> = None;
+        // Все кандидаты турнира — под RAII-guard: любой ранний выход (отмена, ошибка
+        // сети, паника) убирает скачанное и не оставляет полугигабайтный мусор.
+        let mut tmps = TmpFiles::default();
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return fail(tr_format!(
+                "не удалось создать папку загрузки: {e}",
+                "couldn't create download directory: {e}"
+            ));
+        }
+        let drop_candidate = |g: &Got| {
+            let _ = std::fs::remove_file(&g.path);
+            let _ = std::fs::remove_file(g.path.with_extension("lrc"));
+        };
+        let mut telegram_failure = None;
         for kind in order {
             if !self.source_allowed(kind) { continue; }
             self.check_cancel()?;
@@ -6869,17 +7078,7 @@ impl Downloader {
                 }
             };
             tmps.track_dir(&stage_dir);
-            match self.try_hires_source(
-                kind,
-                want,
-                num,
-                &stage_dir,
-                name,
-                &mut sample,
-                dead_hosts,
-                ledger,
-                bc,
-            ) {
+            match fetch(self, kind, &stage_dir) {
                 Ok((g, q)) => {
                     self.check_cancel()?;
                     let label = if kind == "telegram" { &g.from } else { label };
@@ -6928,11 +7127,15 @@ impl Downloader {
                         }
                         return fail(m);
                     }
+                    if kind == "telegram" {
+                        telegram_failure = Some(first_line(&m).to_owned());
+                    }
                     self.log(format!("{label}: {}", first_line(&m)));
                     self.cascade(kind, "failed", first_line(&m));
                 }
             }
         }
+        self.check_cancel()?;
         match best {
             Some((_, mut g, text)) => {
                 match promote_hires_winner(&g.path, dir) {
@@ -6952,19 +7155,23 @@ impl Downloader {
                     want.display(),
                     g.from
                 ));
-                Ok(g)
+                Ok(Some(g))
             }
             // Турнир строгий: lossy не участвует. Только если пользователь сам
             // переключил «лучший lossy» — забираем нативный lossy без апконверта.
             None => match self.no_flac_action() {
-                NoFlacAction::Skip => fail(tr("честный FLAC не найден", "no genuine FLAC found")),
+                NoFlacAction::Skip => {
+                    let msg = tr("честный FLAC не найден", "no genuine FLAC found");
+                    fail(match telegram_failure {
+                        Some(reason) => format!("{msg} — {reason}"),
+                        None => msg.to_owned(),
+                    })
+                }
                 NoFlacAction::BestLossy => {
                     self.log(
                         tr("Турнир Hi-Res не нашёл честный FLAC — беру лучший lossy без апконверта.", "Hi-Res shootout found no genuine FLAC — using best lossy with no upconversion."),
                     );
-                    let region = crate::music::detect_track_region(&want.artist, &want.title);
-                    let order = lossy_order_for(&self.s, region);
-                    self.run_cascade(t, want, num, dir, name, &order, false, &mut sample, dead_hosts, ledger, bc)
+                    Ok(None)
                 }
             },
         }
@@ -7550,17 +7757,17 @@ fn telegram_source_label(peer: &str) -> String {
 
 #[cfg(feature = "p2p")]
 fn telegram_selected(track: &str, got: &Got, quality: Option<&crate::media::AudioQuality>) -> String {
-    let Got { from, url, .. } = got;
+    let Got { from, .. } = got;
     if let Some(quality) = quality {
         let quality = crate::media::hires_quality_text(quality);
         tr_format!(
-            "«{track}» — {from}: выбран вариант {quality} ({url}).",
-            "«{track}» — {from}: selected {quality} ({url})."
+            "«{track}» — {from}: выбран вариант {quality}.",
+            "«{track}» — {from}: selected {quality}."
         )
     } else {
         tr_format!(
-            "«{track}» — {from}: файл принят ({url}).",
-            "«{track}» — {from}: file accepted ({url})."
+            "«{track}» — {from}: файл принят.",
+            "«{track}» — {from}: file accepted."
         )
     }
 }
@@ -7589,7 +7796,7 @@ fn telegram_download_error(error: &crate::telegram_dl::download::DownloadError) 
         ConnectionLost => tr("соединение оборвалось", "connection lost").into(),
         FloodWait { seconds } => tr_format!("FLOOD_WAIT: {seconds} с", "FLOOD_WAIT: {seconds}s"),
         Transport => tr("ошибка передачи", "transport error").into(),
-        Rpc(name) => name.clone(),
+        Rpc(_) => tr("ошибка запроса файла telegram", "telegram file request failed").into(),
         InvalidResponse => tr("некорректный ответ", "invalid response").into(),
         Io => tr("не удалось сохранить файл", "could not save file").into(),
         InvalidSource => tr("исходный файл недоступен", "source file unavailable").into(),
@@ -7660,12 +7867,29 @@ fn telegram_quality_score(
     }
 }
 
+fn saved_audio_format(path: &Path) -> String {
+    let probe = crate::media::probe(path);
+    let ext = path.extension().and_then(|v| v.to_str()).unwrap_or_default();
+    let codec = probe.audio_codec;
+    if codec.is_empty() {
+        return tr("кодек не определён", "unknown codec").into();
+    }
+    if ext.eq_ignore_ascii_case(&codec) {
+        return codec;
+    }
+    format!("{ext} ({codec})")
+}
+
 /// Реальное качество скачанного кандидата: эффективная разрядность, частота,
 /// апсэмпл. `None` — качество не удалось определить.
 fn hires_quality(path: &Path) -> Option<crate::media::AudioQuality> {
     let probe = crate::bench::probe_downloaded(path);
     // lossy (без заявленной разрядности) — турниру не участник.
-    if probe.declared_bit_depth == 0 || probe.sample_rate_hz == 0 || probe.actual_duration_s <= 0.0 {
+    if !crate::media::is_lossless_codec(&probe.raw_codec)
+        || probe.declared_bit_depth == 0
+        || probe.sample_rate_hz == 0
+        || probe.actual_duration_s <= 0.0
+    {
         return None;
     }
     let dur = probe.actual_duration_s;
@@ -7779,6 +8003,444 @@ mod tests {
     }
     use crate::settings::{JobOpts, MusicFileFormat, Settings};
     use std::sync::Arc;
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn telegram_fixture_ffmpeg_files_and_hires_tournament() {
+        use crate::telegram_dl::candidate::TgCandidate;
+        let dir = TestDir::new("deezload-fixture");
+        let want = Track {
+            artist: "Test Performer".into(),
+            title: "Signal - Ending: North".into(),
+            duration: Some(5.0),
+            ..Default::default()
+        };
+        let file = TgCandidate {
+            message_id: 1,
+            document_id: 2,
+            access_hash: 3,
+            file_reference: vec![],
+            dc_id: 1,
+            size: 1,
+            mime_type: "application/octet-stream".into(),
+            file_name: "test.flac".into(),
+            extension: "flac".into(),
+            title: "Signal (Ending: North)".into(),
+            performer: want.artist.clone(),
+            duration: 5,
+            bitrate_bps: 1,
+        };
+        let make = |name: &str, codec: &str, title: &str| {
+            let path = dir.0.join(name);
+            let out = crate::media::command_output(
+                crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
+                    .args([
+                        "-nostdin",
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "anoisesrc=duration=5:sample_rate=44100:seed=14",
+                        "-metadata",
+                        "artist=Test Performer",
+                        "-metadata",
+                        &format!("title={title}"),
+                        "-c:a",
+                        codec,
+                    ])
+                    .arg(&path),
+                std::time::Duration::from_secs(15),
+                None,
+            )
+            .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            path
+        };
+        let good = make("good.flac", "flac", &file.title);
+        let wrong = make("wrong.flac", "flac", "Signal (Ending: South)");
+        let aac = make("lossy.m4a", "aac", &file.title);
+        let alac = make("lossless.m4a", "alac", &file.title);
+        let fake = dir.0.join("fake.flac");
+        std::fs::copy(&aac, &fake).unwrap();
+        assert!(verify_bot_file(&good, &want, &file).is_ok());
+        let bare = TgCandidate {
+            duration: 0,
+            ..file.clone()
+        };
+        assert!(verify_bot_file(&good, &want, &bare).is_ok());
+        assert!(verify_bot_file(&wrong, &want, &bare).is_err());
+        for path in [&wrong, &fake, &aac, &alac] {
+            assert!(verify_bot_file(path, &want, &file).is_err());
+        }
+        assert!(hires_quality(&fake).is_none());
+        assert!(hires_quality(&aac).is_none());
+        assert!(hires_quality(&alac).is_some());
+        assert_eq!(saved_audio_format(&aac), "m4a (aac)");
+        assert!(saved_audio_format(&alac).contains("alac"));
+        assert_eq!(saved_audio_format(&good), "flac");
+        std::fs::write(&fake, b"fLaC").unwrap();
+        assert!(verify_bot_file(&fake, &want, &file).is_err());
+        let ledger = TrackLedger::open_in(&dir.0, &want);
+        let mut dl = dl_for_test(Settings::default());
+        dl.opts.music_preset = Some(MusicPreset::HiRes);
+        let mut seen = Vec::new();
+        let result = dl
+            .rank_hires_sources(
+                &want,
+                &dir.0,
+                vec!["telegram", "soulseek"],
+                &ledger,
+                |_, kind, stage| {
+                    seen.push(kind);
+                    let path = stage.join("winner.flac");
+                    std::fs::copy(&good, &path).unwrap();
+                    let quality = hires_quality(&path).unwrap();
+                    assert_eq!(quality.sample_rate, 44100);
+                    assert_eq!(quality.bit_depth, 24);
+                    Ok((
+                        Got {
+                            path,
+                            from: kind.into(),
+                            url: String::new(),
+                        },
+                        quality,
+                    ))
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, ["telegram", "soulseek"]);
+        assert_eq!(result.from, "telegram");
+        assert!(result.path.is_file());
+        assert_eq!(dl.p.cascade[0].status, "ok");
+        assert_eq!(dl.p.cascade[1].status, "failed");
+        let better = dl
+            .rank_hires_sources(
+                &want,
+                &dir.0,
+                vec!["telegram", "soulseek"],
+                &ledger,
+                |_, kind, stage| {
+                    let path = stage.join("higher.flac");
+                    std::fs::copy(&good, &path).unwrap();
+                    let quality = crate::media::AudioQuality {
+                        bit_depth: if kind == "telegram" { 16 } else { 24 },
+                        sample_rate: 44100,
+                        padded: false,
+                        upsampled: false,
+                    };
+                    Ok((
+                        Got {
+                            path,
+                            from: kind.into(),
+                            url: String::new(),
+                        },
+                        quality,
+                    ))
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(better.from, "soulseek");
+        let run_empty = |dl: &mut Downloader| {
+            dl.rank_hires_sources(&want, &dir.0, vec!["telegram"], &ledger, |_, _, _| {
+                fail("fixture rejected")
+            })
+        };
+        assert!(
+            matches!(run_empty(&mut dl), Err(DlError::Failed(m)) if m.contains("fixture rejected"))
+        );
+        dl.opts.no_flac_action = Some(NoFlacAction::BestLossy);
+        assert!(matches!(run_empty(&mut dl), Ok(None)));
+    }
+
+    #[cfg(feature = "p2p")]
+    fn zip_fixture() -> crate::telegram_dl::candidate::TgCandidate {
+        crate::telegram_dl::candidate::TgCandidate {
+            message_id: 1,
+            document_id: 2,
+            access_hash: 3,
+            file_reference: vec![],
+            dc_id: 1,
+            size: 1,
+            mime_type: "application/zip".into(),
+            file_name: "library.zip".into(),
+            extension: "zip".into(),
+            title: "library".into(),
+            performer: String::new(),
+            duration: 0,
+            bitrate_bps: 0,
+        }
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    #[ignore = "requires VGD_QA_ZIP, VGD_QA_TITLE and VGD_QA_COUNT for a local FLAC collection"]
+    fn telegram_large_zip_local_audit() {
+        use crate::telegram_dl::{archive, download::ranges::Pages, transport::OperationDeadline};
+        use std::{fs, io::{Read, Seek, SeekFrom}, time::{Duration, Instant}};
+        use tokio_util::sync::CancellationToken;
+        let dir = TestDir::new("telegram-zip-audit");
+        let path = std::env::var_os("VGD_QA_ZIP").unwrap();
+        let title = std::env::var("VGD_QA_TITLE").unwrap();
+        let expected: usize = std::env::var("VGD_QA_COUNT").unwrap().parse().unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        let size = file.metadata().unwrap().len();
+        let mut source = zip_fixture();
+        source.size = size as i64;
+        let deadline = OperationDeadline::capture(CancellationToken::new(), Some(Duration::from_secs(900))).unwrap();
+        let start = Instant::now();
+        let mut traffic = 0;
+        let mut requests = 0;
+        let reader = Pages::new(size, |off| {
+            file.seek(SeekFrom::Start(off))?;
+            let mut data = vec![0; (size - off).min(512 << 10) as usize];
+            file.read_exact(&mut data)?;
+            requests += 1;
+            traffic += data.len();
+            Ok(data)
+        });
+        let mut selected = Vec::new();
+        archive::visit(reader, &dir.0, &source, &deadline, Some(&title), |p| {
+            selected.push(fs::read(p).unwrap());
+            fs::remove_file(p).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!(traffic < size as usize);
+        eprintln!("selective bytes={traffic} pages={requests} member={} elapsed={:?}",selected[0].len(), start.elapsed());
+        let mut count = 0;
+        let mut identical = 0;
+        let mut total = 0;
+        let mut qualities = std::collections::BTreeMap::new();
+        archive::visit(file, &dir.0, &source, &deadline, None, |p| {
+            let data = fs::read(p).unwrap();
+            assert_eq!(&data[..4], b"fLaC");
+            total += data.len();
+            if data == selected[0] { identical += 1; }
+            let q = hires_quality(p).expect("lossless probe");
+            *qualities.entry((q.bit_depth,q.sample_rate)).or_insert(0) += 1;
+            let output = crate::media::command_output(
+                crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
+                    .args(["-nostdin", "-v", "error", "-xerror", "-i"]).arg(p)
+                    .args(["-map","0:a:0","-f","null","-"]),
+                Duration::from_secs(60), None,
+            ).unwrap();
+            assert!(output.status.success());
+            fs::remove_file(p).unwrap();
+            count += 1;
+            Ok(())
+        }).unwrap();
+        eprintln!("full count={count} bytes={total} identical={identical} qualities={qualities:?} elapsed={:?}",start.elapsed());
+        assert_eq!(count,expected);
+        assert_eq!(identical,1);
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn telegram_library_zip_native_audio_and_safety() {
+        use crate::telegram_dl::{archive, transport::OperationDeadline};
+        use std::{fs, io::Write, time::Duration};
+        use tokio_util::sync::CancellationToken;
+        use zip::write::SimpleFileOptions;
+        let dir = TestDir::new("telegram-zip");
+        let path = dir.0.join("library.zip");
+        let source = zip_fixture();
+        // Same local playlist entry point used by the desktop extension.
+        let list = dir.0.join("request.json");
+        fs::write(&list, serde_json::json!({"service":"Spotify","name":"fixture","tracks":[{
+                "id":"1234567890123456789012","artist":"Fixture","title":"Test - Ending: Alone","duration":4.0
+            }]}).to_string()).unwrap();
+        let want = crate::music::resolve(
+            &format!("vgdlist:{}", list.display()),
+            &Settings::default(),
+            &|_| {},
+        )
+        .unwrap()
+        .unwrap()
+        .tracks
+        .remove(0);
+        assert_eq!(want.key, "spotify:1234567890123456789012");
+        let cancel = CancellationToken::new();
+        let deadline =
+            OperationDeadline::capture(cancel.clone(), Some(Duration::from_secs(60))).unwrap();
+        let mut files = TmpFiles::default();
+        let make = |ext: &str, codec: &str| {
+            let audio = dir.0.join(format!("noise.{ext}"));
+            let mut command = crate::appinfo::command(crate::appinfo::tool("ffmpeg"));
+            command.args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anoisesrc=duration=4:sample_rate=48000:seed=13",
+                "-metadata",
+                "title=Test (Ending: Alone)",
+                "-c:a",
+                codec,
+            ]);
+            if ext != "aif" {
+                command.args(["-metadata", "artist=Fixture"]);
+            }
+            if ext == "aiff" {
+                command.args(["-write_id3v2", "1"]);
+            }
+            let out = crate::media::command_output(command.arg(&audio), Duration::from_secs(15), None)
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            fs::read(audio).unwrap()
+        };
+        let aiff = make("aiff", "pcm_s24be");
+        let title_only = make("aif", "pcm_s24be");
+        let flac = make("flac", "flac");
+        let wav = make("wav", "pcm_s16le");
+        let aac = make("m4a", "aac");
+        let build = |rows: &[(&str, &[u8])]| {
+            let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            for &(name, bytes) in rows {
+                writer
+                    .start_file(name, SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        };
+        build(&[
+            ("disc/side1/a.AIFF", &aiff),
+            ("disc/side2/b.aif", &aiff),
+            ("disc/c.flac", &flac),
+            ("audio.wav", &wav),
+            ("fake.aiff", &aac),
+            ("art.jpg", b"ignored"),
+        ]);
+        let paths = archive::extract(&path, &source, &deadline, |p| files.track(p)).unwrap();
+        assert_eq!(paths.len(), 5);
+        let mut dl = dl_for_test(Settings::default());
+        for (i, p) in paths.iter().enumerate() {
+            if i == 4 {
+                assert!(verify_telegram_file(p, &want, &source, false, false).is_err());
+                continue;
+            }
+            verify_telegram_file(p, &want, &source, false, false).unwrap();
+            let q = hires_quality(p).unwrap();
+            assert_eq!(q.sample_rate, 48000);
+            assert_eq!(q.bit_depth, if i == 3 { 16 } else { 24 });
+            assert_eq!(dl.wav_to_flac(p).unwrap(), *p);
+            if i < 2 {
+                assert_eq!(fs::read(p).unwrap(), aiff);
+            }
+            let wrong = Track {
+                title: "Test - Ending: Death".into(),
+                ..want.clone()
+            };
+            assert!(verify_telegram_file(p, &wrong, &source, false, false).is_err());
+        }
+        build(&[
+            ("disc/Fixture - Test (Ending Alone).aif", &title_only),
+            ("unidentified.aif", &title_only),
+        ]);
+        let partial = archive::extract(&path, &source, &deadline, |p| files.track(p)).unwrap();
+        verify_telegram_file(&partial[0], &want, &source, false, false).unwrap();
+        assert!(verify_telegram_file(&partial[1], &want, &source, false, false).is_err());
+        drop(files);
+        assert!(paths.iter().chain(partial.iter()).all(|p| !p.exists()));
+        let reject = || {
+            assert!(archive::extract(&path, &source, &deadline, |_| panic!(
+                "published before preflight"
+            ))
+            .is_err())
+        };
+        for name in [
+            "../escape.aif",
+            "/escape.flac",
+            "C:/evil.wav",
+            r"dir\..\evil.aiff",
+            "x.flac:stream",
+            "nested/again.zip",
+        ] {
+            build(&[("first.flac", b"first"), (name, b"bad")]);
+            reject();
+        }
+        let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        writer
+            .add_symlink("alias.aiff", "../other", SimpleFileOptions::default())
+            .unwrap();
+        writer.finish().unwrap();
+        reject();
+        build(&[("bomb.flac", &vec![0; 2 << 20])]);
+        reject();
+        let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        for n in 0..513 {
+            writer
+                .start_file(format!("{n}.txt"), SimpleFileOptions::default())
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        reject();
+        fs::write(&path, b"broken").unwrap();
+        reject();
+        build(&[("one.flac", &flac)]);
+        cancel.cancel();
+        reject();
+    }
+
+    #[test]
+    fn telegram_hires_queue_keeps_final_format_and_failure() {
+        use crate::queue::{Event, Queue, State};
+        let dir = TestDir::new("deezload-queue");
+        for success in [true, false] {
+            let mut queue = Queue::new(Settings::default(), Arc::new(|_| {}));
+            let id = queue.add("spotify:fixture".into(), JobOpts::default(), None, None);
+            queue.handle(Event::AttemptStarted(id, 1));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut dl = Downloader::new(
+                Settings::default(),
+                Arc::new(move |p: &Progress| tx.send(Event::AttemptProgress(id, 1, p.clone())).unwrap()),
+                Arc::new(|_| {}),
+            );
+            dl.opts.music_preset = Some(MusicPreset::HiRes);
+            dl.p.notice = "existing".into();
+            let reason = "Telegram (DeezLoad): attachment timed out";
+            let mut failed = Vec::new();
+            if success {
+                dl.results.push("test.m4a".into());
+            } else {
+                dl.errors = 1;
+                failed.push(reason.into());
+            }
+            let result = dl.finish_music("fixture", &dir.0, false, 0, &failed,
+                success.then(|| "fixture · m4a (aac)".into()));
+            for event in rx.try_iter() {
+                queue.handle(event);
+            }
+            queue.handle(match result {
+                Ok(files) => Event::AttemptFinish(id, 1, State::Done, files, None),
+                Err(DlError::Failed(m)) => Event::AttemptFinish(id, 1, State::Error, vec![], Some(m)),
+                Err(e) => panic!("{e}"),
+            });
+            let job = queue.job(id).unwrap();
+            if success {
+                assert_eq!(job.state, State::Done);
+                assert_eq!(job.notice, "existing\nfixture · m4a (aac)");
+                assert_eq!(job.files, ["test.m4a"]);
+            } else {
+                assert_eq!(job.state, State::Error);
+                assert!(job.error.contains(reason));
+                assert!(job.files.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn telegram_cascade_preset_matrix() {

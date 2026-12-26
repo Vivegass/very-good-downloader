@@ -218,12 +218,15 @@ pub(crate) fn normalize_isrc(raw: &str) -> Option<String> {
         .filter(|ch| !ch.is_ascii_whitespace() && *ch != '-')
         .map(|ch| ch.to_ascii_uppercase())
         .collect();
-    (normalized.len() == 12 && normalized.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    let bytes = normalized.as_bytes();
+    (bytes.len() == 12 && bytes[..2].iter().all(u8::is_ascii_uppercase)
+        && bytes[2..5].iter().all(u8::is_ascii_alphanumeric)
+        && bytes[5..].iter().all(u8::is_ascii_digit))
         .then_some(normalized)
 }
 
 fn isrc_cache_key(isrc: &str) -> Option<String> {
-    normalize_isrc(isrc).map(|normalized| format!("telegram:isrc-deezer:v1:{normalized}"))
+    normalize_isrc(isrc).map(|normalized| format!("telegram:isrc-deezer:v2:{normalized}"))
 }
 
 /// Previous successful Deezer id for this ISRC, or `None` when missing/expired.

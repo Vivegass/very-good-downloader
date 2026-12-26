@@ -3,6 +3,8 @@
 //! The account exchange lock is also the serialization point for later bot
 //! searches: do not interleave commands and callback responses in one DM.
 
+mod catalog;
+
 use std::{
     collections::HashMap,
     future::Future,
@@ -112,18 +114,33 @@ fn canonical_track_url(track: &Track) -> Option<String> {
 }
 
 fn valid_canonical_url(raw: &str) -> Option<String> {
+    if let Some(id) = raw.strip_prefix("spotify:track:") {
+        return valid_canonical_url(&format!("https://open.spotify.com/track/{id}"));
+    }
     let parsed = url::Url::parse(raw).ok()?;
     if parsed.scheme() != "https" || parsed.username() != "" || parsed.password().is_some() {
         return None;
     }
-    let segments: Vec<_> = parsed.path_segments()?.collect();
+    if parsed.port().is_some() {
+        return None;
+    }
+    let mut segments: Vec<_> = parsed.path_segments()?.collect();
+    if segments.last() == Some(&"") {
+        segments.pop();
+    }
+    if let [locale, "track", _] = segments.as_slice() {
+        let locale = locale.strip_prefix("intl-").unwrap_or(locale);
+        if locale.len() == 2 && locale.bytes().all(|b| b.is_ascii_alphabetic()) {
+            segments.remove(0);
+        }
+    }
     match (parsed.host_str()?, segments.as_slice()) {
-        ("open.spotify.com", ["track", id, ..])
+        ("open.spotify.com", ["track", id])
             if id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
         {
             Some(format!("https://open.spotify.com/track/{id}"))
         }
-        ("www.deezer.com" | "deezer.com", ["track", id, ..])
+        ("www.deezer.com" | "deezer.com", ["track", id])
             if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) =>
         {
             Some(format!("https://www.deezer.com/track/{id}"))
@@ -230,9 +247,9 @@ impl std::fmt::Display for BotError {
                 "ошибка кэша бота telegram",
                 "telegram bot cache error",
             )),
-            Self::Rpc { name } => f.write_str(&crate::tr_format!(
-                "ошибка запроса к боту telegram: {name}",
-                "telegram bot rpc error: {name}"
+            Self::Rpc { .. } => f.write_str(crate::i18n::tr(
+                "ошибка запроса к боту telegram",
+                "telegram bot rpc error",
             )),
             Self::Unavailable => f.write_str(crate::i18n::tr(
                 "бот telegram недоступен",
@@ -273,6 +290,7 @@ pub(crate) enum BotSetupOutcome {
 pub(crate) struct BotReply {
     pub(crate) message_id: i32,
     pub(crate) sender_id: i64,
+    pub(crate) reply_to: Option<i32>,
     pub(crate) incoming: bool,
     pub(crate) text: String,
     pub(crate) flac: Option<FlacButton>,
@@ -287,6 +305,12 @@ pub(crate) struct FlacButton {
 }
 
 pub(crate) trait BotBackend: Send + Sync {
+    fn confirmed(&self, _track: &Track) {}
+    fn note(&self, _message: &'static str) {}
+    fn alternative<'a>(&'a self, _track: &'a Track, _deadline: &'a OperationDeadline) -> BotFuture<'a, Option<Track>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn search_deezer<'a>(
         &'a self,
         query: &'a str,
@@ -348,6 +372,7 @@ pub(crate) enum BotTrackOutcome {
     SkippedHardMiss,
     UserActionRequired { guidance: &'static str },
     Inconclusive,
+    Unconfirmed(&'static str),
     Error(BotError),
 }
 
@@ -417,7 +442,13 @@ pub(crate) async fn request_track_until(
         Ok(Some(true)) => {}
         Ok(_) => {
             match configure_bot_inner(
-                backend, db, account_id, now_seconds, false, cancel.clone(), Some(&deadline),
+                backend,
+                db,
+                account_id,
+                now_seconds,
+                false,
+                cancel.clone(),
+                Some(&deadline),
             )
             .await
             {
@@ -425,22 +456,51 @@ pub(crate) async fn request_track_until(
                 BotSetupOutcome::UserActionRequired => return user_action_outcome(),
                 BotSetupOutcome::Error(error) => return BotTrackOutcome::Error(error),
                 BotSetupOutcome::NeedsStart | BotSetupOutcome::Unconfirmed => {
-                    return BotTrackOutcome::Inconclusive
+                    return BotTrackOutcome::Unconfirmed(crate::i18n::tr(
+                        "бот не подтвердил настройку flac",
+                        "bot did not confirm flac setup",
+                    ))
                 }
             }
         }
         Err(_) => return BotTrackOutcome::Error(BotError::Cache),
     }
+    let mut confirmed = track.clone();
+    if let Some(id) = track
+        .key
+        .strip_prefix("isrc:")
+        .and_then(cache::normalize_isrc)
+    {
+        confirmed.isrc.get_or_insert(id);
+    }
     let mut track_url = canonical_track_url(track);
+    if track_url.is_some() {
+        backend.note(
+            if track_url
+                .as_deref()
+                .is_some_and(|u| u.contains("open.spotify.com"))
+            {
+                crate::i18n::tr("spotify: ссылка на трек", "spotify: track link")
+            } else {
+                crate::i18n::tr("deezer: ссылка на трек", "deezer: track link")
+            },
+        );
+    }
     if track_url.is_none() {
-        match resolve_deezer_isrc(db, track, now_seconds, &cancel, &deadline).await {
-            Ok(Some(id)) => track_url = Some(format!("https://www.deezer.com/track/{id}")),
+        match resolve_deezer_isrc(db, &confirmed, now_seconds, &cancel, &deadline).await {
+            Ok(Some(id)) => {
+                backend.note(crate::i18n::tr(
+                    "deezer: совпадение по isrc",
+                    "deezer: isrc match",
+                ));
+                track_url = Some(format!("https://www.deezer.com/track/{id}"));
+            }
             Ok(None) => {}
             Err(error) => return BotTrackOutcome::Error(error),
         }
     }
     let (inferred_url, catalog_incomplete) = if track_url.is_none() {
-        match resolve_deezer_search(backend, track, &cancel, &deadline).await {
+        match resolve_deezer_search(backend, &confirmed, &cancel, &deadline).await {
             Ok(CatalogSearch::Found(id)) => {
                 (Some(format!("https://www.deezer.com/track/{id}")), false)
             }
@@ -451,6 +511,33 @@ pub(crate) async fn request_track_until(
     } else {
         (None, false)
     };
+    let mut inferred_url = inferred_url;
+    let mut checked_alternative = false;
+    if track_url.is_none() && inferred_url.is_none() {
+        checked_alternative = true;
+        backend.note(if catalog_incomplete {
+            crate::i18n::tr(
+                "deezer: ответ неполный или неоднозначный",
+                "deezer: incomplete or ambiguous result",
+            )
+        } else {
+            crate::i18n::tr("deezer: совпадение не найдено", "deezer: no match")
+        });
+        match backend.alternative(track, &deadline).await {
+            Ok(Some(hit)) => {
+                inferred_url = canonical_track_url(&hit);
+                confirmed.duration = confirmed.duration.or(hit.duration);
+                confirmed.isrc = confirmed.isrc.or(hit.isrc);
+            }
+            Ok(None) => {}
+            Err(error) => return BotTrackOutcome::Error(error),
+        }
+    } else if inferred_url.is_some() {
+        backend.note(crate::i18n::tr(
+            "deezer: совпадение по метаданным",
+            "deezer: metadata match",
+        ));
+    }
     let _exchange = match account_exchange_lock_until(account_id, &cancel, &deadline).await {
         Ok(guard) => guard,
         Err(error) => return BotTrackOutcome::Error(error),
@@ -498,7 +585,7 @@ pub(crate) async fn request_track_until(
         },
         Err(_) => return BotTrackOutcome::Error(BotError::Cache),
     };
-    let exchange = async |url: Option<&str>| {
+    let exchange = async |url: Option<&str>, track: &Track| {
         exchange_track(
             backend,
             db,
@@ -512,22 +599,65 @@ pub(crate) async fn request_track_until(
         )
         .await
     };
-    let mut outcome = exchange(track_url.as_deref().or(inferred_url.as_deref())).await;
+    let first = track_url.as_deref().or(inferred_url.as_deref());
+    if first.is_none() {
+        backend.note(crate::i18n::tr(
+            "поиск inline с проверкой записи",
+            "inline search with recording verification",
+        ));
+    }
+    let mut outcome = exchange(first, &confirmed).await;
+    if !checked_alternative
+        && first.is_some_and(|url| url.contains("deezer.com"))
+        && matches!(outcome, BotTrackOutcome::HardMiss)
+    {
+        backend.note(crate::i18n::tr(
+            "deezer: бот не нашёл запись",
+            "deezer: bot could not find recording",
+        ));
+        match backend.alternative(track, &deadline).await {
+            Ok(Some(hit)) => {
+                confirmed.duration = confirmed.duration.or(hit.duration);
+                let url = canonical_track_url(&hit);
+                confirmed.isrc = confirmed.isrc.or(hit.isrc);
+                outcome = exchange(url.as_deref(), &confirmed).await;
+                inferred_url = url;
+            }
+            Ok(None) => {}
+            Err(error) => return BotTrackOutcome::Error(error),
+        }
+    }
     if inferred_url.is_some()
         && matches!(
             outcome,
-            BotTrackOutcome::Inconclusive | BotTrackOutcome::HardMiss
+            BotTrackOutcome::Inconclusive
+                | BotTrackOutcome::Unconfirmed(_)
+                | BotTrackOutcome::HardMiss
         )
     {
-        let inconclusive = matches!(outcome, BotTrackOutcome::Inconclusive);
-        outcome = exchange(None).await;
-        if inconclusive && matches!(outcome, BotTrackOutcome::HardMiss) {
-            outcome = BotTrackOutcome::Inconclusive;
+        let previous = outcome;
+        outcome = exchange(None, &confirmed).await;
+        if !matches!(previous, BotTrackOutcome::HardMiss)
+            && matches!(
+                outcome,
+                BotTrackOutcome::HardMiss | BotTrackOutcome::Inconclusive
+            )
+        {
+            outcome = previous;
         }
     }
+    if matches!(outcome, BotTrackOutcome::Candidate(_)) {
+        backend.confirmed(&confirmed);
+    }
     if matches!(outcome, BotTrackOutcome::HardMiss) {
-        if !channel_definitive_empty || catalog_incomplete {
+        if catalog_incomplete {
             return BotTrackOutcome::Inconclusive;
+        }
+        if !channel_definitive_empty {
+            return BotTrackOutcome::Unconfirmed(crate::i18n::tr(
+                "бот сообщил, что трек недоступен",
+                "bot reported track unavailable",
+            ));
         }
         if cache::record_telegram_hard_miss(db, &track.key, account_id, now_seconds).is_err() {
             return BotTrackOutcome::Error(BotError::Cache);
@@ -625,13 +755,8 @@ async fn exchange_track(
         }
         let matched = results.items.into_iter().find_map(|item| {
             let document = item.document?;
-            if !is_flac_mime(&document.mime_type) {
-                return None;
-            }
-            let candidate = candidate::candidate_from_document(0, &document).ok()?;
-            candidate
-                .matches_job(false, false, track)
-                .then_some((item.id, candidate))
+            let candidate = bot_document(0, &document, track, None).ok()?;
+            Some((item.id, candidate))
         });
         let Some((result_id, inline_candidate)) = matched else {
             return if explicit_miss {
@@ -652,19 +777,77 @@ async fn exchange_track(
             Err(error) => return BotTrackOutcome::Error(error),
         }
     };
-    for check in 0..MAX_TRACK_REPLY_CHECKS {
+    let mut cards = std::collections::BTreeMap::new();
+    let mut reason = None;
+    let mut answered = false;
+    let mut checks = MAX_TRACK_REPLY_CHECKS;
+    for check in 0..(2 * MAX_TRACK_REPLY_CHECKS) {
         if cancel.is_cancelled() {
             return BotTrackOutcome::Error(BotError::Cancelled);
         }
-        let replies = match backend
+        let mut replies = match backend
             .recent_replies(&input_peer, bot_id, boundary, None)
             .await
         {
             Ok(replies) => replies,
             Err(error) => return BotTrackOutcome::Error(error),
         };
+        replies.retain(|r| reply_is_correlated(r, bot_id, boundary));
+        replies.sort_by_key(|r| r.message_id);
+        let mut unavailable = false;
         for reply in replies {
-            if !reply_is_correlated(&reply, bot_id, boundary) {
+            let parent = reply.reply_to.unwrap_or(boundary);
+            if parent != boundary && (!cards.contains_key(&parent) || parent >= reply.message_id) {
+                continue;
+            }
+            answered = true;
+            if let Some((title, artist)) = caption(&reply.text) {
+                let fresh = cards
+                    .insert(reply.message_id, (title.to_owned(), artist.to_owned()))
+                    .is_none();
+                if !same_recording(track, title, artist, None) {
+                    reason = Some(crate::i18n::tr(
+                        "другая запись, версия или длительность",
+                        "different recording, version or duration",
+                    ));
+                } else if fresh {
+                    // Give a late cover a full attachment window, bounded by the step deadline.
+                    checks = (check + 1 + MAX_TRACK_REPLY_CHECKS).min(2 * MAX_TRACK_REPLY_CHECKS);
+                }
+                if reply.document.is_none() {
+                    continue;
+                }
+            }
+            if let Some(document) = reply.document {
+                if expected_document.is_some_and(|id| document.id != id) {
+                    reason = Some(crate::i18n::tr(
+                        "другое вложение inline",
+                        "different inline attachment",
+                    ));
+                    continue;
+                }
+                let card = if parent != boundary {
+                    cards.get(&parent)
+                } else if reply.reply_to.is_some() {
+                    cards.get(&reply.message_id)
+                } else {
+                    cards.range(..=reply.message_id).next_back().map(|(_, c)| c)
+                };
+                match bot_document(
+                    reply.message_id,
+                    &document,
+                    track,
+                    card.map(|(t, a)| (t.as_str(), a.as_str())),
+                ) {
+                    Ok(candidate) => {
+                        return BotTrackOutcome::Candidate(SourcedCandidate {
+                            candidate,
+                            source_peer: input_peer,
+                            source_peer_key: "bot".to_owned(),
+                        })
+                    }
+                    Err(why) => reason = Some(why),
+                }
                 continue;
             }
             match classify_text(&reply.text) {
@@ -675,56 +858,164 @@ async fn exchange_track(
                     );
                     return user_action_outcome();
                 }
-                TextState::NeedsStart => return BotTrackOutcome::Inconclusive,
-                TextState::Ordinary => {}
-            }
-            if is_explicit_unavailable(&reply.text) {
-                return BotTrackOutcome::HardMiss;
-            }
-            let Some(document) = reply.document else {
-                continue;
-            };
-            if expected_document.is_some_and(|id| document.id != id)
-                || !is_flac_mime(&document.mime_type)
-            {
-                continue;
-            }
-            if let Ok(candidate) = candidate::candidate_from_document(reply.message_id, &document) {
-                if candidate.matches_job(false, false, track) {
-                    return BotTrackOutcome::Candidate(SourcedCandidate {
-                        candidate,
-                        source_peer: input_peer,
-                        source_peer_key: "bot".to_owned(),
-                    });
+                TextState::NeedsStart => {
+                    return BotTrackOutcome::Unconfirmed(crate::i18n::tr(
+                        "бот требует /start",
+                        "bot requires /start",
+                    ))
+                }
+                TextState::Ordinary => {
+                    // A standalone negative may belong to a delayed previous job.
+                    // Give any matching attachment the rest of the response window.
+                    unavailable |= is_explicit_unavailable(&reply.text)
+                        && (reply.reply_to == Some(boundary) || check + 1 >= checks);
                 }
             }
         }
-        if check + 1 < MAX_TRACK_REPLY_CHECKS {
-            let remaining = match deadline.remaining() {
-                Ok(remaining) => remaining,
-                Err(error) => return BotTrackOutcome::Error(error.into()),
-            };
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return BotTrackOutcome::Error(BotError::Cancelled),
-                result = tokio::time::timeout(remaining, tokio::time::sleep(TRACK_REPLY_PAUSE)) => {
-                    if result.is_err() { return BotTrackOutcome::Error(BotError::Timeout); }
-                }
+        if unavailable && cards.is_empty() && reason.is_none() {
+            return BotTrackOutcome::HardMiss;
+        }
+        if check + 1 >= checks {
+            break;
+        }
+        let remaining = match deadline.remaining() {
+            Ok(remaining) => remaining,
+            Err(error) => return BotTrackOutcome::Error(error.into()),
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return BotTrackOutcome::Error(BotError::Cancelled),
+            result = tokio::time::timeout(remaining, tokio::time::sleep(TRACK_REPLY_PAUSE)) => {
+                if result.is_err() { return BotTrackOutcome::Error(BotError::Timeout); }
             }
         }
     }
-    BotTrackOutcome::Inconclusive
+    unanswered_track(answered, reason)
 }
 
-fn is_flac_mime(mime: &str) -> bool {
-    mime.split(';').next().is_some_and(|mime| {
-        let mime = mime.trim();
-        mime.eq_ignore_ascii_case("audio/flac") || mime.eq_ignore_ascii_case("audio/x-flac")
-    })
+fn unanswered_track(answered: bool, reason: Option<&'static str>) -> BotTrackOutcome {
+    BotTrackOutcome::Unconfirmed(reason.unwrap_or_else(|| {
+        if answered {
+            crate::i18n::tr(
+                "ответ получен, время ожидания аудиовложения истекло",
+                "reply received, audio attachment timed out",
+            )
+        } else {
+            crate::i18n::tr("нет ответа на запрос трека", "no reply to track request")
+        }
+    }))
+}
+
+// Telegram often delivers the cover caption and audio as separate messages.
+// Keep version words, even inside brackets. Only move explicit guest credits.
+fn recording(title: &str, artist: &str) -> (String, String) {
+    let title = catalog_name(title);
+    let artist = catalog_name(artist);
+    let mut credits = artist
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "feat" | "ft" | "featuring"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for marker in [" feat ", " ft ", " featuring "] {
+        if let Some((base, guest)) = title.split_once(marker) {
+            if credits != guest && !credits.ends_with(&format!(" {guest}")) {
+                credits.push(' ');
+                credits.push_str(guest);
+            }
+            return (base.to_owned(), credits);
+        }
+    }
+    (title, credits)
+}
+
+pub(crate) fn same_isrc(a: &str, b: &str) -> bool {
+    cache::normalize_isrc(a).zip(cache::normalize_isrc(b)).is_some_and(|(x,y)| x == y)
+}
+
+pub(crate) fn same_recording(
+    want: &Track,
+    title: &str,
+    artist: &str,
+    duration: impl Into<Option<f64>>,
+) -> bool {
+    let expected = recording(&want.title, &want.artist);
+    !expected.0.is_empty()
+        && !expected.1.is_empty()
+        && expected == recording(title, artist)
+        && want
+            .duration
+            .zip(duration.into())
+            .is_none_or(|(d, actual)| d <= 0.0 || (d - actual).abs() <= 3.0)
+}
+
+fn caption(text: &str) -> Option<(&str, &str)> {
+    let field = |key: &str| {
+        text.lines().find_map(|line| {
+            let (label, value) = line.split_once(':')?;
+            (label
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .eq_ignore_ascii_case(key)
+                && !value.trim().is_empty())
+            .then_some(value.trim())
+        })
+    };
+    Some((field("Track")?, field("Artist")?))
+}
+
+fn bot_document(
+    id: i32,
+    document: &types::Document,
+    track: &Track,
+    card: Option<(&str, &str)>,
+) -> Result<candidate::TgCandidate, &'static str> {
+    use crate::i18n::tr;
+    use candidate::CandidateReject::*;
+    let mut file = candidate::bot_candidate(id, document).map_err(|why| match why {
+        MissingDuration | MissingSize => tr(
+            "нет длительности или размера вложения",
+            "missing attachment duration or size",
+        ),
+        _ => tr(
+            "неподходящий формат вложения для flac",
+            "unsuitable attachment format for flac",
+        ),
+    })?;
+    if file.extension != "flac" {
+        return Err(tr(
+            "ожидался flac, получен другой формат",
+            "expected flac, received another format",
+        ));
+    }
+    let duration = (file.duration != 0).then_some(f64::from(file.duration));
+    let wrong = tr(
+        "другая запись, версия или длительность",
+        "different recording, version or duration",
+    );
+    if let Some((title, artist)) = card {
+        if !same_recording(track, title, artist, duration) {
+            return Err(wrong);
+        }
+        if file.title.is_empty() || file.duration == 0 {
+            file.title = title.into();
+        }
+        if file.performer.is_empty() || file.duration == 0 {
+            file.performer = artist.into();
+        }
+    }
+    if file.title.is_empty() || file.performer.is_empty() {
+        return Err(tr(
+            "нет названия или исполнителя вложения",
+            "missing attachment title or artist",
+        ));
+    }
+    if !same_recording(track, &file.title, &file.performer, duration) {
+        return Err(wrong);
+    }
+    Ok(file)
 }
 
 fn is_explicit_unavailable(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
+    let text = text.to_lowercase();
     [
         "track unavailable",
         "track not found",
@@ -735,12 +1026,12 @@ fn is_explicit_unavailable(text: &str) -> bool {
         "ничего не найдено",
     ]
     .iter()
-    .any(|needle| text.contains(needle))
+    .any(|needle| text.trim_matches(|c: char| !c.is_alphanumeric()) == *needle)
 }
 
 /// Unlike the shared fuzzy audio-search matcher, this comparison keeps
 /// parenthesized parts and version labels: e.g. Inference (I) vs Inference (II).
-fn catalog_name(value: &str) -> String {
+pub(super) fn catalog_name(value: &str) -> String {
     value
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -752,8 +1043,7 @@ fn catalog_name(value: &str) -> String {
 /// Err means several distinct IDs matched equally well. The caller falls back
 /// to the bot's own search rather than guessing which release was requested.
 fn deezer_catalog_match(track: &Track, rows: &[Value]) -> Result<Option<i64>, ()> {
-    let title = catalog_name(&track.title);
-    let artist = catalog_name(&track.artist);
+    let isrc = track.isrc.as_deref().and_then(cache::normalize_isrc);
     let album = catalog_name(&track.album);
     let mut matches: Vec<_> = rows
         .iter()
@@ -762,19 +1052,33 @@ fn deezer_catalog_match(track: &Track, rows: &[Value]) -> Result<Option<i64>, ()
             let duration = row["duration"]
                 .as_f64()
                 .filter(|duration| *duration > 0.0)?;
-            if catalog_name(row["title"].as_str()?) != title
-                || catalog_name(row["artist"]["name"].as_str()?) != artist
-                || track
-                    .duration
-                    .is_some_and(|want| (want - duration).abs() > 3.0)
-            {
+            if !same_recording(
+                track,
+                row["title"].as_str()?,
+                row["artist"]["name"].as_str()?,
+                duration,
+            ) {
                 return None;
             }
+            if let Some(version) = row["title_version"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+            {
+                let marked = catalog_name(version);
+                if !catalog_name(&track.title).ends_with(&marked) {
+                    return None;
+                }
+            }
+            let exact = match (isrc.as_deref(), row["isrc"].as_str()) {
+                (Some(a), Some(b)) if same_isrc(a, b) => true,
+                (Some(_), _) => return None,
+                _ => false,
+            };
             let matching_album = !album.is_empty()
                 && row["album"]["title"]
                     .as_str()
                     .is_some_and(|value| catalog_name(value) == album);
-            Some((matching_album, id))
+            Some(((exact, matching_album), id))
         })
         .collect();
     matches.sort_unstable_by(|a, b| b.cmp(a));
@@ -835,7 +1139,7 @@ async fn resolve_deezer_search(
     }
 }
 
-async fn deezer_metadata(
+async fn catalog_metadata(
     url: String,
     timeout: u64,
     cancel: &CancellationToken,
@@ -894,9 +1198,10 @@ async fn resolve_deezer_isrc(
         return Ok(Some(id));
     }
     let url = format!("https://api.deezer.com/track/isrc:{isrc}");
-    let id = deezer_metadata(url, 8, cancel, Some(deadline))
+    let id = catalog_metadata(url, 8, cancel, Some(deadline))
         .await?
-        .and_then(|json| json["id"].as_i64())
+        .filter(|json| json["isrc"].as_str().is_some_and(|v| same_isrc(v, &isrc)))
+        .and_then(|json| deezer_catalog_match(track, &[json]).ok().flatten())
         .filter(|id| *id > 0);
     if let Some(id) = id {
         cache::store_deezer_id_for_isrc(db, &isrc, id, now_seconds).map_err(|_| BotError::Cache)?;
@@ -1127,6 +1432,9 @@ pub(crate) fn flac_button(text: &str, data: &[u8]) -> Option<FlacButton> {
 /// Production backend; every RPC has an explicit C03 deadline and errors are
 /// reduced before reaching callers.
 pub(crate) struct GrammersBotBackend {
+    pub(crate) confirmed: OnceLock<Track>,
+    spotify: Option<(String, String)>,
+    log: Option<crate::downloader::LogFn>,
     transport: TelegramTransport,
     cancel: CancellationToken,
     deadline: Option<OperationDeadline>,
@@ -1134,7 +1442,7 @@ pub(crate) struct GrammersBotBackend {
 
 impl GrammersBotBackend {
     pub(crate) fn new(transport: TelegramTransport, cancel: CancellationToken) -> Self {
-        Self { transport, cancel, deadline: None }
+        Self { transport, cancel, deadline: None, spotify: None, log: None, confirmed: OnceLock::new() }
     }
 
     pub(crate) fn new_with_deadline(
@@ -1142,7 +1450,15 @@ impl GrammersBotBackend {
         cancel: CancellationToken,
         deadline: OperationDeadline,
     ) -> Self {
-        Self { transport, cancel, deadline: Some(deadline) }
+        Self { transport, cancel, deadline: Some(deadline), spotify: None, log: None, confirmed: OnceLock::new() }
+    }
+
+    pub(crate) fn with_catalog(mut self, settings: &crate::settings::Settings, log: crate::downloader::LogFn) -> Self {
+        if !settings.spotify_id.trim().is_empty() && !settings.spotify_secret.trim().is_empty() {
+            self.spotify = Some((settings.spotify_id.clone(), settings.spotify_secret.clone()));
+        }
+        self.log = Some(log);
+        self
     }
 
     fn deadline(&self) -> Result<OperationDeadline, BotError> {
@@ -1156,6 +1472,14 @@ impl GrammersBotBackend {
 }
 
 impl BotBackend for GrammersBotBackend {
+    fn confirmed(&self, track: &Track) { let _ = self.confirmed.set(track.clone()); }
+    fn note(&self, message: &'static str) {
+        if let Some(log) = &self.log { log(format!("Telegram (DeezLoad): {message}")); }
+    }
+
+    fn alternative<'a>(&'a self, track: &'a Track, deadline: &'a OperationDeadline) -> BotFuture<'a, Option<Track>> {
+        Box::pin(catalog::lookup(self, track, deadline))
+    }
     fn search_deezer<'a>(
         &'a self,
         query: &'a str,
@@ -1165,7 +1489,7 @@ impl BotBackend for GrammersBotBackend {
             "https://api.deezer.com/search?q={}&limit=15",
             crate::music::qenc(query)
         );
-        Box::pin(deezer_metadata(url, 4, cancel, self.deadline.as_ref()))
+        Box::pin(catalog_metadata(url, 4, cancel, self.deadline.as_ref()))
     }
 
     fn resolve_bot<'a>(&'a self, username: &'a str) -> BotFuture<'a, CachedPeer> {
@@ -1505,6 +1829,12 @@ impl GrammersBotBackend {
                     Some(BotReply {
                         message_id: message.id,
                         sender_id,
+                        reply_to: match message.reply_to {
+                            Some(grammers_tl_types::enums::MessageReplyHeader::Header(h))
+                                if h.reply_to_peer_id.is_none() => h.reply_to_msg_id,
+                            Some(_) => Some(-1), // foreign peer or story
+                            None => None,
+                        },
                         incoming: !message.out,
                         text: message.message,
                         flac,
@@ -1564,10 +1894,14 @@ mod tests {
         inline_sent: StdMutex<Vec<String>>,
         links_sent: StdMutex<Vec<String>>,
         catalog: StdMutex<std::collections::VecDeque<Option<Value>>>,
+        alternative: Option<Track>,
         catalog_queries: StdMutex<Vec<String>>,
     }
 
     impl BotBackend for FakeBot {
+        fn alternative<'a>(&'a self, _: &'a Track, _: &'a OperationDeadline) -> BotFuture<'a, Option<Track>> {
+            Box::pin(async move { Ok(self.alternative.clone()) })
+        }
         fn search_deezer<'a>(
             &'a self,
             query: &'a str,
@@ -1669,6 +2003,7 @@ mod tests {
         BotReply {
             message_id: id,
             sender_id: 22,
+            reply_to: None,
             incoming: true,
             text: String::new(),
             flac: Some(FlacButton {
@@ -1706,6 +2041,185 @@ mod tests {
                 }),
             ],
         }
+    }
+
+    #[test]
+    fn telegram_bot_fixture_recordings_keep_versions_and_guest() {
+        for (requested, shown, artist, duration) in [
+            (
+                "Signal - Ending: North",
+                "Signal (Ending: North)",
+                "Test Performer",
+                170.0,
+            ),
+            (
+                "Rain and Static - Ending: Death",
+                "Rain and Static (Ending: Death)",
+                "Test Performer",
+                102.0,
+            ),
+            ("moss", "moss (feat. gr3en)", "i've waited, gr3en", 140.0),
+        ] {
+            let want = Track {
+                title: requested.into(),
+                artist: artist.into(),
+                duration: Some(duration),
+                ..Default::default()
+            };
+            assert!(same_recording(&want, shown, artist, duration));
+            assert!(!same_recording(&want, shown, "Other", duration));
+            assert!(!same_recording(&want, shown, artist, duration + 12.0));
+            for suffix in [" (remix)", " (cover)", " (live)"] {
+                assert!(!same_recording(
+                    &want,
+                    &format!("{shown}{suffix}"),
+                    artist,
+                    duration
+                ));
+            }
+            if requested == "moss" {
+                assert!(same_recording(&want, shown, "i've waited", duration));
+                assert!(!same_recording(
+                    &want,
+                    "moss (feat. stranger)",
+                    artist,
+                    duration
+                ));
+            }
+        }
+        let want = Track {
+            title: "Signal - Ending: North".into(),
+            artist: "Test Performer".into(),
+            ..Default::default()
+        };
+        assert!(!same_recording(
+            &want,
+            "Signal (Ending: South)",
+            "Test Performer",
+            170.0
+        ));
+        let mut bare = flac_document();
+        bare.attributes.clear();
+        bare.mime_type = "application/flac".into();
+        assert!(bot_document(11, &bare, &want, None).is_err());
+        let candidate = bot_document(
+            11,
+            &bare,
+            &want,
+            Some(("Signal (Ending: North)", "Test Performer")),
+        )
+        .unwrap();
+        assert_eq!(candidate.duration, 0);
+        assert!(candidate::candidate_from_document(11, &bare).is_err());
+    }
+
+    #[tokio::test]
+    async fn telegram_bot_fixture_late_audio_after_card_and_foreign_reply() {
+        let db = db();
+        cache::store_bot_flac_configured(&db, 9201, true, 1000).unwrap();
+        let want = Track {
+            key: "spotify:1234567890123456789012".into(),
+            artist: "Test Performer".into(),
+            title: "Signal - Ending: North".into(),
+            duration: Some(170.0),
+            ..Default::default()
+        };
+        let mut doc = flac_document();
+        doc.mime_type = "application/octet-stream".into();
+        for attr in &mut doc.attributes {
+            if let DocumentAttribute::Audio(a) = attr {
+                a.title = Some("Signal (Ending: North)".into());
+                a.performer = None;
+                a.duration = 170;
+            }
+        }
+        let bot = fake(
+            BotReply {
+                text: "🎧 Track: Signal (Ending: North)\n👤 Artist: Test Performer\nAlbum: OST".into(),
+                ..reply(11, false)
+            },
+            None,
+        );
+        bot.replies.lock().unwrap().push(BotReply {
+            document: Some(doc.clone()),
+            reply_to: Some(8),
+            ..reply(12, false)
+        });
+        let (outcome, _) = tokio::join!(
+            request_track(
+                &bot,
+                &db,
+                9201,
+                1000,
+                &want,
+                true,
+                false,
+                CancellationToken::new()
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                bot.replies.lock().unwrap().insert(
+                    0,
+                    BotReply {
+                        document: Some(doc),
+                        reply_to: Some(11),
+                        ..reply(13, false)
+                    },
+                );
+            }
+        );
+        let BotTrackOutcome::Candidate(source) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(source.candidate.message_id, 13);
+        assert_eq!(source.candidate.performer, "Test Performer");
+        assert!(!cache::telegram_hard_miss(&db, &want.key, 9201, 1001, false).unwrap());
+    }
+
+    #[tokio::test]
+    async fn telegram_bot_fixture_incomplete_reply_times_out_without_caching() {
+        let db = db();
+        let want = Track {
+            key: "deezer:4321".into(),
+            artist: "The Artist".into(),
+            title: "Meaningful Title".into(),
+            ..Default::default()
+        };
+        let BotTrackOutcome::Unconfirmed(silent) = unanswered_track(false, None) else {
+            panic!()
+        };
+        let BotTrackOutcome::Unconfirmed(no_file) = unanswered_track(true, None) else {
+            panic!()
+        };
+        assert_ne!(silent, no_file);
+        assert!(matches!(
+            unanswered_track(true, Some("wrong")),
+            BotTrackOutcome::Unconfirmed("wrong")
+        ));
+        assert!(!is_explicit_unavailable("track not found yet, retrying"));
+        assert!(!BotError::Rpc {
+            name: "private-token".into()
+        }
+        .to_string()
+        .contains("private-token"));
+        let mut doc = flac_document();
+        doc.mime_type = "audio/aac".into();
+        assert!(bot_document(11, &doc, &want, None).is_err());
+        let bot = fake(
+            BotReply {
+                document: Some(doc),
+                ..reply(11, false)
+            },
+            None,
+        );
+        cache::store_bot_flac_configured(&db, 9202, true, 1000).unwrap();
+        let token = CancellationToken::new();
+        let deadline =
+            OperationDeadline::capture(token.clone(), Some(Duration::from_millis(100))).unwrap();
+        let outcome =
+            request_track_until(&bot, &db, 9202, 1000, &want, true, false, token, deadline).await;
+        assert!(matches!(outcome, BotTrackOutcome::Error(BotError::Timeout)));
+        assert!(!cache::telegram_hard_miss(&db, &want.key, 9202, 1001, false).unwrap());
     }
 
     fn db() -> Db {
@@ -1782,6 +2296,51 @@ mod tests {
             ..track
         };
         assert_eq!(deezer_catalog_match(&track, rows), Ok(Some(3)));
+    }
+
+    #[tokio::test]
+    async fn telegram_catalog_uses_verified_spotify_after_deezer_miss() {
+        let db = db();
+        cache::store_bot_flac_configured(&db, 9301, true, 1000).unwrap();
+        let mut bot = fake(
+            BotReply {
+                document: Some(flac_document()),
+                ..reply(11, false)
+            },
+            None,
+        );
+        bot.catalog.lock().unwrap().extend([
+            Some(serde_json::json!({"data":[]})),
+            Some(serde_json::json!({"data":[]})),
+        ]);
+        let track = Track {
+            key: "apple:120".into(),
+            artist: "The Artist".into(),
+            title: "Meaningful Title".into(),
+            duration: Some(180.0),
+            ..Default::default()
+        };
+        bot.alternative = Some(Track {
+            key: "spotify:1234567890123456789012".into(),
+            ..track.clone()
+        });
+        let result = request_track(
+            &bot,
+            &db,
+            9301,
+            1000,
+            &track,
+            true,
+            false,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, BotTrackOutcome::Candidate(_)));
+        assert_eq!(
+            *bot.links_sent.lock().unwrap(),
+            ["https://open.spotify.com/track/1234567890123456789012"]
+        );
+        assert!(bot.inline_sent.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2229,6 +2788,7 @@ mod tests {
             inline_sent: StdMutex::new(Vec::new()),
             links_sent: StdMutex::new(Vec::new()),
             catalog: StdMutex::new(Default::default()),
+            alternative: None,
             catalog_queries: StdMutex::new(Vec::new()),
         }
     }
