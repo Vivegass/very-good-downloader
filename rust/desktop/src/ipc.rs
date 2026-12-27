@@ -165,7 +165,9 @@ pub enum Incoming {
 }
 
 /// Заявки `POST /add`: номер → (состояние, пояснение). Последние 300.
-static TICKETS: std::sync::Mutex<Vec<(u64, &'static str, String)>> =
+struct TicketProof { verifier: String, origin: String }
+
+static TICKETS: std::sync::Mutex<Vec<(u64, &'static str, String, serde_json::Value, Option<TicketProof>)>> =
     std::sync::Mutex::new(Vec::new());
 static NEXT_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -177,15 +179,72 @@ fn new_ticket() -> u64 {
 
 /// Обновить состояние заявки: `queued`, `running`, `done`, `error`.
 pub fn set_ticket(t: u64, state: &'static str, text: &str) {
+    store_ticket(
+        t,
+        state,
+        text,
+        if state == "done" { "completed" } else { state },
+        None,
+    );
+}
+
+pub fn update_queue_ticket(t: u64, q: &crate::queue::Queue, ids: &[u64]) -> bool {
+    use crate::queue::{batch::Totals, State, TicketState};
+    let mut sum = Totals::default();
+    let mut known = !ids.is_empty();
+    let mut any_ok = false;
+    let mut failed = false;
+    for id in ids {
+        let Some(j) = q.job(*id) else {
+            known = false;
+            failed = true;
+            continue;
+        };
+        if let Some(b) = j.batch.totals() {
+            sum.add(b);
+            any_ok |= b.successful > 0;
+            failed |= b.successful < b.total;
+        } else {
+            known = false;
+            any_ok |= j.state == State::Done;
+        }
+        failed |= matches!(j.state, State::Error | State::Cancelled);
+    }
+    let (legacy, text, state) = match q.ticket_state(ids) {
+        TicketState::Running(p) => ("running", format!("{p:.0}%"), "running"),
+        TicketState::Queued => ("queued", String::new(), "queued"),
+        TicketState::Done(m) if !failed => ("done", m, "completed"),
+        TicketState::Done(m) | TicketState::Error(m) => {
+            ("error", m, if any_ok { "partial" } else { "error" })
+        }
+    };
+    store_ticket(t, legacy, &text, state, known.then_some(sum));
+    matches!(state, "queued" | "running")
+}
+
+fn store_ticket(
+    t: u64,
+    legacy: &'static str,
+    text: &str,
+    detail: &'static str,
+    totals: Option<crate::queue::batch::Totals>,
+) {
+    let queue = serde_json::json!({
+        "version":1,"ticket":t,"state":detail,"totals":totals,
+        "availability":if totals.is_some() {"available"} else {"unknown"},
+        "result":(!matches!(detail,"queued"|"running")).then_some(detail)
+    });
+    let state = legacy;
     let Ok(mut v) = TICKETS.lock() else { return };
     let text: String = text.chars().take(200).collect();
     match v.iter_mut().find(|e| e.0 == t) {
         Some(e) => {
             e.1 = state;
             e.2 = text;
+            e.3 = queue;
         }
         None => {
-            v.push((t, state, text));
+            v.push((t, state, text, queue, None));
             if v.len() > 300 {
                 v.remove(0);
             }
@@ -193,13 +252,113 @@ pub fn set_ticket(t: u64, state: &'static str, text: &str) {
     }
 }
 
-fn ticket(t: u64) -> Option<(&'static str, String)> {
+fn trusted_popup(req: &Request, local: bool, configured: Option<&str>) -> bool {
+    let Some(origin) = single_header(req, "origin") else {
+        return false;
+    };
+    local
+        && single_header(req, "host") == Some(LOCAL_VGD_HOST)
+        && single_header(req, "x-vgd") == Some("1")
+        && Some(origin) == configured
+        && ["chrome-extension://", "moz-extension://", "extension://"]
+            .iter()
+            .any(|prefix| {
+                origin.strip_prefix(prefix).is_some_and(|id| {
+                    !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+            })
+}
+
+// Proof-of-possession for the aggregate of an accepted browser ticket.
+fn extension_origin(origin: &str) -> bool {
+    if let Some(id) = origin.strip_prefix("chrome-extension://") {
+        return id.len() == 32 && id.bytes().all(|c| matches!(c, b'a'..=b'p'));
+    }
+    origin.strip_prefix("moz-extension://").is_some_and(|id| {
+        id.len() == 36 && id.bytes().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_digit() || matches!(c, b'a'..=b'f'),
+        })
+    })
+}
+fn hex_32(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+fn header_count(req: &Request, name: &str) -> usize {
+    req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).count()
+}
+fn ticket_proof_binding(req: &Request, peer: IpAddr, value: &serde_json::Value) -> Option<TicketProof> {
+    let origin = single_header(req, "Origin").filter(|o| extension_origin(o))?;
+    let verifier = value.get("statusVerifier")?.as_str().filter(|s| hex_32(s))?;
+    (peer.is_loopback() && req.path == "/add" &&
+        single_header(req, "Host") == Some(LOCAL_VGD_HOST) &&
+        single_header(req, "X-VGD") == Some("1"))
+        .then(|| TicketProof { verifier: verifier.to_owned(), origin: origin.to_owned() })
+}
+fn bind_ticket_proof(t: u64, proof: TicketProof) -> bool {
+    let Ok(mut entries) = TICKETS.lock() else { return false; };
+    let Some(entry) = entries.iter_mut().find(|e| e.0 == t) else { return false; };
+    if entry.4.is_some() { return false; }
+    entry.4 = Some(proof);
+    true
+}
+fn private_queue_ticket(req: &Request, peer: IpAddr) -> Option<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    if !peer.is_loopback() || req.method != "GET" || !req.body.is_empty()
+        || single_header(req, "Host") != Some(LOCAL_VGD_HOST)
+        || single_header(req, "X-VGD") != Some("1")
+        || header_count(req, "Origin") > 1 { return None; }
+    let origin = single_header(req, "Origin");
+    if origin.is_some_and(|o| !extension_origin(o)) { return None; }
+    let id = req.path.strip_prefix("/queue-status?t=")?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let t: u64 = id.parse().ok()?;
+    if t == 0 { return None; }
+    let proof = single_header(req, "X-VGD-Status-Proof").filter(|s| hex_32(s))?;
+    let digest = hex::encode(Sha256::digest(hex::decode(proof).ok()?));
+    let tickets = TICKETS.lock().ok()?;
+    let entry = tickets.iter().find(|e| e.0 == t)?;
+    let bound = entry.4.as_ref()?;
+    if origin.is_some_and(|o| o != bound.origin) || !lan::ct_eq(&digest, &bound.verifier) { return None; }
+    Some(serde_json::json!({"state":entry.1,"queue":entry.3}))
+}
+fn queue_preflight(req: &Request, peer: IpAddr) -> Option<&str> {
+    let origin = single_header(req, "Origin").filter(|o| extension_origin(o))?;
+    let headers = single_header(req, "Access-Control-Request-Headers")?;
+    let names: Vec<_> = headers.split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
+    (peer.is_loopback() && req.method == "OPTIONS" && req.body.is_empty()
+        && single_header(req, "Host") == Some(LOCAL_VGD_HOST)
+        && single_header(req, "Access-Control-Request-Method") == Some("GET")
+        && names.len() == 2 && names.iter().any(|s| s == "x-vgd")
+        && names.iter().any(|s| s == "x-vgd-status-proof"))
+        .then_some(origin)
+}
+fn handle_private_queue(conn: &mut impl Write, req: &Request, peer: IpAddr) {
+    // Separate from the legacy CORS handler. Exact extension origins only.
+    let (status, cors, body) = if let Some(origin) = queue_preflight(req, peer) {
+        ("204 No Content", Some(origin), String::new())
+    } else if let Some(body) = private_queue_ticket(req, peer) {
+        ("200 OK", single_header(req, "Origin"), body.to_string())
+    } else {
+        ("403 Forbidden", None, "{}".to_owned())
+    };
+    let cors = cors.map(|origin| format!(
+        "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: X-VGD, X-VGD-Status-Proof\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n"
+    )).unwrap_or_default();
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+    );
+    let _ = conn.write_all(response.as_bytes());
+    let _ = conn.flush();
+}
+
+fn ticket(t: u64) -> Option<(&'static str, String, serde_json::Value)> {
     TICKETS
         .lock()
         .ok()?
         .iter()
         .find(|e| e.0 == t)
-        .map(|e| (e.1, e.2.clone()))
+        .map(|e| (e.1, e.2.clone(), e.3.clone()))
 }
 
 /// Именованный мьютекс Windows: `true` — мы первая копия программы (мьютекс наш до выхода),
@@ -842,6 +1001,10 @@ fn dispatch(mut conn: impl Read + Write, peer: IpAddr, on_urls: &dyn Fn(Incoming
             || o.starts_with("extension://")
     });
     let loopback = peer.is_loopback();
+    if path == "/queue-status" {
+        handle_private_queue(&mut conn, &req, peer);
+        return Some(());
+    }
     if path == "/mcp/queue" {
         let result = if loopback && req.method == "POST" && req.header("origin").is_none() {
             crate::mcp::dispatch(single_header(&req,"x-vgd-mcp"), &req.body, on_urls)
@@ -884,12 +1047,14 @@ fn dispatch(mut conn: impl Read + Write, peer: IpAddr, on_urls: &dyn Fn(Incoming
             // `lang` синхронизирует язык расширения и Spicetify с окном программы.
             let lang = crate::i18n::lang_code();
             let body = match ticket(t) {
-                Some((state, text)) => serde_json::json!({
-                    "state": state,
-                    "text": text,
-                    "lang": lang,
-                })
-                .to_string(),
+                Some((state, text, queue)) => {
+                    let mut body = serde_json::json!({"state":state,"text":text,"lang":lang});
+                    if trusted_popup(&req, legacy_ok, std::env::var("VGD_TRUSTED_EXTENSION_ORIGIN").ok().as_deref()) {
+                        body["queue"] = queue;
+                        body["text"] = "".into();
+                    }
+                    body.to_string()
+                },
                 None => format!("{{\"state\":\"unknown\",\"text\":\"\",\"lang\":\"{lang}\"}}"),
             };
             respond_to(&mut conn, cors, "200 OK", &body);
@@ -1007,7 +1172,10 @@ fn dispatch(mut conn: impl Read + Write, peer: IpAddr, on_urls: &dyn Fn(Incoming
                     respond_to(&mut conn, cors, "503 Service Unavailable", "{\"ok\":false}");
                     return Some(());
                 }
-                let body = serde_json::json!({"ok":true,"added":n,"ticket":t,"accepted":true,"requestId":id}).to_string();
+                let bound = ticket_proof_binding(&req, peer, &value).is_some_and(|proof| bind_ticket_proof(t, proof));
+                let mut receipt = serde_json::json!({"ok":true,"added":n,"ticket":t,"accepted":true,"requestId":id});
+                if bound { receipt["statusVersion"] = 1.into(); }
+                let body = receipt.to_string();
                 if let (Some(id), Some(cache)) = (id, receipts.as_mut()) {
                     if cache.len() >= 4096 { cache.pop_front(); }
                     cache.push_back((id.to_string(), body.clone()));
@@ -1095,6 +1263,183 @@ pub fn register_protocol(_exe: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_queue_retry_receipt_cannot_rebind_proof() {
+        use sha2::{Digest, Sha256};
+        struct Mock(std::io::Cursor<Vec<u8>>, Vec<u8>);
+        impl Read for Mock {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.0.read(buf) }
+        }
+        impl Write for Mock {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.1.write(buf) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let local = IpAddr::from([127, 0, 0, 1]);
+        let origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let proof = "12".repeat(32);
+        let other_proof = "34".repeat(32);
+        let verifier = hex::encode(Sha256::digest(hex::decode(&proof).unwrap()));
+        let other_verifier = hex::encode(Sha256::digest(hex::decode(&other_proof).unwrap()));
+        let called = std::cell::Cell::new(0);
+        let ask = |raw: String| -> String {
+            let mut stream = Mock(std::io::Cursor::new(raw.into_bytes()), Vec::new());
+            dispatch(&mut stream, local, &|_| { called.set(called.get()+1); true }).unwrap();
+            String::from_utf8(stream.1).unwrap()
+        };
+        let add = |origin: &str, hash: &str| {
+            let body = serde_json::json!({"url":"https://example.invalid/a","requestId":"proof-retry-test","statusVerifier":hash}).to_string();
+            ask(format!("POST /add HTTP/1.1\r\nHost: {LOCAL_VGD_HOST}\r\nX-VGD: 1\r\nOrigin: {origin}\r\nContent-Length: {}\r\n\r\n{body}",body.len()))
+        };
+        let first = add(origin, &verifier);
+        let json = first.split("\r\n\r\n").nth(1).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(reply["statusVersion"], 1);
+        assert!(!first.contains(&proof) && !first.contains(&verifier));
+        let t = reply["ticket"].as_u64().unwrap();
+        let repeated = add(other, &other_verifier);
+        assert!(!repeated.contains(&other_verifier));
+        assert_eq!(called.get(), 1);
+        assert_eq!(repeated.split("\r\n\r\n").nth(1).unwrap(), json);
+        let get = |proof: &str| ask(format!("GET /queue-status?t={t} HTTP/1.1\r\nHost: {LOCAL_VGD_HOST}\r\nX-VGD: 1\r\nX-VGD-Status-Proof: {proof}\r\n\r\n"));
+        assert!(get(&proof).starts_with("HTTP/1.1 200"));
+        assert!(get(&other_proof).starts_with("HTTP/1.1 403"));
+        let legacy = ask(format!("GET /status?t={t} HTTP/1.1\r\nHost: {LOCAL_VGD_HOST}\r\nX-VGD: 1\r\n\r\n"));
+        let body: serde_json::Value = serde_json::from_str(legacy.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(body.get("queue").is_none());
+    }
+
+    #[test]
+    fn private_queue_proof_is_scoped_and_data_minimal() {
+        use sha2::{Digest, Sha256};
+        let local = IpAddr::from([127, 0, 0, 1]);
+        let remote = IpAddr::from([192, 0, 2, 1]);
+        let origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let proof = "12".repeat(32);
+        let verifier = hex::encode(Sha256::digest(hex::decode(&proof).unwrap()));
+        let t = new_ticket();
+        let add = Request {
+            method: "POST".into(), path: "/add".into(),
+            headers: vec![("Host".into(), LOCAL_VGD_HOST.into()), ("X-VGD".into(), "1".into()), ("Origin".into(), origin.into())],
+            body: vec![],
+        };
+        let value = serde_json::json!({"statusVerifier":verifier});
+        let p = ticket_proof_binding(&add, local, &value).unwrap();
+        assert!(bind_ticket_proof(t, p));
+        assert!(!bind_ticket_proof(t, TicketProof {verifier:"0".repeat(64), origin:other.into()}));
+        set_ticket(t, "done", "synthetic-private-title");
+        let mut req = Request {
+            method: "GET".into(), path: format!("/queue-status?t={t}"),
+            headers: vec![("Host".into(), LOCAL_VGD_HOST.into()), ("X-VGD".into(), "1".into()), ("X-VGD-Status-Proof".into(), proof.clone())],
+            body: vec![],
+        };
+        let response = private_queue_ticket(&req, local).unwrap();
+        assert_eq!(response["queue"]["ticket"], t);
+        assert_eq!(response["queue"]["state"], "completed");
+        let json = response.to_string();
+        assert!(!json.contains("synthetic-private-title"));
+        assert!(!json.contains(&proof) && !json.contains(&verifier));
+        assert!(private_queue_ticket(&req, remote).is_none());
+        req.headers.push(("Origin".into(), origin.into()));
+        assert!(private_queue_ticket(&req, local).is_some());
+        req.headers.push(("Origin".into(), origin.into()));
+        assert!(private_queue_ticket(&req, local).is_none());
+        req.headers.pop();
+        req.headers.last_mut().unwrap().1 = other.into();
+        assert!(private_queue_ticket(&req, local).is_none());
+        req.headers.last_mut().unwrap().1 = "null".into();
+        assert!(private_queue_ticket(&req, local).is_none());
+        req.headers.pop();
+        req.headers.push(("X-VGD-Status-Proof".into(), proof.clone()));
+        assert!(private_queue_ticket(&req, local).is_none());
+        req.headers.pop();
+        req.headers[2].1 = "34".repeat(32);
+        assert!(private_queue_ticket(&req, local).is_none());
+        req.headers[2].1 = proof.clone();
+        let other_t = new_ticket();
+        req.path = format!("/queue-status?t={other_t}");
+        assert!(private_queue_ticket(&req, local).is_none());
+        req.path = format!("/queue-status?t={t}&t={t}");
+        assert!(private_queue_ticket(&req, local).is_none());
+        req.path = format!("/queue-status?t={t}");
+        req.headers.push(("Host".into(), LOCAL_VGD_HOST.into()));
+        assert!(private_queue_ticket(&req, local).is_none());
+        req.headers.pop();
+        req.headers[0].1 = "wrong:38517".into();
+        assert!(private_queue_ticket(&req, local).is_none());
+        req.headers[0].1 = LOCAL_VGD_HOST.into();
+        req.headers[1].1 = "2".into();
+        assert!(private_queue_ticket(&req, local).is_none());
+        req.headers[1].1 = "1".into();
+        // Simulate process lifetime/eviction and numeric ID reuse without
+        // resetting shared globals that unrelated concurrent tests use.
+        TICKETS.lock().unwrap().retain(|e| e.0 != t);
+        set_ticket(t, "done", "");
+        assert!(bind_ticket_proof(t, TicketProof {verifier:"0".repeat(64), origin:origin.into()}));
+        assert!(private_queue_ticket(&req, local).is_none());
+    }
+
+    #[test]
+    fn private_queue_enrollment_requires_browser_origin_and_exact_host() {
+        let local = IpAddr::from([127, 0, 0, 1]);
+        let remote = IpAddr::from([192, 0, 2, 1]);
+        let value = serde_json::json!({"statusVerifier":"a".repeat(64)});
+        let mut req = Request {
+            method: "POST".into(), path: "/add".into(),
+            headers: vec![("Host".into(), LOCAL_VGD_HOST.into()), ("X-VGD".into(), "1".into())],
+            body: vec![],
+        };
+        assert!(ticket_proof_binding(&req, local, &value).is_none());
+        req.headers.push(("Origin".into(), "moz-extension://01234567-89ab-cdef-0123-456789abcdef".into()));
+        assert!(ticket_proof_binding(&req, local, &value).is_some());
+        assert!(ticket_proof_binding(&req, remote, &value).is_none());
+        req.headers.push(("Origin".into(), "moz-extension://01234567-89ab-cdef-0123-456789abcdef".into()));
+        assert!(ticket_proof_binding(&req, local, &value).is_none());
+        req.headers.pop();
+        req.headers[2].1 = "https://example.invalid".into();
+        assert!(ticket_proof_binding(&req, local, &value).is_none());
+        req.headers[2].1 = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+        req.headers[0].1 = "localhost:38517".into();
+        assert!(ticket_proof_binding(&req, local, &value).is_none());
+        req.headers[0].1 = LOCAL_VGD_HOST.into();
+        req.path = "/lan/add".into();
+        assert!(ticket_proof_binding(&req, local, &value).is_none());
+        req.path = "/add".into();
+        assert!(ticket_proof_binding(&req, local, &serde_json::json!({"statusVerifier":"bad"})).is_none());
+    }
+
+    #[test]
+    fn queue_private_preflight_does_not_generalize_cors() {
+        let local = IpAddr::from([127, 0, 0, 1]);
+        let origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut req = Request {
+            method: "OPTIONS".into(), path: "/queue-status?t=1".into(),
+            headers: vec![("Host".into(), LOCAL_VGD_HOST.into()), ("Origin".into(), origin.into()),
+                ("Access-Control-Request-Method".into(), "GET".into()),
+                ("Access-Control-Request-Headers".into(), "x-vgd-status-proof, x-vgd".into())],
+            body: vec![],
+        };
+        let mut output = Vec::new();
+        handle_private_queue(&mut output, &req, local);
+        let response = String::from_utf8(output).unwrap();
+        assert!(response.starts_with("HTTP/1.1 204"));
+        assert!(response.contains(&format!("Access-Control-Allow-Origin: {origin}")));
+        assert!(!response.contains("Access-Control-Allow-Origin: *"));
+        req.headers[3].1 = "x-vgd, authorization".into();
+        let mut output = Vec::new();
+        handle_private_queue(&mut output, &req, local);
+        let response = String::from_utf8(output).unwrap();
+        assert!(response.starts_with("HTTP/1.1 403"));
+        assert!(!response.contains("Access-Control-Allow-Origin"));
+        req.headers[3].1 = "x-vgd-status-proof, x-vgd".into();
+        req.headers[1].1 = "https://example.invalid".into();
+        assert!(queue_preflight(&req, local).is_none());
+        req.headers[1].1 = origin.into();
+        req.headers[2].1 = "POST".into();
+        assert!(queue_preflight(&req, local).is_none());
+    }
+
 
 
     #[test]
@@ -1268,6 +1613,31 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn batch_origin_allowlist() {
+        let origin = "chrome-extension://fixture";
+        let mut req = Request {
+            method: "GET".into(),
+            path: "/status?t=1".into(),
+            body: vec![],
+            headers: vec![
+                ("origin".into(), origin.into()),
+                ("host".into(), LOCAL_VGD_HOST.into()),
+                ("x-vgd".into(), "1".into()),
+            ],
+        };
+        assert!(trusted_popup(&req, true, Some(origin)));
+        assert!(!trusted_popup(&req, false, Some(origin)));
+        assert!(!trusted_popup(&req, true, None));
+        assert!(!trusted_popup(&req, true, Some("chrome-extension://other")));
+        req.headers.push(("origin".into(), origin.into()));
+        assert!(!trusted_popup(&req, true, Some(origin)));
+        req.headers.pop();
+        req.headers.pop();
+        assert!(!trusted_popup(&req, true, Some(origin)));
+    }
+
     /// `POST /add` даёт номер заявки, `GET /status` отдаёт её состояние; `/show` — просьба показать окно.
     #[test]
     fn tickets_and_show() {
@@ -1288,8 +1658,13 @@ mod tests {
             let _ = s.read_to_string(&mut out);
             (out, t.join().unwrap())
         };
-        for headers in ["X-VGD: 1", "Origin: https://open.spotify.com\r\nX-VGD-MCP: fake"] {
-            let (out,got)=ask(format!("POST /mcp/queue HTTP/1.1\r\n{headers}\r\nContent-Length: 0\r\n\r\n"));
+        for headers in [
+            "X-VGD: 1",
+            "Origin: https://open.spotify.com\r\nX-VGD-MCP: fake",
+        ] {
+            let (out, got) = ask(format!(
+                "POST /mcp/queue HTTP/1.1\r\n{headers}\r\nContent-Length: 0\r\n\r\n"
+            ));
             assert!(out.starts_with("HTTP/1.1 403"));
             assert!(!out.contains("Access-Control-Allow-Origin"));
             assert!(got.is_empty());
@@ -1311,6 +1686,53 @@ mod tests {
         );
         let (st, _) = ask(format!("GET /status?t={t} HTTP/1.1\r\nX-VGD: 1\r\n\r\n"));
         assert!(st.contains(r#""state":"queued""#), "{st}");
+        assert!(!st.contains("\"queue\""));
+        if std::env::var("VGD_TRUSTED_EXTENSION_ORIGIN").as_deref()
+            == Ok("chrome-extension://fixture")
+        {
+            use crate::queue::{
+                batch::{Batch, Item},
+                Queue, State,
+            };
+            let mut queue = Queue::new(
+                crate::settings::Settings::default(),
+                std::sync::Arc::new(|_| {}),
+            );
+            let id = queue.add("private fixture".into(), Default::default(), None, None);
+            assert!(update_queue_ticket(t, &queue, &[id]));
+            assert_eq!(ticket(t).unwrap().2["state"], "queued");
+            let rows: Vec<Item> = (0..2959)
+                .map(|i| {
+                    serde_json::from_value(serde_json::json!({
+                        "key":format!("id{i}"),"title":"private fixture","source":"fixture",
+                        "attempts":1,"status":if i<2389 {"Saved"} else {"Missing"}
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            queue.jobs[0].batch = Batch::from(rows);
+            queue.jobs[0].state = State::Running;
+            assert!(update_queue_ticket(t, &queue, &[id]));
+            assert_eq!(ticket(t).unwrap().2["state"], "running");
+            queue.jobs[0].state = State::Error;
+            assert!(!update_queue_ticket(t, &queue, &[id]));
+            for origin in ["chrome-extension://fixture", "chrome-extension://other"] {
+                let (response, events) = ask(format!("GET /status?t={t} HTTP/1.1\r\nHost: {LOCAL_VGD_HOST}\r\nOrigin: {origin}\r\nX-VGD: 1\r\n\r\n"));
+                assert!(events.is_empty());
+                let json: serde_json::Value =
+                    serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+                if origin.ends_with("fixture") {
+                    assert_eq!(
+                        json["queue"],
+                        serde_json::json!({"version":1,"ticket":t,"state":"partial","result":"partial","availability":"available","totals":{"total":2959,"processed":2959,"successful":2389,"missing":570,"pending":0}})
+                    );
+                    assert!(!response.contains("private fixture"));
+                    println!("VGD_QUEUE_FIXTURE={json}");
+                } else {
+                    assert!(json.get("queue").is_none());
+                }
+            }
+        }
         // Язык интерфейса для расширения и Spicetify: только ru/en.
         assert!(
             st.contains(r#""lang":"ru""#) || st.contains(r#""lang":"en""#),

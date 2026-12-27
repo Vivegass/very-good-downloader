@@ -14,6 +14,7 @@
 //! Фоновый режим ПК (`--background`, ссылки из браузера без окна): заявки `POST /add` смотрят на
 //! состояние своих карточек через `ticket_state`.
 
+pub mod batch;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -44,6 +45,7 @@ impl State {
 /// Карточка загрузки.
 #[derive(Clone, Debug)]
 pub struct Job {
+    pub batch: batch::Batch,
     pub id: u64,
     pub url: String,
     pub title: String,
@@ -117,7 +119,7 @@ pub enum TicketState {
 #[derive(Default)]
 struct Shared {
     /// ждут загрузки, в порядке карточек (пересобирается в `sync`)
-    queue: VecDeque<(u64, String, JobOpts, bool)>,
+    queue: VecDeque<(u64, String, JobOpts, bool, batch::Batch)>,
     /// что качается сейчас: основная нить и нить для небольшой музыки
     current: Vec<(u64, u64, CancelHandle)>,
     next_attempt: u64,
@@ -213,6 +215,7 @@ impl Queue {
         let id = self.next_id;
         self.next_id += 1;
         self.jobs.push(Job {
+            batch: batch::Batch::default(),
             id,
             // Список треков из браузера: вместо «vgdlist:C:\…» — название плейлиста.
             title: title
@@ -245,7 +248,7 @@ impl Queue {
             .jobs
             .iter()
             .filter(|j| j.state == State::Queued && !sh.taken.contains(&j.id))
-            .map(|j| (j.id, j.url.clone(), j.opts.clone(), j.sub_url.is_some()))
+            .map(|j| (j.id, j.url.clone(), j.opts.clone(), j.sub_url.is_some(), j.batch.clone()))
             .collect();
         sh.queue = q;
     }
@@ -428,6 +431,10 @@ impl Queue {
         {
             j.state = State::Queued;
             j.stage = "queued".into();
+            // Force is reserved for explicit music submissions, not resume.
+            if crate::music::is_music_url(&j.url) || j.batch.totals().is_some() {
+                j.opts.force_redownload = false;
+            }
             j.message.clear();
         }
         self.sync();
@@ -503,6 +510,15 @@ impl Queue {
         self.system_paused.remove(&id);
         self.current_attempt.remove(&id);
         if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+            let initialized_batch = j.batch.totals().is_some();
+            // A music attempt can fail or be cancelled before opening its
+            // journal. Retry must still use ordinary disk/history checks.
+            if crate::music::is_music_url(&j.url) || initialized_batch {
+                j.opts.force_redownload = false;
+            }
+            if initialized_batch {
+                j.batch = batch::Batch::default();
+            }
             j.state = State::Queued;
             j.stage = "queued".into();
             j.error.clear();
@@ -768,6 +784,9 @@ impl Queue {
         {
             return TicketState::Queued;
         }
+        if mine.len() != ids.len() || mine.iter().any(|j| j.batch.totals().is_some_and(|t| t.successful < t.total)) {
+            return TicketState::Error(tr("не все позиции получены", "incomplete collection").into());
+        }
         let files: usize = mine.iter().map(|j| j.files.len()).sum();
         match mine.iter().find(|j| j.state == State::Error) {
             Some(j) if files == 0 => TicketState::Error(j.error.clone()),
@@ -802,7 +821,7 @@ fn work(shared: Arc<Mutex<Shared>>, sink: Sink, side: bool, cycle: u64) {
             };
             match pos.and_then(|i| sh.queue.remove(i)) {
                 // Общие настройки → пресет → свои значения ссылки.
-                Some((id, url, opts, subscription)) => {
+                Some((id, url, opts, subscription, batch)) => {
                     sh.taken.insert(id);
                     sh.next_attempt = sh.next_attempt.wrapping_add(1).max(1);
                     let attempt = sh.next_attempt;
@@ -814,6 +833,7 @@ fn work(shared: Arc<Mutex<Shared>>, sink: Sink, side: bool, cycle: u64) {
                         }),
                         Arc::new(move |m: String| lsink(Event::Log(m))),
                     );
+                    dl.batch = Some(batch);
                     dl.opts = opts;
                     dl.queued_subscription = Some(subscription);
                     sh.current.push((id, attempt, dl.cancel_handle()));
@@ -824,7 +844,12 @@ fn work(shared: Arc<Mutex<Shared>>, sink: Sink, side: bool, cycle: u64) {
         };
         sink(Event::AttemptStarted(id, attempt));
         let ev = match dl.run(&url) {
-            Ok(files) => Event::AttemptFinish(id, attempt, State::Done, files, None),
+            Ok(files) => match dl.batch.as_ref().and_then(batch::Batch::totals) {
+                Some(t) if t.successful != t.total => Event::AttemptFinish(
+                    id, attempt, State::Error, files,
+                    Some(tr_format!("получено {} из {}", "received {} of {}", t.successful, t.total))),
+                _ => Event::AttemptFinish(id, attempt, State::Done, files, None),
+            },
             Err(DlError::Cancelled(m)) => {
                 if !m.is_empty() {
                     sink(Event::Log(m.clone()));
@@ -945,6 +970,180 @@ mod tests {
             .map(|(_, u, ..)| u.clone())
             .collect()
     }
+
+    // Keep both worker slots occupied by inert test threads. Calling retry or
+    // resume still runs the real queue/sync/start logic but cannot start a
+    // downloader (including the small-music side worker).
+    fn with_parked_workers(check: impl FnOnce(&mut Queue)) {
+        let mut q = quiet();
+        let (main_tx, main_rx) = channel::<()>();
+        let (side_tx, side_rx) = channel::<()>();
+        q.worker = Some(std::thread::spawn(move || {
+            let _ = main_rx.recv();
+        }));
+        q.side_worker = Some(std::thread::spawn(move || {
+            let _ = side_rx.recv();
+        }));
+        check(&mut q);
+        drop((main_tx, side_tx));
+        q.worker.take().unwrap().join().unwrap();
+        q.side_worker.take().unwrap().join().unwrap();
+    }
+
+    fn assert_queued_force(q: &Queue, id: u64, expected: bool) {
+        let job = q.job(id).unwrap();
+        assert_eq!(job.state, State::Queued);
+        assert_eq!(job.opts.force_redownload, expected);
+        let shared = q.lock();
+        let (_, _, opts, _, _) = shared.queue.iter().find(|(i, ..)| *i == id).unwrap();
+        assert_eq!(opts.force_redownload, expected);
+    }
+
+    // An in-memory row is sufficient to check queue checkpoint ownership;
+    // no actual recording, download, database, or file is used by this test.
+    fn synthetic_verified_batch() -> batch::Batch {
+        let row: batch::Item = serde_json::from_value(serde_json::json!({
+            "key": "fixture-item",
+            "title": "Synthetic item",
+            "status": "Verified",
+            "source": "fixture",
+            "attempts": 1
+        }))
+        .unwrap();
+        vec![row].into()
+    }
+
+    #[test]
+    fn music_force_retry_before_journal_disarms_force_and_requeues_ordinary() {
+        with_parked_workers(|q| {
+            let forced = JobOpts {
+                force_redownload: true,
+                ..Default::default()
+            };
+            for (url, failure) in [
+                ("https://open.spotify.com/playlist/fixture", State::Error),
+                ("https://open.spotify.com/album/fixture", State::Cancelled),
+            ] {
+                assert!(crate::music::is_music_url(url));
+                let id = q.add(url.into(), forced.clone(), None, Some("fixture".into()));
+                assert_queued_force(q, id, true);
+                if failure == State::Cancelled {
+                    q.cancel(id);
+                } else {
+                    q.handle(Event::AttemptStarted(id, 1));
+                    q.handle(Event::AttemptFinish(
+                        id,
+                        1,
+                        State::Error,
+                        vec![],
+                        Some("failed before fixture journal".into()),
+                    ));
+                }
+                let failed = q.job(id).unwrap();
+                assert_eq!(failed.state, failure);
+                assert!(failed.batch.totals().is_none());
+                assert!(failed.opts.force_redownload);
+                q.retry(id);
+                assert_queued_force(q, id, false);
+                assert!(q.job(id).unwrap().batch.totals().is_none());
+            }
+
+            // Preserve the established retry contract: an initialized batch
+            // gets a fresh view and ordinary disk/history checks on retry.
+            let id = q.add(
+                "https://open.spotify.com/playlist/fixture-batch".into(),
+                forced,
+                None,
+                Some("fixture".into()),
+            );
+            let old = synthetic_verified_batch();
+            q.jobs.iter_mut().find(|j| j.id == id).unwrap().batch = old.clone();
+            q.cancel(id);
+            q.retry(id);
+            assert_queued_force(q, id, false);
+            assert!(q.job(id).unwrap().batch.totals().is_none());
+            assert_eq!(old.totals().unwrap().successful, 1);
+        });
+    }
+
+    #[test]
+    fn music_force_resume_disarms_force_without_losing_batch_progress() {
+        with_parked_workers(|q| {
+            let forced = JobOpts {
+                force_redownload: true,
+                ..Default::default()
+            };
+            let empty = q.add(
+                "https://open.spotify.com/playlist/fixture-paused".into(),
+                forced.clone(),
+                None,
+                Some("fixture".into()),
+            );
+            q.pause(empty);
+            assert_eq!(q.job(empty).unwrap().state, State::Paused);
+            assert!(q.job(empty).unwrap().batch.totals().is_none());
+            q.resume(empty);
+            assert_queued_force(q, empty, false);
+
+            let id = q.add(
+                "https://open.spotify.com/album/fixture-paused".into(),
+                forced,
+                None,
+                Some("fixture".into()),
+            );
+            let previous = synthetic_verified_batch();
+            q.jobs.iter_mut().find(|j| j.id == id).unwrap().batch = previous.clone();
+            q.pause(id);
+            assert_eq!(q.job(id).unwrap().state, State::Paused);
+            q.resume(id);
+            assert_queued_force(q, id, false);
+            let resumed = q.job(id).unwrap();
+            assert_eq!(resumed.batch.totals(), previous.totals());
+            assert_eq!(resumed.batch.rows()[0].status, batch::Status::Verified);
+            let shared = q.lock();
+            let (_, _, _, _, queued_batch) =
+                shared.queue.iter().find(|(i, ..)| *i == id).unwrap();
+            assert_eq!(queued_batch.totals(), previous.totals());
+        });
+    }
+
+    #[test]
+    fn force_video_retry_resume_unchanged_and_explicit_new_music_force_allowed() {
+        with_parked_workers(|q| {
+            let forced = JobOpts {
+                force_redownload: true,
+                ..Default::default()
+            };
+            let url = "https://fixture.invalid/video.mp4";
+            assert!(!crate::music::is_music_url(url));
+            let video = q.add(url.into(), forced.clone(), None, Some("fixture".into()));
+            q.cancel(video);
+            q.retry(video);
+            assert_queued_force(q, video, true);
+            q.pause(video);
+            q.resume(video);
+            assert_queued_force(q, video, true);
+
+            // The change applies at the restart boundary, not at explicit add.
+            let first = q.add(
+                "https://open.spotify.com/playlist/fixture".into(),
+                forced.clone(),
+                None,
+                Some("fixture".into()),
+            );
+            q.cancel(first);
+            q.retry(first);
+            assert_queued_force(q, first, false);
+            let explicit = q.add(
+                "https://open.spotify.com/playlist/fixture".into(),
+                forced,
+                None,
+                Some("fixture".into()),
+            );
+            assert_queued_force(q, explicit, true);
+        });
+    }
+
 
     #[test]
     fn order_pause_resume_move() {

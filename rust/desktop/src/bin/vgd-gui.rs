@@ -17,7 +17,9 @@ use vgd::downloader::{plan_existing, update_ytdlp, ytdlp_version};
 use vgd::i18n::tr;
 use vgd::ipc;
 use vgd::tr_format;
-use vgd::queue::{Event as QEvent, Job, Outcome, Queue, State, TicketState};
+#[path = "gui/batch_ui.rs"]
+mod batch_ui;
+use vgd::queue::{Event as QEvent, Job, Outcome, Queue, State};
 use vgd::settings::{
     JobOpts, MainMode, MusicFileFormat, MusicFolderLayout, MusicPreset, NoFlacAction, ProxyMode,
     Settings, Subscription, BROWSERS,
@@ -2038,7 +2040,9 @@ impl App {
         // Окно спрятано — без уведомления об ошибке никто бы не узнал, что не скачалось.
         if self.s.notify_done && st == State::Error && self.hidden {
             vgd::appinfo::toast(
-                tr("Не скачалось", "download failed"),
+                if self.q.job(id).and_then(|j| j.batch.totals()).is_some_and(|t| t.partial()) {
+                    tr("завершено частично", "partially completed")
+                } else { tr("Не скачалось", "download failed") },
                 &format!("{title} · {err}"),
                 Path::new(&self.s.out_dir),
             );
@@ -2052,24 +2056,7 @@ impl App {
             return;
         }
         let q = &self.q;
-        self.tickets.retain(|(t, ids)| match q.ticket_state(ids) {
-            TicketState::Running(p) => {
-                ipc::set_ticket(*t, "running", &format!("{p:.0}%"));
-                true
-            }
-            TicketState::Queued => {
-                ipc::set_ticket(*t, "queued", "");
-                true
-            }
-            TicketState::Done(m) => {
-                ipc::set_ticket(*t, "done", &m);
-                false
-            }
-            TicketState::Error(m) => {
-                ipc::set_ticket(*t, "error", &m);
-                false
-            }
-        });
+        self.tickets.retain(|(t, ids)| ipc::update_queue_ticket(*t, q, ids));
     }
 
     // ---------- боковая панель ----------
@@ -2690,6 +2677,7 @@ downloader"
                 }
 
                 let title = tr("очередь", "queue");
+                batch_ui::history(ui);
                 if let Some(frame) = ui_kit::SectionFrame::load("queue") {
                     frame.show(ui, title, |ui| {
                         if self.has_clearable_jobs() {
@@ -4740,6 +4728,7 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
             ui.horizontal(|ui| {
                 let (status, color) = match j.state {
                     State::Done => (stage_name("done").to_string(), pal().ok),
+                    State::Error if j.batch.totals().is_some_and(|t| t.partial()) => (tr("частично", "partial").into(), pal().warn),
                     State::Error => (stage_name("error").to_string(), pal().err),
                     State::Cancelled => (stage_name("cancel").to_string(), pal().faint),
                     State::Queued => (stage_name("queued").to_string(), pal().muted),
@@ -4859,7 +4848,7 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                             if icon_button(
                                 ui,
                                 I_RETRY,
-                                tr("скачать заново (уже скачанное пропустится)", "retry download (skips existing files)"),
+                                if j.batch.totals().is_some() { tr("повторить только недостающие", "retry missing only") } else { tr("скачать заново (уже скачанное пропустится)", "retry download (skips existing files)") },
                             )
                             .clicked()
                             {
@@ -4947,6 +4936,7 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                 };
                 ui.add(egui::Label::new(RichText::new(t).size(11.5).color(c)).wrap());
             }
+            batch_ui::monitor(ui, egui::Id::unique(("batch", j.id)), &j.batch);
             if !j.notice.is_empty() {
                 ui.add_space(4.0);
                 ui.add(
@@ -5674,6 +5664,37 @@ mod theme_v2_screen_tests {
             root_frame(ctx, wide, |ui| app.ui_settings(ui));
         });
         assert!(mesh_bounds(&settings, "home_corner_sprite").is_none());
+    }
+
+    #[test]
+    fn batch_card_partial_and_paged_monitor() {
+        use vgd::queue::batch::{Item, Batch};
+        let _root = profile_root();
+        let mut q = Queue::new(Settings::default(), Arc::new(|_| {}));
+        let id = q.add("fixture".into(), JobOpts::default(), None, None);
+        let rows: Vec<Item> = (0..2959).map(|i| serde_json::from_value(serde_json::json!({
+            "key":format!("id{i}"),"title":format!("fixture row {i}"),"source":"fixture",
+            "attempts":1,"status":if i<2389 {"Saved"} else {"Missing"}
+        })).unwrap()).collect();
+        q.jobs[0].batch = Batch::from(rows);
+        q.jobs[0].state = State::Error;
+        for (width, height) in [(560.,900.), (1440.,900.), (1920.,1080.)] {
+            let ctx=egui::Context::default();
+            let size=screen(width,height);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("batch",id)),true));
+            for frame in 0..2 {
+                let out=run_frame(&ctx,size,vec![],frame as f64,|ctx|{
+                    root_frame(ctx,size,|ui|{
+                        ui.set_width(ui.available_width().min(640.));
+                        job_card(ui,&q.jobs[0],true,true,&mut vec![]);
+                    });
+                });
+                let text=output_text(&out).join(" ");
+                assert!(text.contains("2389") && text.contains("2959") && text.contains("570"),"{text}");
+                assert!(text.contains(tr("частично","partial")));
+                if frame==1 { assert_eq!(text.matches("fixture row").count(),12,"{text}"); }
+            }
+        }
     }
 
     #[test]

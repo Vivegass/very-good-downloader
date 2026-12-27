@@ -77,6 +77,7 @@ async function postJson(payload) {
       headers: { "Content-Type": "application/json", "X-VGD": "1" },
       body: JSON.stringify(payload),
       signal: ctrl.signal,
+      ...(payload.statusVerifier ? { credentials: "omit", redirect: "error", cache: "no-store" } : {}),
     });
     if (!r.ok) return null;
     return r.ok ? await r.json().catch(() => ({ ok: true })) : null;
@@ -99,6 +100,29 @@ async function ticketStatus(ticket) {
 
 /** Витринный раздел SoundCloud (нет трека/сета/профиля)? stream, feed, you, charts,
  *  search, discover, settings… — в программу не отправляем. */
+function hex32(value) {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+function popupSender(sender) {
+  return sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL("popup.html") && !sender.tab;
+}
+async function privateTicketStatus(ticket, proof) {
+  if (!Number.isSafeInteger(ticket) || ticket <= 0 || !hex32(proof)) return { state: "unknown" };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
+  try {
+    const r = await fetch(APP + "/queue-status?t=" + String(ticket), {
+      headers: { "X-VGD": "1", "X-VGD-Status-Proof": proof },
+      credentials: "omit", redirect: "error", cache: "no-store", signal: ctrl.signal,
+    });
+    if (!r.ok) return { state: "unknown" };
+    return await r.json();
+  } catch {
+    return { state: "offline" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 function isScShowcase(rawUrl) {
   try {
     const u = new URL(rawUrl);
@@ -111,7 +135,7 @@ function isScShowcase(rawUrl) {
 }
 
 /** Отправить ссылку; если программа не отвечает — запустить её через vgd://. */
-async function download(rawUrl, tabId) {
+async function download(rawUrl, tabId, statusVerifier) {
   const url = cleanUrl(rawUrl);
   if (!/^https?:\/\//i.test(url)) return { ok: false, error: t("это не ссылка на страницу", "this is not a page link") };
   // Окно входа в аккаунт (программа открывает сайт с меткой #vgd-login, чтобы взять куки) —
@@ -125,10 +149,10 @@ async function download(rawUrl, tabId) {
   if (isScShowcase(url)) {
     return { ok: false, error: t("откройте на SoundCloud трек, плейлист или профиль", "open a track, playlist or profile on SoundCloud") };
   }
-  const res = await postJson({ url });
+  const res = await postJson(statusVerifier ? { url, statusVerifier } : { url });
   if (res) {
     flash(tabId, "✓", "#2e7d32");
-    return { ok: true, via: "app", ticket: res.ticket };
+    return { ok: true, via: "app", ticket: res.ticket, statusVersion: res.statusVersion };
   }
   // Окно закрыто: открываем свою вкладку, она запускает программу через vgd:// и сама закрывается.
   await chrome.tabs.create({ url: chrome.runtime.getURL("launch.html?u=" + encodeURIComponent(url)) });
@@ -489,10 +513,16 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       reply({ ok: false, error: t("передача ссылки в Player появится отдельно; отправьте список", "link handoff to Player is not available yet; send a list") });
       return;
     }
-    download(msg.url, sender.tab && sender.tab.id).then(reply);
+    const verifier = popupSender(sender) && hex32(msg.statusVerifier) ? msg.statusVerifier : undefined;
+    download(msg.url, sender.tab && sender.tab.id, verifier).then(reply);
     return true; // ответ придёт асинхронно
   }
   // Страница спрашивает, скачалось ли (common.js → watch).
+  if (msg.type === "vgd-private-status") {
+    if (!popupSender(sender)) { reply({state:"unknown"}); return; }
+    privateTicketStatus(msg.ticket, msg.proof).then(reply);
+    return true;
+  }
   if (msg.type === "vgd-status") {
     ticketStatus(msg.ticket).then((s) => reply(s || { state: "offline" }));
     return true;

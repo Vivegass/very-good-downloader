@@ -2649,6 +2649,27 @@ impl App {
     }
 
     fn ui_settings_appearance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        setting_group(ui, SettingsTab::Appearance, "about_vgd", tr("о программе", "about"), |ui| {
+            let repo = format!("https://github.com/{}", vgd::update::REPO);
+            indexed_row_with_keywords(ui, tr("расширение для браузера", "browser add-on"),
+                tr("официальная папка проекта и мастер установки", "official project folder and setup wizard"),
+                "расширение extension browser download скачать", |ui| {
+                    if small_button(tr("установить", "install")).show(ui).clicked() {
+                        self.settings_ui.extension_jump_pending = true;
+                    }
+                    if small_button("github").show(ui).clicked() {
+                        vgd::appinfo::open_url(&format!("{repo}/tree/main/extension"));
+                    }
+                });
+            ui_kit::SettingCard::divider(ui);
+            indexed_row_with_keywords(ui, tr("автор · vivegass", "credits · vivegass"),
+                tr("репозиторий very good downloader", "very good downloader repository"),
+                "автор credits author проект project github", |ui| {
+                    if small_button(tr("проект", "project")).show(ui).clicked() {
+                        vgd::appinfo::open_url(&repo);
+                    }
+                });
+        });
         setting_group(ui, SettingsTab::Appearance, "language", tr("язык", "language"), |ui| {
             indexed_row(
                 ui,

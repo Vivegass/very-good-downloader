@@ -285,6 +285,7 @@ pub struct Downloader {
     pub limit: Option<usize>,
     /// фрагмент, только звук, подписка
     pub opts: JobOpts,
+    pub(crate) batch: Option<crate::queue::batch::Batch>,
     pub(crate) queued_subscription: Option<bool>,
     /// ссылка TikTok — предпочитаем H.264 (HEVC многие программы не открывают)
     tiktok: bool,
@@ -332,6 +333,7 @@ impl Downloader {
             cookies_broken: false,
             limit: None,
             opts: JobOpts::default(),
+            batch: None,
             queued_subscription: None,
             tiktok: false,
             asked: String::new(),

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VGD</title>
+  <style>
+    :root { color-scheme: dark; font: 14px/1.45 system-ui, sans-serif; color: #f3f4f6; background: #191b1e; }
+    * { box-sizing: border-box; }
+    body { width: 340px; margin: 0; padding: 18px; }
+    header { display: flex; align-items: center; gap: 9px; margin-bottom: 16px; }
+    header img { width: 24px; height: 24px; }
+    h1 { font-size: 15px; margin: 0; }
+    h2 { font-size: 12px; color: #b7bec6; font-weight: 500; margin: 0 0 5px; }
+    section { padding: 11px 12px; background: #23262b; border: 1px solid #363b42; border-radius: 9px; }
+    p { margin: 0; overflow-wrap: anywhere; }
+    #title { font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    #page, #queue { font-size: 12px; color: #b7bec6; }
+    #queue { margin-top: 6px; white-space: pre-line; }
+    button { font: inherit; font-weight: 600; border: 1px solid transparent; border-radius: 7px; background: #dce8f6; color: #15202d; width: 100%; padding: 8px; margin: 10px 0 14px; cursor: pointer; }
+    button:disabled { background: #30343b; color: #acb1b8; cursor: default; }
+    button:focus-visible { outline: 2px solid #8fc6ff; outline-offset: 3px; }
+    #media-panel { margin-top: 15px; border-top: 1px solid #363b42; padding-top: 11px; }
+    #media-panel summary { font-weight: 600; cursor: pointer; }
+    #media-panel summary:focus-visible, #media-panel input:focus-visible, #media-panel select:focus-visible { outline: 2px solid #8fc6ff; outline-offset: 2px; }
+    #media-panel .media-body { margin-top: 10px; }
+    #media-hint, #media-count, .media-meta { color: #b7bec6; font-size: 12px; }
+    .media-check { display: flex; gap: 7px; align-items: flex-start; font-size: 12px; margin-top: 10px; }
+    .media-check input, .media-row input { margin: 3px 0 0; flex: none; accent-color: #b2d8ff; }
+    #media-status { font-size: 12px; margin-bottom: 6px; }
+    #media-panel button { margin: 8px 0; }
+    .media-filter, .media-actions { display: flex; gap: 6px; align-items: flex-end; }
+    .media-filter label { flex: 1; min-width: 0; font-size: 11px; color: #b7bec6; }
+    #media-kind, #media-search { display: block; width: 100%; margin-top: 3px; border: 1px solid #454c56; border-radius: 6px; background: #23262b; color: #f3f4f6; padding: 5px 6px; font: inherit; }
+    .media-actions button { padding: 5px 4px; background: #30343b; color: #e7eef6; font-size: 12px; }
+    .media-actions button:disabled { color: #9298a0; }
+    #media-count { margin-top: 7px; }
+    #media-list { max-height: 158px; overflow-y: auto; margin: 0 -3px; padding: 0 3px; scrollbar-color: #555d68 #23262b; }
+    .media-row { display: flex; align-items: flex-start; gap: 7px; border: 1px solid #363b42; background: #23262b; margin: 0 0 5px; padding: 7px; border-radius: 7px; }
+    .media-text { min-width: 0; overflow-wrap: anywhere; }
+    .media-name { font-size: 12px; font-weight: 600; }
+    .media-meta { line-height: 1.3; font-size: 11px; }
+  </style>
+  <script defer src="popup.js"></script>
+  <script defer src="media-inspector.js"></script>
+  <script defer src="media-panel.js"></script>
+</head>
+<body>
+  <header><img src="icons/32.png" alt=""><h1>Very Good Downloader</h1></header>
+  <section><h2 id="page-label"></h2><p id="title"></p><p id="page"></p></section>
+  <button id="send" type="button" disabled></button>
+  <h2 id="status-label"></h2><p id="status" role="status" aria-live="polite" aria-atomic="true"></p><p id="queue"></p>
+  <details id="media-panel">
+    <summary id="media-heading">Media on page</summary>
+    <div class="media-body">
+      <p id="media-hint"></p>
+      <label class="media-check"><input id="media-rights" type="checkbox" disabled><span id="media-rights-label"></span></label>
+      <label class="media-check"><input id="media-public" type="checkbox" disabled><span id="media-public-label"></span></label>
+      <button id="media-scan" type="button" disabled></button>
+      <p id="media-status" role="status" aria-live="polite" aria-atomic="true"></p>
+      <div id="media-results" hidden>
+        <div class="media-filter">
+          <label><span id="media-kind-label"></span><select id="media-kind">
+            <option value="all" id="media-kind-all"></option>
+            <option value="video" id="media-kind-video"></option>
+            <option value="audio" id="media-kind-audio"></option>
+            <option value="image" id="media-kind-image"></option>
+            <option value="subtitles" id="media-kind-subtitles"></option>
+          </select></label>
+          <label class="media-search-label"><span id="media-search-label"></span><input id="media-search" type="search" maxlength="200"></label>
+        </div>
+        <p id="media-count" aria-live="polite"></p>
+        <div class="media-actions"><button id="media-select-all" type="button"></button><button id="media-clear" type="button"></button></div>
+        <div id="media-list" role="list"></div>
+        <button id="media-copy" type="button" disabled></button>
+      </div>
+    </div>
+  </details>
+</body>
+</html>
