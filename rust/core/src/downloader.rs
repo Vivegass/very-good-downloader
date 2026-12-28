@@ -72,6 +72,10 @@ pub struct Progress {
 pub enum DlError {
     Cancelled(String),
     Failed(String),
+    /// An ambiguous Telegram operation or unreadable local state blocks dispatch.
+    ReviewRequired,
+    /// A temporary upstream wait, not absence or cancellation.
+    Deferred { retry_after: Option<u32> },
 }
 
 impl std::fmt::Display for DlError {
@@ -79,6 +83,9 @@ impl std::fmt::Display for DlError {
         match self {
             DlError::Cancelled(m) if m.is_empty() => write!(f, "{}", tr("Отменено", "canceled")),
             DlError::Cancelled(m) | DlError::Failed(m) => write!(f, "{m}"),
+            DlError::ReviewRequired => f.write_str(tr("Telegram: требуется проверка локального состояния. Запросы остановлены.", "Telegram: local state needs review. Requests stopped.")),
+            DlError::Deferred { retry_after: Some(seconds) } => write!(f, "{}", tr_format!("Telegram: отложено, подождите {seconds} с", "Telegram: deferred, wait {seconds}s")),
+            DlError::Deferred { retry_after: None } => write!(f, "{}", tr("Telegram: отложено, срок ожидания неизвестен", "Telegram: deferred, wait duration unknown")),
         }
     }
 }
@@ -95,6 +102,10 @@ pub struct CancelHandle {
     flag: Arc<AtomicBool>,
     child: Arc<Mutex<Vec<u32>>>,
     http: Arc<Mutex<Vec<std::sync::Weak<ureq::Agent>>>>,
+    // Shared only by forks of this one admitted attempt. Cancellation still
+    // wins for the caller; retain a Telegram hold for queue pause/resume.
+    #[cfg(feature = "p2p")]
+    telegram_hold: Arc<Mutex<crate::telegram_dl::Hold>>,
 }
 
 impl CancelHandle {
@@ -117,6 +128,17 @@ impl CancelHandle {
 
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "p2p")]
+    pub(crate) fn remember_telegram_hold(&self, hold: crate::telegram_dl::Hold) {
+        let mut current = self.telegram_hold.lock().unwrap();
+        *current = current.merge(hold);
+    }
+
+    #[cfg(feature = "p2p")]
+    pub(crate) fn telegram_hold(&self) -> crate::telegram_dl::Hold {
+        *self.telegram_hold.lock().unwrap()
     }
 }
 
@@ -286,6 +308,8 @@ pub struct Downloader {
     /// фрагмент, только звук, подписка
     pub opts: JobOpts,
     pub(crate) batch: Option<crate::queue::batch::Batch>,
+    #[cfg(test)]
+    pub(crate) music_fixture: Option<Arc<music_dl::MusicFixture>>,
     pub(crate) queued_subscription: Option<bool>,
     /// ссылка TikTok — предпочитаем H.264 (HEVC многие программы не открывают)
     tiktok: bool,
@@ -334,6 +358,8 @@ impl Downloader {
             limit: None,
             opts: JobOpts::default(),
             batch: None,
+            #[cfg(test)]
+            music_fixture: None,
             queued_subscription: None,
             tiktok: false,
             asked: String::new(),
@@ -672,6 +698,8 @@ impl Downloader {
     // ---------- основной запуск ----------
 
     /// Возвращает список итоговых файлов (оригиналы и копии для монтажа).
+    pub(crate) fn completed_files(&self) -> Vec<String> { self.results.clone() }
+
     pub fn run(&mut self, url: &str) -> R<Vec<String>> {
         crate::net::with_job_proxy(
             self.opts.proxy_mode.unwrap_or(self.s.proxy_mode),
@@ -807,6 +835,7 @@ impl Downloader {
                 &mut last_download,
             ) {
                 Ok(()) => {}
+                Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => {
                     if m.contains("HTTP Error 403") {
@@ -843,6 +872,7 @@ impl Downloader {
                     &mut last_download,
                 ) {
                     Ok(()) => {}
+                    Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) => {
                         self.error(&e.id, &m);
@@ -1227,6 +1257,10 @@ impl Downloader {
         // Видео уже скачано: ошибки доработки не отменяют его (как в Python-версии).
         match self.finish_video(&info, &json_path, &path) {
             Ok(()) => {}
+            Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => {
+                let _ = std::fs::remove_file(&json_path);
+                return Err(e);
+            }
             Err(DlError::Cancelled(m)) => {
                 let _ = std::fs::remove_file(&json_path);
                 return Err(DlError::Cancelled(m));
@@ -1451,6 +1485,7 @@ impl Downloader {
                 &label,
             ) {
                 Ok(published) => path = published,
+                Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => {
                     self.errors += 1;
@@ -1482,6 +1517,7 @@ impl Downloader {
                         edit = "none".into();
                     }
                 }
+                Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 // Не вышло пересчитать — оставляем оригинал, видео не теряем.
                 Err(DlError::Failed(m)) => {

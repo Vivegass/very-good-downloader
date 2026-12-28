@@ -606,7 +606,7 @@ mod tests {
             Err(crate::tr_format!("упало на {}", "failed at {}", url))
         })
         .unwrap_err();
-        assert_eq!(err, "упало на https://b.test/search?q=x");
+        assert_eq!(err, crate::i18n::tr("упало на https://b.test/search?q=x", "failed at https://b.test/search?q=x"));
     }
 
     #[test]

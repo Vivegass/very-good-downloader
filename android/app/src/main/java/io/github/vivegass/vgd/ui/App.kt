@@ -223,6 +223,13 @@ private fun DownloadScreen(
     val ctx = LocalContext.current
     val jobs by Vgd.jobs.collectAsState()
     val ready by Vgd.ready.collectAsState()
+    val waiting = jobs.any { it.state == JobState.PAUSED && it.stage == "wait" }
+    LaunchedEffect(waiting) {
+        while (waiting) {
+            kotlinx.coroutines.delay(1000)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Vgd.refreshWaits() }
+        }
+    }
     var allFiles by remember { mutableStateOf(hasAllFiles(ctx)) }
     LifecycleResumeEffect(Unit) {
         allFiles = hasAllFiles(ctx)
@@ -811,7 +818,7 @@ fun DownloadContent(
                 item(key = "head") {
                     Box(Modifier.padding(horizontal = st.hPad.coerceAtLeast(4.dp) - 4.dp)) {
                         SectionHeader(T("Очередь", "Queue")) {
-                            if (jobs.any { it.state == JobState.PAUSED }) {
+                            if (jobs.any { it.state == JobState.PAUSED && it.stage != "wait" }) {
                                 KitButton(T("Продолжить всё", "Resume all"), { actions.resumeAll() }, kind = Btn.TEXT)
                             } else if (active > 0) {
                                 KitButton(T("Пауза", "Paused"), { actions.pauseAll() }, kind = Btn.TEXT)
@@ -984,7 +991,7 @@ fun statusLine(j: JobInfo): String {
     val parts = mutableListOf(pf.name)
     when (j.state) {
         JobState.QUEUED -> parts += T("В очереди", "Queued")
-        JobState.PAUSED -> parts += T("Пауза", "Paused")
+        JobState.PAUSED -> parts += if (j.stage == "wait") j.message else T("Пауза", "Paused")
         JobState.CANCELLED -> parts += T("Отменено", "Canceled")
         JobState.ERROR -> parts += T("Не скачалось", "Failed")
         JobState.DONE -> parts += j.message.ifEmpty { T("Готово", "Done") }.replaceFirstChar { it.uppercase() }
@@ -1130,7 +1137,7 @@ fun JobCard(j: JobInfo, actions: QueueActions, lifted: Boolean, onRemove: () -> 
             val tint = if (st.kind == Kind.IOS || st.kind == Kind.HARMONY) c.primary else c.onSurfaceVariant
             when (j.state) {
                 JobState.QUEUED, JobState.RUNNING -> IconButton(onClick = { actions.pause(j.id) }) { Icon(Icons.Rounded.Pause, T("Пауза", "Paused"), tint = tint) }
-                JobState.PAUSED -> IconButton(onClick = { actions.resume(j.id) }) { Icon(Icons.Rounded.PlayArrow, T("Продолжить", "Resume"), tint = tint) }
+                JobState.PAUSED -> IconButton(enabled = j.stage != "wait", onClick = { actions.resume(j.id) }) { Icon(Icons.Rounded.PlayArrow, T("Продолжить", "Resume"), tint = tint) }
                 JobState.ERROR, JobState.CANCELLED -> IconButton(onClick = { actions.retry(j.id) }) { Icon(Icons.Rounded.Refresh, T("Повторить", "Retry"), tint = tint) }
                 JobState.DONE -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                     Icon(Icons.Rounded.CheckCircle, T("Готово", "Done"), tint = c.tertiary)
@@ -1143,7 +1150,7 @@ fun JobCard(j: JobInfo, actions: QueueActions, lifted: Boolean, onRemove: () -> 
                 DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(if (st.kind == Kind.YOU) 16.dp else 14.dp)) {
                     when (j.state) {
                         JobState.QUEUED, JobState.RUNNING -> DropdownMenuItem({ Text(T("Пауза", "Paused")) }, { menu = false; actions.pause(j.id) }, leadingIcon = { Icon(Icons.Rounded.Pause, null) })
-                        JobState.PAUSED -> DropdownMenuItem({ Text(T("Продолжить", "Resume")) }, { menu = false; actions.resume(j.id) }, leadingIcon = { Icon(Icons.Rounded.PlayArrow, null) })
+                        JobState.PAUSED -> if (j.stage != "wait") DropdownMenuItem({ Text(T("Продолжить", "Resume")) }, { menu = false; actions.resume(j.id) }, leadingIcon = { Icon(Icons.Rounded.PlayArrow, null) })
                         else -> DropdownMenuItem({ Text(T("Скачать ещё раз", "Re-download")) }, { menu = false; actions.retry(j.id) }, leadingIcon = { Icon(Icons.Rounded.Refresh, null) })
                     }
                     if (j.state == JobState.DONE && j.files.isNotEmpty()) {

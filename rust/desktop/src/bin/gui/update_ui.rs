@@ -690,6 +690,7 @@ mod tests {
             plain_notes(&md.replace("\r\n", "\n")),
             "Что нового\n• быстрее загрузка\n  • вложенный пункт\n\nТекст"
         );
-        assert!(plain_notes("  ").contains("описания нет"));
+        let empty = plain_notes("  ");
+        assert!(empty.contains("описания нет") || empty.contains("no release notes"));
     }
 }

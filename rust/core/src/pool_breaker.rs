@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+#[cfg(test)]
 use crate::i18n::tr;
 
 /// Telegram's sponsor/captcha gate is deliberately separate from shared-source
@@ -255,17 +256,18 @@ pub fn is_pool_death(err: &str) -> bool {
     {
         return false;
     }
+    // Error text can outlive a language change or originate in another provider.
     let marks = [
         "arl",
-        tr("токен", "token"),
-        tr("кулаун", "cooldown"),
-        tr("шлюз", "gateway"),
-        tr("не сработал", "didn't work"),
-        tr("не отвечает", "not responding"),
-        tr("сеть", "network"),
-        tr("не задан", "not configured"),
+        "токен", "token",
+        "кулдаун", "кулаун", "cooldown",
+        "шлюз", "gateway",
+        "не сработал", "didn't work",
+        "не отвечает", "not responding",
+        "сеть", "network",
+        "не задан", "not configured",
         "media",
-        tr("ни один", "none of"),
+        "ни один", "none of",
         "timeout",
         "timed out",
         "unreachable",
@@ -360,6 +362,8 @@ mod tests {
         assert!(is_pool_death("сеть: Connection timed out"));
         assert!(is_pool_death("Deezer: ни один ARL не сработал"));
         assert!(is_pool_death("шлюзы lossless не заданы"));
+        assert!(is_pool_death("lossless gateways not configured"));
+        assert!(!is_pool_death("track not found on gateway"));
         let _g = test_lock();
         reset_for_tests();
     }

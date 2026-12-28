@@ -40,6 +40,7 @@ pub(crate) enum SearchError {
     Cancelled,
     Timeout,
     ConnectionLost,
+    ReviewRequired,
     FloodWait { seconds: u32 },
     Rpc { code: i32, name: String },
     Session,
@@ -53,6 +54,7 @@ impl From<TelegramTransportError> for SearchError {
             TelegramTransportError::Cancelled => Self::Cancelled,
             TelegramTransportError::Timeout => Self::Timeout,
             TelegramTransportError::ConnectionLost => Self::ConnectionLost,
+            TelegramTransportError::ReviewRequired => Self::ReviewRequired,
             TelegramTransportError::FloodWait { seconds } => Self::FloodWait { seconds },
             TelegramTransportError::Rpc { code, name } => Self::Rpc { code, name },
             TelegramTransportError::Session => Self::Session,
@@ -257,6 +259,16 @@ pub(crate) async fn search_music(
     };
     let mut targets = Vec::new();
     let mut resolution_incomplete = false;
+    let mut blocked = Vec::new();
+    let mut failed = |e| {
+        resolution_incomplete = true;
+        let reason = match e {
+            super::peers::PeerError::ReviewRequired => SearchError::ReviewRequired,
+            super::peers::PeerError::Wait(seconds) => SearchError::FloodWait { seconds },
+            _ => return,
+        };
+        blocked.push(SearchFailure { peer_key: "peer".into(), reason });
+    };
     for (spec, resolved) in resolver
         .resolve_plan(db, account_id, &plan, now_seconds)
         .await
@@ -272,7 +284,7 @@ pub(crate) async fn search_music(
                     PeerSpec::SavedMessages => None,
                 },
             }),
-            Err(_) => resolution_incomplete = true,
+            Err(e) => failed(e),
         }
     }
     if settings.telegram_channels_enabled {
@@ -286,7 +298,7 @@ pub(crate) async fn search_music(
                 )),
             }),
             Ok(None) => {}
-            Err(_) => resolution_incomplete = true,
+            Err(e) => failed(e),
         }
     }
     if cancel.is_cancelled() {
@@ -296,6 +308,9 @@ pub(crate) async fn search_music(
         };
     }
 
+    if !blocked.is_empty() {
+        return SearchOutcome { failures: blocked, inconclusive: true, ..Default::default() };
+    }
     let mut outcome = search_targets(
         backend, targets, db, account_id, &query, want, variants, uncensored, cancel,
     )

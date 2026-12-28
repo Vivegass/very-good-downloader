@@ -125,6 +125,7 @@ pub(crate) struct TelegramBenchAnalysis {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TelegramBenchFailure {
     NoMatch,
+    ReviewRequired,
     FloodWait { seconds: u32 },
     Cancelled,
     Paused,
@@ -150,11 +151,14 @@ impl TelegramBenchEvidence {
         self.failure = match (self.failure, failure) {
             (_, TelegramBenchFailure::Cancelled) => Some(TelegramBenchFailure::Cancelled),
             (Some(TelegramBenchFailure::Cancelled), _) => self.failure,
+            (Some(TelegramBenchFailure::FloodWait { seconds: 0 }), _) => self.failure,
+            (_, TelegramBenchFailure::FloodWait { seconds: 0 }) => Some(failure),
+            (Some(TelegramBenchFailure::ReviewRequired), _) | (_, TelegramBenchFailure::ReviewRequired) => Some(TelegramBenchFailure::ReviewRequired),
             (
                 Some(TelegramBenchFailure::FloodWait { seconds: old }),
                 TelegramBenchFailure::FloodWait { seconds },
             ) => Some(TelegramBenchFailure::FloodWait {
-                seconds: old.max(seconds),
+                seconds: if old == 0 || seconds == 0 { 0 } else { old.max(seconds) },
             }),
             (_, flood @ TelegramBenchFailure::FloodWait { .. }) => Some(flood),
             (Some(existing), _) => Some(existing),
@@ -164,6 +168,7 @@ impl TelegramBenchEvidence {
 
     pub(crate) fn outcome(self) -> &'static str {
         match self.failure {
+            Some(TelegramBenchFailure::ReviewRequired) => "review_required",
             Some(TelegramBenchFailure::FloodWait { .. }) => OUT_RATE,
             Some(TelegramBenchFailure::Cancelled) => "cancelled",
             Some(TelegramBenchFailure::Paused) => "paused",
@@ -177,6 +182,8 @@ impl TelegramBenchEvidence {
 
     pub(crate) fn fail_reason(self) -> String {
         match self.failure {
+            Some(TelegramBenchFailure::ReviewRequired) => crate::downloader::DlError::ReviewRequired.to_string(),
+            Some(TelegramBenchFailure::FloodWait { seconds: 0 }) => crate::downloader::DlError::Deferred { retry_after: None }.to_string(),
             Some(TelegramBenchFailure::FloodWait { seconds }) => tr_format!("FLOOD_WAIT: Telegram, подождите {seconds} с", "FLOOD_WAIT: Telegram, wait {seconds}s"),
             Some(TelegramBenchFailure::Cancelled) => tr("отменено", "cancelled").into(),
             Some(TelegramBenchFailure::Paused) => tr("источник приостановлен", "source paused").into(),
@@ -193,11 +200,13 @@ impl TelegramBenchEvidence {
 
 #[derive(Default)]
 pub(crate) struct TelegramCooldown {
+    unknown: bool,
     deadline: Option<Instant>,
 }
 
 impl TelegramCooldown {
     pub(crate) fn defer(&mut self, seconds: u32, now: Instant) {
+        if seconds == 0 { self.unknown = true; return; }
         let deadline = now + Duration::from_secs(u64::from(seconds));
         if self.deadline.is_none_or(|current| deadline > current) {
             self.deadline = Some(deadline);
@@ -205,6 +214,7 @@ impl TelegramCooldown {
     }
 
     pub(crate) fn remaining(&self, now: Instant) -> Duration {
+        if self.unknown { return Duration::MAX; }
         self.deadline
             .map(|deadline| deadline.saturating_duration_since(now))
             .unwrap_or_default()
@@ -223,11 +233,13 @@ fn telegram_deferred_record(
     let mut pause = TelegramBenchEvidence::default();
     pause.set_failure(TelegramBenchFailure::Paused);
     record.outcome = pause.outcome().into();
-    record.fail_reason = tr_format!(
+    record.fail_reason = if remaining == Duration::MAX {
+        crate::downloader::DlError::Deferred { retry_after: None }.to_string()
+    } else { tr_format!(
         "Telegram отложен на {} с после FLOOD_WAIT",
         "Telegram deferred for {}s after FLOOD_WAIT",
         remaining.as_secs_f64().ceil() as u64
-    );
+    ) };
     record.baseline_rtt_ms = None;
     record.t_ref_build_ms = reference_build_ms;
     record.ref_source = reference_source.to_string();
@@ -268,7 +280,7 @@ pub(crate) fn telegram_should_use_bot(channel_match: bool, bot_enabled: bool) ->
 pub(crate) fn telegram_attempt_should_stop(failure: Option<TelegramBenchFailure>) -> bool {
     matches!(
         failure,
-        Some(TelegramBenchFailure::FloodWait { .. } | TelegramBenchFailure::Cancelled)
+        Some(TelegramBenchFailure::ReviewRequired | TelegramBenchFailure::FloodWait { .. } | TelegramBenchFailure::Cancelled)
     )
 }
 
@@ -570,7 +582,7 @@ impl SourceRateLimiter {
 pub fn baseline_host(source: &str) -> &'static str {
     match source {
         "telegram" | "netease" => "N/A",
-        "hires" => "monochrome-api.samidy.com",
+        "hires" => "N/A",
         "deezer" => "api.deezer.com",
         "ia" => "archive.org",
         "bandcamp" => "bandcamp.com",
@@ -1896,6 +1908,7 @@ pub fn run_bench(
     let total_attempts_planned = total_tracks * active_sources.len().max(1);
     let mut completed_attempts = resumed_count;
     let run_started = Instant::now();
+    let mut telegram_review = false;
     let mut telegram_cooldown = TelegramCooldown::default();
 
     for (idx, track) in tracks.iter().enumerate() {
@@ -1939,8 +1952,8 @@ pub fn run_bench(
         while !pending.is_empty() {
             let now = Instant::now();
             let cooldown = telegram_cooldown.remaining(now);
-            if cooldown > Duration::ZERO && pending.iter().any(|key| key == "telegram") {
-                let deferred = telegram_deferred_record(
+            if (telegram_review || cooldown > Duration::ZERO) && pending.iter().any(|key| key == "telegram") {
+                let mut deferred = telegram_deferred_record(
                     &raw_track,
                     track_idx,
                     cooldown,
@@ -1948,6 +1961,10 @@ pub fn run_bench(
                     t_ref_build_ms,
                     ref_source,
                 );
+                if telegram_review && cooldown != Duration::MAX {
+                    deferred.outcome = "review_required".into();
+                    deferred.fail_reason = crate::downloader::DlError::ReviewRequired.to_string();
+                }
                 append_record(&deferred, &mut records)?;
                 done.insert((track_idx, "telegram".into()));
                 completed_attempts += 1;
@@ -2109,6 +2126,7 @@ pub fn run_bench(
                 }
             }
             if source == "telegram" {
+                telegram_review |= matches!(telegram_evidence.failure, Some(TelegramBenchFailure::ReviewRequired));
                 if let Some(TelegramBenchFailure::FloodWait { seconds }) = telegram_evidence.failure {
                     telegram_cooldown.defer(seconds, Instant::now());
                 }
@@ -2381,6 +2399,7 @@ mod tests {
     #[test]
     fn c02_bench_netease_rtt_is_none_and_rendered_without_foreign_adjustment() {
         assert_eq!(baseline_host("netease"), "N/A");
+        assert_eq!(baseline_host("hires"), "N/A");
         assert_eq!(measure_baseline_rtt_ms("netease"), None);
         let mut row = rec("netease", OUT_OK);
         row.t_search_ms = 500;
@@ -2508,6 +2527,10 @@ mod tests {
         }
         let now = Instant::now();
         let mut cooldown = TelegramCooldown::default();
+        let mut unknown = TelegramCooldown::default();
+        unknown.defer(0, now);
+        unknown.defer(17, now);
+        assert_eq!(unknown.remaining(now), Duration::MAX);
         cooldown.defer(17, now);
         assert_eq!(cooldown.remaining(now), Duration::from_secs(17));
         let deferred = telegram_deferred_record(
@@ -2886,7 +2909,7 @@ mod tests {
         let md = render_markdown(&summary, &records);
         assert!(md.contains("| hires | 4 (80.0) |"), "md:\n{md}");
         assert!(md.contains("inactive_unconfigured"), "md:\n{md}");
-        assert!(md.contains("Пресет «Высокий»"), "md:\n{md}");
+        assert!(md.contains(crate::i18n::tr("Пресет «Высокий»", "«high» preset")), "md:\n{md}");
         assert!(md.contains("Эксклюзивность и пересечения"), "md:\n{md}");
         assert!(md.contains("hires"), "md:\n{md}");
         let parsed: Value =
@@ -2907,10 +2930,10 @@ mod tests {
         assert_eq!(hires["hits"], 4, "unverified must not increase hits/rating");
         assert_eq!(hires["downloaded"], 5);
         assert!(
-            md.contains("- Загружено: 6\n- Подтверждено: 4\n- Не проверено: 1"),
+            md.contains(crate::i18n::tr("- Загружено: 6\n- Подтверждено: 4\n- Не проверено: 1", "- Downloaded: 6\n- Confirmed: 4\n- Unverified: 1")),
             "Markdown counters diverged from JSON:\n{md}"
         );
-        assert!(md.contains("- Исторические записи: 1"));
+        assert!(md.contains(crate::i18n::tr("- Исторические записи: 1", "- Historical records: 1")));
     }
 
     #[test]

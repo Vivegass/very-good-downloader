@@ -17,7 +17,7 @@ fn matches_item(row: &Item, kind: usize, query: &str) -> bool {
             row.status,
             Status::Denied | Status::Failed | Status::Mismatch | Status::Review | Status::Skipped
         ),
-        4 => row.status == Status::Timeout,
+        4 => row.deferred.is_some() || row.status == Status::Timeout,
         5 => row.status == Status::Cancelled,
         _ => true,
     };
@@ -36,7 +36,7 @@ fn export(batch: &Batch) -> Option<bool> {
         .filter(|r| !r.status.ok())
         .map(|r| {
             serde_json::json!({
-            "track":r.title,"status":r.status,"reason":r.status.label(),"attempts":r.attempts,"source":r.source,"updated":r.updated,"history":r.history
+            "track":r.title,"status":r.status,"deferred":r.deferred,"reason":if r.deferred.is_some_and(|d| d.review_required) { tr("нужна проверка Telegram", "Telegram review required") } else if r.deferred.is_some_and(|d| d.retry_after.is_none()) { tr("срок неизвестен", "wait unknown") } else if r.deferred.is_some() { tr("отложено", "deferred") } else { r.status.label() },"attempts":r.attempts,"source":r.source,"updated":r.updated,"history":r.history
             })
         })
         .collect();
@@ -99,7 +99,7 @@ pub(super) fn monitor(ui: &mut egui::Ui, id: egui::Id, batch: &Batch) {
             let text = format!(
                 "{} · {} ×{} · {}",
                 r.title,
-                r.status.label(),
+                if r.deferred.is_some_and(|d| d.review_required) { tr("нужна проверка Telegram", "Telegram review required") } else if r.deferred.is_some_and(|d| d.retry_after.is_none()) { tr("срок неизвестен", "wait unknown") } else if r.deferred.is_some() { tr("отложено", "deferred") } else { r.status.label() },
                 r.attempts,
                 r.source
             );

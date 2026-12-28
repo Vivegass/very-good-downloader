@@ -1,4 +1,49 @@
 {
+  "audit.resume": {
+    "ru": "можно продолжить",
+    "en": "ready to resume",
+    "where": "vgd-gui.rs"
+  },
+  "audit.gateway": {
+    "ru": "публичные шлюзы Hi-Res отключены: нет официального API",
+    "en": "public Hi-Res gateways disabled: no official API",
+    "where": "lossless_gw.rs"
+  },
+  "audit.spotify": {
+    "ru": "неверная страница альбома Spotify",
+    "en": "invalid Spotify album page",
+    "where": "music.rs"
+  },
+  "audit.android_wait": {
+    "ru": "Подождите {seconds} с перед запросом к Telegram.",
+    "en": "Wait {seconds}s before contacting Telegram.",
+    "where": "strings.xml"
+  },
+  "audit.android_unknown": {
+    "ru": "Telegram ограничил запросы. Срок ожидания неизвестен.",
+    "en": "Telegram limited requests. Wait duration unknown.",
+    "where": "strings.xml"
+  },
+  "telegram.defer.wait": {
+    "ru": "Telegram: отложено, подождите {seconds} с",
+    "en": "Telegram: deferred, wait {seconds}s",
+    "where": "downloader.rs"
+  },
+  "telegram.defer.unknown": {
+    "ru": "Telegram: отложено, срок ожидания неизвестен",
+    "en": "Telegram: deferred, wait duration unknown",
+    "where": "downloader.rs"
+  },
+  "telegram.defer.storage": {
+    "ru": "не удалось сохранить срок ожидания Telegram",
+    "en": "Telegram cooldown persistence failed",
+    "where": "transport.rs"
+  },
+  "telegram.defer.popup": {
+    "ru": "Telegram ограничил запросы. Проверь время ожидания в VGD.",
+    "en": "Telegram limited requests. Check the wait in VGD.",
+    "where": "popup.js"
+  },
   "desktop.mcp.title": {
     "ru": "интеграция с ии",
     "en": "ai integration",

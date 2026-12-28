@@ -1369,6 +1369,20 @@ pub(crate) fn spotify_track(
 }
 
 /// Официальный Web API (ключ приложения пользователя): список целиком, страницами по 100.
+fn spotify_album_page(prefix: &str, page: &str, seen: &mut std::collections::HashSet<String>) -> bool {
+    page.starts_with(prefix) && seen.len() < 1000 && seen.insert(page.to_owned())
+}
+
+#[test]
+fn spotify_album_page_is_scoped_and_bounded() {
+    let mut seen = std::collections::HashSet::new();
+    let prefix = "https://api.spotify.com/v1/albums/a/tracks?";
+    let page = format!("{prefix}offset=50");
+    assert!(spotify_album_page(prefix, &page, &mut seen));
+    assert!(!spotify_album_page(prefix, &page, &mut seen));
+    assert!(!spotify_album_page(prefix, "https://fixture.example/", &mut seen));
+}
+
 fn spotify_api(kind: &str, id: &str, st: &Settings) -> Result<MusicList, String> {
     let token = spotify_token(st)?;
     let h = vec![format!("Authorization: Bearer {token}")];
@@ -1387,8 +1401,13 @@ fn spotify_api(kind: &str, id: &str, st: &Settings) -> Result<MusicList, String>
                 .as_array()
                 .and_then(|x| x.first())
                 .map(|i| s(i, "url"));
-            let mut next = Some(format!("{api}/albums/{id}/tracks?limit=50"));
+            let prefix = format!("{api}/albums/{id}/tracks?");
+            let mut seen = std::collections::HashSet::new();
+            let mut next = Some(format!("{prefix}limit=50"));
             while let Some(u) = next {
+                if !spotify_album_page(&prefix, &u, &mut seen) {
+                    return Err(tr("неверная страница альбома Spotify", "invalid Spotify album page").into());
+                }
                 let page = get_json(&u, &h)?;
                 for t in page["items"].as_array().into_iter().flatten() {
                     tracks.extend(spotify_track(t, Some(&name), cover.as_ref()));

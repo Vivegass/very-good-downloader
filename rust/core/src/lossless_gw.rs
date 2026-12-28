@@ -63,6 +63,7 @@ const FEED_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Встроенные экземпляры (проверены 2026-12: часть старых доменов пропала из DNS,
 /// vercel-деплой отключён — потому живые адреса приходят из `FEED_URLS`, а список ниже
 /// лишь стартовая точка). Свой список — `VGD_LOSSLESS_GATEWAYS`.
+#[cfg(test)]
 const BUILTIN_GATEWAYS: &[&str] = &[
     "https://monochrome-api.samidy.com",
     "https://tracks.monochrome.st",
@@ -173,19 +174,19 @@ pub struct GatewayPool {
 }
 
 impl GatewayPool {
-    /// Пул из переменной окружения или встроенного списка; последний сам пополняется
-    /// из машиночитаемых фидов, список пользователя — нет.
+    /// Only explicitly configured gateways. No automatic third-party feeds.
     pub fn from_env() -> Self {
         match std::env::var(ENV_GATEWAYS).ok().and_then(|s| {
             let v = parse_gateways(&s);
             (!v.is_empty()).then_some(v)
         }) {
             Some(bases) => Self::new(bases),
-            None => Self::default_feeds(),
+            None => Self::new(Vec::new()),
         }
     }
 
     /// Встроенный список с включённым автообновлением из фидов.
+    #[cfg(test)]
     fn default_feeds() -> Self {
         let mut pool = Self::new(BUILTIN_GATEWAYS.iter().map(|s| s.to_string()).collect());
         pool.feeds_enabled = true;
@@ -559,8 +560,22 @@ pub fn download_lossless_gateway_track(
     dead_hosts: &mut std::collections::HashSet<String>,
 ) -> Result<bool, String> {
     let pool = GatewayPool::global();
-    pool.refresh_from_feeds();
+    require_configured(pool)?;
     download_with_pool_track(pool, q, dst, dead_hosts)
+}
+
+fn require_configured(pool: &GatewayPool) -> Result<(), String> {
+    if pool.gateways.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
+        return Err(crate::i18n::tr("публичные шлюзы Hi-Res отключены: нет официального API",
+            "public Hi-Res gateways disabled: no official API").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn public_gateway_disabled_without_configuration() {
+    assert!(require_configured(&GatewayPool::new(Vec::new())).is_err());
+    assert!(require_configured(&GatewayPool::new(vec!["https://fixture.example".into()])).is_ok());
 }
 
 /// То же с явным пулом (для проверок и отдельных списков шлюзов).

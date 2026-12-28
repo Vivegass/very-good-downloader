@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::appinfo::data_dir;
 mod store;
+pub(crate) use store::atomic as atomic_profile_write;
 
 pub const HEIGHTS: [u32; 6] = [0, 2160, 1440, 1080, 720, 480];
 pub const FPS_LIMITS: [u32; 5] = [0, 60, 30, 25, 24];

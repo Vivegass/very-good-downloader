@@ -218,6 +218,7 @@ pub(crate) enum BotError {
     Cancelled,
     Timeout,
     ConnectionLost,
+    ReviewRequired,
     FloodWait { seconds: u32 },
     Cache,
     Rpc { name: String },
@@ -239,6 +240,8 @@ impl std::fmt::Display for BotError {
                 "соединение с ботом telegram потеряно",
                 "telegram bot connection lost",
             )),
+            Self::ReviewRequired => crate::downloader::DlError::ReviewRequired.fmt(f),
+            Self::FloodWait { seconds: 0 } => crate::downloader::DlError::Deferred { retry_after: None }.fmt(f),
             Self::FloodWait { seconds } => f.write_str(&crate::tr_format!(
                 "telegram просит подождать {seconds} с",
                 "telegram asks to wait {seconds}s"
@@ -267,6 +270,7 @@ impl From<TelegramTransportError> for BotError {
             TelegramTransportError::Cancelled => Self::Cancelled,
             TelegramTransportError::Timeout => Self::Timeout,
             TelegramTransportError::ConnectionLost => Self::ConnectionLost,
+            TelegramTransportError::ReviewRequired => Self::ReviewRequired,
             TelegramTransportError::FloodWait { seconds } => Self::FloodWait { seconds },
             TelegramTransportError::Rpc { name, .. } => Self::Rpc { name },
             _ => Self::Unavailable,

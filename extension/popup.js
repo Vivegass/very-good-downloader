@@ -10,6 +10,9 @@
     sending: ["Жду ответ VGD…", "Waiting for a reply from VGD…"],
     accepted: ["VGD принял ссылку. Результата пока нет.", "VGD accepted the link. No result yet."],
     queued: ["Заявка в очереди VGD.", "This request is queued in VGD."],
+    review_required: ["Telegram: требуется проверка локального состояния в VGD. Запросы остановлены.", "Telegram: local state needs review in VGD. Requests stopped."],
+    unknown_wait: ["Telegram: срок ожидания неизвестен.", "Telegram: wait duration unknown."],
+    deferred: ["Telegram ограничил запросы. Проверь время ожидания в VGD.", "Telegram limited requests. Check the wait in VGD."],
     running: ["VGD обрабатывает заявку.", "VGD is processing this request."],
     done: ["Обработка заявки закончилась.", "VGD finished processing this request."],
     partial: ["Заявка завершена частично.", "Request partially completed."],
@@ -72,16 +75,16 @@
   // untrusted origins, and jobs without authoritative totals must not show counts.
   function aggregate(q, ticket) {
     if (!q || q.version !== 1 || q.ticket !== ticket) return null;
-    const active = q.state === "queued" || q.state === "running";
+    const active = q.state === "deferred" || q.state === "queued" || q.state === "running";
     if (!(active || ["partial", "completed", "error"].includes(q.state))) return null;
     if (q.result !== (active ? null : q.state)) return null;
-    if (q.availability === "unknown" && q.totals === null) return {state: q.state, totals: null};
+    if (q.availability === "unknown" && q.totals === null) return {state: q.state, cause: q.deferredCause, totals: null};
     const c = q.totals;
     if (q.availability !== "available" || !c || !["total", "processed", "successful", "missing", "pending"]
       .every((k) => Number.isSafeInteger(c[k]) && c[k] >= 0)) return null;
     if (c.processed > c.total || c.successful > c.processed || c.total - c.processed !== c.pending || c.processed - c.successful !== c.missing) return null;
     if (q.state === "completed" && (c.pending || c.missing)) return null;
-    return {state: q.state, totals: c};
+    return {state: q.state, cause: q.deferredCause, totals: c};
   }
   function counts(c) {
     return t("Обработано: ", "Processed: ") + c.processed + "/" + c.total + " · " +
@@ -102,8 +105,9 @@
     if (q) state = q.state;
     else if (state !== "offline") state = "unknown";
     el("queue").textContent = q && q.totals ? counts(q.totals) : unavailable();
-    await note(state);
-    if (!closed && (state === "queued" || state === "running")) {
+    await note(state === "deferred" && q.cause === "review_required" ? "review_required" :
+      state === "deferred" && q.cause !== "known" ? "unknown_wait" : state);
+    if (!closed && (state === "deferred" || state === "queued" || state === "running")) {
       if (Date.now() < until) {
         timer = setTimeout(() => watch(ticket, until, proof), 2500);
         return;

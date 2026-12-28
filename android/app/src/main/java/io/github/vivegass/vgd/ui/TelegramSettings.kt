@@ -70,6 +70,8 @@ fun TelegramSettingsSheet(onDismiss: () -> Unit, onSaved: (JSONObject) -> Unit =
     var phone by remember { mutableStateOf("") }
     var verification by remember { mutableStateOf("") }
     var step by remember { mutableStateOf(LoginStep.Idle) }
+    var localSession by remember { mutableStateOf(false) }
+    var loggedOutHere by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<TelegramAccountStatus?>(null) }
     var archiveConnected by remember { mutableStateOf(false) }
     var botConfigured by remember { mutableStateOf(false) }
@@ -79,7 +81,11 @@ fun TelegramSettingsSheet(onDismiss: () -> Unit, onSaved: (JSONObject) -> Unit =
     var error by remember { mutableStateOf<String?>(null) }
     var botNote by remember { mutableStateOf<String?>(null) }
 
-    fun errorText(e: Exception): String = text(when (e) {
+    fun errorText(e: Exception): String = if (e is TelegramBridgeException.Deferred) {
+        if (e.seconds == 0u) text("error_unknown_wait")
+        else text("error_wait").replace("{seconds}", e.seconds.toString())
+    } else text(when (e) {
+        is TelegramBridgeException.ReviewRequired -> "error_review_required"
         is TelegramBridgeException.Configuration -> "error_configuration"
         is TelegramBridgeException.NotAuthorized -> "error_not_authorized"
         is TelegramBridgeException.NoPendingLogin -> "error_no_pending_login"
@@ -96,6 +102,7 @@ fun TelegramSettingsSheet(onDismiss: () -> Unit, onSaved: (JSONObject) -> Unit =
     fun runWork(work: suspend () -> Unit) {
         if (busy || cancelling) return
         busy = true
+        loggedOutHere = false
         error = null
         workJob = scope.launch {
             try {
@@ -176,6 +183,7 @@ fun TelegramSettingsSheet(onDismiss: () -> Unit, onSaved: (JSONObject) -> Unit =
             channelList = savedChannels
             apiId = if (o.isNull("telegram_api_id")) "" else o.optString("telegram_api_id")
             apiHash = o.optString("telegram_api_hash")
+            localSession = withContext(Dispatchers.IO) { telegramHasLocalSession() }
             loaded = true
             try {
                 refreshStatus()
@@ -201,12 +209,15 @@ fun TelegramSettingsSheet(onDismiss: () -> Unit, onSaved: (JSONObject) -> Unit =
                     else text("status_signed_out"),
                     signedIn,
                 )
-                if (signedIn) {
+                if (signedIn || localSession) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(enabled = !busy, onClick = { runWork { refreshStatus() } }) { Text(text("check")) }
                         TextButton(enabled = !busy, onClick = { runWork {
                             withContext(Dispatchers.IO) { telegramLogout() }
                             applyStatus(null)
+                            step = LoginStep.Idle
+                            localSession = false
+                            loggedOutHere = true
                         } }) { Text(text("logout")) }
                     }
                 } else {
@@ -328,6 +339,7 @@ fun TelegramSettingsSheet(onDismiss: () -> Unit, onSaved: (JSONObject) -> Unit =
                     }
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (loggedOutHere) Text(text("local_logout_done"))
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
 

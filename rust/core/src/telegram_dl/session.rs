@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex, MutexGuard, OnceLock,
+        Mutex, MutexGuard,
     },
 };
 
@@ -19,10 +19,18 @@ use serde::{Deserialize, Serialize};
 
 const SESSION_FILE: &str = "telegram.session";
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-static SESSION_GENERATIONS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-
-fn generations() -> &'static Mutex<HashMap<PathBuf, u64>> {
-    SESSION_GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+// Keep the generation outside the session, so a process holding an old
+// FileSession cannot restore it after a local logout in a different process.
+fn generation_lock(dir: &Path) -> Result<(File, u64), SessionError> {
+    let file = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(dir.join("telegram-session.lock")).map_err(|_| SessionError)?;
+    file.lock().map_err(|_| SessionError)?;
+    let value = match fs::read(dir.join("telegram-generation")) {
+        Ok(v) => u64::from_le_bytes(v.try_into().map_err(|_| SessionError)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => return Err(SessionError),
+    };
+    Ok((file, value))
 }
 
 /// Deliberately opaque: filesystem and parser errors can contain private paths or data.
@@ -141,11 +149,7 @@ impl FileSession {
         fs::create_dir_all(dir).map_err(|_| SessionError)?;
         let directory = fs::canonicalize(dir).map_err(|_| SessionError)?;
         let path = directory.join(SESSION_FILE);
-        let generation = *generations()
-            .lock()
-            .map_err(|_| SessionError)?
-            .entry(directory)
-            .or_insert(0);
+        let (_lock, generation) = generation_lock(&directory)?;
         let state = match File::open(&path) {
             Ok(mut file) => {
                 let mut bytes = Vec::new();
@@ -168,14 +172,31 @@ impl FileSession {
     pub(crate) fn logout_in(dir: &Path) -> Result<(), SessionError> {
         fs::create_dir_all(dir).map_err(|_| SessionError)?;
         let directory = fs::canonicalize(dir).map_err(|_| SessionError)?;
-        let mut generations = generations().lock().map_err(|_| SessionError)?;
-        let generation = generations.entry(directory.clone()).or_insert(0);
-        *generation = generation.wrapping_add(1);
-        match fs::remove_file(directory.join(SESSION_FILE)) {
+        let epoch = generation_lock(&directory);
+        let advanced = match &epoch {
+            Ok((_, current)) => crate::settings::atomic_profile_write(
+                &directory.join("telegram-generation"), &current.wrapping_add(1).to_le_bytes()
+            ).is_ok(),
+            Err(_) => false,
+        };
+        // Always attempt local removal, even if the epoch cannot be written.
+        let removed = match fs::remove_file(directory.join(SESSION_FILE)) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(SessionError),
-        }
+        };
+        if !advanced { return Err(SessionError); }
+        removed
+    }
+
+    pub(super) fn ensure_current(&self) -> Result<(), SessionError> {
+        self.current_lock().map(drop)
+    }
+
+    fn current_lock(&self) -> Result<File, SessionError> {
+        let (lock, generation) = generation_lock(self.path.parent().ok_or(SessionError)?)?;
+        if generation != self.generation { return Err(SessionError); }
+        Ok(lock)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>, SessionError> {
@@ -184,10 +205,7 @@ impl FileSession {
 
     fn save(&self, state: &State) -> Result<(), SessionError> {
         let bytes = serde_json::to_vec(&state.stored()).map_err(|_| SessionError)?;
-        let generations = generations().lock().map_err(|_| SessionError)?;
-        if generations.get(self.path.parent().ok_or(SessionError)?) != Some(&self.generation) {
-            return Err(SessionError);
-        }
+        let _lock = self.current_lock()?;
         atomic_replace(&self.path, &bytes)
     }
 }
@@ -440,7 +458,7 @@ mod tests {
         block_on(session.set_home_dc_id(5)).unwrap();
         drop(session);
         assert_eq!(FileSession::open_in(&dir).unwrap().home_dc_id().unwrap(), 5);
-        let files = fs::read_dir(&dir).unwrap().count();
+        let files = fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name() != "telegram-session.lock").count();
         assert_eq!(files, 1, "temporary siblings should be cleaned up");
         let _ = fs::remove_dir_all(dir);
     }

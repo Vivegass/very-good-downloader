@@ -6,6 +6,9 @@ pub(crate) mod bot;
 pub(crate) mod cache;
 pub(crate) mod candidate;
 pub(crate) mod download;
+pub(crate) mod error_policy;
+mod gate;
+pub use gate::{profile_hold, Hold};
 pub(crate) mod peers;
 pub(crate) mod search;
 pub(crate) mod session;
@@ -35,6 +38,8 @@ pub enum TelegramError {
     Network,
     Storage,
     Unavailable,
+    ReviewRequired,
+    Wait(u32),
 }
 
 impl std::fmt::Display for TelegramError {
@@ -49,6 +54,10 @@ impl std::fmt::Display for TelegramError {
             Self::Timeout => ("истекло время операции Telegram", "Telegram operation timed out"),
             Self::Network => ("ошибка запроса Telegram", "Telegram request failed"),
             Self::Storage => ("ошибка хранилища Telegram", "Telegram storage failed"),
+            Self::ReviewRequired => return crate::downloader::DlError::ReviewRequired.fmt(f),
+            Self::Wait(seconds) => return crate::downloader::DlError::Deferred {
+                retry_after: (*seconds != 0).then_some(*seconds),
+            }.fmt(f),
             Self::Unavailable => ("операция Telegram недоступна", "Telegram operation is unavailable"),
         };
         f.write_str(crate::i18n::tr(ru, en))
@@ -135,12 +144,23 @@ fn auth_slot(directory: &Path) -> Result<(PathBuf, Arc<AuthSlot>), TelegramError
     Ok((path, slot))
 }
 
+fn peer_error(e: peers::PeerError) -> TelegramError {
+    match e {
+        peers::PeerError::ReviewRequired => TelegramError::ReviewRequired,
+        peers::PeerError::Wait(s) => TelegramError::Wait(s),
+        peers::PeerError::Cancelled => TelegramError::Cancelled,
+        _ => TelegramError::Unavailable,
+    }
+}
+
 fn facade_error(error: auth::AuthError) -> TelegramError {
     match error {
         auth::AuthError::Cancelled => TelegramError::Cancelled,
         auth::AuthError::Timeout => TelegramError::Timeout,
         auth::AuthError::NotAuthorized => TelegramError::NotAuthorized,
         auth::AuthError::NoPendingLogin => TelegramError::NoPendingLogin,
+        auth::AuthError::ReviewRequired => TelegramError::ReviewRequired,
+        auth::AuthError::Wait(seconds) => TelegramError::Wait(seconds),
         auth::AuthError::Rpc => TelegramError::Network,
         auth::AuthError::Session => TelegramError::Storage,
     }
@@ -155,7 +175,7 @@ async fn make_auth_flow(
     let deadline = transport::TelegramTransport::capture_deadline(cancel.clone(), None)
         .map_err(|_| TelegramError::Cancelled)?;
     let transport = transport::TelegramTransport::open(directory, settings, creds.api_id, deadline)
-        .await.map_err(|_| TelegramError::Network)?;
+        .await.map_err(|e| facade_error(auth::from_transport(e)))?;
     Ok(auth::AuthFlow::new(auth::GrammersAuthBackend::new(transport, creds.api_hash, cancel)))
 }
 
@@ -347,23 +367,20 @@ impl TelegramFacade {
         }))
     }
 
+    /// Local revocation is independent of credentials and server availability.
+    /// No server logout RPC is attempted or claimed.
     pub fn logout(&self) -> Result<(), TelegramError> {
-        let logout = |directory: PathBuf, slot: Arc<AuthSlot>| crate::p2p::runtime().block_on(async move {
-            let mut active = slot.flow.lock().await;
-            if let Some(flow) = active.as_mut() {
-                flow.logout().await.map_err(facade_error)?;
-            } else {
-                session::FileSession::logout_in(&directory).map_err(|_| TelegramError::Storage)?;
-            }
-            *active = None;
-            Ok(())
-        });
-        if auth::AuthCredentials::for_settings(&crate::settings::Settings::load()).is_some() {
-            self.run(logout)
-        } else {
-            let (directory, slot) = auth_slot(&self.directory)?;
-            logout(directory, slot)
+        let (directory, slot) = auth_slot(&self.directory)?;
+        {
+            let mut cancel = slot.cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cancel.cancel();
+            *cancel = CancellationToken::new();
         }
+        crate::p2p::runtime().block_on(async {
+            let mut active = slot.flow.lock().await;
+            *active = None;
+            transport::TelegramTransport::revoke_local(&directory).await.map_err(|_| TelegramError::Storage)
+        })
     }
 
     pub fn check_private_archive(&self) -> Result<bool, TelegramError> {
@@ -381,7 +398,7 @@ impl TelegramFacade {
                 .ok_or(TelegramError::Configuration)?;
             let cancel = CancellationToken::new();
             let deadline = transport::TelegramTransport::capture_deadline(cancel.clone(), None).map_err(|_| TelegramError::Cancelled)?;
-            let transport = transport::TelegramTransport::open(&directory, &settings, creds.api_id, deadline).await.map_err(|_| TelegramError::Network)?;
+            let transport = transport::TelegramTransport::open(&directory, &settings, creds.api_id, deadline).await.map_err(|e| facade_error(auth::from_transport(e)))?;
             let db = FacadeDb::for_directory(&directory)?;
             let account_id = {
                 let mut flow = slot.flow.lock().await;
@@ -390,13 +407,13 @@ impl TelegramFacade {
             };
             let backend = peers::GrammersPeerBackend::new(transport, cancel);
             if join {
-                match peers::join_archive(&backend, db.db(), account_id, now_seconds()).await.map_err(|_| TelegramError::Unavailable)? {
+                match peers::join_archive(&backend, db.db(), account_id, now_seconds()).await.map_err(peer_error)? {
                     peers::ArchiveJoin::Joined(_) => Ok(TelegramArchiveJoin::Joined),
                     peers::ArchiveJoin::AlreadyJoined(_) => Ok(TelegramArchiveJoin::AlreadyJoined),
                     peers::ArchiveJoin::ApprovalPending => Ok(TelegramArchiveJoin::ApprovalPending),
                 }
             } else {
-                Ok(if peers::check_archive_peer(&backend, db.db(), account_id, now_seconds()).await.map_err(|_| TelegramError::Unavailable)?.is_some() {
+                Ok(if peers::check_archive_peer(&backend, db.db(), account_id, now_seconds()).await.map_err(peer_error)?.is_some() {
                     TelegramArchiveJoin::AlreadyJoined
                 } else {
                     TelegramArchiveJoin::NotFound
@@ -412,7 +429,7 @@ impl TelegramFacade {
                 .ok_or(TelegramError::Configuration)?;
             let cancel = CancellationToken::new();
             let deadline = transport::TelegramTransport::capture_deadline(cancel.clone(), None).map_err(|_| TelegramError::Cancelled)?;
-            let transport = transport::TelegramTransport::open(&directory, &settings, creds.api_id, deadline).await.map_err(|_| TelegramError::Network)?;
+            let transport = transport::TelegramTransport::open(&directory, &settings, creds.api_id, deadline).await.map_err(|e| facade_error(auth::from_transport(e)))?;
             let account_id = {
                 let mut flow = slot.flow.lock().await;
                 let account = flow.as_mut().ok_or(TelegramError::Unavailable)?.get_me().await.map_err(facade_error)?
@@ -427,6 +444,9 @@ impl TelegramFacade {
                 bot::BotSetupOutcome::NeedsStart => Ok(TelegramBotFlacSetup::NeedsStart),
                 bot::BotSetupOutcome::UserActionRequired => Ok(TelegramBotFlacSetup::UserActionRequired),
                 bot::BotSetupOutcome::Unconfirmed => Ok(TelegramBotFlacSetup::Unconfirmed),
+                bot::BotSetupOutcome::Error(bot::BotError::ReviewRequired) => Err(TelegramError::ReviewRequired),
+                bot::BotSetupOutcome::Error(bot::BotError::FloodWait { seconds }) => Err(TelegramError::Wait(seconds)),
+                bot::BotSetupOutcome::Error(bot::BotError::Cancelled) => Err(TelegramError::Cancelled),
                 bot::BotSetupOutcome::Error(_) => Err(TelegramError::Unavailable),
             }
         }))

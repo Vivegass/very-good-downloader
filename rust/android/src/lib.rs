@@ -496,6 +496,8 @@ pub enum TelegramBridgeError {
     Network,
     Storage,
     Unavailable,
+    Deferred { seconds: u32 },
+    ReviewRequired,
 }
 
 impl From<vgd_core::telegram_dl::TelegramError> for TelegramBridgeError {
@@ -511,6 +513,8 @@ impl From<vgd_core::telegram_dl::TelegramError> for TelegramBridgeError {
             E::Timeout => Self::Timeout,
             E::Network => Self::Network,
             E::Storage => Self::Storage,
+            E::ReviewRequired => Self::ReviewRequired,
+            E::Wait(seconds) => Self::Deferred { seconds },
             E::Unavailable => Self::Unavailable,
         }
     }
@@ -528,6 +532,8 @@ impl std::fmt::Display for TelegramBridgeError {
             Self::Timeout => vgd_core::telegram_dl::TelegramError::Timeout,
             Self::Network => vgd_core::telegram_dl::TelegramError::Network,
             Self::Storage => vgd_core::telegram_dl::TelegramError::Storage,
+            Self::ReviewRequired => vgd_core::telegram_dl::TelegramError::ReviewRequired,
+            Self::Deferred { seconds } => vgd_core::telegram_dl::TelegramError::Wait(*seconds),
             Self::Unavailable => vgd_core::telegram_dl::TelegramError::Unavailable,
         };
         f.write_str(&error.to_string())
@@ -651,6 +657,11 @@ pub fn telegram_poll_qr() -> Result<TelegramQrPoll, TelegramBridgeError> {
 #[uniffi::export]
 pub fn telegram_cancel_qr() -> Result<(), TelegramBridgeError> {
     telegram_facade()?.cancel_qr().map_err(Into::into)
+}
+
+#[uniffi::export]
+pub fn telegram_has_local_session() -> bool {
+    appinfo::data_dir().join("telegram.session").is_file()
 }
 
 #[uniffi::export]
@@ -790,7 +801,28 @@ pub struct Core {
 }
 
 fn jobs_of(q: &vgd_core::queue::Queue) -> Vec<JobInfo> {
-    q.jobs.iter().map(JobInfo::from).collect()
+    jobs_of_in(q, &appinfo::data_dir())
+}
+
+fn jobs_of_in(q: &vgd_core::queue::Queue, dir: &Path) -> Vec<JobInfo> {
+    let mut profile = None;
+    q.jobs.iter().map(|j| {
+        let mut info = JobInfo::from(j);
+        if j.state == State::Paused && j.stage == "wait" {
+            let hold = saved_hold(q, j.id).unwrap_or(Hold::Unknown)
+                .merge(*profile.get_or_insert_with(|| profile_hold(dir)));
+            let remaining = hold.remaining();
+            if remaining != Some(0) {
+                info.message = if hold == Hold::NeedsReview { vgd_core::downloader::DlError::ReviewRequired } else { vgd_core::downloader::DlError::Deferred { retry_after: remaining } }.to_string();
+            } else if let Some(message) = q.wait_message(j.id) {
+                info.message = message;
+            } else {
+                info.stage = "paused".into();
+                info.message.clear();
+            }
+        }
+        info
+    }).collect()
 }
 
 #[uniffi::export]
@@ -819,11 +851,11 @@ impl Core {
                                 }
                             }
                         }
-                        l.on_finished(JobInfo::from(j));
                     }
                     if let Err(error) = save_queue(q, &finish_write) {
                         l.on_log(error);
                     }
+                    if let Some(j) = q.job(*id) { l.on_finished(JobInfo::from(j)); }
                     l.on_jobs(jobs_of(q));
                 }
                 // Нить шлёт Idle последним действием и ещё не завершилась — смотрим только на карточки.
@@ -841,7 +873,7 @@ impl Core {
         }
         if restored > 0 {
             listener.on_log(format!(
-                "Очередь прошлого запуска: {restored} — на паузе, «продолжить всё» докачает."
+                "{}", vgd_core::tr_format!("на паузе после перезапуска: {restored}", "paused after restart: {restored}")
             ));
         }
         let core = Arc::new(Core {
@@ -856,7 +888,7 @@ impl Core {
         let bare: Vec<u64> = core.runner.with(|q| {
             q.jobs
                 .iter()
-                .filter(|j| j.title.starts_with("http"))
+                .filter(|j| j.stage != "wait" && j.title.starts_with("http"))
                 .map(|j| j.id)
                 .collect()
         });
@@ -955,6 +987,7 @@ impl Core {
             if q.jobs.is_empty() && !self.queue_loaded.load(Ordering::SeqCst) {
                 return;
             }
+            if blocked(q, id) { return; }
             match save_resuming(q, &[id], &self.queue_write) {
                 Ok(()) => {
                     self.queue_loaded.store(true, Ordering::SeqCst);
@@ -992,7 +1025,7 @@ impl Core {
             let ids: Vec<u64> = q
                 .jobs
                 .iter()
-                .filter(|j| j.state == State::Paused)
+                .filter(|j| j.state == State::Paused && !blocked(q, j.id))
                 .map(|j| j.id)
                 .collect();
             if ids.is_empty() {
@@ -1344,6 +1377,8 @@ pub fn set_update_url(url: String) {
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 struct SavedJob {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred: Option<SavedWait>,
     #[serde(default)]
     recoverable: bool,
     url: String,
@@ -1352,6 +1387,25 @@ struct SavedJob {
     sub_url: Option<String>,
     #[serde(default)]
     thumb: String,
+}
+
+use vgd_core::telegram_dl::{Hold, profile_hold};
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+struct SavedWait {
+    hold: Hold,
+    files: Vec<String>,
+    rows: Vec<vgd_core::queue::batch::Item>,
+}
+
+fn saved_hold(q: &vgd_core::queue::Queue, id: u64) -> Option<Hold> {
+    if q.review_required(id) { return Some(Hold::NeedsReview); }
+    q.deferred_epoch(id).map(|end| end.map_or(Hold::Unknown, Hold::KnownUntil))
+}
+
+fn blocked(q: &vgd_core::queue::Queue, id: u64) -> bool {
+    saved_hold(q, id).is_some_and(|h| q.wait_message(id).is_some()
+        || h.merge(profile_hold(&appinfo::data_dir())).remaining() != Some(0))
 }
 
 fn queue_file() -> PathBuf {
@@ -1446,7 +1500,10 @@ fn save_queue_snapshot(
         .iter()
         .filter(|j| j.state.is_active())
         .map(|j| SavedJob {
-            recoverable: resuming.contains(&j.id) || q.recoverable(j.id),
+            deferred: saved_hold(q, j.id)
+                .filter(|_| !resuming.contains(&j.id) || q.wait_message(j.id).is_some())
+                .map(|hold| SavedWait { hold, files: j.files.clone(), rows: j.batch.rows() }),
+            recoverable: (resuming.contains(&j.id) && q.wait_message(j.id).is_none()) || q.recoverable(j.id),
             url: j.url.clone(),
             title: j.title.clone(),
             opts: j.opts.clone(),
@@ -1530,6 +1587,11 @@ fn saved_from_rows(rows: Vec<vgd_core::db::AndroidQueueRow>) -> Result<Vec<Saved
 }
 
 fn restore_saved(q: &mut vgd_core::queue::Queue, saved: &[SavedJob]) -> usize {
+    restore_saved_in(q, saved, &appinfo::data_dir())
+}
+
+fn restore_saved_in(q: &mut vgd_core::queue::Queue, saved: &[SavedJob], dir: &Path) -> usize {
+    let mut profile = None;
     for s in saved {
         let id = q.add(
             s.url.clone(),
@@ -1540,7 +1602,14 @@ fn restore_saved(q: &mut vgd_core::queue::Queue, saved: &[SavedJob]) -> usize {
         if let Some(j) = q.jobs.iter_mut().find(|j| j.id == id) {
             j.thumb = s.thumb.clone();
         }
-        if !s.recoverable {
+        if let Some(wait) = &s.deferred {
+            let hold = wait.hold.merge(*profile.get_or_insert_with(|| profile_hold(dir)));
+            q.restore_deferred(id, hold);
+            if let Some(j) = q.jobs.iter_mut().find(|j| j.id == id) {
+                j.files = wait.files.clone();
+                j.batch = wait.rows.clone().into();
+            }
+        } else if !s.recoverable {
             q.pause(id);
         }
     }
@@ -2266,6 +2335,9 @@ mod tests {
             TelegramBridgeError::Network,
             TelegramBridgeError::Storage,
             TelegramBridgeError::Unavailable,
+            TelegramBridgeError::from(vgd_core::telegram_dl::TelegramError::ReviewRequired),
+            TelegramBridgeError::from(vgd_core::telegram_dl::TelegramError::Wait(0)),
+            TelegramBridgeError::from(vgd_core::telegram_dl::TelegramError::Wait(30)),
         ];
         for error in messages {
             let message = error.to_string();
@@ -2504,6 +2576,7 @@ mod tests {
     #[test]
     fn saved_job_roundtrip() {
         let j = SavedJob {
+            deferred: None,
             recoverable: true,
             url: "https://a".into(),
             title: "А".into(),
@@ -2537,6 +2610,83 @@ mod tests {
 
     fn queue_sink() -> vgd_core::queue::Sink {
         Arc::new(|_| {})
+    }
+
+    #[test]
+    fn android_queue_deferred_writer() {
+        let Some(dir) = std::env::var_os("VGD_QUEUE_WRITER_FIXTURE") else { return };
+        let dir = PathBuf::from(dir);
+        assert!(dir.file_name().unwrap().to_string_lossy().starts_with("vgd-android-queue-hold-"));
+        let db = vgd_core::db::Db::open_in(&dir).unwrap();
+        let mut q = vgd_core::queue::Queue::new(Settings::default(), queue_sink());
+        for hold in [Hold::after(Some(480)), Hold::Unknown, Hold::KnownUntil(1), Hold::NeedsReview] {
+            let id = q.add("fixture".into(), JobOpts::default(), None, None);
+            q.restore_deferred(id, hold);
+            let j = q.jobs.last_mut().unwrap();
+            j.files = vec!["local-partial.fixture".into()];
+            let rows: Vec<vgd_core::queue::batch::Item> = serde_json::from_value(serde_json::json!([
+                {"key":"A","title":"one","source":"fixture","status":"Saved","attempts":1},
+                {"key":"B","title":"two","source":"telegram","status":"Pending","attempts":1,
+                 "deferred":{"retry_after":null}}
+            ])).unwrap();
+            j.batch = rows.into();
+        }
+        // Even a stale request to resume all cannot make blocked jobs recoverable.
+        let ids = q.jobs.iter().take(2).map(|j| j.id).collect::<Vec<_>>();
+        save_queue_snapshot(&db, &q, &ids, &Ok(())).unwrap();
+        println!("SQLite snapshot committed by {}", std::process::id());
+        std::process::exit(87);
+    }
+
+    #[test]
+    fn android_queue_deferred_service_death() {
+        let dir = queue_temp_dir("hold");
+        let exit = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::android_queue_deferred_writer", "--nocapture"])
+            .env("VGD_QUEUE_WRITER_FIXTURE", &dir).status().unwrap();
+        assert_eq!(exit.code(), Some(87));
+        let db = vgd_core::db::Db::open_in(&dir).unwrap();
+        let saved = load_saved_rows(&db).unwrap();
+        assert_eq!(saved.len(), 4);
+        assert!(saved.iter().all(|s| !s.recoverable && s.deferred.is_some()));
+        let mut q = vgd_core::queue::Queue::new(Settings::default(), queue_sink());
+        restore_saved_in(&mut q, &saved, &dir);
+        q.resume_system();
+        let info = jobs_of_in(&q, &dir);
+        assert_eq!(info[0].stage, "wait");
+        assert_eq!(info[1].stage, "wait");
+        assert_eq!(info[2].stage, "paused");
+        assert_eq!(info[3].stage, "wait");
+        assert_eq!(saved_hold(&q, q.jobs[3].id), Some(Hold::NeedsReview));
+        assert_eq!(info[3].message, vgd_core::downloader::DlError::ReviewRequired.to_string());
+        assert_ne!(info[1].message, info[3].message);
+        assert!(info[1].message.contains("Telegram"));
+        assert!(q.deferred_epoch(q.jobs[0].id).unwrap().is_some());
+        assert_eq!(q.deferred_epoch(q.jobs[1].id), Some(None));
+        for index in [0,1,3] {
+            let id = q.jobs[index].id;
+            q.resume(id);
+            let j = q.job(id).unwrap();
+            assert_eq!(j.state, State::Paused);
+            assert_eq!(j.files, ["local-partial.fixture"]);
+            let totals = j.batch.totals().unwrap();
+            assert_eq!((totals.successful, totals.pending), (1, 1));
+        }
+        // A newly discovered profile-level hold overrides even an expired snapshot.
+        std::fs::write(dir.join("telegram-gate.json"), b"{").unwrap();
+        assert_eq!(jobs_of_in(&q, &dir)[2].stage, "wait");
+        let mut again = vgd_core::queue::Queue::new(Settings::default(), queue_sink());
+        restore_saved_in(&mut again, &saved, &dir);
+        let id = again.jobs[2].id;
+        assert!(again.review_required(id));
+        assert!(!again.review_required(again.jobs[1].id));
+        again.resume(id);
+        assert_eq!(again.job(id).unwrap().state, State::Paused);
+        assert!(!again.cancel(id));
+        save_queue_to(&db, &again).unwrap();
+        assert_eq!(load_saved_rows(&db).unwrap().len(), 3);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

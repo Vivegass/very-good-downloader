@@ -4,7 +4,7 @@
 //! (корневые сертификаты встроены, системные не нужны). Поведение как у прежнего curl:
 //! - редиректы проходятся (`-L`), сжатие gzip (`--compressed`), общий лимит времени (`--max-time`);
 //! - ответ с кодом 4xx/5xx — не ошибка, тело отдаётся как есть (curl без `-f`): API пишут ошибку в JSON;
-//! - повтор при временных сбоях (`--retry N --retry-delay 2`): обрыв/таймаут, коды 408, 429, 500, 502–504;
+//! - повтор при временных сбоях (`--retry N --retry-delay 2`): обрыв/таймаут, коды 408, 500, 502–504;
 //! - прокси — из `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`, как у curl; можно задать явно (`proxy`).
 //!
 //! Ошибки сети начинаются с «сеть:» — по этому `net::is_network_error` понимает, что запрос надо повторить позже.
@@ -65,7 +65,7 @@ impl Response {
 }
 
 fn is_transient_status(code: u16) -> bool {
-    matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
+    matches!(code, 408 | 500 | 502 | 503 | 504)
 }
 
 impl Request {
@@ -246,10 +246,12 @@ impl Request {
                     .filter(|value| !value.is_empty() && value.len() <= 128)
                     .map(str::to_owned);
             }
-            // A 429 must hold the feed even if the body is oversized or stalls.
-            if status == 429 {
-                return Ok((status, url));
-            }
+        }
+        // Never replay a throttled request, including on an incomplete body.
+        // Reset the sink in case a preceding transient response had a body.
+        if status == 429 {
+            let _ = sink(&mut std::io::empty());
+            return Ok((status, url));
         }
         let mut reader = DeadlineReader {
             inner: resp.body_mut().with_config().limit(u64::MAX).reader(),
@@ -640,6 +642,16 @@ mod tests {
             assert_eq!(received.as_deref(), Some(retry_after));
             assert_eq!(server.join().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn http_429_is_not_replayed_on_truncated_body() {
+        let line = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 99\r\nConnection: close\r\n\r\n".to_string();
+        let (addr, server) = serve(vec![line]);
+        let response = get(&addr).retries(2).send().unwrap();
+        assert_eq!(response.status, 429);
+        assert!(response.body.is_empty());
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 
     #[test]

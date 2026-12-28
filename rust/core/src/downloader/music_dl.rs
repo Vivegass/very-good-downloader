@@ -19,6 +19,15 @@ use crate::tr_format;
 mod source_ledger;
 use source_ledger::{effective_force, CatalogChecks, CatalogReply, Skip, TrackLedger};
 
+#[cfg(test)]
+pub(crate) struct MusicFixture {
+    list: MusicList,
+    start: Box<dyn Fn() -> R<()> + Send + Sync>,
+    fetch: Box<dyn Fn(&str, &Path) -> R<(Got, crate::media::AudioQuality)> + Send + Sync>,
+    fallback: Box<dyn Fn(&Path) -> R<Got> + Send + Sync>,
+    finalize: Box<dyn Fn(&Path) -> R<()> + Send + Sync>,
+}
+
 const ARCHIVE: &str = ".music_archive.txt";
 
 #[cfg(feature = "p2p")]
@@ -256,25 +265,25 @@ pub fn yt_extractor_args(s: &crate::settings::Settings, url: &str) -> Vec<String
 }
 
 /// Скопировать уже скачанный трек в папку плейлиста под именем «NN - Исполнитель - Название» (и .lrc рядом).
-fn copy_track(src: &Path, dir: &Path, t: &Track, prefix: Option<&str>) -> Option<PathBuf> {
-    let _ = std::fs::create_dir_all(dir);
-    let ext = src.extension()?.to_string_lossy().into_owned();
-    let stem = track_stem(t, prefix);
-    let dst = dir.join(format!("{stem}.{ext}"));
-    std::fs::copy(src, &dst).ok()?;
-    let lrc = src.with_extension("lrc");
-    if lrc.exists() {
-        let _ = std::fs::copy(&lrc, dst.with_extension("lrc"));
+fn copy_track(src: &Path, dir: &Path, t: &Track, prefix: Option<&str>, owner: &Publication,
+              expected: &(Vec<u8>, Option<Vec<u8>>), cancel: &super::CancelHandle,
+              cut: &mut dyn FnMut(u8) -> std::io::Result<()>) -> R<PathBuf> {
+    let ext = src.extension().and_then(|e| e.to_str()).ok_or_else(|| io_failure(conflict()))?;
+    let stage = create_hires_stage_dir(dir, "copy").map_err(io_failure)?;
+    let mut cleanup = TmpFiles::default();
+    cleanup.track_dir(&stage);
+    let dst = stage.join(format!("{}.{ext}", track_stem(t, prefix)));
+    cleanup.track(&dst);
+    std::fs::copy(src, &dst).map_err(io_failure)?;
+    if expected.1.is_some() {
+        std::fs::copy(src.with_extension("lrc"), dst.with_extension("lrc")).map_err(io_failure)?;
     }
-    Some(dst)
-}
-
-/// Откуда взят оригинал копии — его путь (для «_откуда скачано.txt»).
-fn existing_source(have: &std::collections::HashMap<String, Vec<PathBuf>>, t: &Track) -> String {
-    have.get(&track_key(&t.artist, &t.title))
-        .and_then(|v| v.first())
-        .map(|p| p.display().to_string())
-        .unwrap_or_default()
+    // The donor was finalized before its receipt was committed. Re-tagging a
+    // copy could change the chosen version. Recheck both staged bytes instead.
+    if &pair_hash(&dst).map_err(io_failure)? != expected { return Err(io_failure(conflict())); }
+    let path = publish_job(&dst, dir, owner, cancel, cut)?;
+    cleanup.release(&dst);
+    Ok(path)
 }
 
 /// Имя файла трека без расширения: «01 - Исполнитель - Название» или «Исполнитель - Название».
@@ -664,18 +673,15 @@ fn flac_mp4_remux_file(ffmpeg: &Path, src: &Path, cancel: &super::CancelHandle) 
 /// `track`, удаляются при уходе guard'а — на успехе, ошибке, отмене и даже панике.
 /// Файл-результат снимается с учёта через `release` и живёт дальше.
 struct TmpFiles {
-    #[cfg(any(test, feature = "p2p"))]
     paths: Vec<PathBuf>,
     dirs: Vec<PathBuf>,
 }
 
 impl TmpFiles {
-    #[cfg(any(test, feature = "p2p"))]
     fn track(&mut self, p: &Path) {
         self.paths.push(p.to_path_buf());
     }
 
-    #[cfg(any(test, feature = "p2p"))]
     fn release(&mut self, p: &Path) {
         self.paths.retain(|x| x.as_path() != p);
     }
@@ -695,7 +701,6 @@ impl TmpFiles {
 impl Default for TmpFiles {
     fn default() -> Self {
         Self {
-            #[cfg(any(test, feature = "p2p"))]
             paths: Vec::new(),
             dirs: Vec::new(),
         }
@@ -704,44 +709,12 @@ impl Default for TmpFiles {
 
 impl Drop for TmpFiles {
     fn drop(&mut self) {
-        #[cfg(any(test, feature = "p2p"))]
         for p in self.paths.drain(..) {
             let _ = std::fs::remove_file(&p);
             let _ = std::fs::remove_file(p.with_extension("lrc"));
         }
         for dir in self.dirs.drain(..).rev() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
-/// Осиротевшие временные файлы прошлых запусков (`.tmp` ремукса, `.part` обрыва):
-/// удаляются, если файлу больше часа (свежие могли писаться параллельной задачей
-/// в этой же папке — их не трогаем).
-fn sweep_tmp_files(dir: &Path) {
-    let stale = std::time::Duration::from_secs(3600);
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if !p.is_file() {
-            continue;
-        }
-        let ext = p
-            .extension()
-            .map(|x| x.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        if ext != "tmp" && ext != "part" {
-            continue;
-        }
-        let old = e
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok());
-        if old.is_some_and(|age| age > stale) {
-            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_dir(dir);
         }
     }
 }
@@ -903,6 +876,7 @@ fn ext_matches_format(p: &Path, want: Option<&str>) -> bool {
 
 /// Трек «уже есть»: файл найден и формат совпал. `force` («скачивать заново»)
 /// перекачивает всегда; подписочный прогон не смотрит формат — старое не перекачивается.
+#[cfg(test)]
 fn already_have(
     files: Option<&Vec<PathBuf>>,
     want_ext: Option<&str>,
@@ -1023,6 +997,8 @@ impl Downloader {
             limit: None,
             opts: self.opts.clone(),
             batch: None,
+            #[cfg(test)]
+            music_fixture: self.music_fixture.clone(),
             queued_subscription: self.queued_subscription,
             tiktok: false,
             asked: self.asked.clone(),
@@ -1099,6 +1075,8 @@ impl Downloader {
         let log = self.log.clone();
         let mut tries = 0;
         let mut list = loop {
+            #[cfg(test)]
+            if let Some(mock) = &self.music_fixture { break mock.list.clone(); }
             let r = match music::resolve(url, &self.s, &|m| log(m)) {
                 Some(Ok(l)) => Ok(l),
                 Some(Err(e)) => Err(DlError::Failed(e)),
@@ -1136,6 +1114,25 @@ impl Downloader {
         // Структура папки (пресет/карточка задачи): «плейлист» — <музыка>/<плейлист>,
         // «артист / альбом» — раскладка по трекам ниже, «в одну» — прямо в <музыка>.
         let layout = self.folder_layout();
+        let sub_run = self.subscription_run();
+        let force = effective_force(self.opts.force_redownload, sub_run);
+        if !sub_run {
+            if let Some(view) = &self.batch {
+                // Capture before the output folder, collection journal or any
+                // publication key is derived. Retrying preserves the admission
+                // even if the resolver corrects duration/year/track number.
+                // Force may be cleared on a retry, but a new force submission
+                // uses a new Batch, just like a different processing policy.
+                let binding = format!("{:?}", (&self.asked, &root,
+                    self.publication_policy("admission"), self.s.music_numbers, layout, self.limit));
+                if !view.freeze_music(&binding, &mut list, force, stable_recording) {
+                    return fail(tr(
+                        "Задание изменилось. Создайте новую загрузку.",
+                        "The admitted music job changed. Start a new download.",
+                    ));
+                }
+            }
+        }
         let dir = match layout {
             MusicFolderLayout::Flat => root.clone(),
             _ if list.single => root.join(safe_name(
@@ -1211,7 +1208,6 @@ impl Downloader {
             ));
         }
 
-        let sub_run = self.subscription_run();
         let history = if sub_run {
             let Some(db) = archive_db else {
                 return fail(tr(
@@ -1259,7 +1255,6 @@ impl Downloader {
         // Есть в другой папке «Музыка» — копируем оттуда, а не качаем заново.
         // Фоновые прогоны подписок (ссылка — подписка) старое не перекачивают: удалили
         // файл — не заливаем всё заново. «Скачивать заново» — только у ручных задач.
-        let force = effective_force(self.opts.force_redownload, sub_run);
         if force {
             self.log(tr("«скачивать заново» — скачаю треки заново, даже если они уже в папке.", "«re-download» — downloading tracks again, even if they already exist in the folder."));
         }
@@ -1278,7 +1273,7 @@ impl Downloader {
                 } else {
                     self.asked.clone()
                 };
-                let scope = format!("{:?}", (collection, &dir, self.music_preset(), &want_ext, self.no_flac_action()));
+                let scope = format!("{:?}", (collection, &dir, self.publication_policy("collection"), self.s.music_numbers, layout));
                 let db = archive_db.ok_or_else(|| DlError::Failed(tr("архив недоступен", "archive unavailable").into()))?;
                 let lease = ScopeLock::acquire_in(&crate::appinfo::data_dir(), &scope, || self.check_cancel())?;
                 Some(Journal::begin(db, view, lease, &list.name, &list.tracks, force)
@@ -1327,10 +1322,12 @@ impl Downloader {
             }
         }
         let numbers = self.s.music_numbers && !list.single;
-        let protected = journal.is_some() && !force;
-        let mut copied: Vec<(usize, PathBuf)> = Vec::new();
+        // Queue retries retain the admission. Direct CLI runs are separate admissions.
+        let admission = self.batch.clone().unwrap_or_default();
+        let ledger_dir = crate::appinfo::data_dir().join("source-ledger");
+        let policy = self.publication_policy(&admission.1);
+        let donors = std::sync::Arc::new(have_all);
         let mut skipped = 0;
-        let mut wrong_format = 0;
         let mut todo = std::collections::VecDeque::new();
         let mut album_pos: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
@@ -1343,13 +1340,34 @@ impl Downloader {
             } else {
                 i + 1
             };
+            let policy = row_policy(&policy, t, i);
+            let dest = track_directory(layout, &root, &dir, list.by_album, t);
+            let prefix = numbers.then(|| format!("{:0width$}", num, width = if list.by_album { 2 } else { width }));
+            let key = Publication::key(&dest, t, prefix.as_deref(), &policy);
+            // Resolve interrupted commits before legacy title-only disk heuristics.
+            if present(&Publication::receipt(&ledger_dir, &key))
+                || present(&Publication::barrier(&ledger_dir, &dest, t, prefix.as_deref(), &policy)) {
+                let owner = Publication::acquire(&ledger_dir, &dest, t, prefix.as_deref(), &policy, || self.check_cancel())?;
+                if let (Some(path), Some(log)) = (owner.resume()?, journal.as_ref()) {
+                    if !force {
+                        log.record(i, Status::Verified, tr("уже проверено", "already verified"), Some(&path));
+                        skipped += 1;
+                        continue;
+                    }
+                }
+                todo.push_back((i, num, t.clone()));
+                continue;
+            }
             if let Some(log) = &journal {
                 self.check_cancel().inspect_err(|_| log.cancel())?;
                 let tk = track_key(&t.artist, &t.title);
                 let album_dir = matches!(layout, MusicFolderLayout::ArtistAlbum)
                     .then(|| root.join(safe_name(&artist1_of(t), 80)).join(safe_name(&t.album, 100)));
-                let files = if album_dir.is_some() { have_all.get(&tk) } else { have_here.get(&tk) };
-                if batch_needs_download(log, i, files, album_dir.as_deref(), want_ext.as_deref(), force) {
+                let files = if album_dir.is_some() { donors.get(&tk) } else { have_here.get(&tk) };
+                // A proven version is checked by the worker. A different source
+                // with the same title must not be satisfied by the old row.
+                let known_identity = stable_recording(t);
+                if batch_needs_download(log, i, if known_identity { None } else { files }, album_dir.as_deref(), want_ext.as_deref(), force) {
                     todo.push_back((i, num, t.clone()));
                 } else {
                     skipped += 1;
@@ -1360,46 +1378,6 @@ impl Downloader {
                 skipped += 1;
                 continue;
             }
-            let tk = track_key(&t.artist, &t.title);
-            // Архив — только журнал: фактически скачанным считается ненулевой аудиофайл.
-            if !force {
-                let mut here_wrong = false;
-                if let Some(files) = have_here.get(&tk) {
-                    if already_have(Some(files), want_ext.as_deref(), sub_run, force) {
-                        if let Some((db, scope)) = &history {
-                            crate::db::music_archive_insert(db, scope, std::slice::from_ref(&t.key))
-                                .map_err(|e| DlError::Failed(music_archive_error(&e.to_string())))?;
-                        }
-                        skipped += 1;
-                        continue;
-                    }
-                    // Формат другой (opus на диске, просят flac) — качаем в новом формате.
-                    here_wrong = !sub_run && want_ext.is_some();
-                }
-                if let Some(src) = have_all.get(&tk).and_then(|files| {
-                    files
-                        .iter()
-                        .find(|p| sub_run || ext_matches_format(p, want_ext.as_deref()))
-                }) {
-                    let tdir = match layout {
-                        // «артист / альбом»: своя папка у каждой пары исполнитель/альбом.
-                        MusicFolderLayout::ArtistAlbum => root
-                            .join(safe_name(&artist1_of(t), 80))
-                            .join(safe_name(&t.album, 100)),
-                        _ if list.by_album => dir.join(safe_name(&t.album, 100)),
-                        _ => dir.clone(),
-                    };
-                    let prefix = numbers
-                        .then(|| format!("{:0w$}", num, w = if list.by_album { 2 } else { width }));
-                    if let Some(p) = copy_track(src, &tdir, t, prefix.as_deref()) {
-                        copied.push((i, p));
-                        continue;
-                    }
-                }
-                if here_wrong {
-                    wrong_format += 1;
-                }
-            }
             todo.push_back((i, num, t.clone()));
         }
         if skipped > 0 && !todo.is_empty() {
@@ -1408,47 +1386,13 @@ impl Downloader {
                 "already in this folder: {skipped} — skipping."
             ));
         }
-        if wrong_format > 0 {
-            self.log(tr_format!(
-                "Не совпал формат файла: {wrong_format} — скачаю в новом формате.",
-                "file format mismatch: {wrong_format} — downloading in the new format."
-            ));
-        }
-        if !copied.is_empty() {
-            self.log(tr_format!(
-                "Уже скачаны в других папках: {} — скопировал сюда, не качая заново.",
-                "already downloaded in other folders: {} — copied here, no re-download needed.",
-                copied.len()
-            ));
-        }
         let mut m3u: Vec<(usize, String)> = Vec::new();
-        for (i, p) in &copied {
-            let t = &list.tracks[*i];
-            for (db, scope) in dir_scope.iter().chain(history.iter()) {
-                if let Err(error) = crate::db::music_archive_insert(db, scope, &[t.key.clone()]) {
-                    self.log(music_archive_error(&error.to_string()));
-                }
-            }
-            if let Ok(rel) = p.strip_prefix(&dir) {
-                m3u.push((*i, rel.to_string_lossy().replace('\\', "/")));
-            }
-            if self.s.source_log {
-                super::note_source(
-                    p,
-                    tr("копия уже скачанного", "copy of an existing download"),
-                    &existing_source(&have_all, t),
-                    &self.asked,
-                );
-            }
-            self.results.push(p.to_string_lossy().into_owned());
-        }
         let total = todo.len();
         let queue = std::sync::Arc::new(std::sync::Mutex::new(todo));
         let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Track, R<Got>, String)>();
         // Раскладка «артист / альбом» идёт от корня музыки — копия для воркеров.
         let track_root = root.clone();
-        let ledger_dir = crate::appinfo::data_dir().join("source-ledger");
         // Несколько треков сразу: поиск и скачивание идут параллельно (быстрее в 2–3 раза).
         let workers = if list.single { 1 } else { 4 }.min(total.max(1));
         let mut handles = Vec::new();
@@ -1458,6 +1402,8 @@ impl Downloader {
             let (dir, single, by_album) = (dir.clone(), list.single, list.by_album);
             let (layout, track_root) = (layout, track_root.clone());
             let ledger_dir = ledger_dir.clone();
+            let policy = policy.clone();
+            let donors = donors.clone();
             // Номер в имени файла — можно выключить в настройках музыки.
             let numbers = w.s.music_numbers && !single;
             handles.push(std::thread::spawn(crate::net::inherit_proxy(move || loop {
@@ -1485,82 +1431,35 @@ impl Downloader {
                     ..Default::default()
                 };
                 w.emit();
-                let tdir = match layout {
-                    // «артист / альбом»: раскладка по каждой паре — папки не сливаются.
-                    MusicFolderLayout::ArtistAlbum => track_root
-                        .join(safe_name(&artist1_of(&t), 80))
-                        .join(safe_name(&t.album, 100)),
-                    _ if by_album => dir.join(safe_name(&t.album, 100)),
-                    _ => dir.clone(),
-                };
-                let _ = std::fs::create_dir_all(&tdir);
+                let tdir = track_directory(layout, &track_root, &dir, by_album, &t);
+                let policy = row_policy(&policy, &t, i);
                 let prefix = numbers
                     .then(|| format!("{:0width$}", num, width = if by_album { 2 } else { width }));
                 // Обрыв связи (переключили VPN) — ждём сеть и повторяем этот же трек, а не пропускаем его.
-                let stage = if protected {
-                    match create_hires_stage_dir(&tdir, "batch") {
-                        Ok(p) => Some(p),
-                        Err(e) => { let _ = tx.send((i, t, Err(DlError::Failed(e.to_string())), String::new())); continue; }
-                    }
-                } else { None };
-                let mut net_retries = 0;
-                let mut dead_gateway_hosts = std::collections::HashSet::new();
-                let mut ledger = TrackLedger::open_in(&ledger_dir, &t);
-                ledger.reset_if_forced(force);
-                let result = loop {
-                    match w.music_track(
-                        &t,
-                        num,
-                        stage.as_deref().unwrap_or(&tdir),
-                        prefix.as_deref(),
-                        &mut dead_gateway_hosts,
-                        &ledger,
-                    ) {
-                        Err(DlError::Failed(m)) if is_network_error(&m) && net_retries < 30 => {
-                            net_retries += 1;
-                            w.log(tr_format!(
-                                "Связь оборвалась ({}) — жду и продолжу с этого трека.",
-                                "connection lost ({}) — waiting to resume from this track.",
-                                first_line(&m)
-                            ));
-                            if let Err(e) = w.wait_online() {
-                                break Err(e);
-                            }
-                            ledger.reload();
-                        }
-                        other => break other,
-                    }
-                };
-                let result = if let Some(stage) = stage {
-                    let published = result.and_then(|mut got| {
-                        if got.path.parent() != Some(stage.as_path()) || !crate::media::probe(&got.path).has_audio {
-                            return fail(tr("проверить файл", "check file"));
-                        }
-                        got.path = publish_batch_file(&got.path, &tdir)
-                            .map_err(|e| DlError::Failed(e.to_string()))?;
-                        Ok(got)
-                    });
-                    let _ = std::fs::remove_dir(&stage);
-                    published
-                } else { result };
-                let cancelled = matches!(result, Err(DlError::Cancelled(_)));
+                let hints = donors.get(&track_key(&t.artist, &t.title)).map(Vec::as_slice).unwrap_or_default();
+                let result = w.execute_music_job(&ledger_dir, &tdir, &t, num, prefix.as_deref(), &policy, force, hints);
+                let stop = matches!(result, Err(DlError::Cancelled(_) | DlError::ReviewRequired | DlError::Deferred { .. }));
                 let source = w.p.cascade.last().map(|a| a.source.clone()).unwrap_or_default();
                 let _ = tx.send((i, t, result, source));
-                if cancelled {
+                if stop {
                     break;
                 }
             })));
         }
         drop(tx);
+        let mut published_paths = std::collections::HashSet::new();
         let mut final_format = None;
         let mut not_found: Vec<String> = Vec::new();
         let mut cancelled: Option<DlError> = None;
+        let mut deferred: Option<DlError> = None;
         for (i, t, result, source) in rx {
             if let Some(log) = &journal {
                 match &result {
                     Ok(got) => log.record(i, Status::Saved, &got.from, Some(&got.path)),
                     Err(DlError::Failed(m)) => log.record(i, Status::failure(m), &source, None),
                     Err(DlError::Cancelled(_)) => log.record(i, Status::Cancelled, "", None),
+                    Err(DlError::ReviewRequired) => log.record_hold(i, None, true),
+                    Err(DlError::Deferred { retry_after }) => log.record_deferred(i, *retry_after),
                 }
             }
             match result {
@@ -1578,13 +1477,31 @@ impl Downloader {
                             self.log(music_archive_error(&error.to_string()));
                         }
                     }
-                    if self.s.source_log {
+                    if self.s.source_log && !url.is_empty() {
                         super::note_source(&path, &from, &url, &self.asked);
                     }
                     if let Ok(rel) = path.strip_prefix(&dir) {
                         m3u.push((i, rel.to_string_lossy().replace('\\', "/")));
                     }
-                    self.results.push(path.to_string_lossy().into_owned());
+                    let saved = path.to_string_lossy().into_owned();
+                    if published_paths.insert(saved.clone()) { self.results.push(saved); }
+                }
+                Err(DlError::ReviewRequired) => {
+                    if !matches!(deferred, Some(DlError::Deferred { retry_after: None })) {
+                        deferred = Some(DlError::ReviewRequired);
+                    }
+                }
+                Err(e @ DlError::Deferred { retry_after }) => {
+                    if retry_after.is_some() && matches!(deferred, Some(DlError::ReviewRequired)) { continue; }
+                    self.log(e.to_string());
+                    let retry_after = match deferred.take() {
+                        Some(DlError::Deferred { retry_after: previous }) => match (previous, retry_after) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            _ => None,
+                        },
+                        _ => retry_after,
+                    };
+                    deferred = Some(DlError::Deferred { retry_after });
                 }
                 Err(DlError::Cancelled(m)) => cancelled = Some(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) => {
@@ -1608,10 +1525,7 @@ impl Downloader {
         for h in handles {
             let _ = h.join();
         }
-        // Все рабочие потоки закончились — параллельных загрузок в папке больше нет:
-        // подчищаем осиротевшие `.tmp`/`.part` прошлых запусков (свежие не трогаем).
-        sweep_tmp_files(&dir);
-        sweep_tmp_files(&root);
+        // Only clean owned attempt directories. Other jobs can still be active.
         if let Some(c) = cancelled.or_else(|| self.check_cancel().err()) {
             if let Some(log) = &journal { log.cancel(); }
             return Err(c);
@@ -1640,6 +1554,7 @@ impl Downloader {
             let _ = std::fs::write(&p, format!("#EXTM3U\n{}\n", lines.join("\n")));
         }
         super::remove_empty_dirs(&root.join(".parts"));
+        if let Some(e) = deferred { return Err(e); }
         self.finish_music(&list.name, &dir, sub_run, skipped, &not_found, final_format)
     }
 
@@ -1801,10 +1716,98 @@ impl Downloader {
     /// турнира не запускает повторные каталоги текстов/обложек или ffmpeg-теги.
     pub(super) fn acquire_one(&mut self, track: &Track, dir: &Path) -> R<(PathBuf, String)> {
         self.check_cancel()?;
-        let mut ledger = TrackLedger::open_in(&crate::appinfo::data_dir().join("source-ledger"), track);
-        ledger.reset_if_forced(self.opts.force_redownload);
-        let got = self.music_track(track, 1, dir, None, &mut Default::default(), &ledger)?;
+        let policy = self.publication_policy(&self.batch.clone().unwrap_or_default().1);
+        let got = self.execute_music_job(&crate::appinfo::data_dir().join("source-ledger"),
+            dir, track, 1, None, &policy, self.opts.force_redownload, &[])?;
         Ok((got.path, got.from))
+    }
+
+    fn publication_policy(&self, admission: &str) -> String {
+        format!("{admission}\n{:?}", (self.music_preset(), self.audio_format(), self.no_flac_action(),
+            self.allow_variants_on(), self.prefer_uncensored_on(), self.verify_audio_on(),
+            self.fingerprint_on(), self.anti_fake_on(), self.lyrics_on(),
+            self.s.music_replace_dir, self.s.music_no_replace,
+            (self.s.custom_source_priority, &self.s.music_order,
+             self.player_sources.map(|p| (p.telegram, p.soulseek, p.trackers)))))
+    }
+
+    fn execute_music_job(&mut self, profile: &Path, dir: &Path, t: &Track, num: usize,
+                         prefix: Option<&str>, policy: &str, force: bool, hints: &[PathBuf]) -> R<Got> {
+        std::fs::create_dir_all(dir).map_err(io_failure)?;
+        let mut owner = Publication::acquire(profile, dir, t, prefix, policy, || self.check_cancel())?;
+        owner.forced = force;
+        if !force && stable_recording(t) {
+            owner.origin = Some(Publication::origin(profile, dir, t, prefix, policy));
+        }
+        if let Some(path) = owner.resume()? {
+            return Ok(Got { path, from: tr("уже проверено", "already verified").into(), url: String::new() });
+        }
+        if let Some(origin) = &owner.origin {
+            if present(origin) {
+                let (path, state) = Publication::validated(origin, dir).map_err(io_failure)?;
+                self.check_cancel()?;
+                owner.write(&state).map_err(io_failure)?;
+                return Ok(Got { path, from: tr("уже проверено", "already verified").into(), url: String::new() });
+            }
+            for hint in hints {
+                self.check_cancel()?;
+                let Some(parent) = hint.parent() else { continue };
+                if parent == dir { continue; }
+                let proof = Publication::origin(profile, parent, t, None, policy);
+                if !present(&proof) { continue; }
+                let (source, state) = Publication::validated(&proof, parent).map_err(io_failure)?;
+                if source != *hint { continue; }
+                let Commit::Saved {audio, lyrics, selected, forced: false, ..} = state else { return Err(io_failure(conflict())); };
+                owner.selected = selected;
+                let path = copy_track(&source, dir, t, prefix, &owner, &(audio, lyrics), &self.cancel, &mut |_| Ok(()))?;
+                return Ok(Got {path, from: tr("копия уже скачанного", "copy of an existing download").into(),
+                    url: source.to_string_lossy().into_owned()});
+            }
+        }
+        let mut ledger = TrackLedger::open_in(profile, t);
+        ledger.reset_if_forced(force);
+        let mut dead = Default::default();
+        let mut cleanup = TmpFiles::default();
+        let workspace = create_hires_stage_dir(dir, "job").map_err(io_failure)?;
+        cleanup.track_dir(&workspace);
+        for attempt in 0..=30 {
+            self.check_cancel()?;
+            let stage = create_hires_stage_dir(&workspace, "attempt").map_err(io_failure)?;
+            let mut files = TmpFiles::default();
+            files.track_dir(&stage);
+            files.track_dir(&stage.join(REPLACED_DIR));
+            match self.music_track(t, num, &stage, prefix, &mut dead, &ledger) {
+                Err(DlError::Failed(m)) if is_network_error(&m) && attempt < 30 => {
+                    drop(files);
+                    self.log(tr_format!("Связь оборвалась ({}) — повторю этот трек.",
+                        "Connection lost ({}) — retrying this track.", first_line(&m)));
+                    #[cfg(test)]
+                    if self.music_fixture.is_some() { continue; }
+                    self.wait_online()?;
+                    ledger.reload();
+                }
+                result => {
+                    let mut got = result?;
+                    let replaced = got.path.parent() == Some(stage.join(REPLACED_DIR).as_path());
+                    let dest = if replaced { dir.join(REPLACED_DIR) } else { dir.to_owned() };
+                    std::fs::create_dir_all(&dest).map_err(io_failure)?;
+                    files.track(&got.path);
+                    self.check_cancel()?;
+                    // Retain a fingerprint of the chosen source, never its raw URL.
+                    use sha2::{Digest, Sha256};
+                    let mut selected = Sha256::new();
+                    selected.update(got.from.as_bytes());
+                    selected.update([0]);
+                    selected.update(got.url.as_bytes());
+                    owner.selected = selected.finalize().to_vec();
+                    let target = publish_job(&got.path, &dest, &owner, &self.cancel, &mut |_| Ok(()))?;
+                    files.release(&got.path);
+                    got.path = target;
+                    return Ok(got);
+                }
+            }
+        }
+        unreachable!()
     }
 
     fn music_track(
@@ -1818,6 +1821,13 @@ impl Downloader {
     ) -> R<Got> {
         let mut want = t.clone();
         let result = self.music_track_inner(t, &mut want, num, dir, name, dead_hosts, ledger)?;
+        let replacement = dir.join(REPLACED_DIR);
+        if !plain(dir, true) || !(owned_pair(dir, &result.path) || owned_pair(&replacement, &result.path)) {
+            return Err(io_failure(conflict()));
+        }
+        let mut guard = TmpFiles::default();
+        guard.track(&result.path);
+        self.check_cancel()?;
         let _step = super::MusicStep::new(&self.cancel, std::time::Duration::from_secs(40));
         self.p.message = tr(
             "сохраняю теги и обложку / .lrc",
@@ -1828,7 +1838,17 @@ impl Downloader {
         self.p.speed.clear();
         self.p.eta.clear();
         self.emit();
-        self.finalize_music_track(&result.path, &mut want, num, &result.from);
+        #[cfg(test)]
+        if let Some(mock) = &self.music_fixture {
+            (mock.finalize)(&result.path)?;
+        } else { self.finalize_music_track(&result.path, &mut want, num, &result.from)?; }
+        #[cfg(not(test))]
+        self.finalize_music_track(&result.path, &mut want, num, &result.from)?;
+        self.check_cancel()?;
+        if !crate::media::probe(&result.path).has_audio {
+            return fail(tr("проверить файл", "check file"));
+        }
+        guard.release(&result.path);
         Ok(result)
     }
 
@@ -1869,7 +1889,7 @@ impl Downloader {
                 if let Some(evidence) = bench_evidence.as_deref_mut() {
                     evidence.set_failure(telegram_transport_bench_failure(&error));
                 }
-                return Err(DlError::Failed(error.to_string()));
+                return Err(telegram_transport_dl_error(error));
             }
         };
         let settings = self.s.clone();
@@ -1942,7 +1962,7 @@ impl Downloader {
                 if let Some(evidence) = bench_evidence.as_deref_mut() {
                     evidence.set_failure(telegram_transport_bench_failure(&e));
                 }
-                DlError::Failed(e.to_string())
+                telegram_transport_dl_error(e)
             })?;
             let outcome = if settings.telegram_channels_enabled {
                 self.p.message = tr("ищу в каналах telegram…", "searching telegram channels…").into();
@@ -1955,7 +1975,7 @@ impl Downloader {
                     if let Some(evidence) = bench_evidence.as_deref_mut() {
                         evidence.set_failure(telegram_transport_bench_failure(&e));
                     }
-                    DlError::Failed(e.to_string())
+                    telegram_transport_dl_error(e)
                 })?;
                 let peer_backend = GrammersPeerBackend::new(peer_transport, token.clone())
                     .with_deadline(deadline.clone());
@@ -1970,7 +1990,7 @@ impl Downloader {
                     if let Some(evidence) = bench_evidence.as_deref_mut() {
                         evidence.set_failure(telegram_transport_bench_failure(&e));
                     }
-                    DlError::Failed(e.to_string())
+                    telegram_transport_dl_error(e)
                 })?;
                 let search_backend: Arc<dyn search::SearchBackend> =
                     if bench_evidence.is_some() {
@@ -2006,7 +2026,7 @@ impl Downloader {
                 let search_flood_wait = outcome.failures.iter().any(|failure| {
                     matches!(
                         &failure.reason,
-                        SearchError::FloodWait { .. }
+                        SearchError::ReviewRequired | SearchError::FloodWait { .. }
                     )
                 });
                 (outcome, search_flood_wait)
@@ -2038,6 +2058,7 @@ impl Downloader {
                         SearchError::Cancelled => crate::bench::TelegramBenchFailure::Cancelled,
                         SearchError::Timeout | SearchError::ConnectionLost | SearchError::Unavailable
                         | SearchError::Proxy => crate::bench::TelegramBenchFailure::Network,
+                        SearchError::ReviewRequired => crate::bench::TelegramBenchFailure::ReviewRequired,
                         SearchError::FloodWait { seconds } => crate::bench::TelegramBenchFailure::FloodWait {
                             seconds: *seconds,
                         },
@@ -2055,22 +2076,35 @@ impl Downloader {
                     ));
                 }
             }
+            let review = outcome.failures.iter().any(|f| matches!(f.reason, SearchError::ReviewRequired));
+            if let Some(seconds) = outcome.failures.iter().filter_map(|failure| match &failure.reason {
+                SearchError::FloodWait { seconds } => Some(*seconds),
+                _ => None,
+            }).reduce(crate::telegram_dl::error_policy::merge_wait_seconds) {
+                if seconds > 0 && review { return Err(DlError::ReviewRequired); }
+                return Err(telegram_deferred(seconds));
+            }
+            if review { return Err(DlError::ReviewRequired); }
             let mut best: Option<(_, Got, _, crate::bench::TelegramBenchAnalysis)> = None;
             let mut files = TmpFiles::default();
             let mut verified = 0;
             let had_candidates = !outcome.candidates.is_empty();
             let mut channel_transfer_failed = false;
             let headers = if bench_evidence.is_some() {
-                // This optional metadata probe suppresses download errors. Keep the
-                // bench path typed and avoid further requests after FLOOD_WAIT.
+                // Keep the bench path without additional optional requests.
+                transport.check_request(&deadline)
+                    .map_err(telegram_transport_dl_error)?;
                 vec![None; outcome.candidates.len()]
             } else {
+                // The probe reprojects the persisted hold after draining/dropping
+                // leases and carries terminal errors even at the deadline.
                 download::probe_flac_candidates(
                     &transport,
                     &outcome.candidates,
                     deadline.clone(),
                 )
                 .await
+                .map_err(telegram_transport_dl_error)?
             };
             let mut candidates: Vec<_> = outcome
                 .candidates
@@ -2154,10 +2188,14 @@ impl Downloader {
                         if let Some(evidence) = bench_evidence.as_deref_mut() {
                             evidence.set_failure(telegram_download_bench_failure(&error));
                         }
-                        if bench_evidence.is_some()
-                            && matches!(&error, crate::telegram_dl::download::DownloadError::FloodWait { .. })
-                        {
-                            break;
+                        if matches!(&error, crate::telegram_dl::download::DownloadError::ReviewRequired) {
+                            if best.is_some() { break 'sources; }
+                            return Err(DlError::ReviewRequired);
+                        }
+                        if let crate::telegram_dl::download::DownloadError::FloodWait { seconds } = &error {
+                            // Preserve an already verified local candidate; no further RPC.
+                            if best.is_some() { break 'sources; }
+                            return Err(telegram_deferred(*seconds));
                         }
                         let reason = telegram_download_error(&error);
                         self.log(tr_format!(
@@ -2306,7 +2344,7 @@ impl Downloader {
                     if let Some(evidence) = bench_evidence.as_deref_mut() {
                         evidence.set_failure(telegram_transport_bench_failure(&e));
                     }
-                    DlError::Failed(e.to_string())
+                    telegram_transport_dl_error(e)
                 })?;
                 let backend = GrammersBotBackend::new_with_deadline(
                     TelegramTransport::open(
@@ -2320,7 +2358,7 @@ impl Downloader {
                         if let Some(evidence) = bench_evidence.as_deref_mut() {
                             evidence.set_failure(telegram_transport_bench_failure(&e));
                         }
-                        DlError::Failed(e.to_string())
+                        telegram_transport_dl_error(e)
                     })?,
                     token.clone(),
                     deadline.clone(),
@@ -2359,6 +2397,10 @@ impl Downloader {
                             }
                             if let Some(evidence) = bench_evidence.as_deref_mut() {
                                 evidence.set_failure(telegram_download_bench_failure(&error));
+                            }
+                            if matches!(&error, download::DownloadError::ReviewRequired) { return DlError::ReviewRequired; }
+                            if let download::DownloadError::FloodWait { seconds } = &error {
+                                return telegram_deferred(*seconds);
                             }
                             let reason = telegram_download_error(&error);
                             DlError::Failed(tr_format!(
@@ -2453,6 +2495,10 @@ impl Downloader {
                         if let Some(evidence) = bench_evidence.as_deref_mut() {
                             evidence.set_failure(telegram_bot_bench_failure(&error));
                         }
+                        if matches!(&error, bot::BotError::ReviewRequired) { return Err(DlError::ReviewRequired); }
+                        if let bot::BotError::FloodWait { seconds } = &error {
+                            return Err(telegram_deferred(*seconds));
+                        }
                         return fail(format!("«{track}» — {source}: {error}"));
                     }
                     BotTrackOutcome::Unconfirmed(reason) => {
@@ -2500,6 +2546,19 @@ impl Downloader {
         });
         token.cancel();
         let _ = watcher.join();
+        // The durable gate may have recorded a possible-send hold while an
+        // actual Telegram operation was cancelled. A shared, attempt-local
+        // marker carries that hold to the queue's system-pause path without
+        // replacing the caller's Cancelled error or blocking unrelated jobs.
+        use crate::telegram_dl::Hold;
+        let observed = match &result {
+            Err(DlError::ReviewRequired) => Hold::NeedsReview,
+            Err(DlError::Deferred { retry_after }) => Hold::after(*retry_after),
+            _ => Hold::Clear,
+        };
+        if self.cancel.is_cancelled() || observed != Hold::Clear {
+            self.cancel.remember_telegram_hold(observed.merge(crate::telegram_dl::profile_hold(&data_dir)));
+        }
         if let Some(evidence) = bench_evidence.as_deref_mut() {
             if self.cancel.is_cancelled() {
                 evidence.set_failure(crate::bench::TelegramBenchFailure::Cancelled);
@@ -2548,6 +2607,11 @@ impl Downloader {
         // Каскад начинается заново у каждого трека (обрыв связи повторяет этот же трек —
         // попытки прошлого захода не должны прилипать к нему).
         self.p.cascade.clear();
+        #[cfg(test)]
+        if self.music_fixture.is_some() {
+            let mut bc = BandcampRoute::new(None, Default::default());
+            return self.run_hires_tournament(t, want, num, dir, name, dead_hosts, ledger, &mut bc);
+        }
         // Маршрут Bandcamp на этот трек: кука входа и общий индекс коллекции
         // (грузится только когда он реально нужен).
         let mut bc = self.bandcamp_route();
@@ -2641,6 +2705,7 @@ impl Downloader {
                                 });
                             }
                         }
+                        Some(Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired))) => return Err(e),
                         Some(Err(DlError::Cancelled(m))) => return Err(DlError::Cancelled(m)),
                         // Обрыв связи — не повод искать замену: вернёмся к этому же треку, когда сеть появится.
                         Some(Err(DlError::Failed(m))) if is_network_error(&m) => return fail(m),
@@ -2653,6 +2718,7 @@ impl Downloader {
                         }
                     }
                 }
+                Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                 Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                 Err(DlError::Failed(m)) if is_network_error(&m) => return fail(m),
                 Err(DlError::Failed(m)) => {
@@ -2723,6 +2789,7 @@ impl Downloader {
                             ),
                         );
                     }
+                    Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => {
                         // Мёртвый узел (bandcamp/CDN) — не оффлайн: если интернет жив, это
@@ -2821,6 +2888,7 @@ impl Downloader {
                             ),
                         );
                     }
+                    Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => {
                         // Мёртвый узел CDN (strm-*.strm.yandex.net) — не оффлайн: если интернет
@@ -2866,6 +2934,7 @@ impl Downloader {
                             ),
                         );
                     }
+                    Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => {
                         if !self.net_source_down("khinsider", "KHInsider", &m) {
@@ -2898,6 +2967,7 @@ impl Downloader {
                         ));
                         self.cascade("ia", "failed", tr("flac пережат из lossy (спектр)", "fake lossless upscaled from lossy (spectrum check)"));
                     }
+                    Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => {
                         if !self.net_source_down("ia", "Internet Archive", &m) {
@@ -3013,6 +3083,7 @@ impl Downloader {
                 }
                 match self.run_cascade(t, want, num, dir, name, &order, true, &mut sample, dead_hosts, ledger, &mut bc) {
                     Ok(g) => Ok(g),
+                    Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => Err(e),
                     Err(DlError::Cancelled(m)) => Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) => match self.no_flac_action() {
                         NoFlacAction::Skip => {
@@ -3395,6 +3466,7 @@ impl Downloader {
                                 }
                             }
                         }
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) if is_network_error(&m) => {
                             if !self.net_source_down(kind, label, &m) {
@@ -3434,6 +3506,7 @@ impl Downloader {
                                 last_err = reason;
                             }
                         },
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
                             // Причина в журнал: молчаливый переход к следующему источнику
@@ -3488,6 +3561,7 @@ impl Downloader {
                                 }
                             }
                         }
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
                             self.log(format!("{label}: {}", first_line(&m)));
@@ -3511,6 +3585,7 @@ impl Downloader {
                             );
                             break 'search Ok(g);
                         }
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
                             self.log(format!("{label}: {}", first_line(&m)));
@@ -3534,6 +3609,7 @@ impl Downloader {
                             );
                             break 'search Ok(g);
                         }
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
                             self.log(format!("{label}: {}", first_line(&m)));
@@ -3581,6 +3657,7 @@ impl Downloader {
                                 }
                             }
                         }
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
                             self.log(format!("{label}: {}", first_line(&m)));
@@ -3628,6 +3705,7 @@ impl Downloader {
                                 }
                             }
                         }
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
                             self.log(format!("{label}: {}", first_line(&m)));
@@ -3658,6 +3736,7 @@ impl Downloader {
                                 last_err = reason;
                             }
                         },
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
                             self.log(format!("{label}: {}", first_line(&m)));
@@ -3688,6 +3767,7 @@ impl Downloader {
                                 last_err = reason;
                             }
                         },
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m))
                             if m.contains(crate::bandcamp_dl::paid_skip_reason()) =>
@@ -3720,6 +3800,10 @@ impl Downloader {
                         want, num, dir, name, ledger, &mut sample, false, None,
                     ) {
                         Ok(g) => break 'search Ok(g),
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => {
+                            self.cascade(kind, "deferred", e.to_string());
+                            break 'search Err(e);
+                        }
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) => {
                             self.cascade(kind, "failed", first_line(&m));
@@ -3758,6 +3842,7 @@ impl Downloader {
                 });
                 let cands = match search {
                     Ok(search) => search.candidates,
+                    Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                     Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) if is_network_error(&m) => {
                         if !self.net_source_down(kind, label, &m) {
@@ -3842,6 +3927,7 @@ impl Downloader {
                     };
                     let info = match self.music_info(&url) {
                         Ok(i) => i,
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) if is_network_error(&m) => {
                             if matches!(kind, "youtube" | "ytmusic") {
@@ -4060,6 +4146,7 @@ impl Downloader {
                                 url: page,
                             });
                         }
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) if is_network_error(&m) => {
                             if !self.net_source_down(kind, label, &m) {
@@ -4142,6 +4229,7 @@ impl Downloader {
                                         ),
                                     );
                                 }
+                                Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                                 Err(DlError::Cancelled(m)) => {
                                     break 'search Err(DlError::Cancelled(m))
                                 }
@@ -4159,6 +4247,7 @@ impl Downloader {
                                 }
                             }
                         }
+                        Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => break 'search Err(e),
                         Err(DlError::Cancelled(m)) => break 'search Err(DlError::Cancelled(m)),
                         Err(DlError::Failed(m)) if is_network_error(&m) => {
                             if !self.net_source_down("bandcamp", "Bandcamp", &m) {
@@ -4722,6 +4811,7 @@ impl Downloader {
                         return Ok(g);
                     }
                     Ok(_) => last = spectrum_rejected().into(),
+                    Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(m)) => last = m,
                 }
@@ -5364,6 +5454,7 @@ impl Downloader {
                             return Ok(g);
                         }
                     }
+                    Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
                     Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
                     Err(DlError::Failed(_)) => {}
                 }
@@ -6277,10 +6368,10 @@ impl Downloader {
 
     /// Общая постобработка только принятого победителя: заполнение недостающей
     /// метаинформации, обложка, теги и текст. Все этапы best-effort.
-    fn finalize_music_track(&mut self, path: &Path, want: &mut Track, _num: usize, from: &str) {
-        if self.check_cancel().is_err() || !path.is_file() {
-            return;
-        }
+    fn finalize_music_track(&mut self, path: &Path, want: &mut Track, _num: usize, from: &str) -> R<()> {
+        self.check_cancel()?;
+        if !plain(path, false) { return Err(io_failure(conflict())); }
+        let mut tagged = false;
         let mut cover_path = None;
         {
             let _metadata_step =
@@ -6361,7 +6452,8 @@ impl Downloader {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if crate::media::supports_tag_finalize(&ext) {
+        let needs_tags = crate::media::supports_tag_finalize(&ext);
+        if needs_tags {
             let cover = cover_path.as_deref().filter(|p| p.is_file());
             let tmp = path.with_extension(format!("vgdtag-{}.{}", rand_u64(), ext));
             let run_tag = |cover: Option<&Path>, tmp: &Path| {
@@ -6391,7 +6483,7 @@ impl Downloader {
                                 "{from}: теги вписаны, но файл не заменить ({e}).",
                                 "{from}: tags written, but couldn't replace the file ({e})."
                             ));
-                        }
+                        } else { tagged = true; }
                     }
                     _ if cover.is_some() && !self.cancel.is_cancelled() => {
                         let _ = std::fs::remove_file(&tmp);
@@ -6403,7 +6495,7 @@ impl Downloader {
                             {
                                 if std::fs::rename(&tmp, path).is_err() {
                                     let _ = std::fs::remove_file(&tmp);
-                                }
+                                } else { tagged = true; }
                             } else {
                                 let _ = std::fs::remove_file(&tmp);
                             }
@@ -6422,9 +6514,14 @@ impl Downloader {
             }
         }
 
+        if let Some(cover) = cover_path { let _ = std::fs::remove_file(cover); }
+        self.check_cancel()?;
+        if needs_tags && !tagged {
+            return fail(tr("Не удалось сохранить теги", "Could not save tags"));
+        }
         if let Some((synced, plain)) = lyrics {
             if let Some(lrc) = synced.filter(|l| !l.trim().is_empty()) {
-                let _ = std::fs::write(path.with_extension("lrc"), &lrc);
+                crate::settings::atomic_profile_write(&path.with_extension("lrc"), lrc.as_bytes()).map_err(io_failure)?;
                 self.log(tr_format!(
                     "{from}: текст песни найден (.lrc рядом).",
                     "{from}: lyrics found (.lrc saved alongside track)."
@@ -6439,9 +6536,7 @@ impl Downloader {
                 let _ = plain;
             }
         }
-        if let Some(cover) = cover_path {
-            let _ = std::fs::remove_file(cover);
-        }
+        self.check_cancel()
     }
 
     /// Поиск: (ссылка, название) лучших совпадений.
@@ -7083,32 +7178,49 @@ impl Downloader {
         if region == music::TrackRegion::Global {
             prioritize_global_lossless_sources(&mut order);
         }
-        // После региональной перестановки: подтверждённый коллекцией купленный
-        // трек/альбом поднимает bandcamp на 0, остальной порядок турнира цел.
-        self.bandcamp_load(bc);
-        {
-            let active = self.bandcamp_active();
-            let mut fetch = |url: &str, timeout: u64| {
-                crate::bandcamp_dl::fetch_tralbum_fast(url, active, timeout, &|m| self.log(m))
-            };
-            bc.promote(
-                &mut order,
-                MusicPreset::HiRes,
-                self.s.custom_source_priority,
-                true,
-                want,
-                &mut fetch,
-            );
+        #[cfg(test)]
+        let fixture = self.music_fixture.clone();
+        #[cfg(test)]
+        let use_catalog = fixture.is_none();
+        #[cfg(not(test))]
+        let use_catalog = true;
+        if use_catalog {
+            // После региональной перестановки: подтверждённый коллекцией купленный
+            // трек/альбом поднимает bandcamp на 0, остальной порядок турнира цел.
+            self.bandcamp_load(bc);
+            {
+                let active = self.bandcamp_active();
+                let mut fetch = |url: &str, timeout: u64| {
+                    crate::bandcamp_dl::fetch_tralbum_fast(url, active, timeout, &|m| self.log(m))
+                };
+                bc.promote(
+                    &mut order,
+                    MusicPreset::HiRes,
+                    self.s.custom_source_priority,
+                    true,
+                    want,
+                    &mut fetch,
+                );
+            }
+            if region != music::TrackRegion::Global {
+                move_after(&mut order, "hires", "telegram");
+            }
         }
-        if region != music::TrackRegion::Global {
-            move_after(&mut order, "hires", "telegram");
+        #[cfg(test)]
+        if let Some(mock) = &fixture {
+            (mock.start)()?;
+            order = vec!["mock-a", "mock-b", "mock-c", "mock-d", "mock-e", "mock-f"];
         }
         let winner = self.rank_hires_sources(want, dir, order, ledger, |dl, kind, stage| {
+            #[cfg(test)]
+            if let Some(mock) = &fixture { return (mock.fetch)(kind, stage); }
             dl.try_hires_source(kind, want, num, stage, name, &mut sample, dead_hosts, ledger, bc)
         })?;
         if let Some(got) = winner {
             return Ok(got);
         }
+        #[cfg(test)]
+        if let Some(mock) = &fixture { return (mock.fallback)(dir); }
         let order = lossy_order_for(&self.s, region);
         self.run_cascade(t, want, num, dir, name, &order, false, &mut sample, dead_hosts, ledger, bc)
     }
@@ -7171,8 +7283,12 @@ impl Downloader {
                 }
             };
             tmps.track_dir(&stage_dir);
-            match fetch(self, kind, &stage_dir) {
+            let fetched = fetch(self, kind, &stage_dir);
+            if fetched.is_err() && std::fs::remove_dir(&stage_dir).is_ok() { tmps.dirs.pop(); }
+            match fetched {
                 Ok((g, q)) => {
+                    if !owned_pair(&stage_dir, &g.path) { return Err(io_failure(conflict())); }
+                    tmps.track(&g.path);
                     self.check_cancel()?;
                     let label = if kind == "telegram" { &g.from } else { label };
                     let rank = crate::media::hires_rank(&q);
@@ -7190,10 +7306,13 @@ impl Downloader {
                             tr_format!("качество ниже: {text}", "lower quality: {text}"),
                         );
                         drop_candidate(&g);
+                        tmps.release(&g.path);
+                        if std::fs::remove_dir(&stage_dir).is_ok() { tmps.dirs.pop(); }
                         continue;
                     }
                     if let Some((_, old, _)) = best.take() {
                         drop_candidate(&old);
+                        tmps.release(&old.path);
                     }
                     self.log(tr_format!(
                         "«{}»: {label} — {text} (ранг {rank}) — лучший кандидат пока.",
@@ -7207,9 +7326,15 @@ impl Downloader {
                     );
                     best = Some((rank, g, text));
                 }
+                Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => {
+                    self.cascade(kind, "deferred", e.to_string());
+                    if best.is_some() { break; }
+                    return Err(e);
+                }
                 Err(DlError::Cancelled(m)) => {
                     if let Some((_, old, _)) = best.take() {
                         drop_candidate(&old);
+                        tmps.release(&old.path);
                     }
                     return Err(DlError::Cancelled(m));
                 }
@@ -7217,6 +7342,7 @@ impl Downloader {
                     if is_network_error(&m) && !self.net_source_down(kind, label, &m) {
                         if let Some((_, old, _)) = best.take() {
                             drop_candidate(&old);
+                            tmps.release(&old.path);
                         }
                         return fail(m);
                     }
@@ -7233,6 +7359,7 @@ impl Downloader {
             Some((_, mut g, text)) => {
                 match promote_hires_winner(&g.path, dir) {
                     Ok((path, sidecar_warning)) => {
+                        tmps.release(&g.path);
                         g.path = path;
                         if let Some(warning) = sidecar_warning {
                             self.log(warning);
@@ -7451,9 +7578,26 @@ fn classify_tournament_audio(result: Result<bool, String>) -> TournamentAudioVer
     }
 }
 
+#[cfg(feature = "p2p")]
+fn telegram_deferred(seconds: u32) -> DlError {
+    DlError::Deferred { retry_after: (seconds > 0).then_some(seconds) }
+}
+
+#[cfg(feature = "p2p")]
+fn telegram_transport_dl_error(error: crate::telegram_dl::transport::TelegramTransportError) -> DlError {
+    use crate::telegram_dl::transport::TelegramTransportError;
+    match error {
+        TelegramTransportError::Cancelled => DlError::Cancelled(String::new()),
+        TelegramTransportError::ReviewRequired => DlError::ReviewRequired,
+        TelegramTransportError::FloodWait { seconds } => telegram_deferred(seconds),
+        other => DlError::Failed(other.to_string()),
+    }
+}
+
 fn bench_dl_string(e: DlError) -> String {
     match e {
         DlError::Failed(m) | DlError::Cancelled(m) => m,
+        e @ (DlError::Deferred { .. } | DlError::ReviewRequired) => e.to_string(),
     }
 }
 
@@ -7827,7 +7971,7 @@ impl crate::telegram_dl::search::SearchBackend for BenchSearchBackend {
             };
             if matches!(
                 &result,
-                Err(crate::telegram_dl::search::SearchError::FloodWait { .. })
+                Err(crate::telegram_dl::search::SearchError::ReviewRequired | crate::telegram_dl::search::SearchError::FloodWait { .. })
             ) {
                 self.flood_wait_seen
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -7872,6 +8016,8 @@ fn telegram_search_error(error: &crate::telegram_dl::search::SearchError) -> Str
         Cancelled => tr("поиск отменён", "search cancelled").into(),
         Timeout => tr("истекло время ожидания", "request timed out").into(),
         ConnectionLost => tr("соединение оборвалось", "connection lost").into(),
+        ReviewRequired => DlError::ReviewRequired.to_string(),
+        FloodWait { seconds: 0 } => DlError::Deferred { retry_after: None }.to_string(),
         FloodWait { seconds } => tr_format!("FLOOD_WAIT: {seconds} с", "FLOOD_WAIT: {seconds}s"),
         Rpc { code, name } => format!("{name} ({code})"),
         Session => tr("ошибка сессии", "session error").into(),
@@ -7887,6 +8033,8 @@ fn telegram_download_error(error: &crate::telegram_dl::download::DownloadError) 
         Cancelled => tr("скачивание отменено", "download cancelled").into(),
         Timeout => tr("истекло время ожидания", "request timed out").into(),
         ConnectionLost => tr("соединение оборвалось", "connection lost").into(),
+        ReviewRequired => DlError::ReviewRequired.to_string(),
+        FloodWait { seconds: 0 } => DlError::Deferred { retry_after: None }.to_string(),
         FloodWait { seconds } => tr_format!("FLOOD_WAIT: {seconds} с", "FLOOD_WAIT: {seconds}s"),
         Transport => tr("ошибка передачи", "transport error").into(),
         Rpc(_) => tr("ошибка запроса файла telegram", "telegram file request failed").into(),
@@ -7903,6 +8051,7 @@ fn telegram_download_bench_failure(
     use crate::telegram_dl::download::DownloadError::*;
     match error {
         Cancelled => crate::bench::TelegramBenchFailure::Cancelled,
+        ReviewRequired => crate::bench::TelegramBenchFailure::ReviewRequired,
         FloodWait { seconds } => crate::bench::TelegramBenchFailure::FloodWait {
             seconds: *seconds,
         },
@@ -7918,6 +8067,7 @@ fn telegram_transport_bench_failure(
     use crate::telegram_dl::transport::TelegramTransportError::*;
     match error {
         Cancelled => crate::bench::TelegramBenchFailure::Cancelled,
+        ReviewRequired => crate::bench::TelegramBenchFailure::ReviewRequired,
         FloodWait { seconds } => crate::bench::TelegramBenchFailure::FloodWait {
             seconds: *seconds,
         },
@@ -7935,6 +8085,7 @@ fn telegram_bot_bench_failure(
     use crate::telegram_dl::bot::BotError::*;
     match error {
         Cancelled => crate::bench::TelegramBenchFailure::Cancelled,
+        ReviewRequired => crate::bench::TelegramBenchFailure::ReviewRequired,
         FloodWait { seconds } => crate::bench::TelegramBenchFailure::FloodWait {
             seconds: *seconds,
         },
@@ -8009,65 +8160,282 @@ fn hires_quality(path: &Path) -> Option<crate::media::AudioQuality> {
     })
 }
 
-fn promote_hires_winner(
-    source: &Path,
-    output_dir: &Path,
-) -> Result<(PathBuf, Option<String>), String> {
-    let name = source.file_name().ok_or_else(|| "winner has no filename".to_string())?;
-    let target = output_dir.join(name);
-    std::fs::rename(source, &target).map_err(|e| e.to_string())?;
-    let from_lrc = source.with_extension("lrc");
-    let to_lrc = target.with_extension("lrc");
-    let warning = if from_lrc.is_file() {
-        std::fs::rename(&from_lrc, &to_lrc)
-            .err()
-            .map(|e| tr_format!(
-                "победитель сохранён, но текст песни не перемещён: {e}",
-                "winner was saved, but lyrics could not be moved: {e}"
-            ))
+fn io_failure(e: std::io::Error) -> DlError {
+    DlError::Failed(e.to_string())
+}
+
+fn stable_recording(t: &Track) -> bool {
+    source_ledger::recording_key(t).is_some() || t.source.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn row_policy(policy: &str, t: &Track, i: usize) -> String {
+    if stable_recording(t) {
+        policy.to_owned()
     } else {
-        None
-    };
-    Ok((target, warning))
+        format!("{policy}/row/{i}")
+    }
 }
 
-// FAT/exFAT and some network shares cannot create hard links. Reserve the
-// destination exclusively there too. Never truncate an existing download.
-fn link_or_copy_new(src: &Path, dst: &Path) -> std::io::Result<()> {
-    match std::fs::hard_link(src, dst) {
-        Ok(()) => return Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
-        Err(_) => {}
+fn track_directory(layout: MusicFolderLayout, root: &Path, dir: &Path, by_album: bool, t: &Track) -> PathBuf {
+    match layout {
+        MusicFolderLayout::ArtistAlbum => root.join(safe_name(&artist1_of(t), 80)).join(safe_name(&t.album, 100)),
+        _ if by_album => dir.join(safe_name(&t.album, 100)),
+        _ => dir.to_owned(),
     }
-    let mut input = std::fs::File::open(src)?;
-    let mut output = std::fs::File::create_new(dst)?;
-    let result = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
-    if result.is_err() {
-        drop(output);
-        let _ = std::fs::remove_file(dst);
-    }
-    result
 }
 
-// Publish without replacing a file, even when two workers picked the same stem.
-fn publish_batch_file(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
-    let dst = dir.join(src.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
-    let mut target = dst.clone();
-    for index in 2.. {
-        match link_or_copy_new(src, &target) {
-            Ok(()) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                target = dst.with_file_name(format!("{} ({index}).{}", dst.file_stem().unwrap().to_string_lossy(), dst.extension().unwrap_or_default().to_string_lossy()));
-            }
-            Err(e) => return Err(e),
+fn conflict() -> std::io::Error {
+    std::io::Error::other(tr("Файл или текст изменён либо сохранение прервано. Проверьте папку.",
+                             "File or lyrics changed, or saving was interrupted. Check the folder."))
+}
+
+fn plain(path: &Path, directory: bool) -> bool {
+    let Ok(meta) = path.symlink_metadata() else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return false; }
+    }
+    if directory { meta.is_dir() } else { meta.is_file() }
+}
+
+fn present(path: &Path) -> bool {
+    !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn owned_pair(dir: &Path, path: &Path) -> bool {
+    let lyrics = path.with_extension("lrc");
+    path.parent() == Some(dir) && plain(dir, true) && plain(path, false)
+        && (!present(&lyrics) || plain(&lyrics, false))
+        && dir.canonicalize().is_ok_and(|base| path.canonicalize().is_ok_and(|p| p.parent() == Some(&base)))
+}
+
+// File contents (including encoding and tags) identify the actual selected output.
+// Pending is a barrier only. It never certifies ownership, even for equal bytes.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Commit {
+    Pending,
+    Saved {
+        name: String, replaced: bool, audio: Vec<u8>, lyrics: Option<Vec<u8>>,
+        #[serde(default)]
+        selected: Vec<u8>,
+        #[serde(default)]
+        forced: bool,
+    },
+}
+
+struct Publication {
+    _lease: crate::queue::batch::ScopeLock,
+    receipt: PathBuf,
+    origin: Option<PathBuf>,
+    selected: Vec<u8>,
+    forced: bool,
+    barrier: PathBuf,
+    dir: PathBuf,
+}
+
+impl Publication {
+    fn key(dir: &Path, t: &Track, prefix: Option<&str>, policy: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let identity = format!("{:?}", (
+            dir.canonicalize().unwrap_or_else(|_| dir.to_owned()), prefix, policy,
+            &t.key, &t.artist, &t.title, &t.album, &t.isrc, t.duration, t.year, t.track_number,
+        ));
+        let mut h = Sha256::new();
+        h.update(identity.as_bytes());
+        if let Some(src) = &t.source { h.update(src.as_bytes()); }
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    // Independent of the volatile admission token. After host restart an
+    // interrupted publication must not be trusted by title-only legacy checks.
+    fn barrier(profile: &Path, dir: &Path, t: &Track, prefix: Option<&str>, policy: &str) -> PathBuf {
+        let stable = policy.split_once('\n').map_or(policy, |(_, flags)| flags);
+        let key = Self::key(dir, t, prefix, stable);
+        profile.join(format!("pending-v2-{key}"))
+    }
+
+    fn origin(profile: &Path, dir: &Path, t: &Track, prefix: Option<&str>, policy: &str) -> PathBuf {
+        let flags = policy.split_once('\n').map_or(policy, |(_, flags)| flags);
+        let id = Self::key(dir, t, prefix, flags);
+        profile.join(format!("verified-v3-{id}.json"))
+    }
+
+    fn receipt(profile: &Path, key: &str) -> PathBuf {
+        profile.join(format!("job-v2-{key}.json"))
+    }
+
+    fn acquire(profile: &Path, dir: &Path, t: &Track, prefix: Option<&str>, policy: &str,
+               cancel: impl FnMut() -> R<()>) -> R<Self> {
+        let key = Self::key(dir, t, prefix, policy);
+        let lock_key = if stable_recording(t) && policy.contains('\n') {
+            format!("job:{}", Self::origin(profile, dir, t, prefix, policy).display())
+        } else { key.clone() };
+        let lease = crate::queue::batch::ScopeLock::acquire_in(profile, &lock_key, cancel)?;
+        Ok(Self {
+            _lease: lease, receipt: Self::receipt(profile, &key), dir: dir.to_owned(), origin: None, selected: Vec::new(), forced: false,
+            barrier: Self::barrier(profile, dir, t, prefix, policy),
+        })
+    }
+
+    fn write(&self, state: &Commit) -> std::io::Result<()> {
+        crate::settings::atomic_profile_write(&self.receipt, &serde_json::to_vec(state)?)
+    }
+
+    fn resume(&self) -> R<Option<PathBuf>> {
+        self.read_commit().map_err(io_failure)
+    }
+
+    fn read_commit(&self) -> std::io::Result<Option<PathBuf>> {
+        if !present(&self.receipt) {
+            return if present(&self.barrier) { Err(conflict()) } else { Ok(None) };
         }
+        Self::validated(&self.receipt, &self.dir).map(|(p, _)| Some(p))
     }
-    let _ = std::fs::remove_file(src);
-    let lyrics = src.with_extension("lrc");
-    if lyrics.is_file() && link_or_copy_new(&lyrics, &target.with_extension("lrc")).is_ok() {
-        let _ = std::fs::remove_file(lyrics);
+
+    fn validated(proof: &Path, root: &Path) -> std::io::Result<(PathBuf, Commit)> {
+        if !plain(proof, false) { return Err(conflict()); }
+        let state: Commit = serde_json::from_slice(&std::fs::read(proof)?).map_err(|_| conflict())?;
+        let Commit::Saved { name, replaced, audio, lyrics, .. } = &state else { return Err(conflict()); };
+        if Path::new(name).file_name() != Some(name.as_ref()) || name.contains(':') { return Err(conflict()); }
+        let dir = if *replaced { root.join(REPLACED_DIR) } else { root.to_owned() };
+        let path = dir.join(name);
+        if !owned_pair(&dir, &path) || pair_hash(&path)? != (audio.clone(), lyrics.clone()) { return Err(conflict()); }
+        Ok((path, state))
     }
-    Ok(target)
+}
+
+fn pair_hash(path: &Path) -> std::io::Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let digest = |p: &Path| crate::queue::batch::digest(p).ok_or_else(conflict);
+    let lrc = path.with_extension("lrc");
+    Ok((digest(path)?, present(&lrc).then(|| digest(&lrc)).transpose()?))
+}
+
+// Same volume as the job workspace. Never copy into a visible partial file.
+fn install_new(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" { fn MoveFileW(src: *const u16, dst: *const u16) -> i32; }
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let (a, b) = (wide(src), wide(dst));
+        // SAFETY: both UTF-16 buffers live through the synchronous call. No replace flag.
+        if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 { return Err(std::io::Error::last_os_error()); }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::hard_link(src, dst)?;
+        std::fs::remove_file(src)?;
+    }
+    Ok(())
+}
+
+fn occupied(path: &Path) -> bool {
+    present(path) || ["lrc","flac","mp3","ogg","m4a","opus","wav","aac","webm","aif","aiff","ape","wv","alac","mp4"]
+        .iter().any(|e| present(&path.with_extension(e)))
+}
+
+fn publish_job(src: &Path, dir: &Path, job: &Publication, cancel: &super::CancelHandle,
+               cut: &mut dyn FnMut(u8) -> std::io::Result<()>) -> R<PathBuf> {
+    publish_transaction(src, dir, Some(job), cancel, cut).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::Interrupted && cancel.is_cancelled() {
+            DlError::Cancelled(String::new())
+        } else { io_failure(err) }
+    })
+}
+
+fn publish_once(src: &Path, dir: &Path, owner: Option<&Publication>) -> std::io::Result<PathBuf> {
+    let mut noop = |_| Ok(());
+    publish_checked(src, dir, owner, &mut noop)
+}
+
+fn publish_checked(src: &Path, dir: &Path, owner: Option<&Publication>,
+                   cut: &mut dyn FnMut(u8) -> std::io::Result<()>) -> std::io::Result<PathBuf> {
+    publish_transaction(src, dir, owner, &super::CancelHandle::default(), cut)
+}
+
+fn publish_transaction(src: &Path, dir: &Path, owner: Option<&Publication>, cancel: &super::CancelHandle,
+                       cut: &mut dyn FnMut(u8) -> std::io::Result<()>) -> std::io::Result<PathBuf> {
+    let check = || if cancel.is_cancelled() { Err(std::io::Error::from(std::io::ErrorKind::Interrupted)) } else { Ok(()) };
+    check()?;
+    let parent = src.parent().ok_or_else(conflict)?;
+    if parent == dir || !owned_pair(parent, src) || !plain(dir, true) { return Err(conflict()); }
+    let _directory = if let Some(job) = owner {
+        if dir != job.dir && dir != job.dir.join(REPLACED_DIR) { return Err(conflict()); }
+        if let Some(path) = job.read_commit()? {
+            if pair_hash(&path)? != pair_hash(src)? { return Err(conflict()); }
+            return Ok(path);
+        }
+        let scope = format!("publish:{:?}", dir.canonicalize()?);
+        let lease = crate::queue::batch::ScopeLock::acquire_in(job.receipt.parent().unwrap(), &scope, || {
+            if cancel.is_cancelled() { Err(DlError::Cancelled(String::new())) } else { Ok(()) }
+        }).map_err(|e| match e {
+            DlError::Cancelled(_) => std::io::Error::from(std::io::ErrorKind::Interrupted),
+            other => std::io::Error::other(other.to_string()),
+        })?;
+        check()?;
+        Some(lease)
+    } else { None };
+    let base = dir.join(src.file_name().ok_or_else(conflict)?);
+    let mut path = base.clone();
+    for index in 2.. {
+        check()?;
+        if !occupied(&path) { break; }
+        path = base.with_file_name(format!("{} ({index}).{}", base.file_stem().unwrap().to_string_lossy(),
+            base.extension().unwrap_or_default().to_string_lossy()));
+    }
+    #[allow(unused_mut)]
+    let mut hash = |p: &Path| {
+        let value = crate::queue::batch::digest_checked(p, || {
+            #[cfg(test)]
+            if cut(5).is_err() { return false; }
+            !cancel.is_cancelled()
+        });
+        check()?;
+        value.ok_or_else(conflict)
+    };
+    let audio = hash(src)?;
+    let lrc = src.with_extension("lrc");
+    let lyrics = present(&lrc).then(|| hash(&lrc)).transpose()?;
+    cut(0)?;
+    check()?;
+    // Commit point. Finish the pair or retain the barrier, even on cancellation.
+    if let Some(job) = owner {
+        let barrier = std::fs::File::create_new(&job.barrier)?;
+        barrier.sync_all()?;
+        job.write(&Commit::Pending)?;
+    }
+    cut(1)?;
+    if lyrics.is_some() {
+        install_new(&src.with_extension("lrc"), &path.with_extension("lrc"))?;
+    }
+    cut(2)?;
+    install_new(src, &path)?;
+    cut(3)?;
+    if let Some(job) = owner {
+        if !owned_pair(dir, &path) || pair_hash(&path)? != (audio.clone(), lyrics.clone()) { return Err(conflict()); }
+        let saved = Commit::Saved {
+            name: path.file_name().and_then(|n| n.to_str()).ok_or_else(conflict)?.to_owned(),
+            replaced: dir != job.dir, audio, lyrics, selected: job.selected.clone(), forced: job.forced,
+        };
+        if let Some(origin) = &job.origin {
+            crate::settings::atomic_profile_write(origin, &serde_json::to_vec(&saved)?)?;
+        }
+        job.write(&saved)?;
+        std::fs::remove_file(&job.barrier)?;
+    }
+    cut(4)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+fn publish_batch_file(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    publish_once(src, dir, None)
+}
+
+fn promote_hires_winner(source: &Path, output_dir: &Path) -> Result<(PathBuf, Option<String>), String> {
+    publish_once(source, output_dir, None).map(|p| (p, None)).map_err(|e| e.to_string())
 }
 
 fn create_hires_stage_dir(output_dir: &Path, source: &str) -> std::io::Result<PathBuf> {
@@ -8608,6 +8976,15 @@ mod tests {
     }
 
     #[cfg(feature = "p2p")]
+    #[test]
+    fn telegram_review_chain() {
+        use crate::telegram_dl::transport::TelegramTransportError as T;
+        assert!(matches!(telegram_transport_dl_error(T::ReviewRequired), DlError::ReviewRequired));
+        assert!(matches!(telegram_transport_dl_error(T::FloodWait { seconds: 0 }), DlError::Deferred { retry_after: None }));
+        assert!(matches!(telegram_transport_dl_error(T::FloodWait { seconds: 8 }), DlError::Deferred { retry_after: Some(8) }));
+        assert!(matches!(telegram_transport_dl_error(T::Cancelled), DlError::Cancelled(_)));
+    }
+
     #[test]
     fn telegram_journal_distinguishes_sources_and_flood_wait() {
         assert_eq!(telegram_source_label("bot"), "Telegram (DeezLoad)");
@@ -9455,6 +9832,772 @@ mod tests {
         assert_eq!(recent["different"].rows()[0].status, Status::Denied);
     }
 
+    fn publication_fixture(root: &Path, album: &str, source: &str, size: usize, queued: bool,
+                           audio: &[u8], lyrics: bool, calls: Arc<std::sync::atomic::AtomicUsize>) -> Downloader {
+        let mut s = Settings::default();
+        s.out_dir = root.to_string_lossy().into_owned();
+        s.music_out_dir = root.join("outputs").to_string_lossy().into_owned();
+        s.source_log = false;
+        s.music_numbers = false;
+        s.lyrics = false;
+        s.lyrics_lrc = lyrics;
+        let mut t = track();
+        t.source = Some(format!("fixture:{source}"));
+        t.key = "deezer:12345".into();
+        let list = MusicList { name:album.into(),service:"fixture".into(),single:size==0,
+            tracks:vec![t;size.max(1)],..Default::default() };
+        let mut dl = dl_for_test(s);
+        if queued { dl.batch = Some(Default::default()); }
+        dl.set_subscription_run(false);
+        dl.opts.music_preset = Some(MusicPreset::HiRes);
+        let audio = audio.to_owned();
+        let text = source.to_owned();
+        dl.music_fixture = Some(Arc::new(MusicFixture {
+            list,
+            start:Box::new(move || { calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(()) }),
+            fetch:Box::new(move |_, stage| {
+                let path = stage.join("Artist - Title.flac");
+                std::fs::write(&path, &audio).unwrap();
+                Ok((Got {path,from:"fixture".into(),url:String::new()},crate::media::AudioQuality {
+                    bit_depth:24,sample_rate:96000,padded:false,upsampled:false }))
+            }),
+            fallback:Box::new(|_| panic!("unexpected fallback")),
+            finalize:Box::new(move |p| {
+                if lyrics { std::fs::write(p.with_extension("lrc"), &text).unwrap(); }
+                Ok(())
+            }),
+        }));
+        dl
+    }
+
+    fn synthetic_flac(dir: &Path, seed: u32) -> Vec<u8> {
+        let path = dir.join(format!("noise-{seed}.flac"));
+        let result = crate::media::command_output(
+            crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
+                .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    &format!("anoisesrc=duration=1:sample_rate=96000:seed={seed}"), "-c:a", "flac"])
+                .arg(&path), std::time::Duration::from_secs(15), None).unwrap();
+        assert!(result.status.success());
+        std::fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn publication_run_proven_sibling_single_cli_list_numbers_and_stale_lrc() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let root = TestDir::new("r3-donor");
+        let a = synthetic_flac(&root.0, 10);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let build = |name, size, queued| publication_fixture(&root.0, name, "A", size, queued, &a, true, calls.clone());
+        let url = "vgdlist:QA";
+        let donor = PathBuf::from(&build("Donor", 1, false).run(url).unwrap()[0]);
+        for (album, size, queued) in [("Artist",0,true), ("CLI",2,false), ("Batch",2,true)] {
+            let mut dl = build(album,size,queued);
+            let result = dl.run(url).unwrap();
+            assert_eq!(result.len(), 1, "{album}");
+            let path = PathBuf::from(&result[0]);
+            assert_eq!(path,root.0.join("outputs").join(album).join("Artist - Title.flac"));
+            assert_eq!(std::fs::read(&path).unwrap(), a);
+            assert_eq!(std::fs::read(path.with_extension("lrc")).unwrap(), b"A");
+            if let Some(view) = &dl.batch { dl.batch = Some(view.retry_view()); }
+            dl.run(url).unwrap();
+            assert!(!path.with_file_name("Artist - Title (2).flac").exists());
+        }
+        let mut numbered = build("Numbered",2,false);
+        numbered.s.music_numbers = true;
+        let results = numbered.run(url).unwrap();
+        assert_eq!(results.len(),2);
+        for n in ["01", "02"] {
+            let p = root.0.join("outputs/Numbered").join(format!("{n} - Artist - Title.flac"));
+            assert_eq!(std::fs::read(&p).unwrap(), a);
+            assert_eq!(std::fs::read(p.with_extension("lrc")).unwrap(), b"A");
+        }
+        assert_eq!(calls.load(SeqCst),1);
+        let lrc = donor.with_extension("lrc");
+        std::fs::write(&lrc, b"user changed it").unwrap();
+        assert!(build("Donor",1,false).run(url).is_err());
+        assert_eq!(std::fs::read(&lrc).unwrap(), b"user changed it");
+        assert_eq!(calls.load(SeqCst),1);
+    }
+
+    #[test]
+    fn publication_run_admitted_single_metadata_drift_after_commit_cancel() {
+        use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering::SeqCst};
+        let root = TestDir::new("r4-single-drift");
+        let a = synthetic_flac(&root.0,41);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let build = || publication_fixture(&root.0,"Single","A",0,true,&a,true,calls.clone());
+        let url = "vgdlist:QA-r4-single";
+        let mut first = build();
+        let admitted = &mut Arc::get_mut(first.music_fixture.as_mut().unwrap()).unwrap().list.tracks[0];
+        admitted.duration = Some(180.0);
+        let original_track = admitted.clone();
+        let view = first.batch.as_ref().unwrap().clone();
+        let cancel = first.cancel_handle();
+        let path = root.0.join("outputs").join("Artist").join("Artist - Title.flac");
+        let committed = path.clone();
+        let seen = Arc::new(AtomicBool::new(false));
+        let seen_by_log = seen.clone();
+        // Observable callback after the worker completed the owned pair
+        // commit, before run_music returns its final result.
+        first.log = Arc::new(move |_| {
+            if committed.is_file() && committed.with_extension("lrc").is_file() {
+                seen_by_log.store(true,SeqCst);
+                cancel.request_cancel();
+            }
+        });
+        assert!(matches!(first.run(url),Err(DlError::Cancelled(_))));
+        assert!(seen.load(SeqCst));
+        let saved = pair_hash(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(),a);
+        assert_eq!(std::fs::read(path.with_extension("lrc")).unwrap(),b"A");
+        let policy = first.publication_policy(&view.1);
+        let profile = crate::appinfo::data_dir().join("source-ledger");
+        let receipt = Publication::receipt(&profile,&Publication::key(path.parent().unwrap(),&original_track,None,&policy));
+        let original_receipt = std::fs::read(&receipt).unwrap();
+        let mut retry = build();
+        retry.batch = Some(view.retry_view());
+        Arc::get_mut(retry.music_fixture.as_mut().unwrap()).unwrap().list.tracks[0].duration = Some(180.05);
+        assert_eq!(retry.run(url).unwrap(),vec![path.to_string_lossy().into_owned()]);
+        assert_eq!(calls.load(SeqCst),1,"same admitted retry called a provider");
+        assert_eq!(pair_hash(&path).unwrap(),saved);
+        assert_eq!(std::fs::read(&receipt).unwrap(),original_receipt);
+        assert!(!path.with_file_name("Artist - Title (2).flac").exists());
+        assert!(!path.with_file_name("Artist - Title (2).lrc").exists());
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(),2);
+    }
+
+    #[test]
+    fn publication_run_admitted_collection_metadata_drift_partial_retry() {
+        use crate::queue::batch::Status;
+        use std::sync::atomic::{AtomicUsize,Ordering::SeqCst};
+        let root = TestDir::new("r4-partial-drift");
+        let a = synthetic_flac(&root.0,42);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let build = || {
+            let mut dl = publication_fixture(&root.0,"Mix","A",2,true,&a,true,calls.clone());
+            dl.opts.music_folder_layout = Some(MusicFolderLayout::ArtistAlbum);
+            let tracks = &mut Arc::get_mut(dl.music_fixture.as_mut().unwrap()).unwrap().list.tracks;
+            for (i,t) in tracks.iter_mut().enumerate() {
+                t.key = format!("deezer:{}",12345+i);
+                t.source = Some(format!("fixture:occurrence-{i}"));
+                t.album = format!("Album {i}");
+                t.duration = Some(180.0);
+            }
+            dl
+        };
+        let url = "vgdlist:QA-r4-collection";
+        let mut first = build();
+        let view = first.batch.as_ref().unwrap().clone();
+        let counter = calls.clone();
+        Arc::get_mut(first.music_fixture.as_mut().unwrap()).unwrap().start = Box::new(move || {
+            if counter.fetch_add(1,SeqCst)==0 { Ok(()) }
+            else { Err(DlError::Deferred {retry_after:Some(1)}) }
+        });
+        assert!(matches!(first.run(url),Err(DlError::Deferred {..})));
+        let rows = view.rows();
+        assert_eq!(rows.len(),2);
+        let saved = rows.iter().position(|r| r.status == Status::Saved).unwrap();
+        assert_eq!(rows[1-saved].status,Status::Pending);
+        assert_eq!(view.totals().unwrap().successful,1);
+        let original = root.0.join("outputs/Artist").join(format!("Album {saved}")).join("Artist - Title.flac");
+        let pair = pair_hash(&original).unwrap();
+        let original_track = first.music_fixture.as_ref().unwrap().list.tracks[saved].clone();
+        let policy = first.publication_policy(&view.1);
+        let profile = crate::appinfo::data_dir().join("source-ledger");
+        let receipt = Publication::receipt(&profile,&Publication::key(original.parent().unwrap(),&original_track,None,&policy));
+        let original_receipt = std::fs::read(&receipt).unwrap();
+        let mut retry = build();
+        retry.batch = Some(view.retry_view());
+        Arc::get_mut(retry.music_fixture.as_mut().unwrap()).unwrap().list.tracks[saved].duration = Some(180.05);
+        retry.run(url).unwrap();
+        let new_view = retry.batch.as_ref().unwrap();
+        assert_eq!(new_view.totals().unwrap().successful,2);
+        assert_eq!(new_view.rows()[saved].status,Status::Verified);
+        assert_eq!(new_view.rows()[1-saved].status,Status::Saved);
+        assert_eq!(calls.load(SeqCst),3,"only previously deferred occurrence should fetch");
+        assert_eq!(pair_hash(&original).unwrap(),pair);
+        assert_eq!(std::fs::read(&receipt).unwrap(),original_receipt);
+        for i in 0..2 {
+            let dir = root.0.join("outputs/Artist").join(format!("Album {i}"));
+            let path = dir.join("Artist - Title.flac");
+            assert_eq!(std::fs::read(&path).unwrap(),a);
+            assert_eq!(std::fs::read(path.with_extension("lrc")).unwrap(),b"A");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(),2);
+        }
+    }
+
+    #[test]
+    fn publication_run_admission_drift_conflicts_distinct_identity_force() {
+        use std::sync::atomic::{AtomicUsize,Ordering::SeqCst};
+        let root = TestDir::new("r4-identity-force");
+        let a = synthetic_flac(&root.0,43);
+        let b = synthetic_flac(&root.0,44);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let build = |source:&str| {
+            let mut dl = publication_fixture(&root.0,"Single",source,0,true,
+                if source=="A" {&a} else {&b},true,calls.clone());
+            let t = &mut Arc::get_mut(dl.music_fixture.as_mut().unwrap()).unwrap().list.tracks[0];
+            t.duration = Some(180.0);
+            t.isrc = Some(if source=="A" {"USQAA2600001"} else {"USQAA2600002"}.into());
+            if source=="B" {t.key = "deezer:12346".into();}
+            dl
+        };
+        let url = "vgdlist:QA-r4-variant";
+        let mut first = build("A");
+        let original = PathBuf::from(&first.run(url).unwrap()[0]);
+        let view = first.batch.as_ref().unwrap().clone();
+        let pair = pair_hash(&original).unwrap();
+        for change in 0..5 {
+            let mut conflict = build(if change==0 {"B"} else {"A"});
+            conflict.batch = Some(view.retry_view());
+            let t = &mut Arc::get_mut(conflict.music_fixture.as_mut().unwrap()).unwrap().list.tracks[0];
+            match change {
+                1 => t.isrc = Some("USQAA2600999".into()),
+                2 => t.title = "Title (Remix)".into(),
+                3 => conflict.opts.verify_audio = Some(!conflict.verify_audio_on()),
+                4 => conflict.opts.force_redownload = true,
+                _ => {}
+            }
+            assert!(conflict.run(url).is_err(),"unexpected same-admission change {change}");
+            assert_eq!(pair_hash(&original).unwrap(),pair);
+            assert_eq!(calls.load(SeqCst),1);
+            assert_eq!(std::fs::read_dir(original.parent().unwrap()).unwrap().count(),2);
+        }
+        let other = PathBuf::from(&build("B").run(url).unwrap()[0]);
+        assert_ne!(other,original);
+        assert_eq!(std::fs::read(&other).unwrap(),b);
+        assert_eq!(std::fs::read(other.with_extension("lrc")).unwrap(),b"B");
+        assert_eq!(build("A").run(url).unwrap(),vec![original.to_string_lossy().into_owned()]);
+        assert_eq!(calls.load(SeqCst),2);
+        let mut force = build("A");
+        force.opts.force_redownload = true;
+        let forced = PathBuf::from(&force.run(url).unwrap()[0]);
+        assert_ne!(forced,original);
+        assert_ne!(forced,other);
+        let mut retry = build("A");
+        retry.batch = Some(force.batch.as_ref().unwrap().retry_view());
+        Arc::get_mut(retry.music_fixture.as_mut().unwrap()).unwrap().list.tracks[0].duration = Some(180.05);
+        assert_eq!(retry.run(url).unwrap(),vec![forced.to_string_lossy().into_owned()]);
+        assert_eq!(calls.load(SeqCst),3);
+        assert_eq!(pair_hash(&original).unwrap(),pair);
+        assert_eq!(pair_hash(&forced).unwrap(),pair);
+        assert_eq!(std::fs::read_dir(original.parent().unwrap()).unwrap().count(),6);
+    }
+
+    #[test]
+    fn publication_run_a_b_a_source_policy_and_forced_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let root = TestDir::new("r3-variants");
+        let a = synthetic_flac(&root.0, 11);
+        let b = synthetic_flac(&root.0, 12);
+        for (name,size,queued) in [("single",0,true), ("cli",1,false), ("journal",1,true)] {
+            let dir = root.0.join(name);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let build = |source,lyrics| publication_fixture(&dir,"Same",source,size,queued,
+                if source=="A" { &a } else { &b },lyrics,calls.clone());
+            let url = "vgdlist:QA";
+            let original = PathBuf::from(&build("A",true).run(url).unwrap()[0]);
+            let other = PathBuf::from(&build("B",true).run(url).unwrap()[0]);
+            assert_ne!(original,other);
+            assert_eq!(std::fs::read(&other).unwrap(),b);
+            assert_eq!(std::fs::read(other.with_extension("lrc")).unwrap(), b"B");
+            build("A",true).run(url).unwrap();
+            assert_eq!(calls.load(SeqCst),2);
+            let dry = PathBuf::from(&build("A",false).run(url).unwrap()[0]);
+            assert_ne!(dry, original);
+            assert!(!dry.with_extension("lrc").exists());
+            let mut processed = build("A",true);
+            processed.opts.verify_audio = Some(!processed.verify_audio_on());
+            let changed = PathBuf::from(&processed.run(url).unwrap()[0]);
+            assert_ne!(changed,original);
+            build("A",true).run(url).unwrap();
+            assert_eq!(calls.load(SeqCst),4);
+            if queued {
+                let mut forced = build("A",true);
+                forced.opts.force_redownload = true;
+                let copy = PathBuf::from(&forced.run(url).unwrap()[0]);
+                assert_ne!(copy, original);
+                forced.opts.force_redownload = false;
+                forced.batch = Some(forced.batch.as_ref().unwrap().retry_view());
+                forced.run(url).unwrap();
+                assert_eq!(calls.load(SeqCst),5);
+                assert_eq!(std::fs::read(copy).unwrap(),a);
+            }
+            assert_eq!(std::fs::read(&original).unwrap(),a);
+            assert_eq!(std::fs::read(original.with_extension("lrc")).unwrap(),b"A");
+        }
+    }
+
+    #[test]
+    fn publication_copy_partial_and_directory_lock_cancellation() {
+        let root = TestDir::new("r3-copy-cut");
+        let profile = root.0.join("profile");
+        let src = root.0.join("input.flac");
+        std::fs::write(&src,vec![42u8; 200000]).unwrap();
+        std::fs::write(src.with_extension("lrc"),b"lyrics").unwrap();
+        let hash = pair_hash(&src).unwrap();
+        for point in [0,1,2,5] {
+            let out = root.0.join(format!("out-{point}"));
+            std::fs::create_dir(&out).unwrap();
+            let acquire = || Publication::acquire(&profile,&out,&track(),None,"copy",|| Ok(())).unwrap();
+            let owner = acquire();
+            let cancel = super::super::CancelHandle::default();
+            let result = copy_track(&src,&out,&track(),None,&owner,&hash,&cancel,&mut |at| {
+                if at == point {
+                    if at == 2 { return Err(conflict()); }
+                    cancel.request_cancel();
+                }
+                Ok(())
+            });
+            match point {
+                0 | 5 => {
+                    assert!(matches!(result,Err(DlError::Cancelled(_))));
+                    assert!(!owner.barrier.exists() && !owner.receipt.exists());
+                    assert_eq!(std::fs::read_dir(&out).unwrap().count(),0);
+                }
+                1 => assert_eq!(pair_hash(&result.unwrap()).unwrap(),hash),
+                _ => {
+                    assert!(result.is_err());
+                    assert!(owner.barrier.exists());
+                    drop(owner);
+                    assert!(acquire().resume().is_err());
+                    assert_eq!(std::fs::read(out.join("Artist - Title.lrc")).unwrap(),b"lyrics");
+                    assert_eq!(std::fs::read_dir(&out).unwrap().count(),1);
+                }
+            }
+        }
+        assert_eq!(pair_hash(&src).unwrap(),hash);
+    }
+
+    #[test]
+    fn publication_run_cancel_while_directory_locked() {
+        use std::time::{Duration,Instant};
+        let root = TestDir::new("r3-cancel");
+        let audio = synthetic_flac(&root.0,13);
+        let mut dl = publication_fixture(&root.0,"Album","A",0,true,&audio,true,Default::default());
+        let cancel = dl.cancel_handle();
+        let out = root.0.join("outputs/Artist");
+        std::fs::create_dir_all(&out).unwrap();
+        let profile = crate::appinfo::data_dir().join("source-ledger");
+        let scope = format!("publish:{:?}",out.canonicalize().unwrap());
+        let lock = crate::queue::batch::ScopeLock::acquire_in(&profile,&scope,|| Ok(())).unwrap();
+        let t = &dl.music_fixture.as_ref().unwrap().list.tracks[0];
+        let policy = dl.publication_policy(&dl.batch.as_ref().unwrap().1);
+        let receipt = Publication::receipt(&profile,&Publication::key(&out,t,None,&policy));
+        let barrier = Publication::barrier(&profile,&out,t,None,&policy);
+        let (tx,rx) = std::sync::mpsc::channel();
+        Arc::get_mut(dl.music_fixture.as_mut().unwrap()).unwrap().finalize = Box::new(move |path| {
+            std::fs::write(path.with_extension("lrc"), b"mine").unwrap();
+            tx.send(()).unwrap();
+            Ok(())
+        });
+        let (done,result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || { let _ = done.send(dl.run("vgdlist:QA")); });
+        rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!worker.is_finished());
+        let start = Instant::now();
+        cancel.request_cancel();
+        let response = result.recv_timeout(Duration::from_secs(4));
+        drop(lock);
+        worker.join().unwrap();
+        assert!(matches!(response,Ok(Err(DlError::Cancelled(_)))));
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(!receipt.exists() && !barrier.exists());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(),0);
+    }
+
+    #[test]
+    fn publication_copy_and_download_race_one_stem() {
+        let root = TestDir::new("r3-copy-race");
+        let out = root.0.join("album");
+        std::fs::create_dir(&out).unwrap();
+        let src = root.0.join("source.flac");
+        std::fs::write(&src,b"donor").unwrap();
+        std::fs::write(src.with_extension("lrc"),b"original").unwrap();
+        let hash = pair_hash(&src).unwrap();
+        let stage = create_hires_stage_dir(&out,"download").unwrap();
+        let audio = stage.join("Artist - Title.mp3");
+        std::fs::write(&audio,b"other").unwrap();
+        std::fs::write(audio.with_extension("lrc"),b"alternate").unwrap();
+        let download = pair_hash(&audio).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let cancel = super::super::CancelHandle::default();
+        std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                let owner = Publication::acquire(&root.0,&out,&track(),None,"copy",|| Ok(())).unwrap();
+                gate.wait();
+                copy_track(&src,&out,&track(),None,&owner,&hash,&cancel,&mut |_| Ok(())).unwrap()
+            });
+            let b = s.spawn(|| {
+                let owner = Publication::acquire(&root.0,&out,&track(),None,"download",|| Ok(())).unwrap();
+                gate.wait();
+                publish_job(&audio,&out,&owner,&cancel,&mut |_| Ok(())).unwrap()
+            });
+            let (a,b) = (a.join().unwrap(),b.join().unwrap());
+            assert_ne!(a.file_stem(),b.file_stem());
+            assert_eq!(pair_hash(&a).unwrap(),hash);
+            assert_eq!(pair_hash(&b).unwrap(),download);
+            assert_eq!(pair_hash(&src).unwrap(),hash);
+        });
+    }
+
+    #[test]
+    fn publication_crash_cuts_never_claim_foreign_pairs() {
+        let root = TestDir::new("cuts");
+        for cut in 0..=4 {
+            let out = root.0.join(format!("out-{cut}"));
+            std::fs::create_dir(&out).unwrap();
+            let stage = create_hires_stage_dir(&out, "attempt").unwrap();
+            let src = stage.join("same.flac");
+            let dst = out.join("same.flac");
+            std::fs::write(&src, b"bytes").unwrap();
+            std::fs::write(src.with_extension("lrc"), b"lyrics").unwrap();
+            let acquire = || Publication::acquire(&root.0, &out, &track(), None, "job B", || Ok(())).unwrap();
+            let owner = acquire();
+            assert!(publish_checked(&src, &out, Some(&owner), &mut |at|
+                if at == cut { Err(conflict()) } else { Ok(()) }).is_err());
+            drop(owner);
+            if cut == 1 {
+                // A different job wins the same name with exactly the same bytes.
+                let a = Publication::acquire(&root.0, &out, &track(), None, "job A", || Ok(())).unwrap();
+                assert_eq!(publish_once(&src, &out, Some(&a)).unwrap(), dst);
+            }
+            let again = acquire();
+            if (1..=3).contains(&cut) {
+                let fresh = Publication::acquire(&root.0, &out, &track(), None, "fresh\njob B", || Ok(())).unwrap();
+                assert!(fresh.resume().is_err());
+            }
+            match cut {
+                0 => assert!(again.resume().unwrap().is_none()),
+                4 => {
+                    assert_eq!(again.resume().unwrap(), Some(dst.clone()));
+                    std::fs::write(dst.with_extension("lrc"), b"user").unwrap();
+                    assert!(again.resume().is_err());
+                    assert!(publish_once(&src, &out, Some(&again)).is_err());
+                    assert_eq!(std::fs::read(dst.with_extension("lrc")).unwrap(), b"user");
+                }
+                _ => assert!(again.resume().is_err()),
+            }
+            if cut != 0 && cut != 2 { assert_eq!(std::fs::read(dst).unwrap(), b"bytes"); }
+            assert!(!out.join("same (2).flac").exists());
+        }
+    }
+
+    #[test]
+    fn publication_distinct_jobs_formats_orphans_and_versions() {
+        let root = TestDir::new("versions");
+        let out = root.0.join("album");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("track.lrc"), b"user").unwrap();
+        let run = |policy: &str, ext: &str| {
+            let owner = Publication::acquire(&root.0, &out, &track(), None, policy, || Ok(())).unwrap();
+            if let Some(p) = owner.resume().unwrap() { return p; }
+            let stage = create_hires_stage_dir(&out, "version").unwrap();
+            let src = stage.join(format!("track.{ext}"));
+            std::fs::write(&src, policy).unwrap();
+            if ext != "mp3" { std::fs::write(src.with_extension("lrc"), policy).unwrap(); }
+            let p = publish_once(&src, &out, Some(&owner)).unwrap();
+            std::fs::remove_dir(stage).unwrap();
+            p
+        };
+        let a = run("original", "mp3");
+        assert_eq!(a, out.join("track (2).mp3"));
+        std::thread::scope(|s| {
+            let remix = s.spawn(|| run("remix", "flac"));
+            let edit = s.spawn(|| run("edit", "wav"));
+            let r = remix.join().unwrap();
+            let e = edit.join().unwrap();
+            assert_ne!(r.file_stem(), e.file_stem());
+            for (p, bytes) in [(r, b"remix".as_slice()), (e, b"edit".as_slice())] {
+                assert_eq!(std::fs::read(&p).unwrap(), bytes);
+                assert_eq!(std::fs::read(p.with_extension("lrc")).unwrap(), bytes);
+            }
+        });
+        assert_eq!(run("original", "mp3"), a);
+        assert_eq!(std::fs::read(out.join("track.lrc")).unwrap(), b"user");
+        assert_eq!(std::fs::read_dir(out).unwrap().count(), 6);
+        let mut dl = dl_for_test(Settings::default());
+        let policy = dl.publication_policy("same");
+        dl.opts.allow_variants = Some(!dl.allow_variants_on());
+        assert_ne!(policy, dl.publication_policy("same"));
+        let policy = dl.publication_policy("same");
+        dl.opts.lyrics_lrc = Some(!dl.lyrics_on());
+        assert_ne!(policy, dl.publication_policy("same"));
+    }
+
+    #[test]
+    fn publication_tournament_refuses_external_winner() {
+        let root = TestDir::new("outside");
+        let p = root.0.join("foreign.flac");
+        std::fs::write(&p, b"foreign").unwrap();
+        std::fs::write(p.with_extension("lrc"), b"user").unwrap();
+        let t = track();
+        let ledger = TrackLedger::open_in(&root.0, &t);
+        let mut dl = dl_for_test(Settings::default());
+        let r = dl.rank_hires_sources(&t, &root.0, vec!["telegram"], &ledger, |_, _, _|
+            Ok((Got {path:p.clone(), from:"fixture".into(),url:String::new()},
+                crate::media::AudioQuality { bit_depth:24, sample_rate:96000, padded:false, upsampled:false })));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(p.with_extension("lrc")).unwrap(), b"user");
+    }
+
+    #[test]
+    fn publication_run_single_retry_cancel_fallback_force_and_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let root = TestDir::new("admission");
+        let make = |name: &str, codec: &str| {
+            let path = root.0.join(name);
+            let result = crate::media::command_output(
+                crate::appinfo::command(crate::appinfo::tool("ffmpeg"))
+                    .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                           "anoisesrc=duration=1:sample_rate=44100:seed=9", "-c:a", codec])
+                    .arg(&path), std::time::Duration::from_secs(15), None).unwrap();
+            assert!(result.status.success());
+            std::fs::read(path).unwrap()
+        };
+        let flac = make("synth.flac", "flac");
+        let mp3 = make("synth.mp3", "libmp3lame");
+        for mode in ["desktop", "cli", "fallback", "batch"] {
+            let out = root.0.join(mode);
+            let mut s = Settings::default();
+            s.out_dir = root.0.to_string_lossy().into_owned();
+            s.music_out_dir = out.to_string_lossy().into_owned();
+            s.source_log = false;
+            s.music_numbers = false;
+            let mut t = track();
+            t.key = format!("deezer:{}", rand_u64());
+            let batch = mode == "batch";
+            let fallback = mode == "fallback";
+            let list = MusicList { name: "Mix".into(), service: "fixture".into(),
+                tracks: vec![t; if batch { 6 } else { 1 }], single: !batch, ..Default::default() };
+            let url = "https://www.deezer.com/track/123";
+            let mut q = crate::queue::Queue::new(s.clone(), Arc::new(|_| {}));
+            let id = q.add(url.into(), Default::default(), None, None);
+            let mut dl = dl_for_test(s);
+            if mode != "cli" { dl.batch = Some(q.job(id).unwrap().batch.clone()); }
+            dl.opts.music_preset = Some(MusicPreset::HiRes);
+            dl.opts.no_flac_action = Some(NoFlacAction::BestLossy);
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let runs = attempts.clone();
+            let audio = flac.clone();
+            let lossy = mp3.clone();
+            let finalized = Arc::new(AtomicUsize::new(0));
+            let counter = finalized.clone();
+            let attempted = Arc::new(std::sync::Mutex::new(PathBuf::new()));
+            let saved = attempted.clone();
+            dl.music_fixture = Some(Arc::new(MusicFixture {
+                list,
+                start: Box::new(move || {
+                    let n = runs.fetch_add(1, SeqCst);
+                    if n == 0 { return fail("connection reset"); }
+                    Ok(())
+                }),
+                fetch: Box::new(move |kind, stage| {
+                        count.fetch_add(1, SeqCst);
+                        if fallback || kind == "mock-c" { return fail("fixture rejected"); }
+                        let path = stage.join("Artist - Title.flac");
+                        std::fs::write(&path, if kind == "mock-f" { audio.as_slice() } else { b"discard" }).unwrap();
+                        let q = crate::media::AudioQuality {
+                            bit_depth: if kind == "mock-f" {24} else {16},
+                            sample_rate: if kind == "mock-f" {96000} else {44100},
+                            padded: false, upsampled: false,
+                        };
+                        Ok((Got {path, from:kind.into(),url:String::new()}, q))
+                }),
+                fallback: Box::new(move |dir| {
+                    assert!(fallback);
+                    let path = dir.join("Artist - Title.mp3");
+                    std::fs::write(&path, &lossy).unwrap();
+                    Ok(Got {path, from:"lossy".into(),url:String::new()})
+                }),
+                finalize: Box::new(move |path| {
+                    assert!(path.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with(".vgd-hires-"));
+                    *saved.lock().unwrap() = path.to_owned();
+                    std::fs::write(path.with_extension("lrc"), b"timestamp").unwrap();
+                    match counter.fetch_add(1, SeqCst) {
+                        0 if mode == "desktop" => Err(DlError::Cancelled("cancel".into())),
+                        0 if mode == "cli" => fail("connection reset"),
+                        _ => Ok(()),
+                    }
+                }),
+            }));
+            if mode == "desktop" {
+                assert!(matches!(dl.run(url), Err(DlError::Cancelled(_))));
+                let staged = attempted.lock().unwrap().clone();
+                assert!(!staged.exists() && !staged.with_extension("lrc").exists());
+                assert!(!staged.parent().unwrap().exists());
+                assert!(!staged.ancestors().nth(2).unwrap().exists());
+                assert!(staged.starts_with(&out), "{staged:?} outside {out:?}");
+                assert!(!staged.ancestors().nth(3).unwrap().join("Artist - Title.flac").exists());
+                dl.batch = Some(q.job(id).unwrap().batch.retry_view());
+            }
+            let paths = dl.run(url).unwrap();
+            assert_eq!(paths.len(), 1, "{mode}");
+            let path = PathBuf::from(&paths[0]);
+            assert_eq!(path.file_stem().unwrap(), "Artist - Title");
+            assert_eq!(std::fs::read(&path).unwrap(), if fallback {&mp3} else {&flac}.as_slice());
+            assert_eq!(std::fs::read(path.with_extension("lrc")).unwrap(), b"timestamp");
+            let entries = std::fs::read_dir(path.parent().unwrap()).unwrap()
+                .map(|e| e.unwrap().path()).collect::<Vec<_>>();
+            assert_eq!(entries.iter().filter(|p| p.extension() == path.extension()).count(), 1);
+            assert!(!entries.iter().any(|p| p.is_dir()), "{entries:?}");
+            let expected = if mode == "cli" || mode == "desktop" { 2 } else { 1 };
+            assert_eq!(attempts.load(SeqCst), expected + 1, "{mode}");
+            assert_eq!(finalized.load(SeqCst), expected);
+            assert!(calls.load(SeqCst) >= 6);
+            if mode == "desktop" {
+                assert_eq!(dl.run(url).unwrap(), paths);
+                assert_eq!(attempts.load(SeqCst), expected + 1);
+                dl.opts.force_redownload = true;
+                let id = q.add(url.into(), dl.opts.clone(), None, None);
+                dl.batch = Some(q.job(id).unwrap().batch.clone());
+                let copy = dl.run(url).unwrap();
+                assert_eq!(Path::new(&copy[0]).file_stem().unwrap(), "Artist - Title (2)");
+                assert_eq!(std::fs::read(&path).unwrap(), flac);
+            }
+        }
+    }
+
+    #[test]
+    fn publication_process_exit_before_journal() {
+        const CHILD: &str = "VGD_TEST_PUBLICATION_CHILD_PID";
+        let mut t = track();
+        t.key = "deezer:123".into();
+        let name = "Synthetic.flac";
+        if let Ok(pid) = std::env::var(CHILD) {
+            let pid = pid.parse::<u32>().unwrap();
+            let root = std::env::temp_dir().join(format!("vgd-music-archive-crash-{pid}"));
+            let out = root.join("album");
+            let owner = Publication::acquire(&root, &out, &t, None, "high", || Ok(())).unwrap();
+            let stage = create_hires_stage_dir(&out, "batch").unwrap();
+            let src = stage.join(name);
+            std::fs::write(&src, b"synthetic").unwrap();
+            publish_once(&src, &out, Some(&owner)).unwrap();
+            std::fs::remove_dir(stage).unwrap();
+            std::process::exit(86);
+        }
+        let root = TestDir::new("crash");
+        let out = root.0.join("album");
+        std::fs::create_dir(&out).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "downloader::music_dl::tests::publication_process_exit_before_journal"])
+            .env(CHILD, std::process::id().to_string()).status().unwrap();
+        assert_eq!(status.code(), Some(86));
+        let owner = Publication::acquire(&root.0, &out, &t, None, "high", || Ok(())).unwrap();
+        assert_eq!(owner.resume().unwrap(), Some(out.join(name)));
+        use crate::queue::batch::{Batch, Journal, ScopeLock, Status};
+        let db = crate::db::Db::open_in(&root.0).unwrap();
+        let view = Batch::default();
+        let lease = ScopeLock::acquire_in(&root.0, "restart", || Ok(())).unwrap();
+        let j = Journal::begin(&db, view.clone(), lease, "restart", &[t], false).unwrap();
+        let restored = owner.resume().unwrap().unwrap();
+        j.record(0, Status::Verified, "verified", Some(&restored));
+        assert!(j.reuse(0));
+        assert_eq!(view.rows()[0].status, Status::Verified);
+        assert_eq!(std::fs::read_dir(out).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn publication_six_workers_restart_and_real_conflicts() {
+        let root = TestDir::new("six-workers");
+        let profile = root.0.join("profile");
+        let output = root.0.join("album");
+        std::fs::create_dir(&output).unwrap();
+        let mut t = track();
+        t.key = "deezer:123".into();
+        let name = "Artist - Title.flac";
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..6).map(|_| scope.spawn(|| {
+                let owner = Publication::acquire(&profile, &output, &t, None, "high", || Ok(())).unwrap();
+                if let Some(p) = owner.resume().unwrap() { return p; }
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let stage = create_hires_stage_dir(&output, "batch").unwrap();
+                let src = stage.join(name);
+                std::fs::write(&src, b"synthetic A").unwrap();
+                let path = publish_once(&src, &output, Some(&owner)).unwrap();
+                std::fs::remove_dir(stage).unwrap();
+                path
+            })).collect();
+            for job in jobs { assert_eq!(job.join().unwrap(), output.join(name)); }
+        });
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read_dir(&output).unwrap().count(), 1);
+        // No journal record yet. Only the durable receipt can identify this file.
+        let owner = Publication::acquire(&profile, &output, &t, None, "high", || Ok(())).unwrap();
+        assert_eq!(owner.resume().unwrap(), Some(output.join(name)));
+        assert!(Publication::acquire(&profile, &output, &t, None, "high",
+            || Err(DlError::Cancelled(String::new()))).is_err());
+        drop(owner);
+        for (album, expected) in [("Other", "Artist - Title (2).flac"), ("Third", "Artist - Title (3).flac")] {
+            t.album = album.into();
+            let owner = Publication::acquire(&profile, &output, &t, None, "high", || Ok(())).unwrap();
+            assert!(owner.resume().unwrap().is_none());
+            let stage = create_hires_stage_dir(&output, "batch").unwrap();
+            let src = stage.join(name);
+            std::fs::write(&src, album).unwrap();
+            assert_eq!(publish_once(&src, &output, Some(&owner)).unwrap(), output.join(expected));
+            std::fs::remove_dir(stage).unwrap();
+        }
+        assert_eq!(std::fs::read(output.join(name)).unwrap(), b"synthetic A");
+    }
+
+    #[test]
+    fn publication_weak_identity_retries_modified_and_lyrics() {
+        let root = TestDir::new("weak-retry");
+        let profile = root.0.join("state");
+        let dir = root.0.join("existing");
+        std::fs::create_dir(&dir).unwrap();
+        let name = "Artist - Title.flac";
+        let old = dir.join(name);
+        std::fs::write(&old, b"foreign").unwrap();
+        std::fs::write(old.with_extension("lrc"), b"user").unwrap();
+        let publish = |bytes: &[u8]| {
+            let owner = Publication::acquire(&profile, &dir, &track(), None, "best", || Ok(())).unwrap();
+            if let Some(path) = owner.resume().unwrap() { return path; }
+            let stage = create_hires_stage_dir(&dir, "batch").unwrap();
+            let src = stage.join(name);
+            std::fs::write(&src, bytes).unwrap();
+            std::fs::write(src.with_extension("lrc"), b"synthetic lyrics").unwrap();
+            let path = publish_once(&src, &dir, Some(&owner)).unwrap();
+            std::fs::remove_dir(stage).unwrap();
+            path
+        };
+        let second = dir.join("Artist - Title (2).flac");
+        for _ in 0..6 { assert_eq!(publish(b"v1"), second); }
+        std::fs::write(&second, b"edited").unwrap();
+        let owner = Publication::acquire(&profile, &dir, &track(), None, "best", || Ok(())).unwrap();
+        assert!(owner.resume().is_err());
+        assert_eq!(std::fs::read(&second).unwrap(), b"edited");
+        assert_eq!(std::fs::read(&old).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(old.with_extension("lrc")).unwrap(), b"user");
+    }
+
+    #[test]
+    fn publication_tournament_cancel_and_cleanup() {
+        let root = TestDir::new("cancel-fallback");
+        let t = track();
+        let ledger = TrackLedger::open_in(&root.0, &t);
+        let mut dl = dl_for_test(Settings::default());
+        for _ in 0..6 {
+            let result = dl.rank_hires_sources(&t, &root.0, vec!["telegram", "soulseek"], &ledger,
+                |_, source, _| if source == "telegram" { fail("fixture rejected") }
+                    else { Err(DlError::Cancelled("fixture".into())) });
+            assert!(matches!(result, Err(DlError::Cancelled(_))));
+            assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 0);
+        }
+        let stage = create_hires_stage_dir(&root.0, "test").unwrap();
+        let mut guard = TmpFiles::default();
+        guard.track_dir(&stage);
+        std::fs::write(stage.join("unrelated"), b"keep").unwrap();
+        drop(guard);
+        assert_eq!(std::fs::read(stage.join("unrelated")).unwrap(), b"keep");
+    }
+
     #[test]
     fn batch_publication_preserves_same_name() {
         let dir = TestDir::new("batch-publish");
@@ -9605,7 +10748,10 @@ mod tests {
                     .and_then(|v| v.first()),
                 Some(&src)
             );
-            let copied = copy_track(&src, &dst_dir, &track(), Some("01")).unwrap();
+            std::fs::create_dir_all(&dst_dir).unwrap();
+            let owner = Publication::acquire(&dir.0, &dst_dir, &track(), Some("01"), "copy", || Ok(())).unwrap();
+            let copied = copy_track(&src, &dst_dir, &track(), Some("01"), &owner, &pair_hash(&src).unwrap(),
+                &super::super::CancelHandle::default(), &mut |_| Ok(())).unwrap();
             assert_eq!(copied.extension().and_then(|e| e.to_str()), Some(ext));
             assert_eq!(
                 copied.file_name().and_then(|n| n.to_str()),
@@ -9717,6 +10863,7 @@ mod tests {
         std::fs::write(&rejected, b"later candidate").unwrap();
         let (final_path, warning) = promote_hires_winner(&selected, &root).unwrap();
         assert!(warning.is_none());
+        assert_eq!(std::fs::read(root.join("song.flac")).unwrap(), b"previous file");
         assert_eq!(std::fs::read(&final_path).unwrap(), b"selected winner");
         assert_eq!(std::fs::read(final_path.with_extension("lrc")).unwrap(), b"winner lyrics");
         assert_eq!(std::fs::read(rejected).unwrap(), b"later candidate");
@@ -9750,7 +10897,11 @@ mod tests {
         std::fs::write(dir.0.join("01 - Artist - Title.flac.tmp"), b"partial").unwrap();
         std::fs::write(dir.0.join("01 - Artist - Title.mp3.part"), b"partial").unwrap();
         std::fs::write(dir.0.join("01 - Artist - Title.flac"), b"audio").unwrap();
-        sweep_tmp_files(&dir.0);
+        let stage = create_hires_stage_dir(&dir.0, "job").unwrap();
+        let mut cleanup = TmpFiles::default();
+        cleanup.track_dir(&stage);
+        drop(cleanup);
+        assert!(!stage.exists());
         assert!(dir.0.join("01 - Artist - Title.flac.tmp").exists());
         assert!(dir.0.join("01 - Artist - Title.mp3.part").exists());
         assert!(dir.0.join("01 - Artist - Title.flac").exists());

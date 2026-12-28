@@ -65,6 +65,8 @@ pub(crate) type PeerFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, PeerEr
 /// transport/session errors may contain proxy or account secrets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PeerError {
+    ReviewRequired,
+    Wait(u32),
     Cancelled,
     Timeout,
     Unavailable,
@@ -86,6 +88,8 @@ impl PeerError {
 impl std::fmt::Display for PeerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ReviewRequired => crate::downloader::DlError::ReviewRequired.fmt(f),
+            Self::Wait(s) => super::TelegramError::Wait(*s).fmt(f),
             Self::Cancelled => f.write_str("Telegram peer discovery cancelled"),
             Self::Timeout => f.write_str("Telegram peer discovery timed out"),
             Self::Unavailable => f.write_str("Telegram peer discovery unavailable"),
@@ -102,6 +106,8 @@ impl std::error::Error for PeerError {}
 impl From<TelegramTransportError> for PeerError {
     fn from(error: TelegramTransportError) -> Self {
         match error {
+            TelegramTransportError::ReviewRequired => Self::ReviewRequired,
+            TelegramTransportError::FloodWait { seconds } => Self::Wait(seconds),
             TelegramTransportError::Cancelled => Self::Cancelled,
             TelegramTransportError::Timeout => Self::Timeout,
             TelegramTransportError::Session => Self::Session,
@@ -729,21 +735,18 @@ impl PeerBackend for GrammersPeerBackend {
             let deadline = TelegramTransport::capture_deadline(
                 self.cancel.clone(), Some(Duration::from_secs(30)),
             )?;
-            let scan = async {
-                let mut dialogs = self.transport.client().iter_dialogs().limit(MAX_ARCHIVE_DIALOGS);
-                while let Some(dialog) = dialogs.next().await? {
-                    let entry = match dialog.peer {
-                        ClientPeer::Channel(channel) => dialog_chat(Chat::Channel(channel.raw)),
-                        ClientPeer::Group(group) => dialog_chat(group.raw),
-                        _ => None,
-                    };
-                    if let Some(entry) = entry.filter(is_archive_dialog) {
-                        return Ok(vec![entry]);
-                    }
+            let mut dialogs = self.transport.client().iter_dialogs().limit(MAX_ARCHIVE_DIALOGS);
+            while let Some(dialog) = self.transport.run_client(dialogs.next(), deadline.clone()).await? {
+                let entry = match dialog.peer {
+                    ClientPeer::Channel(channel) => dialog_chat(Chat::Channel(channel.raw)),
+                    ClientPeer::Group(group) => dialog_chat(group.raw),
+                    _ => None,
+                };
+                if let Some(entry) = entry.filter(is_archive_dialog) {
+                    return Ok(vec![entry]);
                 }
-                Ok(Vec::new())
-            };
-            self.transport.run_client(scan, deadline).await.map_err(PeerError::from)
+            }
+            Ok(Vec::new())
         })
     }
 

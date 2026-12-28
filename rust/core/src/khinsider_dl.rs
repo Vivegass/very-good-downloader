@@ -995,7 +995,7 @@ mod tests {
         assert_eq!(
             parse_album("<div id=\"pageContent\"><h2>Ooops!</h2><p>This album has been removed.</p><p>No such album</p></div>")
                 .unwrap_err(),
-            "альбома нет на KHInsider (удалён или ссылка неверная)"
+            crate::i18n::tr("альбома нет на KHInsider (удалён или ссылка неверная)", "album not found on KHInsider (removed or invalid link)")
         );
     }
 
@@ -1175,7 +1175,7 @@ mod tests {
 
     #[test]
     fn cloudflare_pages_give_explicit_hint() {
-        let hint = "Cloudflare блокирует прямой запрос — используйте расширение VGD в браузере";
+        let hint = crate::i18n::tr("Cloudflare блокирует прямой запрос — используйте расширение VGD в браузере", "Cloudflare is blocking direct requests — use the VGD browser extension");
         assert_eq!(cloudflare_block(403, "<html>Forbidden</html>"), Some(hint));
         assert_eq!(cloudflare_block(503, ""), Some(hint));
         assert_eq!(

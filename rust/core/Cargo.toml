@@ -15,7 +15,7 @@ p2p = [
     "dep:librqbit", "dep:librqbit-upnp", "dep:soulseek-client", "dep:thiserror", "dep:tokio", "dep:tokio-util",
     "dep:tracing", "dep:tracing-subscriber", "dep:url", "dep:bytes", "dep:tokio-stream", "dep:percent-encoding",
     "dep:encoding_rs",
-    "dep:grammers-client", "dep:grammers-mtsender", "dep:grammers-session", "dep:grammers-tl-types",
+    "dep:grammers-client", "dep:grammers-mtproto", "dep:grammers-mtsender", "dep:grammers-session", "dep:grammers-tl-types",
 ]
 
 [dependencies]
@@ -56,6 +56,7 @@ percent-encoding = { version = "2", optional = true }
 encoding_rs = { version = "0.8", optional = true }
 # Telegram MTProto (grammers) для P2P-клиента; подключается только фичей p2p.
 grammers-client = { workspace = true, optional = true }
+grammers-mtproto = { version = "=0.12.0", default-features = false, optional = true }
 grammers-mtsender = { workspace = true, optional = true }
 grammers-session = { workspace = true, optional = true }
 grammers-tl-types = { workspace = true, optional = true }

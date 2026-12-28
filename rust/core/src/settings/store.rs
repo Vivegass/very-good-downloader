@@ -16,7 +16,7 @@ fn lock(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);

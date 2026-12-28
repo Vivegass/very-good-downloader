@@ -171,6 +171,7 @@ impl Downloader {
         ];
         let info = match self.json_with_login_retry(&args, url) {
             Ok(v) => v,
+            Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => return Err(e),
             Err(DlError::Cancelled(m)) => return Err(DlError::Cancelled(m)),
             Err(DlError::Failed(_)) => return Ok(Vec::new()),
         };

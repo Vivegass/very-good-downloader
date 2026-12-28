@@ -502,6 +502,10 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(130);
             }
+            Err(e @ (DlError::Deferred { .. } | DlError::ReviewRequired)) => {
+                println!("\n{e}");
+                return ExitCode::from(75);
+            }
             Err(DlError::Failed(m)) => {
                 failed += 1;
                 println!("\n  ✖ {m}");

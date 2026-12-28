@@ -169,8 +169,8 @@ mod tests {
             unverified.verification_state,
             crate::bench::VerificationState::Unverified
         );
-        assert!(crate::bench::short_result(&unverified).contains("не проверено"));
-        assert!(crate::bench::short_result(&unverified).contains("эталона нет"));
+        assert!(crate::bench::short_result(&unverified).contains(crate::i18n::tr("не проверено", "unverified")));
+        assert!(crate::bench::short_result(&unverified).contains(crate::i18n::tr("эталона нет", "no reference")));
 
         let mut unreadable = crate::bench::BenchRecord::new(&track, 2, "hires");
         unreadable.downloaded_file = true;
@@ -203,7 +203,7 @@ mod tests {
         let json = serde_json::to_string(&summary).unwrap();
         let markdown = crate::bench::render_markdown(&summary, &records);
         assert!(json.contains(r#""unverified":1"#));
-        assert!(markdown.contains("- Загружено: 3\n- Подтверждено: 1\n- Не проверено: 1"));
+        assert!(markdown.contains(crate::i18n::tr("- Загружено: 3\n- Подтверждено: 1\n- Не проверено: 1", "- Downloaded: 3\n- Confirmed: 1\n- Unverified: 1")));
         assert!(
             markdown.contains("| hires | 1 (33.3) | 3 | 1 | 2 | 1 |"),
             "{markdown}"

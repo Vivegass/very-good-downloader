@@ -185,6 +185,7 @@ pub fn set_ticket(t: u64, state: &'static str, text: &str) {
         text,
         if state == "done" { "completed" } else { state },
         None,
+        None,
     );
 }
 
@@ -192,6 +193,8 @@ pub fn update_queue_ticket(t: u64, q: &crate::queue::Queue, ids: &[u64]) -> bool
     use crate::queue::{batch::Totals, State, TicketState};
     let mut sum = Totals::default();
     let mut known = !ids.is_empty();
+    let mut waiting = false;
+    let mut cause = None;
     let mut any_ok = false;
     let mut failed = false;
     for id in ids {
@@ -200,6 +203,14 @@ pub fn update_queue_ticket(t: u64, q: &crate::queue::Queue, ids: &[u64]) -> bool
             failed = true;
             continue;
         };
+        if j.state == State::Paused && j.stage == "wait" {
+            waiting = true;
+            cause = Some(match (cause, q.deferred_epoch(*id), q.review_required(*id)) {
+                (Some("unknown"), _, _) | (_, None | Some(None), false) => "unknown",
+                (Some("review_required"), _, _) | (_, _, true) => "review_required",
+                (_, Some(Some(_)), _) => "known",
+            });
+        }
         if let Some(b) = j.batch.totals() {
             sum.add(b);
             any_ok |= b.successful > 0;
@@ -212,14 +223,15 @@ pub fn update_queue_ticket(t: u64, q: &crate::queue::Queue, ids: &[u64]) -> bool
     }
     let (legacy, text, state) = match q.ticket_state(ids) {
         TicketState::Running(p) => ("running", format!("{p:.0}%"), "running"),
+        TicketState::Queued if waiting => ("queued", String::new(), "deferred"),
         TicketState::Queued => ("queued", String::new(), "queued"),
         TicketState::Done(m) if !failed => ("done", m, "completed"),
         TicketState::Done(m) | TicketState::Error(m) => {
             ("error", m, if any_ok { "partial" } else { "error" })
         }
     };
-    store_ticket(t, legacy, &text, state, known.then_some(sum));
-    matches!(state, "queued" | "running")
+    store_ticket(t, legacy, &text, state, known.then_some(sum), cause);
+    matches!(state, "queued" | "running" | "deferred")
 }
 
 fn store_ticket(
@@ -228,11 +240,12 @@ fn store_ticket(
     text: &str,
     detail: &'static str,
     totals: Option<crate::queue::batch::Totals>,
+    cause: Option<&str>,
 ) {
     let queue = serde_json::json!({
-        "version":1,"ticket":t,"state":detail,"totals":totals,
+        "version":1,"ticket":t,"state":detail,"totals":totals,"deferredCause":cause,
         "availability":if totals.is_some() {"available"} else {"unknown"},
-        "result":(!matches!(detail,"queued"|"running")).then_some(detail)
+        "result":(!matches!(detail,"queued"|"running"|"deferred")).then_some(detail)
     });
     let state = legacy;
     let Ok(mut v) = TICKETS.lock() else { return };
@@ -1701,6 +1714,20 @@ mod tests {
             let id = queue.add("private fixture".into(), Default::default(), None, None);
             assert!(update_queue_ticket(t, &queue, &[id]));
             assert_eq!(ticket(t).unwrap().2["state"], "queued");
+            queue.jobs[0].state = State::Paused;
+            queue.jobs[0].stage = "wait".into();
+            assert!(update_queue_ticket(t, &queue, &[id]));
+            let snapshot = ticket(t).unwrap();
+            assert_eq!(snapshot.0, "queued");
+            assert_eq!(snapshot.2["state"], "deferred");
+            assert_eq!(snapshot.2["deferredCause"], "unknown");
+            queue.restore_deferred(id, vgd_core::telegram_dl::Hold::NeedsReview);
+            assert!(update_queue_ticket(t, &queue, &[id]));
+            assert_eq!(ticket(t).unwrap().2["deferredCause"], "review_required");
+            queue.restore_deferred(id, vgd_core::telegram_dl::Hold::Unknown);
+            assert!(update_queue_ticket(t, &queue, &[id]));
+            assert_eq!(ticket(t).unwrap().2["deferredCause"], "unknown");
+            assert!(snapshot.2["result"].is_null());
             let rows: Vec<Item> = (0..2959)
                 .map(|i| {
                     serde_json::from_value(serde_json::json!({

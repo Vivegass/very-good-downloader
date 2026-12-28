@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use grammers_client::SignInError;
 use tokio_util::sync::CancellationToken;
 
-use super::transport::TelegramTransport;
+use super::transport::{TelegramTransport, TelegramTransportError};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const QR_POLL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -47,18 +47,24 @@ pub(crate) enum AuthError {
     NotAuthorized,
     NoPendingLogin,
     Rpc,
+    ReviewRequired,
+    Wait(u32),
     Session,
 }
 
 impl std::fmt::Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::ReviewRequired = self { return crate::downloader::DlError::ReviewRequired.fmt(f); }
+        if let Self::Wait(seconds) = self {
+            return super::TelegramError::Wait(*seconds).fmt(f);
+        }
         f.write_str(crate::i18n::tr(
             match self {
                 Self::Cancelled => "вход отменён",
                 Self::Timeout => "истекло время операции Telegram",
                 Self::NotAuthorized => "аккаунт Telegram не авторизован",
                 Self::NoPendingLogin => "нет ожидающего входа в Telegram",
-                Self::Rpc => "ошибка запроса Telegram",
+                Self::ReviewRequired | Self::Wait(_) | Self::Rpc => "ошибка запроса Telegram",
                 Self::Session => "ошибка хранилища сессии Telegram",
             },
             match self {
@@ -66,7 +72,7 @@ impl std::fmt::Display for AuthError {
                 Self::Timeout => "Telegram operation timed out",
                 Self::NotAuthorized => "Telegram account is not authorized",
                 Self::NoPendingLogin => "there is no pending Telegram login",
-                Self::Rpc => "Telegram request failed",
+                Self::ReviewRequired | Self::Wait(_) | Self::Rpc => "Telegram request failed",
                 Self::Session => "Telegram session storage failed",
             },
         ))
@@ -74,6 +80,41 @@ impl std::fmt::Display for AuthError {
 }
 
 impl std::error::Error for AuthError {}
+
+pub(super) fn from_transport(error: super::transport::TelegramTransportError) -> AuthError {
+    use super::transport::TelegramTransportError as E;
+    match error {
+        E::ReviewRequired => AuthError::ReviewRequired,
+        E::FloodWait { seconds } => AuthError::Wait(seconds),
+        E::Cancelled => AuthError::Cancelled,
+        E::Timeout => AuthError::Timeout,
+        E::Session => AuthError::Session,
+        E::Rpc { code: 401, .. } => AuthError::NotAuthorized,
+        _ => AuthError::Rpc,
+    }
+}
+
+// A terminal SDK result, not a network failure or an invitation to register.
+// Zero is a local classification marker (not a reported provider RPC code).
+fn confirmed_signup_required() -> TelegramTransportError {
+    TelegramTransportError::Rpc { code: 0, name: "SIGN_UP_REQUIRED".into() }
+}
+
+#[test]
+fn telegram_deferred_auth_signup_is_confirmed_terminal() {
+    let result = confirmed_signup_required();
+    assert!(matches!(&result, TelegramTransportError::Rpc { code: 0, name } if name == "SIGN_UP_REQUIRED"));
+    assert_eq!(from_transport(result), AuthError::Rpc);
+}
+
+#[test]
+fn telegram_deferred_auth_wait() {
+    use super::transport::TelegramTransportError as E;
+    for seconds in [0, 60] {
+        assert_eq!(from_transport(E::FloodWait { seconds }), AuthError::Wait(seconds));
+    }
+    assert_eq!(from_transport(E::Timeout), AuthError::Timeout);
+}
 
 pub(crate) trait AuthBackend: Send {
     fn request_code<'a>(&'a mut self, phone: &'a str) -> AuthFuture<'a, ()>;
@@ -305,22 +346,23 @@ impl GrammersAuthBackend {
 
     async fn bounded<T>(
         &self,
-        future: impl Future<Output = Result<T, AuthError>>,
+        future: impl Future<Output = Result<T, TelegramTransportError>>,
     ) -> Result<T, AuthError> {
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => {
-                self.transport.shutdown().await;
-                Err(AuthError::Cancelled)
-            }
-            result = tokio::time::timeout(AUTH_TIMEOUT, future) => match result {
-                Ok(result) => result,
-                Err(_) => {
-                    self.transport.shutdown().await;
-                    Err(AuthError::Timeout)
-                }
-            }
+        let deadline = TelegramTransport::capture_deadline(self.cancel.clone(), Some(AUTH_TIMEOUT))
+            .map_err(from_transport)?;
+        let permit = self.transport.begin_request(&deadline).map_err(from_transport)?;
+        let mut polled = false;
+        let result = super::transport::run_bounded(async {
+            polled = true;
+            future.await
+        }, deadline, || {}).await.and_then(|r| r);
+        let persisted = super::transport::complete_request(permit, polled, &result);
+        if matches!(&result, Err(TelegramTransportError::Cancelled | TelegramTransportError::Timeout)) {
+            self.transport.shutdown().await;
         }
+        if matches!(result, Err(TelegramTransportError::Cancelled)) { return Err(AuthError::Cancelled); }
+        persisted.map_err(from_transport)?;
+        result.map_err(from_transport)
     }
 }
 
@@ -335,7 +377,7 @@ impl AuthBackend for GrammersAuthBackend {
                         .client()
                         .request_login_code(phone, &self.api_hash)
                         .await
-                        .map_err(|_| AuthError::Rpc)
+                        .map_err(|e| self.transport.auth_error(e))
                 })
                 .await?;
             self.login = Some(result);
@@ -360,7 +402,8 @@ impl AuthBackend for GrammersAuthBackend {
                             password_token = Some(token);
                             Ok(AuthStep::InvalidPassword)
                         }
-                        Err(_) => Err(AuthError::Rpc),
+                        Err(SignInError::SignUpRequired) => Err(confirmed_signup_required()),
+                        Err(SignInError::Other(e)) => Err(self.transport.auth_error(e)),
                     }
                 })
                 .await?;
@@ -390,7 +433,11 @@ impl AuthBackend for GrammersAuthBackend {
                             password_token = Some(token);
                             Ok(AuthStep::InvalidPassword)
                         }
-                        Err(_) => Err(AuthError::Rpc),
+                        Err(SignInError::SignUpRequired) => Err(confirmed_signup_required()),
+                        Err(SignInError::Other(e)) => Err(self.transport.auth_error(e)),
+                        Err(SignInError::InvalidCode | SignInError::PasswordRequired(_)) => Err(TelegramTransportError::Rpc {
+                            code: 0, name: "UNEXPECTED_AUTH_STEP".into(),
+                        }),
                     }
                 })
                 .await?;
@@ -407,7 +454,7 @@ impl AuthBackend for GrammersAuthBackend {
         Box::pin(async move {
             let client = self.transport.client();
             let authorized = self
-                .bounded(async { client.is_authorized().await.map_err(|_| AuthError::Rpc) })
+                .bounded(async { client.is_authorized().await.map_err(|e| self.transport.auth_error(e)) })
                 .await?;
             if !authorized {
                 let directory = self.transport.directory().to_path_buf();
@@ -417,7 +464,7 @@ impl AuthBackend for GrammersAuthBackend {
                 return Ok(None);
             }
             let user = self
-                .bounded(async { client.get_me().await.map_err(|_| AuthError::Rpc) })
+                .bounded(async { client.get_me().await.map_err(|e| self.transport.auth_error(e)) })
                 .await?;
             Ok(Some(TelegramAccount {
                 id: user.id().bare_id_unchecked(),
@@ -438,7 +485,7 @@ impl AuthBackend for GrammersAuthBackend {
                         .sign_out()
                         .await
                         .map(|_| ())
-                        .map_err(|_| AuthError::Rpc)
+                        .map_err(|e| self.transport.auth_error(e))
                 })
                 .await;
             self.transport.shutdown().await;
@@ -529,7 +576,7 @@ impl AuthBackend for GrammersAuthBackend {
                         .transport
                         .invoke_in_dc(migrate.dc_id, &request, deadline)
                         .await
-                        .map_err(|_| AuthError::Rpc)?
+                        .map_err(from_transport)?
                     {
                         grammers_tl_types::enums::auth::LoginToken::Success(_) => {
                             self.qr_token = None;
@@ -565,7 +612,7 @@ impl AuthBackend for GrammersAuthBackend {
                             deadline,
                         )
                         .await
-                        .map_err(|_| AuthError::Rpc)?
+                        .map_err(from_transport)?
                         .into();
                     self.password = Some(grammers_client::client::PasswordToken::new(password));
                     self.qr_password = true;
@@ -586,7 +633,7 @@ impl AuthBackend for GrammersAuthBackend {
                 Err(crate::telegram_dl::transport::TelegramTransportError::Timeout) => {
                     Ok(QrLoginPoll::Pending { refreshed: None })
                 }
-                Err(_) => Ok(QrLoginPoll::Pending { refreshed: None }),
+                Err(e) => Err(from_transport(e)),
             }
         })
     }
@@ -655,7 +702,7 @@ async fn export_qr_token(
     let response = transport
         .invoke(&request, deadline)
         .await
-        .map_err(|_| AuthError::Rpc)?;
+        .map_err(from_transport)?;
     match response {
         grammers_tl_types::enums::auth::LoginToken::Token(token) => Ok(ExportedQrToken {
             expires: token.expires,
@@ -671,7 +718,7 @@ async fn export_qr_token(
             match transport
                 .invoke(&request, deadline)
                 .await
-                .map_err(|_| AuthError::Rpc)?
+                .map_err(from_transport)?
             {
                 grammers_tl_types::enums::auth::LoginToken::Token(token) => Ok(ExportedQrToken {
                     expires: token.expires,

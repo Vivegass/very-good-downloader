@@ -2177,7 +2177,7 @@ mod tests {
         assert!(!t.free_or_purchased());
         assert!(!t.downloadable_for(false));
         assert!(!t.downloadable_for(true));
-        assert_eq!(paid_skip_reason(), "релиз платный (не куплен и не $0)");
+        assert_eq!(paid_skip_reason(), crate::i18n::tr("релиз платный (не куплен и не $0)", "paid release (neither purchased nor $0)"));
     }
 
     /// $0 во всех проявлениях: freeDownloadPage, minimum_price == 0 со ссылкой

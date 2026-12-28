@@ -31,7 +31,8 @@
     <string name="telegram_sign_in">Войти</string>
     <string name="telegram_confirm">Подтвердить</string>
     <string name="telegram_cancel">Отмена</string>
-    <string name="telegram_logout">Выйти</string>
+    <string name="telegram_logout">Выйти на устройстве</string>
+    <string name="telegram_local_logout_done">Выход на устройстве выполнен. Запрос на сервер не отправлялся.</string>
     <string name="telegram_status_signed_out">Не подключен</string>
     <string name="telegram_status_pending">Ожидание</string>
     <string name="telegram_status_signed_in">Вход выполнен</string>
@@ -66,6 +67,9 @@
     <string name="telegram_error_timeout">Время операции Telegram истекло</string>
     <string name="telegram_error_network">Ошибка запроса Telegram</string>
     <string name="telegram_error_storage">Ошибка хранилища Telegram</string>
+    <string name="telegram_error_review_required">Telegram: требуется проверка локального состояния. Запросы остановлены.</string>
+    <string name="telegram_error_unknown_wait">Telegram ограничил запросы. Срок ожидания неизвестен.</string>
+    <string name="telegram_error_wait">Подождите {seconds} с перед запросом к Telegram.</string>
     <string name="telegram_error_unavailable">Операция Telegram недоступна</string>
     <string name="telegram_account_title">Аккаунт Telegram</string>
     <string name="telegram_check">Проверить</string>

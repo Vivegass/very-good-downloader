@@ -2737,7 +2737,7 @@ downloader"
         let n = self.q.jobs.len();
         let mut opts_changed = false;
         for i in 0..n {
-            job_card(ui, &self.q.jobs[i], i == 0, i + 1 == n, &mut actions);
+            job_card(ui, &self.q.jobs[i], self.q.wait_message(self.q.jobs[i].id).as_deref(), i == 0, i + 1 == n, &mut actions);
             let j = &mut self.q.jobs[i];
             if self.edit_job == Some(j.id) && matches!(j.state, State::Queued | State::Paused) {
                 ui.add_space(2.0);
@@ -4710,7 +4710,7 @@ fn opts_editor(ui: &mut egui::Ui, s: &Settings, o: &mut JobOpts, music: bool, ne
 }
 
 /// Карточка одной ссылки в очереди. `first` / `last` — можно ли сдвинуть вверх / вниз.
-fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut Vec<Action>) {
+fn job_card(ui: &mut egui::Ui, j: &Job, wait: Option<&str>, first: bool, last: bool, actions: &mut Vec<Action>) {
     let resp = egui::Frame::new()
         .fill(pal().surface)
         .corner_radius(rad(12))
@@ -4732,7 +4732,7 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                     State::Error => (stage_name("error").to_string(), pal().err),
                     State::Cancelled => (stage_name("cancel").to_string(), pal().faint),
                     State::Queued => (stage_name("queued").to_string(), pal().muted),
-                    State::Paused => (stage_name("paused").to_string(), pal().warn),
+                    State::Paused => (stage_name(if wait.is_some() { "wait" } else { "paused" }).to_string(), pal().warn),
                     State::Running => {
                         let mut s = stage_name(&j.stage).to_string();
                         if !j.item.is_empty() {
@@ -4809,7 +4809,7 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
                                 actions.push(Action::Cancel(j.id));
                             }
                             if j.state == State::Paused {
-                                if icon_button(ui, I_PLAY, tr("продолжить", "resume")).clicked() {
+                                if wait.is_none() && icon_button(ui, I_PLAY, tr("продолжить", "resume")).clicked() {
                                     actions.push(Action::Resume(j.id));
                                 }
                             } else if icon_button(
@@ -4930,7 +4930,12 @@ fn job_card(ui: &mut egui::Ui, j: &Job, first: bool, last: bool, actions: &mut V
             } else if !j.error.is_empty() || !j.message.is_empty() {
                 ui.add_space(4.0);
                 let (t, c) = if j.error.is_empty() {
-                    (j.message.as_str(), pal().muted)
+                    if j.stage == "wait" && j.state == State::Paused {
+                        if wait.is_some() { ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)); }
+                        (wait.unwrap_or_else(|| tr("можно продолжить", "ready to resume")), pal().warn)
+                    } else {
+                        (j.message.as_str(), pal().muted)
+                    }
                 } else {
                     (j.error.as_str(), pal().err)
                 };
@@ -5667,6 +5672,30 @@ mod theme_v2_screen_tests {
     }
 
     #[test]
+    fn telegram_deferred_card_render() {
+        let _root = profile_root();
+        let mut q = Queue::new(Settings::default(), Arc::new(|_| {}));
+        q.add("fixture".into(), JobOpts::default(), None, None);
+        let j = &mut q.jobs[0];
+        j.state = State::Paused;
+        j.stage = "wait".into();
+        j.message = "stale".into();
+        for (width, height) in [(560.,900.), (1440.,900.), (1920.,1080.)] {
+            let ctx = egui::Context::default();
+            let size = screen(width, height);
+            for (frame, wait) in [Some("Telegram 17s"), Some("Telegram unknown"), Some("Telegram review required"), None].into_iter().enumerate() {
+                let out = run_frame(&ctx, size, vec![], frame as f64, |ctx| {
+                    root_frame(ctx, size, |ui| job_card(ui, j, wait, true, true, &mut vec![]));
+                });
+                let text = output_text(&out).join(" ");
+                assert!(!text.contains("stale"));
+                if let Some(message) = wait { assert!(text.contains(message), "{text}"); }
+                else { assert!(text.contains("можно продолжить") || text.contains("ready to resume"), "{text}"); }
+            }
+        }
+    }
+
+    #[test]
     fn batch_card_partial_and_paged_monitor() {
         use vgd::queue::batch::{Item, Batch};
         let _root = profile_root();
@@ -5686,12 +5715,12 @@ mod theme_v2_screen_tests {
                 let out=run_frame(&ctx,size,vec![],frame as f64,|ctx|{
                     root_frame(ctx,size,|ui|{
                         ui.set_width(ui.available_width().min(640.));
-                        job_card(ui,&q.jobs[0],true,true,&mut vec![]);
+                        job_card(ui,&q.jobs[0],None,true,true,&mut vec![]);
                     });
                 });
                 let text=output_text(&out).join(" ");
                 assert!(text.contains("2389") && text.contains("2959") && text.contains("570"),"{text}");
-                assert!(text.contains(tr("частично","partial")));
+                assert!(text.contains("частично") || text.contains("partial"), "{text}");
                 if frame==1 { assert_eq!(text.matches("fixture row").count(),12,"{text}"); }
             }
         }

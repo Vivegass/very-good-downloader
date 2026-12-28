@@ -98,6 +98,12 @@ object Vgd {
 
     fun coreOrNull(): Core? = core
 
+    fun refreshWaits() {
+        val before = _jobs.value
+        val snapshot = core?.jobs() ?: return
+        _jobs.compareAndSet(before, snapshot)
+    }
+
     /**
      * yt-dlp из youtubedl-android вшит в APK и стареет; YouTube ломает старые версии. Старше 45 дней и очередь
      * пуста — обновить сразу при запуске (как кнопка в настройках).

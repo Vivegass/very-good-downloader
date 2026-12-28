@@ -82,6 +82,8 @@ pub enum Event {
     /// id, чем закончилось, файлы, ошибка
     Finish(u64, State, Vec<String>, Option<String>),
     AttemptFinish(u64, u64, State, Vec<String>, Option<String>),
+    AttemptReviewRequired(u64, u64, Vec<String>),
+    AttemptDeferred(u64, u64, Vec<String>, Option<u32>),
     /// нить закончила работу (очередь пуста или всё остановлено)
     Idle,
     IdleWorker(bool, u64),
@@ -142,6 +144,7 @@ pub struct Queue {
     /// Jobs paused by a system lifecycle event, not by an explicit user action.
     /// Value is true when resume arrived before the stopping attempt finished.
     system_paused: HashMap<u64, bool>,
+    deferred_until: HashMap<u64, (Option<std::time::Instant>, Option<u64>, bool)>,
     current_attempt: HashMap<u64, u64>,
     worker_cycle: u64,
     side_cycle: u64,
@@ -163,6 +166,7 @@ impl Queue {
             side_worker: None,
             pausing: HashSet::new(),
             system_paused: HashMap::new(),
+            deferred_until: HashMap::new(),
             current_attempt: HashMap::new(),
             worker_cycle: 0,
             side_cycle: 0,
@@ -311,6 +315,8 @@ impl Queue {
 
     /// Отменить. true — отменяется идущая загрузка (закончится событием `Finish`).
     pub fn cancel(&mut self, id: u64) -> bool {
+        // Cancellation ends the job, not the indefinite Telegram hold.
+        if self.deferred_epoch(id) != Some(None) { self.deferred_until.remove(&id); }
         self.system_paused.remove(&id);
         let claimed = self.withdraw(id);
         let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else {
@@ -422,7 +428,60 @@ impl Queue {
         }
     }
 
+    /// Live projection for UI snapshots. Expiry permits manual resume only.
+    pub fn wait_message(&self, id: u64) -> Option<String> {
+        let (until, _, review) = self.deferred_until.get(&id)?;
+        if *review { return Some(DlError::ReviewRequired.to_string()); }
+        let retry_after = match until {
+            None => None,
+            Some(end) => {
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() { return None; }
+                Some(left.as_secs_f64().ceil() as u32)
+            }
+        };
+        Some(DlError::Deferred { retry_after }.to_string())
+    }
+
+    /// Outer None is an ordinary job; inner None means indefinite wait.
+    pub fn review_required(&self, id: u64) -> bool {
+        self.deferred_until.get(&id).is_some_and(|x| x.2)
+    }
+
+    pub fn deferred_epoch(&self, id: u64) -> Option<Option<u64>> {
+        self.deferred_until.get(&id).map(|v| v.1)
+    }
+
+    #[cfg(feature = "p2p")]
+    pub fn restore_deferred(&mut self, id: u64, hold: crate::telegram_dl::Hold) {
+        use crate::telegram_dl::Hold;
+        let previous = match self.deferred_epoch(id) {
+            Some(None) if self.review_required(id) => Hold::NeedsReview,
+            Some(None) => Hold::Unknown,
+            Some(Some(end)) => Hold::KnownUntil(end),
+            None => Hold::Clear,
+        };
+        let hold = previous.merge(hold);
+        self.pause(id);
+        let retry_after = hold.remaining();
+        let epoch = match hold {
+            Hold::KnownUntil(t) => Some(t),
+            Hold::Clear => Some(0),
+            _ => None,
+        };
+        let until = retry_after.and_then(|s| std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(u64::from(s))));
+        self.deferred_until.insert(id, (until, epoch, hold == Hold::NeedsReview));
+        let message = self.wait_message(id);
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            job.stage = "wait".into();
+            job.message = message.unwrap_or_default();
+        }
+    }
+
     pub fn resume(&mut self, id: u64) {
+        if self.wait_message(id).is_some() { return; }
+        self.deferred_until.remove(&id);
         self.system_paused.remove(&id);
         if let Some(j) = self
             .jobs
@@ -482,6 +541,7 @@ impl Queue {
     }
 
     pub fn remove(&mut self, id: u64) {
+        self.deferred_until.remove(&id);
         self.system_paused.remove(&id);
         self.current_attempt.remove(&id);
         let Some(job) = self.jobs.iter().find(|j| j.id == id) else {
@@ -501,6 +561,7 @@ impl Queue {
 
     /// Повторить отменённую или упавшую загрузку: скачанное раньше пропустится по архиву.
     pub fn retry(&mut self, id: u64) {
+        if self.wait_message(id).is_some() { return; }
         if !self
             .job(id)
             .is_some_and(|j| matches!(j.state, State::Error | State::Cancelled))
@@ -517,7 +578,7 @@ impl Queue {
                 j.opts.force_redownload = false;
             }
             if initialized_batch {
-                j.batch = batch::Batch::default();
+                j.batch = j.batch.retry_view();
             }
             j.state = State::Queued;
             j.stage = "queued".into();
@@ -594,6 +655,33 @@ impl Queue {
                 Outcome::Progress(id)
             }
             Event::Log(m) => Outcome::Log(m),
+            event @ (Event::AttemptDeferred(..) | Event::AttemptReviewRequired(..)) => {
+                let (id, attempt, files, retry_after, review) = match event {
+                    Event::AttemptDeferred(id, n, files, delay) => (id,n,files,delay.filter(|s| *s > 0),false),
+                    Event::AttemptReviewRequired(id,n,files) => (id,n,files,None,true),
+                    _ => unreachable!(),
+                };
+                let current = self.current_attempt.get(&id) == Some(&attempt);
+                let caller_cancelled = current &&
+                    !self.pausing.contains(&id) && !self.system_paused.contains_key(&id) &&
+                    self.lock().current.iter().any(|(cid, n, handle)| (*cid, *n) == (id, attempt) && handle.is_cancelled());
+                if !current || caller_cancelled {
+                    return self.handle(Event::AttemptFinish(id, attempt, State::Cancelled, files, None));
+                }
+                self.system_paused.remove(&id);
+                let until = retry_after.and_then(|seconds| std::time::Instant::now()
+                    .checked_add(std::time::Duration::from_secs(u64::from(seconds))));
+                let result = self.handle(Event::AttemptFinish(id, attempt, State::Paused, files, None));
+                if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id && job.state == State::Paused) {
+                    job.stage = "wait".into();
+                    job.message = if review { DlError::ReviewRequired } else { DlError::Deferred { retry_after } }.to_string();
+                    let epoch = retry_after.and_then(|s| std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).ok()
+                        .map(|d| d.as_secs() + u64::from(s) + u64::from(d.subsec_nanos() != 0)));
+                    self.deferred_until.insert(id, (until, epoch, review));
+                }
+                result
+            }
             Event::AttemptFinish(id, attempt, state, files, err) => {
                 {
                     let mut sh = self.lock();
@@ -802,6 +890,32 @@ impl Queue {
 }
 
 /// Рабочая нить: берёт ссылки из очереди, пока они есть.
+// Only this attempt's observed Telegram hold may accompany cancellation.
+// The existing typed event consumer decides if the caller explicitly
+// cancelled (terminal) or paused the job (hold, no automatic re-admission).
+fn cancelled_attempt_event(
+    id: u64, attempt: u64, files: Vec<String>, message: String, cancel: &CancelHandle,
+) -> Event {
+    #[cfg(feature = "p2p")]
+    if cancel.is_cancelled() {
+        use crate::telegram_dl::Hold;
+        let hold = cancel.telegram_hold();
+        match (hold, hold.remaining()) {
+            (Hold::Unknown, _) => return Event::AttemptDeferred(id, attempt, files, None),
+            (Hold::NeedsReview, _) | (Hold::KnownUntil(_), None) =>
+                return Event::AttemptReviewRequired(id, attempt, files),
+            (Hold::KnownUntil(_), Some(seconds)) if seconds > 0 =>
+                return Event::AttemptDeferred(id, attempt, files, Some(seconds)),
+            _ => {},
+        }
+    }
+    let _ = (files, cancel);
+    Event::AttemptFinish(
+        id, attempt, State::Cancelled, Vec::new(),
+        if message.is_empty() { None } else { Some(message) },
+    )
+}
+
 fn work(shared: Arc<Mutex<Shared>>, sink: Sink, side: bool, cycle: u64) {
     let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -854,13 +968,15 @@ fn work(shared: Arc<Mutex<Shared>>, sink: Sink, side: bool, cycle: u64) {
                 if !m.is_empty() {
                     sink(Event::Log(m.clone()));
                 }
-                Event::AttemptFinish(
-                    id,
-                    attempt,
-                    State::Cancelled,
-                    Vec::new(),
-                    if m.is_empty() { None } else { Some(m) },
-                )
+                cancelled_attempt_event(id, attempt, dl.completed_files(), m, &dl.cancel_handle())
+            }
+            Err(DlError::ReviewRequired) => {
+                sink(Event::Log(DlError::ReviewRequired.to_string()));
+                Event::AttemptReviewRequired(id, attempt, dl.completed_files())
+            }
+            Err(e @ DlError::Deferred { retry_after }) => {
+                sink(Event::Log(e.to_string()));
+                Event::AttemptDeferred(id, attempt, dl.completed_files(), retry_after)
             }
             Err(DlError::Failed(m)) => {
                 sink(Event::Log(tr_format!(
@@ -1011,6 +1127,137 @@ mod tests {
         }))
         .unwrap();
         vec![row].into()
+    }
+
+    #[test]
+    fn telegram_deferred_cancel_before_event_wins() {
+        with_parked_workers(|q| {
+            let id = q.add("https://example.invalid/fixture".into(), JobOpts::default(), None, None);
+            let handle = CancelHandle::default();
+            q.shared.lock().unwrap().current.push((id, 12, handle.clone()));
+            q.handle(Event::AttemptStarted(id, 12));
+            assert!(q.cancel(id));
+            assert!(handle.is_cancelled());
+            q.handle(Event::AttemptDeferred(id, 12, vec![], None));
+            assert_eq!(q.job(id).unwrap().state, State::Cancelled);
+            assert!(!q.deferred_until.contains_key(&id));
+        });
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn telegram_system_cancel_hold_prevents_resume_but_user_cancel_wins() {
+        use crate::telegram_dl::Hold;
+        for resume_before_finish in [false, true] {
+            for hold in [Hold::Unknown, Hold::NeedsReview, Hold::after(Some(60))] {
+                with_parked_workers(|q| {
+                    let id = q.add("https://www.deezer.com/track/123".into(), JobOpts::default(), None, None);
+                    let handle = CancelHandle::default();
+                    q.shared.lock().unwrap().current.push((id, 12, handle.clone()));
+                    q.handle(Event::AttemptStarted(id, 12));
+                    q.pause_system();
+                    assert!(handle.is_cancelled());
+                    if resume_before_finish { q.resume_system(); }
+                    // Represents a hold observed after the actual Telegram
+                    // operation returned cancellation, shared by worker forks.
+                    handle.clone().remember_telegram_hold(hold);
+                    q.handle(cancelled_attempt_event(id, 12, vec!["partial".into()], String::new(), &handle));
+                    if !resume_before_finish { q.resume_system(); }
+                    let job = q.job(id).unwrap();
+                    assert_eq!(job.state, State::Paused);
+                    assert_eq!(job.stage, "wait");
+                    assert_eq!(job.files, ["partial"]);
+                    assert!(q.wait_message(id).is_some());
+                    assert_eq!(q.review_required(id), hold == Hold::NeedsReview);
+                    assert!(!q.system_paused.contains_key(&id));
+                    assert!(!q.lock().queue.iter().any(|(i,..)| *i == id));
+                });
+            }
+        }
+        with_parked_workers(|q| {
+            let id = q.add("https://www.deezer.com/track/123".into(), JobOpts::default(), None, None);
+            let handle = CancelHandle::default();
+            q.shared.lock().unwrap().current.push((id, 12, handle.clone()));
+            q.handle(Event::AttemptStarted(id, 12));
+            q.pause_system();
+            q.resume_system();
+            handle.remember_telegram_hold(Hold::NeedsReview);
+            q.cancel(id);
+            q.handle(cancelled_attempt_event(id, 12, vec!["partial".into()], String::new(), &handle));
+            assert_eq!(q.job(id).unwrap().state, State::Cancelled);
+            assert!(!q.deferred_until.contains_key(&id));
+            assert!(!q.lock().queue.iter().any(|(i,..)| *i == id));
+        });
+        with_parked_workers(|q| {
+            // Unrelated attempt has no Telegram marker and resumes as before.
+            let id = q.add("https://example.invalid/video".into(), JobOpts::default(), None, None);
+            let handle = CancelHandle::default();
+            q.shared.lock().unwrap().current.push((id, 12, handle.clone()));
+            q.handle(Event::AttemptStarted(id, 12));
+            q.pause_system();
+            q.resume_system();
+            q.handle(cancelled_attempt_event(id, 12, vec![], String::new(), &handle));
+            assert_eq!(q.job(id).unwrap().state, State::Queued);
+            assert!(!q.deferred_until.contains_key(&id));
+        });
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn telegram_review_queue_restore_unknown_dominates() {
+        use crate::telegram_dl::Hold;
+        with_parked_workers(|q| {
+            let id = q.add("fixture".into(), JobOpts { force_redownload: true, ..Default::default() }, None, None);
+            q.handle(Event::AttemptStarted(id, 12));
+            q.handle(Event::AttemptReviewRequired(id, 12, vec!["partial".into()]));
+            assert!(q.review_required(id));
+            assert_eq!(q.wait_message(id), Some(DlError::ReviewRequired.to_string()));
+            q.resume(id);
+            q.retry(id);
+            q.resume_system();
+            assert_eq!(q.job(id).unwrap().state, State::Paused);
+            assert_eq!(q.job(id).unwrap().files, ["partial"]);
+            q.restore_deferred(id, Hold::after(Some(20)));
+            assert!(q.review_required(id));
+            q.restore_deferred(id, Hold::Unknown);
+            q.restore_deferred(id, Hold::NeedsReview);
+            assert!(!q.review_required(id));
+            assert_eq!(q.wait_message(id), Some(DlError::Deferred {retry_after:None}.to_string()));
+            q.cancel(id);
+            q.retry(id);
+            assert_eq!(q.job(id).unwrap().state, State::Cancelled);
+        });
+    }
+
+    #[test]
+    fn telegram_deferred_queue_stays_paused_and_preserves_partial_files() {
+        with_parked_workers(|q| {
+            let id = q.add("https://example.invalid/fixture".into(), JobOpts::default(), None, None);
+            q.handle(Event::AttemptStarted(id, 12));
+            q.system_paused.insert(id, true);
+            q.handle(Event::AttemptDeferred(id, 11, vec!["stale".into()], Some(12)));
+            assert_eq!(q.job(id).unwrap().state, State::Running);
+            q.handle(Event::AttemptDeferred(id, 12, vec!["fixture".into()], Some(60)));
+            let job = q.job(id).unwrap();
+            assert_eq!(job.state, State::Paused);
+            assert_eq!(job.stage, "wait");
+            assert_eq!(job.message, DlError::Deferred { retry_after: Some(60) }.to_string());
+            assert!(job.error.is_empty());
+            assert_eq!(job.files, ["fixture"]);
+            assert!(!q.system_paused.contains_key(&id));
+            q.resume(id);
+            assert_eq!(q.job(id).unwrap().state, State::Paused);
+            assert_eq!(q.ticket_state(&[id]), TicketState::Queued);
+            assert!(q.wait_message(id).is_some());
+            q.deferred_until.insert(id, (Some(std::time::Instant::now()), Some(0), false));
+            assert!(q.wait_message(id).is_none());
+            q.deferred_until.insert(id, (None, None, false));
+            q.resume(id);
+            assert_eq!(q.job(id).unwrap().state, State::Paused);
+            assert!(q.wait_message(id).is_some());
+            assert!(!q.cancel(id));
+            assert_eq!(q.job(id).unwrap().state, State::Cancelled);
+        });
     }
 
     #[test]

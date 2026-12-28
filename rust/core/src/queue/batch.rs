@@ -2,7 +2,7 @@
 use crate::{
     db::{Db, Result},
     i18n::tr,
-    music::Track,
+    music::{MusicList, Track},
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -69,18 +69,27 @@ impl Status {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Attempt {
     pub at: u64,
     pub status: Status,
     pub source: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredInfo {
+    pub retry_after: Option<u32>,
+    #[serde(default)]
+    pub review_required: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     key: String,
     pub title: String,
     pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<DeferredInfo>,
     pub source: String,
     pub attempts: u32,
     #[serde(default)]
@@ -123,8 +132,89 @@ struct Snapshot {
     totals: Totals,
     dirty: bool,
 }
-#[derive(Clone, Default, Debug)]
-pub struct Batch(Arc<Mutex<Snapshot>>);
+// Only the same live queue admission shares this checkpoint. The resolved list
+// is bound before planning journal rows/paths; the view can reset independently.
+// Never serialize it or print catalog/source URLs through Batch's Debug.
+struct MusicAdmission {
+    binding: [u8; 32],
+    force: bool,
+    list: MusicList,
+}
+
+impl std::fmt::Debug for MusicAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MusicAdmission").field("tracks", &self.list.tracks.len()).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Batch(Arc<Mutex<Snapshot>>, pub(crate) String, Arc<Mutex<Option<MusicAdmission>>>);
+
+impl Default for Batch {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        Self(Default::default(), format!("{}-{seq}-{}", std::process::id(), now.as_nanos()), Default::default())
+    }
+}
+
+impl Batch {
+    pub(crate) fn retry_view(&self) -> Self {
+        Self(Default::default(), self.1.clone(), self.2.clone())
+    }
+
+    /// Bind an ordered list to the first admission and restore only the volatile
+    /// identity metadata that R3 used in its publication and journal hashes.
+    /// A retry never changes the requested recording/occurrence or policy. A
+    /// changed source, stable ID, display/album, shape or policy must be a new
+    /// explicit admission, not silently mapped to somebody else's receipt.
+    pub(crate) fn freeze_music(&self, binding: &str, list: &mut MusicList, force: bool,
+                              stable: impl Fn(&Track) -> bool) -> bool {
+        let binding: [u8; 32] = Sha256::digest(binding.as_bytes()).into();
+        let mut checkpoint = self.2.lock().unwrap();
+        let Some(old) = checkpoint.as_ref() else {
+            // Cover/preview are transport metadata, not receipt identity. Keep
+            // the first identity fields in memory, but do not retain expiring
+            // preview/cover URLs in the checkpoint.
+            let mut first = list.clone();
+            for track in &mut first.tracks {
+                track.preview_url = None;
+                track.cover = None;
+            }
+            *checkpoint = Some(MusicAdmission { binding, force, list: first });
+            return true;
+        };
+        if old.binding != binding || (force && !old.force)
+            || old.list.name != list.name || old.list.service != list.service
+            || old.list.single != list.single || old.list.by_album != list.by_album
+            || old.list.tracks.len() != list.tracks.len() {
+            return false;
+        }
+        // Validate the entire ordered occurrence list before mutating any row.
+        // Never merge separate explicit sources/versions on matching titles.
+        for (admitted, current) in old.list.tracks.iter().zip(&list.tracks) {
+            if admitted.key != current.key || admitted.source != current.source
+                || admitted.isrc != current.isrc || admitted.artist != current.artist
+                || admitted.title != current.title || admitted.album != current.album {
+                return false;
+            }
+            let drift = admitted.duration.map(f64::to_bits) != current.duration.map(f64::to_bits)
+                || admitted.year != current.year || admitted.track_number != current.track_number;
+            if drift && (!stable(admitted) || !stable(current)) {
+                return false;
+            }
+        }
+        // Use the exact original values for BOTH the journal row and worker
+        // Publication keys, including numbered occurrences and replacement/copy.
+        for (admitted, current) in old.list.tracks.iter().zip(&mut list.tracks) {
+            current.duration = admitted.duration;
+            current.year = admitted.year;
+            current.track_number = admitted.track_number;
+        }
+        true
+    }
+}
 impl From<Vec<Item>> for Batch {
     fn from(rows: Vec<Item>) -> Self {
         let batch = Self::default();
@@ -225,7 +315,23 @@ fn load(c: &rusqlite::Connection, scope: &[u8]) -> Result<Vec<Item>> {
     }
     Ok(rows)
 }
-fn digest(p: &Path) -> Option<Vec<u8>> {
+fn journal_digest(p: &Path) -> Option<Vec<u8>> {
+    if !p.symlink_metadata().ok()?.is_file() { return None; }
+    let mut hash = digest(p)?;
+    let lrc = p.with_extension("lrc");
+    match lrc.symlink_metadata() {
+        Ok(meta) if meta.is_file() => hash.extend(digest(&lrc)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    Some(hash)
+}
+
+pub(crate) fn digest(p: &Path) -> Option<Vec<u8>> {
+    digest_checked(p, || true)
+}
+
+pub(crate) fn digest_checked(p: &Path, mut proceed: impl FnMut() -> bool) -> Option<Vec<u8>> {
     let mut f = std::fs::File::open(p).ok()?;
     let mut h = Sha256::new();
     let mut buf = [0u8; 65536];
@@ -238,6 +344,7 @@ fn digest(p: &Path) -> Option<Vec<u8>> {
             break;
         }
         h.update(&buf[..n]);
+        if !proceed() { return None; }
     }
     Some(h.finalize().to_vec())
 }
@@ -325,6 +432,7 @@ impl<'a> Journal<'a> {
                 "{:?}",
                 (
                     &t.key,
+                    t.source.as_deref().map(|src| Sha256::digest(src.as_bytes()).to_vec()),
                     &t.isrc,
                     &t.artist,
                     &t.title,
@@ -344,6 +452,7 @@ impl<'a> Journal<'a> {
                 key,
                 title: t.display(),
                 status: Status::Pending,
+                deferred: None,
                 source: String::new(),
                 attempts: 0,
                 updated: 0,
@@ -351,6 +460,7 @@ impl<'a> Journal<'a> {
                 file: None,
             });
             row.status = Status::Pending;
+            row.deferred = None;
             if force {
                 row.file = None;
             }
@@ -380,6 +490,7 @@ impl<'a> Journal<'a> {
             s.totals.update(old, status);
             let row = &mut s.rows[i];
             row.status = status;
+            row.deferred = None;
             row.updated = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -407,7 +518,7 @@ impl<'a> Journal<'a> {
             self.save(i, Status::Review, |_| {});
             return false;
         }
-        let valid = digest(&path).as_ref() == Some(&hash);
+        let valid = journal_digest(&path).as_ref() == Some(&hash);
         self.save(
             i,
             if valid {
@@ -420,8 +531,19 @@ impl<'a> Journal<'a> {
         // Even a changed file must not be fetched again by ordinary retry.
         true
     }
+    pub fn record_deferred(&self, i: usize, retry_after: Option<u32>) {
+        self.record_hold(i, retry_after, false);
+    }
+    pub fn record_hold(&self, i: usize, retry_after: Option<u32>, review_required: bool) {
+        self.save(i, Status::Pending, |row| {
+            row.source = "telegram".into();
+            row.attempts += 1;
+            row.deferred = Some(DeferredInfo { retry_after, review_required });
+        });
+    }
+
     pub fn record(&self, i: usize, status: Status, source: &str, path: Option<&Path>) {
-        let file = path.and_then(|p| Some((p.to_owned(), digest(p)?)));
+        let file = path.and_then(|p| Some((p.to_owned(), journal_digest(p)?)));
         let status = if status.ok() && file.is_none() {
             Status::Review
         } else {
@@ -460,6 +582,51 @@ impl<'a> Journal<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_deferred_journal_is_backward_compatible_and_cancel_clears_metadata() {
+        let db = Db::in_memory().unwrap();
+        let view = Batch::default();
+        let scope = format!("vgd-qa-deferred-{}", std::process::id());
+        let journal = Journal::begin(
+            &db, view.clone(), lease(&std::env::temp_dir(), &scope),
+            "synthetic fixture", &tracks(2), false,
+        ).unwrap();
+        journal.record_deferred(0, Some(12));
+        journal.record_deferred(1, None);
+        let totals = view.totals().unwrap();
+        assert_eq!((totals.total, totals.pending, totals.missing), (2, 2, 0));
+        let stored = Batch::recent(&db).unwrap()[0].1.rows();
+        assert_eq!(stored[0].status, Status::Pending);
+        assert_eq!(stored[0].deferred, Some(DeferredInfo { review_required: false, retry_after: Some(12) }));
+        assert_eq!(stored[1].deferred, Some(DeferredInfo { review_required: false, retry_after: None }));
+        let persisted = serde_json::to_value(&stored[0]).unwrap();
+        assert_eq!(persisted["status"], "Pending");
+        let legacy: DeferredInfo = serde_json::from_str(r#"{"retry_after":null}"#).unwrap();
+        assert_eq!(stored[1].deferred, Some(legacy));
+        journal.record_hold(0, None, true);
+        let reopened = Batch::recent(&db).unwrap()[0].1.rows();
+        assert!(reopened[0].deferred.unwrap().review_required);
+        journal.cancel();
+        assert!(view.rows().iter().all(|row| row.status == Status::Cancelled && row.deferred.is_none()));
+    }
+
+    #[test]
+    fn telegram_deferred_status_is_pending_not_missing() {
+        let mut t = Totals { total: 1, pending: 1, ..Default::default() };
+        t.update(Status::Pending, Status::Pending);
+        assert_eq!((t.pending, t.processed, t.missing), (1, 0, 0));
+        t.update(Status::Pending, Status::Saved);
+        let mut row: Item = serde_json::from_value(serde_json::json!({
+            "key": "fixture", "title": "Synthetic", "status": "Pending", "source": "telegram", "attempts": 0
+        })).unwrap();
+        assert_eq!(row.deferred, None);
+        row.deferred = Some(DeferredInfo { review_required: false, retry_after: None });
+        let value = serde_json::to_value(&row).unwrap();
+        assert_eq!(value["status"], "Pending");
+        assert_eq!(serde_json::from_value::<Item>(value).unwrap().deferred, row.deferred);
+        assert_eq!((t.pending, t.processed, t.successful, t.missing), (0, 1, 1, 0));
+    }
     fn lease(dir: &Path, scope: &str) -> ScopeLock {
         ScopeLock::acquire_in(dir, scope, || Ok(())).unwrap()
     }

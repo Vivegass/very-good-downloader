@@ -103,6 +103,7 @@ struct TelegramUi {
     initialized: bool,
     login_open: bool,
     auth_active: bool,
+    local_session: bool,
     credentials_open: bool,
     phase: TelegramPhase,
     status: String,
@@ -217,7 +218,11 @@ impl TelegramUi {
                     self.account = None;
                     self.archive_connected = false;
                     self.bot_configured = false;
-                    self.status.clear();
+                    self.local_session = false;
+                    self.login_open = false;
+                    self.auth_active = false;
+                    self.stop_qr();
+                    self.status = tr("выход на устройстве выполнен. запрос на сервер не отправлялся", "signed out locally. server logout was not requested").into();
                 }
                 TelegramResult::Error(error) => {
                     self.status = error.to_string().to_lowercase();
@@ -2780,6 +2785,7 @@ fn telegram_settings(ui: &mut egui::Ui, s: &mut Settings, state: &mut TelegramUi
         state.channels = s.telegram_custom_channels.join(", ");
         state.initialized = true;
         if vgd::accounts::telegram_dir().join("telegram.session").is_file() {
+            state.local_session = true;
             state.start(ui.ctx(), TelegramUi::check_status);
         }
     }
@@ -2803,8 +2809,8 @@ fn telegram_settings(ui: &mut egui::Ui, s: &mut Settings, state: &mut TelegramUi
         tr("вход по qr или номеру телефона; свои api ключи в панели входа", "sign in by qr or phone; personal api credentials are in the sign-in panel"),
         "телеграм аккаунт телефон код ключи вход выход account phone code credentials login logout 2fa",
         Some(badge(signed_in, &account)), |ui| {
-            if signed_in {
-                if small_button(tr("выйти", "sign out")).enabled(!busy).show(ui).clicked() {
+            if signed_in || state.local_session {
+                if small_button(tr("выйти на устройстве", "sign out locally")).enabled(!busy).show(ui).clicked() {
                     state.start(ui.ctx(), |f| match f.logout() {
                         Ok(()) => TelegramResult::LoggedOut,
                         Err(error) => TelegramResult::Error(error),

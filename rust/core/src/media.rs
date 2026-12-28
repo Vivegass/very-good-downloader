@@ -1738,10 +1738,10 @@ mod tests {
         assert_eq!(hires_rank(&real), 4);
         assert!(hires_rank(&real) > hires_rank(&fake));
         // Текст для журнала турнира.
-        assert_eq!(hires_quality_text(&real), "честный 24-bit / 96 кГц");
+        assert_eq!(hires_quality_text(&real), crate::i18n::tr("честный 24-bit / 96 кГц", "genuine 24-bit / 96 kHz"));
         assert_eq!(
             hires_quality_text(&fake),
-            "padded 24-bit (реально 16 бит) / 48 кГц"
+            crate::i18n::tr("padded 24-bit (реально 16 бит) / 48 кГц", "padded 24-bit (actually 16-bit) / 48 kHz")
         );
     }
 

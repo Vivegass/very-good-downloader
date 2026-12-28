@@ -8,6 +8,10 @@ Versions `1.18` and `1.19` were never shipped as separate releases: everything p
 landed in the anniversary **`2.0.0`**. The full release note for GitHub Releases (and the in-app
 "what's new" window) lives in [docs/RELEASE_2.0.0.md](docs/RELEASE_2.0.0.md).
 
+## [2.4.4] - 2026-12-28
+
+- [RU / EN](docs/RELEASE_2.4.4.md) - Safer same-job retries, durable Telegram wait/review states, queue status corrections and source-audit fixes. Automated tests passed; live accounts/providers and installed application behavior were not covered by this source verification.
+
 ## [2.4.3] - 2026-12-27
 
 - [RU / EN](docs/RELEASE_2.4.3.md) - Collection history, per-item outcomes, partial results and safe retry on Windows; browser extension 1.14.0 adds a request-status popup and permission-confirmed visible media-link inspector (copy only).

@@ -9,13 +9,15 @@ pub struct TrackResult {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum TrackFailure { Cancelled, Unavailable, InvalidFile }
+pub enum TrackFailure { Cancelled, ReviewRequired, Deferred { retry_after: Option<u32> }, Unavailable, InvalidFile }
 
 impl TrackResult {
     fn checked(id: i64, cancelled: bool, result: Result<(PathBuf, String), DlError>) -> Self {
         let outcome = match result {
             _ if cancelled => Err(TrackFailure::Cancelled),
             Err(DlError::Cancelled(_)) => Err(TrackFailure::Cancelled),
+            Err(DlError::ReviewRequired) => Err(TrackFailure::ReviewRequired),
+            Err(DlError::Deferred { retry_after }) => Err(TrackFailure::Deferred { retry_after }),
             Err(_) => Err(TrackFailure::Unavailable),
             Ok((path, source)) => {
                 let ext = path.extension().and_then(|v| v.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -40,6 +42,13 @@ impl Downloader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn telegram_deferred_track_result_is_not_unavailable() {
+        let result = TrackResult::checked(3, false, Err(DlError::Deferred { retry_after: Some(12) }));
+        assert_eq!(result.outcome, Err(TrackFailure::Deferred { retry_after: Some(12) }));
+        let cancelled = TrackResult::checked(3, true, Err(DlError::Deferred { retry_after: None }));
+        assert_eq!(cancelled.outcome, Err(TrackFailure::Cancelled));
+    }
     #[test]
     fn music_track_result_keeps_ids_on_partial_failure() {
         let path = std::env::temp_dir().join(format!("{}.mp3", super::super::rand_u64()));

@@ -31,7 +31,8 @@
     <string name="telegram_sign_in">Sign in</string>
     <string name="telegram_confirm">Confirm</string>
     <string name="telegram_cancel">Cancel</string>
-    <string name="telegram_logout">Log out</string>
+    <string name="telegram_logout">Sign out locally</string>
+    <string name="telegram_local_logout_done">Signed out locally. Server logout was not requested.</string>
     <string name="telegram_status_signed_out">Not connected</string>
     <string name="telegram_status_pending">Pending</string>
     <string name="telegram_status_signed_in">Signed in</string>
@@ -66,6 +67,9 @@
     <string name="telegram_error_timeout">Telegram operation timed out</string>
     <string name="telegram_error_network">Telegram request failed</string>
     <string name="telegram_error_storage">Telegram storage failed</string>
+    <string name="telegram_error_review_required">Telegram: local state needs review. Requests stopped.</string>
+    <string name="telegram_error_unknown_wait">Telegram limited requests. Wait duration unknown.</string>
+    <string name="telegram_error_wait">Wait {seconds}s before contacting Telegram.</string>
     <string name="telegram_error_unavailable">Telegram operation is unavailable</string>
     <string name="telegram_account_title">Telegram account</string>
     <string name="telegram_check">Check</string>

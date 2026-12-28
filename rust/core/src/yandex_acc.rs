@@ -419,7 +419,7 @@ mod tests {
     fn parse_device_code_response_missing_code() {
         let v = serde_json::json!({ "error": "bad", "error_description": "no code" });
         let e = parse_device_code_response(&v).expect_err("должна быть ошибка");
-        assert_eq!(e, "Яндекс: no code");
+        assert_eq!(e, crate::i18n::tr("Яндекс: no code", "Yandex: no code"));
     }
 
     /// Классификация ответов /token.

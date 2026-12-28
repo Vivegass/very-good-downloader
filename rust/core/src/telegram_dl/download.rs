@@ -11,7 +11,7 @@ use std::{
 use super::{
     candidate::TgCandidate,
     search::SourcedCandidate,
-    transport::{OperationDeadline, TelegramTransport, TelegramTransportError},
+    transport::{merge_probe_terminal, OperationDeadline, TelegramTransport, TelegramTransportError},
 };
 use futures::{stream, StreamExt};
 use grammers_tl_types::{
@@ -34,6 +34,7 @@ pub(crate) enum DownloadError {
     Cancelled,
     Timeout,
     ConnectionLost,
+    ReviewRequired,
     FloodWait { seconds: u32 },
     Transport,
     Rpc(String),
@@ -48,6 +49,7 @@ impl From<TelegramTransportError> for DownloadError {
             TelegramTransportError::Cancelled => Self::Cancelled,
             TelegramTransportError::Timeout => Self::Timeout,
             TelegramTransportError::ConnectionLost => Self::ConnectionLost,
+            TelegramTransportError::ReviewRequired => Self::ReviewRequired,
             TelegramTransportError::FloodWait { seconds } => Self::FloodWait { seconds },
             TelegramTransportError::Rpc { name, .. } => Self::Rpc(name),
             _ => Self::Transport,
@@ -102,39 +104,60 @@ type DownloadFuture<'a, T> =
 
 /// Read declared FLAC quality for ranking only. Missing headers, other formats
 /// and slow probes leave candidates eligible for ordinary full verification.
+/// A typed Telegram hold is not a quality miss: propagate it before the
+/// shared attempt deadline can disguise it as an ordinary timeout.
 pub(crate) async fn probe_flac_candidates(
     transport: &TelegramTransport,
     candidates: &[SourcedCandidate],
     deadline: OperationDeadline,
-) -> Vec<Option<crate::media::AudioQuality>> {
-    let mut qualities = vec![None; candidates.len()];
-    if candidates.len() < 2 {
-        return qualities;
-    }
-
+) -> Result<Vec<Option<crate::media::AudioQuality>>, TelegramTransportError> {
     let backend = GrammersFileBackend::new(transport);
-    let mut probes = stream::iter(
-        candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, sourced)| sourced.candidate.extension == "flac")
-            .map(|(index, sourced)| {
-                let backend = &backend;
-                let deadline = deadline.clone();
-                async move {
-                    let quality = probe_flac(backend, sourced, deadline).await.ok().flatten();
-                    (index, quality)
+    probe_flac_candidates_with_backend(transport, &backend, candidates, deadline).await
+}
+
+async fn probe_flac_candidates_with_backend(
+    transport: &TelegramTransport,
+    backend: &dyn FileBackend,
+    candidates: &[SourcedCandidate],
+    deadline: OperationDeadline,
+) -> Result<Vec<Option<crate::media::AudioQuality>>, TelegramTransportError> {
+    let mut qualities = vec![None; candidates.len()];
+    let mut terminal = None;
+    if candidates.len() >= 2 {
+        let mut probes = stream::iter(
+            candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, sourced)| sourced.candidate.extension == "flac")
+                .map(|(index, sourced)| {
+                    let deadline = deadline.clone();
+                    async move { (index, probe_flac(backend, sourced, deadline).await) }
+                }),
+        )
+        .buffer_unordered(MAX_IN_FLIGHT);
+        // Keep completed results when the optional preflight budget expires.
+        // Don't pass this shorter deadline to the transport: that would close
+        // its pool. Drop any unfinished leases BEFORE reprojecting the gate.
+        let until = tokio::time::Instant::now() + FLAC_PROBE_BUDGET;
+        while let Ok(Some((index, result))) = tokio::time::timeout_at(until, probes.next()).await {
+            match result {
+                Ok(quality) => qualities[index] = quality,
+                Err(error) => {
+                    let typed = match error {
+                        DownloadError::Cancelled => TelegramTransportError::Cancelled,
+                        DownloadError::ReviewRequired => TelegramTransportError::ReviewRequired,
+                        DownloadError::FloodWait { seconds } => TelegramTransportError::FloodWait { seconds },
+                        _ => continue, // optional metadata miss, not a hold
+                    };
+                    terminal = merge_probe_terminal(terminal, typed);
+                    if terminal == Some(TelegramTransportError::Cancelled) { break; }
                 }
-            }),
-    )
-    .buffer_unordered(MAX_IN_FLIGHT);
-    // Keep completed results when the optional preflight budget expires. Don't
-    // pass this shorter deadline to the transport: that would close its pool.
-    let until = tokio::time::Instant::now() + FLAC_PROBE_BUDGET;
-    while let Ok(Some((index, quality))) = tokio::time::timeout_at(until, probes.next()).await {
-        qualities[index] = quality;
+            }
+        }
+        drop(probes);
     }
-    qualities
+    transport.check_after_optional_probe(&deadline, terminal)?;
+    Ok(qualities)
 }
 
 async fn probe_flac(
@@ -739,6 +762,120 @@ mod tests {
             .unwrap();
         assert_eq!((quality.bit_depth, quality.sample_rate), (24, 96_000));
         assert_eq!(*fake.calls.lock().unwrap(), [(0, 4096)]);
+    }
+
+    // Exercise the real transport admission/completion journal with a
+    // synthetic future only; no SDK request, user profile or network.
+    struct ProbeTransport<'a> {
+        transport: &'a TelegramTransport,
+        polls: AtomicUsize,
+        fail_wait_write: bool,
+        cancel_after_wait: Option<CancellationToken>,
+    }
+
+    impl FileBackend for ProbeTransport<'_> {
+        fn get_chunk<'a>(
+            &'a self, candidate: &'a TgCandidate, _offset: u64, _limit: usize,
+            deadline: OperationDeadline,
+        ) -> DownloadFuture<'a, Vec<u8>> {
+            Box::pin(async move {
+                let wait = candidate.document_id == 56;
+                let result = self.transport.run_client(async {
+                    self.polls.fetch_add(1, AtomicOrdering::SeqCst);
+                    if wait {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if self.fail_wait_write {
+                            crate::telegram_dl::gate::FAIL_WRITE.with(|flag| flag.set(true));
+                        }
+                        Err(grammers_mtsender::InvocationError::Transport(
+                            grammers_mtproto::transport::Error::BadStatus { status: 429 }))
+                    } else {
+                        std::future::pending::<Result<Vec<u8>, grammers_mtsender::InvocationError>>().await
+                    }
+                }, deadline).await;
+                if wait {
+                    if let Some(cancel) = &self.cancel_after_wait { cancel.cancel(); }
+                }
+                result.map_err(DownloadError::from)
+            })
+        }
+        fn reconnect<'a>(&'a self, _d: OperationDeadline) -> DownloadFuture<'a, ()> {
+            Box::pin(async { panic!("optional preflight must not reconnect") })
+        }
+        fn refresh<'a>(&'a self, _s: &'a SourcedCandidate, _d: OperationDeadline) -> DownloadFuture<'a, TgCandidate> {
+            Box::pin(async { panic!("synthetic probe must not refresh") })
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_flac_probe_shared_deadline_projects_polled_review() {
+        use crate::telegram_dl::{gate, Hold};
+        let dir = temp();
+        fs::create_dir_all(&dir).unwrap();
+        let transport = TelegramTransport::open(&dir, &Default::default(), 1234,
+            deadline(CancellationToken::new())).await.unwrap();
+        let backend = ProbeTransport {
+            transport: &transport, polls: AtomicUsize::new(0),
+            fail_wait_write: false, cancel_after_wait: None,
+        };
+        let mut other = sourced(4096);
+        other.candidate.extension = "mp3".into();
+        let shared = OperationDeadline::capture(CancellationToken::new(),
+            Some(Duration::from_millis(500))).unwrap();
+        let result = probe_flac_candidates_with_backend(&transport, &backend,
+            &[sourced(4096), other], shared.clone()).await;
+        assert_eq!(backend.polls.load(AtomicOrdering::SeqCst), 1);
+        assert!(matches!(result, Err(TelegramTransportError::ReviewRequired)));
+        assert_eq!(shared.ensure_active(), Err(TelegramTransportError::Timeout));
+        assert_eq!(gate::profile_hold(&dir), Hold::NeedsReview);
+        // Even when no completed typed probe result is available, project the
+        // persisted hold before an expired shared deadline.
+        assert_eq!(transport.check_after_optional_probe(&shared, None),
+            Err(TelegramTransportError::ReviewRequired));
+        drop(backend);
+        transport.shutdown().await;
+        drop(transport);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn telegram_flac_probe_confirmed_unknown_dominates_review_and_cancel_wins() {
+        use crate::telegram_dl::{gate, Hold};
+        for (fail_write, cancel_after_wait) in [(false, false), (true, false), (false, true)] {
+            let dir = temp();
+            fs::create_dir_all(&dir).unwrap();
+            let cancel = CancellationToken::new();
+            let transport = TelegramTransport::open(&dir, &Default::default(), 1234,
+                deadline(CancellationToken::new())).await.unwrap();
+            let backend = ProbeTransport {
+                transport: &transport, polls: AtomicUsize::new(0),
+                fail_wait_write: fail_write,
+                cancel_after_wait: cancel_after_wait.then(|| cancel.clone()),
+            };
+            let mut other = sourced(4096);
+            other.candidate.document_id = 56;
+            let shared = OperationDeadline::capture(cancel,
+                Some(Duration::from_millis(500))).unwrap();
+            let result = probe_flac_candidates_with_backend(&transport, &backend,
+                &[sourced(4096), other], shared.clone()).await;
+            assert_eq!(backend.polls.load(AtomicOrdering::SeqCst), 2);
+            if cancel_after_wait {
+                assert!(matches!(result, Err(TelegramTransportError::Cancelled)));
+                assert_eq!(gate::profile_hold(&dir), Hold::Unknown);
+            } else {
+                assert!(matches!(result, Err(TelegramTransportError::FloodWait { seconds: 0 })));
+                assert_eq!(shared.ensure_active(), Err(TelegramTransportError::Timeout));
+                // With a failed confirmed wait write, the unmatched lease
+                // conservatively becomes review. The observed typed zero wait
+                // must still dominate that conservative projection.
+                assert_eq!(gate::profile_hold(&dir),
+                    if fail_write { Hold::NeedsReview } else { Hold::Unknown });
+            }
+            drop(backend);
+            transport.shutdown().await;
+            drop(transport);
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[tokio::test]
